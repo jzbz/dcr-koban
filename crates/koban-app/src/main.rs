@@ -2176,4 +2176,26 @@ mod tests {
             "on_preview_send must not truncate send fee via format_ledger(): {snippet}"
         );
     }
+
+    #[test]
+    fn overview_rewards_are_bound_live_and_tx_drawer_masks_balances() {
+        let overview = include_str!("../../koban-ui/ui/views/overview.slint");
+        assert!(
+            !overview.contains("+18.42 DCR") && !overview.contains("+342.85 DCR"),
+            "OverviewView must bind live total-rewards-label instead of hardcoded demo rewards"
+        );
+        assert!(
+            overview.contains("in property <string> total-rewards-label"),
+            "OverviewView must expose total-rewards-label property"
+        );
+        let txs = include_str!("../../koban-ui/ui/views/transactions.slint");
+        let drawer_idx = txs
+            .find("Amount / Fee")
+            .expect("Amount / Fee drawer section");
+        let drawer_snippet = &txs[drawer_idx..txs.len().min(drawer_idx + 260)];
+        assert!(
+            drawer_snippet.contains("hide-balances"),
+            "TransactionsView detail drawer must mask amount and fee when hide-balances is true: {drawer_snippet}"
+        );
+    }
 }

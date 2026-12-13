@@ -295,7 +295,12 @@ export component TransactionsView inherits ScrollView {
                             horizontal-stretch: 1;
                             spacing: 4px;
                             Text { text: "Amount / Fee"; color: Theme.text-muted; font-size: 11px; }
-                            Text { text: tx.amount-label + "  (fee " + tx.fee-label + ")"; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
+                            Text {
+                                text: hide-balances ? "••••  (fee ••••)" : tx.amount-label + "  (fee " + tx.fee-label + ")";
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
                         }
                         VerticalLayout {
                             horizontal-stretch: 1;
