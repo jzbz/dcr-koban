@@ -202,8 +202,13 @@ export component MainWindow inherits Window {
     in-out property <int> block-explorer: 0;
     in property <string> explorer-label: "data.dcr.pw";
     in-out property <string> socks5-addr: "127.0.0.1:9050";
+    in property <int> arti-bootstrap-pct: 100;
+    in-out property <string> external-rpc-addr: "127.0.0.1:9109";
+    in-out property <string> external-rpc-user: "";
+    in-out property <string> external-rpc-cert: "";
     in-out property <bool> strict-privacy: false;
     in property <string> last-backup-label: "Not yet backed up";
+    in property <string> diagnostic-logs: "Click Refresh Logs to inspect SPV, Arti Tor, or Managed dcroxide diagnostics.";
 
     // Models
     in property <[TxRow]> transactions;
@@ -257,8 +262,12 @@ export component MainWindow inherits Window {
     callback optimize-utxos();
     callback set-sync-mode(int);
     callback set-tor-mode(int);
+    callback apply-socks5-addr(string);
+    callback apply-external-rpc(string, string, string, string);
     callback set-block-explorer(int);
     callback toggle-strict-privacy();
+    callback refresh-rate();
+    callback refresh-logs();
     callback dismiss-toast();
 
     // Atmospheric ambient backdrop behind frosted glass surfaces
@@ -748,6 +757,7 @@ export component MainWindow inherits Window {
                         height: parent.height;
                         last-backup-label: root.last-backup-label;
                         last-signature: root.last-signature;
+                        diagnostic-logs: root.diagnostic-logs;
                         run-verified-backup => { root.run-verified-backup(); }
                         validate-address(a) => { root.validate-address(a); }
                         sign-message(a, m) => { root.sign-message(a, m); }
@@ -755,6 +765,7 @@ export component MainWindow inherits Window {
                         copy-text(t, m) => { root.copy-text(t, m); }
                         change-passphrase(o, n1, n2) => { root.change-passphrase(o, n1, n2); }
                         optimize-utxos => { root.optimize-utxos(); }
+                        refresh-logs => { root.refresh-logs(); }
                     }
                 }
 
@@ -767,12 +778,19 @@ export component MainWindow inherits Window {
                         tor-mode <=> root.tor-mode;
                         block-explorer <=> root.block-explorer;
                         socks5-addr <=> root.socks5-addr;
+                        arti-bootstrap-pct: root.arti-bootstrap-pct;
+                        external-rpc-addr <=> root.external-rpc-addr;
+                        external-rpc-user <=> root.external-rpc-user;
+                        external-rpc-cert <=> root.external-rpc-cert;
                         strict-privacy <=> root.strict-privacy;
                         set-light-mode(v) => { root.set-light-mode(v); }
                         set-sync-mode(m) => { root.set-sync-mode(m); }
                         set-tor-mode(m) => { root.set-tor-mode(m); }
+                        apply-socks5-addr(a) => { root.apply-socks5-addr(a); }
+                        apply-external-rpc(a, u, p, c) => { root.apply-external-rpc(a, u, p, c); }
                         set-block-explorer(e) => { root.set-block-explorer(e); }
                         toggle-strict-privacy => { root.toggle-strict-privacy(); }
+                        refresh-rate => { root.refresh-rate(); }
                     }
                 }
             }

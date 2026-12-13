@@ -10,3 +10,7 @@ description = "Managed dcroxide full-node supervisor over pipe IPC for Decred Ko
 
 [lints]
 workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+getrandom.workspace = true

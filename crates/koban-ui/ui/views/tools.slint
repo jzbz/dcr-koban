@@ -9,6 +9,7 @@ import { KobanCard, KobanButton, KobanPill, KobanInput } from "../components.sli
 export component ToolsView inherits ScrollView {
     in property <string> last-backup-label: "Verified today · BLAKE-256 OK";
     in property <string> last-signature: "";
+    in property <string> diagnostic-logs: "Click Refresh Logs to inspect SPV, Arti Tor, or Managed dcroxide diagnostics.";
 
     callback run-verified-backup();
     callback validate-address(string);
@@ -17,6 +18,7 @@ export component ToolsView inherits ScrollView {
     callback copy-text(string, string);
     callback change-passphrase(string, string, string);
     callback optimize-utxos();
+    callback refresh-logs();
 
     in-out property <string> validate-input: "";
     in-out property <string> sign-addr-input: "";
@@ -216,6 +218,48 @@ export component ToolsView inherits ScrollView {
                             root.old-pass-input = "";
                             root.new-pass-input = "";
                             root.confirm-pass-input = "";
+                        }
+                    }
+                }
+            }
+        }
+
+        // Live Node, Tor (Arti) & SPV Diagnostics Viewer
+        KobanCard {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Network & Node Diagnostics"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                        Text { text: "Live status and recent log lines from SPV, embedded Arti Tor, and managed dcroxide."; color: Theme.text-secondary; font-size: 12px; }
+                    }
+                    KobanButton {
+                        label: "Refresh Logs";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.refresh-logs(); }
+                    }
+                }
+
+                Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.bg-input;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    min-height: 92px;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        Text {
+                            text: root.diagnostic-logs;
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            wrap: word-wrap;
                         }
                     }
                 }

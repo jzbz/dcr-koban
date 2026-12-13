@@ -25,15 +25,23 @@ use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr::decode_address;
 use dcroxide_wire::{MsgTx, TxOut};
+use koban_node::{ManagedNodeConfig, ManagedNodeSupervisor};
 use koban_services::politeia::{
     PoliteiaCastVote, PoliteiaVoteStatus, cast_ballot, fetch_proposals, fetch_vote_details,
 };
+use koban_services::rates::fetch_dcr_usd_cents;
 use koban_services::{VspListing, fetch_vsp_info, fetch_vsp_registry, select_best_vsp};
+use koban_tor::ArtiBridge;
 use purse_config::INSECURE_PUB_PASSPHRASE;
+use purse_config::socks::{SocksProxy, build_dial_fn};
 use purse_ctx::{Cancel, Ctx};
 use purse_dcrutil::Amount;
 use purse_loader::Loader;
 use purse_p2p::AddrBook;
+use purse_rpcsync::{
+    Callbacks as RpcCallbacks, DEFAULT_RECONNECT_DELAY as DEFAULT_RPC_RECONNECT_DELAY, RpcOptions,
+    Syncer as RpcSyncer, rpc_sync_loop,
+};
 use purse_spv::{
     DEFAULT_SPV_RESTART_DELAY, Notifications, SpvLoopOptions, SpvMixingHook, Syncer,
     WalletSpvMixingHook, spv_sync_loop,
@@ -47,7 +55,10 @@ use purse_wallet::{
     PurchaseTicketsRequest, TicketStatus as PurseTicketStatus, TransactionType, VspClient,
     VspClientConfig, VspPolicy, Wallet, possible_coinjoin, verify_message as purse_verify_message,
 };
+use purse_wsrpc::DialFn;
 use zeroize::Zeroizing;
+
+use crate::settings::AppSettings;
 
 use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
@@ -105,8 +116,12 @@ pub struct PurseSession {
     wallet: Arc<Wallet>,
     sync_state: Arc<Mutex<LiveSyncState>>,
     mix_state: Arc<Mutex<LiveMixState>>,
+    start_sync_enabled: bool,
+    sync_mode: SyncBackendMode,
     cancel: Option<Cancel>,
     sync_thread: Option<JoinHandle<()>>,
+    arti_bridge: Option<ArtiBridge>,
+    managed_node: Option<ManagedNodeSupervisor>,
     mix_cancel: Option<Cancel>,
     mix_client_thread: Option<JoinHandle<()>>,
     mix_driver_thread: Option<JoinHandle<()>>,
@@ -128,6 +143,11 @@ pub struct PurseSession {
     tor_mode: TorMode,
     block_explorer: BlockExplorer,
     socks5_addr: String,
+    external_rpc_addr: String,
+    external_rpc_user: String,
+    external_rpc_pass: Zeroizing<String>,
+    external_rpc_cert_path: String,
+    usd_cents_per_dcr: u64,
     last_backup_label: String,
 }
 
@@ -351,6 +371,7 @@ impl PurseSession {
                 entry.dir_path.clone(),
                 Arc::clone(&wallet),
                 Arc::clone(&sync_state),
+                None,
                 on_update.clone(),
             )
         } else {
@@ -367,8 +388,12 @@ impl PurseSession {
             wallet,
             sync_state,
             mix_state: Arc::new(Mutex::new(LiveMixState::default())),
+            start_sync_enabled: start_spv,
+            sync_mode: SyncBackendMode::Spv,
             cancel: Some(cancel),
             sync_thread,
+            arti_bridge: None,
+            managed_node: None,
             mix_cancel: None,
             mix_client_thread: None,
             mix_driver_thread: None,
@@ -390,6 +415,11 @@ impl PurseSession {
             tor_mode: TorMode::Direct,
             block_explorer: BlockExplorer::DataDcrPw,
             socks5_addr: "127.0.0.1:9050".to_string(),
+            external_rpc_addr: "127.0.0.1:9109".to_string(),
+            external_rpc_user: String::new(),
+            external_rpc_pass: Zeroizing::new(String::new()),
+            external_rpc_cert_path: String::new(),
+            usd_cents_per_dcr: 0,
             last_backup_label: "Not yet backed up".to_string(),
         }
     }
@@ -429,16 +459,387 @@ impl PurseSession {
         }
     }
 
-    /// Switches Tor preference label (Arti loopback wiring lands in Phase M6).
-    pub fn set_tor_mode(&mut self, mode: TorMode) -> &'static str {
-        self.tor_mode = mode;
-        match mode {
-            TorMode::Direct => "Network routing set to Direct",
+    /// Applies persisted global application settings onto this wallet session.
+    pub fn apply_settings(&mut self, settings: &AppSettings) {
+        self.theme = settings.theme;
+        self.block_explorer = settings.block_explorer;
+        self.socks5_addr = settings.socks5_addr.clone();
+        self.strict_privacy = settings.strict_privacy;
+        self.external_rpc_addr = settings.external_rpc_addr.clone();
+        self.external_rpc_user = settings.external_rpc_user.clone();
+        self.external_rpc_cert_path = settings.external_rpc_cert_path.clone();
+        if settings.tor_mode != self.tor_mode {
+            let _ = self.set_tor_mode(settings.tor_mode);
+        }
+        if settings.sync_mode != self.sync_mode {
+            let _ = self.set_sync_mode(settings.sync_mode);
+        }
+    }
+
+    /// Returns the active [`DialFn`] matching the wallet's Tor / SOCKS5 policy.
+    ///
+    /// When Built-In Tor (Arti) is selected, returns a **fail-closed** dialer
+    /// that refuses all non-local dials until Arti completes bootstrapping.
+    ///
+    /// # Errors
+    /// Returns an error if Built-In Tor is selected but the bridge is not running,
+    /// or if the configured SOCKS5 address is empty.
+    pub fn active_dial_fn(&self) -> Result<Option<DialFn>, String> {
+        match self.tor_mode {
+            TorMode::Direct => Ok(None),
             TorMode::BuiltInArti => {
-                "Built-in Tor (Arti) selected — embedded Arti runtime activates in M6"
+                let bridge = self.arti_bridge.as_ref().ok_or_else(|| {
+                    "Built-In Tor (Arti) is not running — clearnet blocked".to_string()
+                })?;
+                Ok(Some(bridge.dial_fn()))
             }
             TorMode::ExternalSocks5 => {
-                "External SOCKS5 selected — proxy dialer wiring activates in M6"
+                let addr = self.socks5_addr.trim();
+                if addr.is_empty() {
+                    return Err("External SOCKS5 proxy address is empty".to_string());
+                }
+                let proxy = SocksProxy {
+                    addr: addr.to_string(),
+                    username: String::new(),
+                    password: String::new(),
+                    tor_isolation: true,
+                    circuit_limit: 32,
+                };
+                Ok(Some(build_dial_fn(Some(proxy))))
+            }
+        }
+    }
+
+    /// Switches network privacy routing (`Direct`, `BuiltInArti`, or `ExternalSocks5`),
+    /// starts/stops the embedded Arti Tor bridge as needed, updates `Wallet::set_dialer`,
+    /// and restarts the active sync backend so no clearnet sockets linger.
+    ///
+    /// # Errors
+    /// Returns an error if the embedded Arti bridge fails to bind or start.
+    pub fn set_tor_mode(&mut self, mode: TorMode) -> Result<String, String> {
+        self.tor_mode = mode;
+        match mode {
+            TorMode::Direct => {
+                if let Some(mut bridge) = self.arti_bridge.take() {
+                    bridge.shutdown();
+                }
+                self.wallet.set_dialer(None);
+                self.restart_sync_backend()?;
+                Ok("Network routing set to Direct".to_string())
+            }
+            TorMode::BuiltInArti => {
+                if self.arti_bridge.is_none() {
+                    let tor_dir = self.app_root_dir().join("arti");
+                    let bridge = ArtiBridge::start(tor_dir, self.on_update.clone())?;
+                    self.arti_bridge = Some(bridge);
+                }
+                let dial = self.active_dial_fn()?;
+                self.wallet.set_dialer(dial);
+                self.restart_sync_backend()?;
+                let addr = self
+                    .arti_bridge
+                    .as_ref()
+                    .map(|b| b.socks_addr().to_string())
+                    .unwrap_or_else(|| "127.0.0.1".to_string());
+                Ok(format!(
+                    "Built-In Tor (Arti) bootstrapping on {addr} — fail-closed clearnet guard active"
+                ))
+            }
+            TorMode::ExternalSocks5 => {
+                if let Some(mut bridge) = self.arti_bridge.take() {
+                    bridge.shutdown();
+                }
+                let dial = self.active_dial_fn()?;
+                self.wallet.set_dialer(dial);
+                self.restart_sync_backend()?;
+                Ok(format!(
+                    "External SOCKS5 proxy active ({} · stream isolation on)",
+                    self.socks5_addr
+                ))
+            }
+        }
+    }
+
+    /// Updates the external SOCKS5 proxy `host:port` and reloads the dialer if active.
+    ///
+    /// # Errors
+    /// Returns an error if the address is missing a `host:port` separator.
+    pub fn set_socks5_addr(&mut self, addr: &str) -> Result<String, String> {
+        let trimmed = addr.trim();
+        if !trimmed.contains(':') {
+            return Err("SOCKS5 proxy address must be in host:port format (e.g. 127.0.0.1:9050)".to_string());
+        }
+        self.socks5_addr = trimmed.to_string();
+        if self.tor_mode == TorMode::ExternalSocks5 {
+            let dial = self.active_dial_fn()?;
+            self.wallet.set_dialer(dial);
+            self.restart_sync_backend()?;
+        }
+        Ok(format!("SOCKS5 proxy address saved ({trimmed})"))
+    }
+
+    /// Switches the chain synchronization backend (`Spv`, `ManagedDcroxide`, or `ExternalRpc`).
+    ///
+    /// # Errors
+    /// Returns an error if the requested backend cannot be launched (e.g., `dcroxide` not installed).
+    pub fn set_sync_mode(&mut self, mode: SyncBackendMode) -> Result<String, String> {
+        let prev = self.sync_mode;
+        self.sync_mode = mode;
+        if let Err(err) = self.restart_sync_backend() {
+            self.sync_mode = prev;
+            let _ = self.restart_sync_backend();
+            return Err(err);
+        }
+        Ok(match mode {
+            SyncBackendMode::Spv => "Sync backend switched to Built-In SPV".to_string(),
+            SyncBackendMode::ManagedDcroxide => {
+                "Managed dcroxide full node launched — connecting over loopback TLS RPC".to_string()
+            }
+            SyncBackendMode::ExternalRpc => {
+                format!("Sync backend switched to External RPC ({})", self.external_rpc_addr)
+            }
+        })
+    }
+
+    /// Updates external `dcroxide`/`dcrd` RPC connection parameters.
+    ///
+    /// # Errors
+    /// Returns an error if `addr` is empty.
+    pub fn set_external_rpc(
+        &mut self,
+        addr: &str,
+        user: &str,
+        pass: &str,
+        cert_path: &str,
+    ) -> Result<String, String> {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() {
+            return Err("External RPC host:port cannot be empty".to_string());
+        }
+        self.external_rpc_addr = trimmed.to_string();
+        self.external_rpc_user = user.trim().to_string();
+        self.external_rpc_pass = Zeroizing::new(pass.to_string());
+        self.external_rpc_cert_path = cert_path.trim().to_string();
+        if self.sync_mode == SyncBackendMode::ExternalRpc {
+            self.restart_sync_backend()?;
+        }
+        Ok(format!("External RPC endpoint configured ({trimmed})"))
+    }
+
+    /// Refreshes the optional DCR/USD spot price over the active [`DialFn`].
+    /// Strictly disabled in Strict Privacy Mode.
+    ///
+    /// # Errors
+    /// Returns an error in Strict Privacy Mode or if price lookup fails.
+    pub fn refresh_exchange_rate(&mut self) -> Result<String, String> {
+        if self.strict_privacy {
+            return Err("Exchange rate lookups are disabled in Strict Privacy Mode".to_string());
+        }
+        let dial = self.active_dial_fn()?;
+        let cents = fetch_dcr_usd_cents(dial.as_ref())?;
+        self.usd_cents_per_dcr = cents;
+        Ok(format!(
+            "Updated DCR/USD rate: ${}.{:02}",
+            cents / 100,
+            cents % 100
+        ))
+    }
+
+    /// Returns recent diagnostic log lines from the managed `dcroxide` node and
+    /// embedded Arti Tor bridge for display in Tools.
+    pub fn diagnostic_logs(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(ref bridge) = self.arti_bridge {
+            let st = bridge.status();
+            lines.push(format!(
+                "[arti] {} ({}% · loopback {})",
+                st.stage,
+                st.bootstrap_pct,
+                bridge.socks_addr()
+            ));
+        }
+        if let Some(ref mut node) = self.managed_node {
+            let st = node.status();
+            lines.push(format!(
+                "[node] {} (rpc {} · running={})",
+                st.stage, st.rpc_addr, st.running
+            ));
+            for l in st.recent_logs.iter().rev().take(24).rev() {
+                lines.push(l.clone());
+            }
+        }
+        if lines.is_empty() {
+            let sync = self.sync_state.lock().map(|g| g.clone()).unwrap_or_default();
+            lines.push(format!(
+                "[spv] {} ({} peers · height #{})",
+                sync.stage, sync.peer_count, sync.block_height
+            ));
+        }
+        lines
+    }
+
+    fn app_root_dir(&self) -> PathBuf {
+        self.entry
+            .dir_path
+            .parent()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.entry.dir_path.clone())
+    }
+
+    fn stop_sync_backend(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(handle) = self.sync_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(mut node) = self.managed_node.take() {
+            node.stop();
+        }
+    }
+
+    fn restart_sync_backend(&mut self) -> Result<(), String> {
+        self.stop_sync_backend();
+        if !self.start_sync_enabled {
+            return Ok(());
+        }
+
+        let dial = self.active_dial_fn()?;
+        let (ctx, cancel) = Ctx::background().with_cancel();
+
+        match self.sync_mode {
+            SyncBackendMode::Spv => {
+                if let Ok(mut g) = self.sync_state.lock() {
+                    g.synced = false;
+                    g.stage = match self.tor_mode {
+                        TorMode::BuiltInArti => "SPV waiting for Built-In Tor (Arti)...".to_string(),
+                        TorMode::ExternalSocks5 => {
+                            format!("SPV connecting via SOCKS5 ({})...", self.socks5_addr)
+                        }
+                        TorMode::Direct => "Connecting to SPV peers...".to_string(),
+                    };
+                }
+                let thread = spawn_spv_thread(
+                    ctx,
+                    self.entry.dir_path.clone(),
+                    Arc::clone(&self.wallet),
+                    Arc::clone(&self.sync_state),
+                    dial,
+                    self.on_update.clone(),
+                );
+                self.cancel = Some(cancel);
+                self.sync_thread = thread;
+                Ok(())
+            }
+            SyncBackendMode::ManagedDcroxide => {
+                let socks_proxy = match self.tor_mode {
+                    TorMode::Direct => None,
+                    TorMode::BuiltInArti => self.arti_bridge.as_ref().map(|b| {
+                        (
+                            b.socks_addr().to_string(),
+                            "dcroxide".to_string(),
+                            b.auth_secret().to_string(),
+                        )
+                    }),
+                    TorMode::ExternalSocks5 => Some((
+                        self.socks5_addr.clone(),
+                        String::new(),
+                        String::new(),
+                    )),
+                };
+                let cfg = ManagedNodeConfig {
+                    binary_path: None,
+                    data_dir: self
+                        .app_root_dir()
+                        .join("dcroxide")
+                        .join(self.entry.network.dir_name()),
+                    network: self.entry.network.dir_name().to_string(),
+                    socks_proxy,
+                    tor_isolation: self.tor_mode == TorMode::ExternalSocks5,
+                };
+                let mut supervisor = ManagedNodeSupervisor::start(cfg, self.on_update.clone())?;
+                let st = supervisor.status();
+                let default_port = default_rpc_port(self.entry.network).to_string();
+                let rpc_addr = st.rpc_addr.clone();
+                let rpc_user = st.rpc_user.clone();
+                let rpc_pass = st.rpc_pass.clone();
+                let cert_path = st.cert_path.clone();
+
+                if let Ok(mut g) = self.sync_state.lock() {
+                    g.synced = false;
+                    g.peer_count = 1;
+                    g.stage = format!("Connecting to managed {} ({rpc_addr})...", st.binary_name);
+                }
+
+                let thread = spawn_rpc_sync_thread(
+                    ctx,
+                    Arc::clone(&self.wallet),
+                    Arc::clone(&self.sync_state),
+                    self.on_update.clone(),
+                    move || {
+                        let ca = fs::read(&cert_path).unwrap_or_default();
+                        RpcOptions {
+                            address: rpc_addr.clone(),
+                            default_port: default_port.clone(),
+                            user: rpc_user.clone(),
+                            pass: rpc_pass.clone(),
+                            dial: None,
+                            ca,
+                            client_cert: Vec::new(),
+                            client_key: Vec::new(),
+                            insecure: false,
+                            ..RpcOptions::default()
+                        }
+                    },
+                );
+                self.managed_node = Some(supervisor);
+                self.cancel = Some(cancel);
+                self.sync_thread = thread;
+                Ok(())
+            }
+            SyncBackendMode::ExternalRpc => {
+                let rpc_addr = self.external_rpc_addr.clone();
+                let default_port = default_rpc_port(self.entry.network).to_string();
+                let rpc_user = self.external_rpc_user.clone();
+                let rpc_pass = (*self.external_rpc_pass).clone();
+                let cert_path = self.external_rpc_cert_path.clone();
+
+                if let Ok(mut g) = self.sync_state.lock() {
+                    g.synced = false;
+                    g.peer_count = 1;
+                    g.stage = format!("Connecting to External RPC ({rpc_addr})...");
+                }
+
+                let thread = spawn_rpc_sync_thread(
+                    ctx,
+                    Arc::clone(&self.wallet),
+                    Arc::clone(&self.sync_state),
+                    self.on_update.clone(),
+                    move || {
+                        let ca = if cert_path.is_empty() {
+                            Vec::new()
+                        } else {
+                            fs::read(&cert_path).unwrap_or_default()
+                        };
+                        let insecure = ca.is_empty();
+                        RpcOptions {
+                            address: rpc_addr.clone(),
+                            default_port: default_port.clone(),
+                            user: rpc_user.clone(),
+                            pass: rpc_pass.clone(),
+                            dial: dial.clone(),
+                            ca,
+                            client_cert: Vec::new(),
+                            client_key: Vec::new(),
+                            insecure,
+                            ..RpcOptions::default()
+                        }
+                    },
+                );
+                self.cancel = Some(cancel);
+                self.sync_thread = thread;
+                Ok(())
             }
         }
     }
@@ -509,7 +910,8 @@ impl PurseSession {
                     .to_string(),
             );
         }
-        let listings = fetch_vsp_registry(self.entry.network.dir_name(), None)?;
+        let dial = self.active_dial_fn()?;
+        let listings = fetch_vsp_registry(self.entry.network.dir_name(), dial.as_ref())?;
         let best = select_best_vsp(&listings)
             .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
             .clone();
@@ -552,7 +954,8 @@ impl PurseSession {
     /// # Errors
     /// Returns an error if the VSP endpoint cannot be queried or registered.
     pub fn set_custom_vsp(&mut self, vsp_url: &str) -> Result<String, String> {
-        let listing = fetch_vsp_info(vsp_url, None)?;
+        let dial = self.active_dial_fn()?;
+        let listing = fetch_vsp_info(vsp_url, dial.as_ref())?;
         let host = listing.host.clone();
         let fee = listing.fee_percent;
         self.activate_vsp_listing(listing)?;
@@ -746,7 +1149,8 @@ impl PurseSession {
                     .to_string(),
             );
         }
-        let fetched = fetch_proposals(self.entry.network.dir_name(), 12, None)?;
+        let dial = self.active_dial_fn()?;
+        let fetched = fetch_proposals(self.entry.network.dir_name(), 12, dial.as_ref())?;
         let prev_votes: BTreeMap<String, VoteChoice> = self
             .proposals
             .iter()
@@ -844,7 +1248,8 @@ impl PurseSession {
             return Err("Voting is not currently active for this proposal".to_string());
         }
         let token = prop.token.clone();
-        let details = fetch_vote_details(self.entry.network.dir_name(), &token, None)?;
+        let dial = self.active_dial_fn()?;
+        let details = fetch_vote_details(self.entry.network.dir_name(), &token, dial.as_ref())?;
         let eligible_set: BTreeSet<&str> = details
             .eligible_tickets
             .iter()
@@ -888,7 +1293,7 @@ impl PurseSession {
             );
         }
 
-        let outcome = cast_ballot(self.entry.network.dir_name(), &signed_votes, None)?;
+        let outcome = cast_ballot(self.entry.network.dir_name(), &signed_votes, dial.as_ref())?;
         if let Some(p) = self.proposals.get_mut(index) {
             p.user_vote = choice;
             p.eligible_tickets = signed_votes.len() as u32;
@@ -1766,12 +2171,30 @@ impl PurseSession {
             None => ("Auto-VSP (click Sync VSPs)".to_string(), "—".to_string(), "—".to_string()),
         };
 
+        let arti_status = self.arti_bridge.as_ref().map(ArtiBridge::status);
+        let arti_bootstrap_pct = arti_status
+            .as_ref()
+            .map(|s| s.bootstrap_pct)
+            .unwrap_or(if self.tor_mode == TorMode::BuiltInArti { 0 } else { 100 });
+        let sync_stage = if self.tor_mode == TorMode::BuiltInArti
+            && let Some(ref ast) = arti_status
+            && !ast.ready
+        {
+            ast.stage.clone()
+        } else {
+            sync.stage.clone()
+        };
+
         WalletSnapshot {
             wallet_name: format!("{} ({})", self.entry.name, self.entry.network.display_name()),
             locked,
             hide_balances: self.hide_balances,
             theme: self.theme,
-            usd_cents_per_dcr: 1500,
+            usd_cents_per_dcr: if self.strict_privacy {
+                0
+            } else {
+                i64::try_from(self.usd_cents_per_dcr).unwrap_or(0)
+            },
             balances: BalanceSummary {
                 spendable: Atoms(spendable),
                 staked: Atoms(staked),
@@ -1812,10 +2235,10 @@ impl PurseSession {
                 auto_vsp: true,
             },
             network: NetworkPrivacyConfig {
-                sync_mode: SyncBackendMode::Spv,
+                sync_mode: self.sync_mode,
                 tor_mode: self.tor_mode,
                 block_explorer: self.block_explorer,
-                arti_bootstrap_pct: 100,
+                arti_bootstrap_pct,
                 socks5_addr: self.socks5_addr.clone(),
                 tor_isolation: true,
                 strict_privacy: self.strict_privacy,
@@ -1823,7 +2246,7 @@ impl PurseSession {
                 peer_count: sync.peer_count,
                 block_height,
                 sync_pct: if sync.synced { 100 } else { 0 },
-                sync_stage: sync.stage,
+                sync_stage,
                 watch_only: self.wallet.watching_only(),
             },
             transactions,
@@ -2025,11 +2448,9 @@ impl Drop for PurseSession {
         self.stop_ticket_buyer();
         self.stop_mix_workers();
         self.cached_passphrase = None;
-        if let Some(cancel) = self.cancel.take() {
-            cancel.cancel();
-        }
-        if let Some(handle) = self.sync_thread.take() {
-            let _ = handle.join();
+        self.stop_sync_backend();
+        if let Some(mut bridge) = self.arti_bridge.take() {
+            bridge.shutdown();
         }
         self.wallet.stop_vsp_clients();
         let _ = self.loader.unload_wallet();
@@ -2182,11 +2603,20 @@ fn sleep_cancelable(ctx: &Ctx, dur: Duration) -> bool {
     ctx.is_done()
 }
 
+fn default_rpc_port(network: NetworkKind) -> &'static str {
+    match network {
+        NetworkKind::Mainnet => "9109",
+        NetworkKind::Testnet3 => "19109",
+        NetworkKind::Simnet => "19556",
+    }
+}
+
 fn spawn_spv_thread(
     ctx: Ctx,
     wallet_dir: PathBuf,
     wallet: Arc<Wallet>,
     sync_state: Arc<Mutex<LiveSyncState>>,
+    dial: Option<DialFn>,
     on_update: Option<Sender<()>>,
 ) -> Option<JoinHandle<()>> {
     let logs = Arc::clone(purse_logging::global());
@@ -2196,7 +2626,7 @@ fn spawn_spv_thread(
     let addr_book = Arc::new(AddrBook::new(&wallet_dir, Some(amgr_log)));
 
     let opts = SpvLoopOptions {
-        dial: None,
+        dial: dial.map(|d| (d, true)),
         disable_relay_tx: false,
         persistent_peers: Vec::new(),
         peer_log: Some(peer_log),
@@ -2221,6 +2651,98 @@ fn spawn_spv_thread(
             });
         })
         .ok()
+}
+
+fn spawn_rpc_sync_thread<F>(
+    ctx: Ctx,
+    wallet: Arc<Wallet>,
+    sync_state: Arc<Mutex<LiveSyncState>>,
+    on_update: Option<Sender<()>>,
+    make_opts: F,
+) -> Option<JoinHandle<()>>
+where
+    F: FnMut() -> RpcOptions + Send + 'static,
+{
+    thread::Builder::new()
+        .name("koban-rpc-sync".to_string())
+        .spawn(move || {
+            rpc_sync_loop(
+                &ctx,
+                wallet,
+                make_opts,
+                move |syncer: &Arc<RpcSyncer>| {
+                    syncer.set_callbacks(Some(build_rpc_callbacks(
+                        Arc::clone(&sync_state),
+                        on_update.clone(),
+                    )));
+                },
+                DEFAULT_RPC_RECONNECT_DELAY,
+                None,
+            );
+        })
+        .ok()
+}
+
+fn build_rpc_callbacks(
+    state: Arc<Mutex<LiveSyncState>>,
+    notify: Option<Sender<()>>,
+) -> RpcCallbacks {
+    let ping = move || {
+        if let Some(ref tx) = notify {
+            let _ = tx.try_send(());
+        }
+    };
+
+    let s_synced = Arc::clone(&state);
+    let p_synced = ping.clone();
+    let synced = Arc::new(move |is_synced: bool| {
+        if let Ok(mut g) = s_synced.lock() {
+            g.synced = is_synced;
+            g.stage = if is_synced {
+                "RPC Synced".to_string()
+            } else {
+                "RPC Syncing...".to_string()
+            };
+        }
+        p_synced();
+    });
+
+    let s_hdr = Arc::clone(&state);
+    let p_hdr = ping.clone();
+    let fetch_headers_progress = Arc::new(move |added: i32, _time: i64| {
+        if let Ok(mut g) = s_hdr.lock() {
+            g.stage = format!("RPC Headers (+{added})");
+        }
+        p_hdr();
+    });
+
+    let s_cf = Arc::clone(&state);
+    let p_cf = ping.clone();
+    let fetch_missing_cfilters_progress = Arc::new(move |_start: i32, end: i32| {
+        if let Ok(mut g) = s_cf.lock() {
+            g.block_height = u32::try_from(end.max(0)).unwrap_or(0);
+            g.stage = format!("RPC Filters #{end}");
+        }
+        p_cf();
+    });
+
+    let s_rescan = Arc::clone(&state);
+    let p_rescan = ping;
+    let rescan_progress = Arc::new(move |height: i32| {
+        if let Ok(mut g) = s_rescan.lock() {
+            g.block_height = u32::try_from(height.max(0)).unwrap_or(0);
+            g.stage = format!("RPC Rescan #{height}");
+        }
+        p_rescan();
+    });
+
+    RpcCallbacks {
+        synced: Some(synced),
+        fetch_headers_progress: Some(fetch_headers_progress),
+        fetch_missing_cfilters_progress: Some(fetch_missing_cfilters_progress),
+        rescan_progress: Some(rescan_progress),
+        ..RpcCallbacks::default()
+    }
 }
 
 fn build_spv_notifications(

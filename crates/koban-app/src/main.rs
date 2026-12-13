@@ -14,9 +14,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Sender, bounded};
 use koban_core::{
-    AccountRole, BlockExplorer, GeneratedSeed, MixEpochStage, MockWalletEngine, NetworkKind,
-    ProposalStatus, PurseSession, SendPreview, SyncBackendMode, ThemeMode, TicketStatus, TorMode,
-    TxKind, VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot, format_transactions_csv,
+    AccountRole, AppSettings, BlockExplorer, GeneratedSeed, MixEpochStage, MockWalletEngine,
+    NetworkKind, ProposalStatus, PurseSession, SendPreview, SyncBackendMode, ThemeMode,
+    TicketStatus, TorMode, TxKind, VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot,
+    format_transactions_csv,
 };
 use koban_ui::{
     AccountRow, AgendaRow, MainWindow, ProposalRow, TSpendRow, Theme, TicketRow, TxRow,
@@ -33,6 +34,7 @@ enum ActiveBackend {
 
 struct AppState {
     registry: WalletRegistry,
+    settings: AppSettings,
     wallets: Vec<WalletEntry>,
     pending_seed: Option<GeneratedSeed>,
     pending_send: Option<(SendPreview, String)>,
@@ -46,11 +48,14 @@ struct AppState {
 
 impl AppState {
     fn new(spv_notify_tx: Sender<()>) -> Self {
-        let registry = WalletRegistry::new(WalletRegistry::default_data_dir());
+        let data_dir = WalletRegistry::default_data_dir();
+        let settings = AppSettings::load(&data_dir);
+        let registry = WalletRegistry::new(data_dir);
         let wallets = registry.list_wallets();
         let pending_seed = GeneratedSeed::generate().ok();
         Self {
             registry,
+            settings,
             wallets,
             pending_seed,
             pending_send: None,
@@ -61,6 +66,10 @@ impl AppState {
             backend: ActiveBackend::None,
             spv_notify_tx,
         }
+    }
+
+    fn save_settings(&self) {
+        let _ = self.settings.save(self.registry.root_dir());
     }
 
     fn refresh_wallet_list(&mut self) {
@@ -81,7 +90,15 @@ fn main() -> Result<(), slint::PlatformError> {
     let (spv_tx, spv_rx) = bounded::<()>(8);
     let state = Rc::new(RefCell::new(AppState::new(spv_tx)));
 
-    sync_launcher(&ui, &state.borrow());
+    {
+        let s = state.borrow();
+        ui.global::<Theme>()
+            .set_light_mode(s.settings.theme == ThemeMode::WashiInk);
+        ui.set_external_rpc_addr(s.settings.external_rpc_addr.clone().into());
+        ui.set_external_rpc_user(s.settings.external_rpc_user.clone().into());
+        ui.set_external_rpc_cert(s.settings.external_rpc_cert_path.clone().into());
+        sync_launcher(&ui, &s);
+    }
     wire_callbacks(&ui, &state);
 
     let ui_weak = ui.as_weak();
@@ -211,7 +228,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             s.tx_search_query.clear();
             let notify = Some(s.spv_notify_tx.clone());
             match PurseSession::open_existing(entry, true, notify) {
-                Ok(session) => {
+                Ok(mut session) => {
+                    session.apply_settings(&s.settings);
                     let name = session.entry().name.clone();
                     s.backend = ActiveBackend::Live(Box::new(session));
                     if let Some(w) = ui_weak.upgrade() {
@@ -296,7 +314,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 true,
                 notify,
             ) {
-                Ok(session) => {
+                Ok(mut session) => {
+                    session.apply_settings(&s.settings);
                     let wallet_name = session.entry().name.clone();
                     s.backend = ActiveBackend::Live(Box::new(session));
                     s.refresh_wallet_list();
@@ -455,6 +474,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ThemeMode::ObsidianGold
             };
             let mut s = st.borrow_mut();
+            s.settings.theme = theme;
+            s.save_settings();
             match &mut s.backend {
                 ActiveBackend::Demo(mock) => mock.set_theme(theme),
                 ActiveBackend::Live(live) => live.set_theme(theme),
@@ -1269,7 +1290,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Settings callbacks
+    // Settings & Diagnostics callbacks (M6: Managed dcroxide, External RPC, Built-In Arti Tor, SOCKS5, Rates, Logs)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -1283,22 +1304,25 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            match &mut s.backend {
-                ActiveBackend::Demo(mock) => {
-                    let msg = mock.set_sync_mode(mode);
-                    if let Some(snap) = s.snapshot() {
-                        sync_ui(&w, &snap, &mut s);
-                    }
-                    show_toast(&w, msg, false);
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => Ok(mock.set_sync_mode(mode).to_string()),
+                ActiveBackend::Live(live) => live.set_sync_mode(mode),
+                ActiveBackend::None => {
+                    s.settings.sync_mode = mode;
+                    s.save_settings();
+                    return;
                 }
-                ActiveBackend::Live(_) => {
-                    show_toast(
-                        &w,
-                        "Managed dcroxide full-node supervision lands in Milestone M6",
-                        false,
-                    );
-                }
-                ActiveBackend::None => {}
+            };
+            if res.is_ok() {
+                s.settings.sync_mode = mode;
+                s.save_settings();
+            }
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
             }
         });
     }
@@ -1315,15 +1339,82 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let msg = match &mut s.backend {
-                ActiveBackend::Demo(mock) => mock.set_tor_mode(mode),
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => Ok(mock.set_tor_mode(mode).to_string()),
                 ActiveBackend::Live(live) => live.set_tor_mode(mode),
-                ActiveBackend::None => return,
+                ActiveBackend::None => {
+                    s.settings.tor_mode = mode;
+                    s.save_settings();
+                    return;
+                }
             };
+            if res.is_ok() {
+                s.settings.tor_mode = mode;
+                s.save_settings();
+            }
             if let Some(snap) = s.snapshot() {
                 sync_ui(&w, &snap, &mut s);
             }
-            show_toast(&w, msg, false);
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_apply_socks5_addr(move |addr| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &mut s.backend {
+                ActiveBackend::Live(live) => live.set_socks5_addr(addr.as_str()),
+                ActiveBackend::Demo(_) => Ok(format!("Demo SOCKS5 proxy set to {}", addr.trim())),
+                ActiveBackend::None => Ok(format!("SOCKS5 proxy saved ({})", addr.trim())),
+            };
+            if res.is_ok() {
+                s.settings.socks5_addr = addr.trim().to_string();
+                s.save_settings();
+            }
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_apply_external_rpc(move |addr, user, pass, cert| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &mut s.backend {
+                ActiveBackend::Live(live) => {
+                    live.set_external_rpc(addr.as_str(), user.as_str(), pass.as_str(), cert.as_str())
+                }
+                ActiveBackend::Demo(_) => Ok(format!("Demo External RPC set to {}", addr.trim())),
+                ActiveBackend::None => Ok(format!("External RPC saved ({})", addr.trim())),
+            };
+            if res.is_ok() {
+                s.settings.external_rpc_addr = addr.trim().to_string();
+                s.settings.external_rpc_user = user.trim().to_string();
+                s.settings.external_rpc_cert_path = cert.trim().to_string();
+                s.save_settings();
+            }
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
+            }
         });
     }
     {
@@ -1338,6 +1429,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            s.settings.block_explorer = explorer;
+            s.save_settings();
             let msg = match &mut s.backend {
                 ActiveBackend::Demo(mock) => mock.set_block_explorer(explorer),
                 ActiveBackend::Live(live) => live.set_block_explorer(explorer),
@@ -1363,9 +1456,54 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::None => return,
             };
             if let Some(snap) = s.snapshot() {
+                s.settings.strict_privacy = snap.network.strict_privacy;
+                s.save_settings();
                 sync_ui(&w, &snap, &mut s);
             }
             show_toast(&w, msg, false);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_refresh_rate(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &mut s.backend {
+                ActiveBackend::Live(live) => live.refresh_exchange_rate(),
+                ActiveBackend::Demo(_) => Ok("Demo DCR/USD spot rate: $15.00".to_string()),
+                ActiveBackend::None => Err("No wallet open".to_string()),
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_refresh_logs(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let lines = match &mut s.backend {
+                ActiveBackend::Live(live) => live.diagnostic_logs(),
+                ActiveBackend::Demo(_) => vec![
+                    "[demo] SPV mock session active (8 peers)".to_string(),
+                    "[demo] Open a live wallet to inspect real SPV, Arti Tor, or dcroxide logs."
+                        .to_string(),
+                ],
+                ActiveBackend::None => vec!["No wallet session open.".to_string()],
+            };
+            w.set_diagnostic_logs(lines.join("\n").into());
+            show_toast(&w, "Refreshed network & node diagnostics", false);
         });
     }
     {
@@ -1431,7 +1569,11 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
 
     let total = snap.balances.total();
     ui.set_total_balance(format!("{} DCR", total.format_short()).into());
-    ui.set_fiat_balance(total.format_usd_approx(snap.usd_cents_per_dcr).into());
+    if snap.usd_cents_per_dcr == 0 || snap.network.strict_privacy {
+        ui.set_fiat_balance("Fiat rate hidden".into());
+    } else {
+        ui.set_fiat_balance(total.format_usd_approx(snap.usd_cents_per_dcr).into());
+    }
     ui.set_spendable_balance(format!("{} DCR", snap.balances.spendable.format_short()).into());
     ui.set_spendable_short(snap.balances.spendable.format_short().into());
     ui.set_staked_balance(format!("{} DCR", snap.balances.staked.format_short()).into());
@@ -1548,6 +1690,7 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     });
     ui.set_explorer_label(snap.network.block_explorer.label().into());
     ui.set_socks5_addr(snap.network.socks5_addr.clone().into());
+    ui.set_arti_bootstrap_pct(i32::from(snap.network.arti_bootstrap_pct));
     ui.set_strict_privacy(snap.network.strict_privacy);
     ui.set_last_backup_label(snap.last_backup_label.clone().into());
 

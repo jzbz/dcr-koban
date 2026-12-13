@@ -15,14 +15,22 @@ export component SettingsView inherits ScrollView {
     /// 0 = data.dcr.pw (default), 1 = dcrdata.org
     in-out property <int> block-explorer: 0;
     in-out property <string> socks5-addr: "127.0.0.1:9050";
+    in property <int> arti-bootstrap-pct: 100;
+    in-out property <string> external-rpc-addr: "127.0.0.1:9109";
+    in-out property <string> external-rpc-user: "";
+    in-out property <string> external-rpc-pass: "";
+    in-out property <string> external-rpc-cert: "";
     in-out property <bool> tor-isolation: true;
     in-out property <bool> strict-privacy: false;
 
     callback set-light-mode(bool);
     callback set-sync-mode(int);
     callback set-tor-mode(int);
+    callback apply-socks5-addr(string);
+    callback apply-external-rpc(string, string, string, string);
     callback set-block-explorer(int);
     callback toggle-strict-privacy();
+    callback refresh-rate();
 
     content-width: self.width;
 
@@ -89,6 +97,43 @@ export component SettingsView inherits ScrollView {
                     FilterChip { label: "Managed dcroxide Full Node"; active: sync-mode == 1; clicked => { root.set-sync-mode(1); } }
                     FilterChip { label: "External dcroxide / dcrd RPC"; active: sync-mode == 2; clicked => { root.set-sync-mode(2); } }
                 }
+
+                if sync-mode == 2 : Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            KobanInput { horizontal-stretch: 1; height: 36px; text <=> root.external-rpc-addr; placeholder: "RPC host:port (127.0.0.1:9109)"; monospace: true; }
+                            KobanInput { width: 160px; height: 36px; text <=> root.external-rpc-user; placeholder: "RPC user"; }
+                            KobanInput { width: 160px; height: 36px; text <=> root.external-rpc-pass; placeholder: "RPC password"; password: true; }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            KobanInput { horizontal-stretch: 1; height: 36px; text <=> root.external-rpc-cert; placeholder: "Optional rpc.cert PEM path (leave blank for ws:// loopback)"; monospace: true; }
+                            KobanButton {
+                                label: "Connect RPC";
+                                variant: 0;
+                                compact: true;
+                                clicked => {
+                                    root.apply-external-rpc(
+                                        root.external-rpc-addr,
+                                        root.external-rpc-user,
+                                        root.external-rpc-pass,
+                                        root.external-rpc-cert
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -113,8 +158,13 @@ export component SettingsView inherits ScrollView {
                         }
                     }
                     KobanPill {
-                        label: tor-mode == 0 ? "Direct" : (tor-mode == 1 ? "Built-in Tor (Arti) · Ready" : "SOCKS5 Proxy");
-                        tone: tor-mode == 0 ? 0 : 2;
+                        label: tor-mode == 0 ? "Direct"
+                            : (tor-mode == 1
+                                ? (arti-bootstrap-pct >= 100
+                                    ? "Built-in Tor (Arti) · Ready"
+                                    : ("Arti Bootstrapping · " + arti-bootstrap-pct + "%"))
+                                : "SOCKS5 Proxy");
+                        tone: tor-mode == 0 ? 0 : (tor-mode == 1 && arti-bootstrap-pct < 100 ? 1 : 2);
                         show-dot: true;
                     }
                 }
@@ -132,14 +182,28 @@ export component SettingsView inherits ScrollView {
                     border-width: 1px;
                     border-color: Theme.border-subtle;
 
-                    HorizontalLayout {
+                    VerticalLayout {
                         padding: 14px;
-                        alignment: space-between;
+                        spacing: 10px;
                         Text {
-                            text: "Embedded pure-Rust Arti client active · Authenticated loopback SOCKS5 bridge · Per-circuit stream isolation across SPV, VSPs, Politeia, and dcroxide.";
+                            text: "Embedded pure-Rust Arti client · Authenticated loopback SOCKS5 bridge · Per-circuit stream isolation across SPV, VSPs, Politeia, and dcroxide (fail-closed until 100%).";
                             color: Theme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;
+                        }
+                        Rectangle {
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Theme.bg-surface;
+                            clip: true;
+                            Rectangle {
+                                x: 0; y: 0;
+                                height: parent.height;
+                                width: parent.width * clamp(arti-bootstrap-pct / 100.0, 0.0, 1.0);
+                                border-radius: 3px;
+                                background: arti-bootstrap-pct >= 100 ? Theme.accent-mint : Theme.accent-gold;
+                                animate width { duration: 300ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                            }
                         }
                     }
                 }
@@ -151,6 +215,14 @@ export component SettingsView inherits ScrollView {
                         height: 36px;
                         text <=> root.socks5-addr;
                         placeholder: "127.0.0.1:9050";
+                        monospace: true;
+                        accepted(a) => { root.apply-socks5-addr(a); }
+                    }
+                    KobanButton {
+                        label: "Apply Proxy";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.apply-socks5-addr(root.socks5-addr); }
                     }
                     HorizontalLayout {
                         spacing: 8px;
@@ -186,12 +258,22 @@ export component SettingsView inherits ScrollView {
                     VerticalLayout {
                         spacing: 2px;
                         Text { text: "Strict Privacy Mode"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
-                        Text { text: "Disable optional fiat exchange rates and external block explorer links."; color: Theme.text-secondary; font-size: 12px; }
+                        Text { text: "Disable optional fiat exchange rates, Politeia sync, and external block explorer links."; color: Theme.text-secondary; font-size: 12px; }
                     }
-                    KobanToggle {
-                        checked <=> root.strict-privacy;
-                        accent: 1;
-                        toggled => { root.toggle-strict-privacy(); }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        if !strict-privacy : KobanButton {
+                            label: "Refresh DCR/USD";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.refresh-rate(); }
+                        }
+                        KobanToggle {
+                            checked <=> root.strict-privacy;
+                            accent: 1;
+                            y: 4px;
+                            toggled => { root.toggle-strict-privacy(); }
+                        }
                     }
                 }
             }
@@ -211,7 +293,7 @@ export component SettingsView inherits ScrollView {
                         spacing: 5px;
                         Text { text: "Decred Koban"; color: Theme.text-primary; font-size: 16px; font-weight: 700; }
                         Text {
-                            text: "Version 0.1.0 (Milestone M0 Prototype) · Pure Rust · Powered by dcr-purse & dcroxide";
+                            text: "Version 0.1.0 · Pure Rust · Powered by dcr-purse, dcroxide & Arti";
                             color: Theme.text-secondary;
                             font-size: 12px;
                         }

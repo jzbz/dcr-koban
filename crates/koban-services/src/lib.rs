@@ -12,6 +12,7 @@
 
 pub mod http;
 pub mod politeia;
+pub mod rates;
 
 use std::collections::BTreeMap;
 

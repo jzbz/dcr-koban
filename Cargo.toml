@@ -12,7 +12,9 @@ repository = "https://github.com/jzbz/dcr-koban"
 
 [workspace.dependencies]
 koban-core = { path = "crates/koban-core" }
+koban-node = { path = "crates/koban-node" }
 koban-services = { path = "crates/koban-services" }
+koban-tor = { path = "crates/koban-tor" }
 koban-ui = { path = "crates/koban-ui" }
 
 # Decred primitives (exact rev pinned by dcr-purse to avoid duplicate crates)
@@ -29,6 +31,7 @@ purse-dcrutil = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a850
 purse-loader = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-logging = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-p2p = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-rpcsync = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-seed = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-spv = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-store = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
@@ -38,15 +41,19 @@ purse-wallet = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508
 purse-wsrpc = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 
 arboard = "3.7.0"
+arti-client = { version = "0.49.0", default-features = false, features = ["tokio", "rustls", "static-sqlite", "compression"] }
 base64 = "0.23.1"
 crossbeam-channel = "0.5"
 flate2 = "1"
+futures = "0.3"
+getrandom = "0.4"
 qrcode = "0.15.0"
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "custom-provider"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 slint = "1.19.1"
 slint-build = "1.19.1"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 webbrowser = "1.2.8"
 webpki-roots = "1"
 zeroize = "1.9"

@@ -43,8 +43,8 @@ Copyright (c) 2026 The Decred Koban developers.
 The GUI uses [Slint](https://slint.dev) under its Royalty-Free Desktop License:
 
 <a href="https://slint.dev"><picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/made-with-slint-dark.svg">
-  <img src="docs/made-with-slint-light.svg" alt="Made with Slint" width="110">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/made-with-slint-dark.svg">
+  <img src="docs/images/made-with-slint-light.svg" alt="Made with Slint" width="110">
 </picture></a>
 
 Bundled typefaces: **Sora** and **JetBrains Mono** (licensed under the SIL Open Font License 1.1; see `crates/koban-ui/assets/fonts/OFL-*.txt`).

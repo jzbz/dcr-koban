@@ -2,49 +2,593 @@
 // Use of this source code is governed by an ISC license that can be found in
 // the LICENSE file.
 
-//! Embedded **Arti** Tor client and authenticated ephemeral loopback SOCKS5
-//! bridge for Decred Koban (Phase M6).
+//! Embedded pure-Rust Tor client via **Arti** (`arti-client`) with an
+//! authenticated ephemeral loopback SOCKS5 bridge (`127.0.0.1:0`) and
+//! per-connection stream isolation (`arti_client::IsolationToken`).
 //!
-//! By exposing an authenticated `127.0.0.1:<ephemeral>` SOCKS5 bridge that
-//! maps RFC 1929 `(username, password)` credentials directly to Arti
-//! `IsolationToken`s, every Decred Koban subsystem — `purse-spv`, `purse-vsp`,
-//! `purse-mixclient`, `koban-services`, and the managed `dcroxide` full node —
-//! routes through built-in Tor with per-circuit stream isolation and zero
-//! patches to upstream crates.
+//! All async Tokio machinery stays strictly confined inside this crate; the
+//! rest of Decred Koban interacts via synchronous [`ArtiBridge`] handles and
+//! standard [`purse_wsrpc::DialFn`] closures.
 
-use std::net::SocketAddr;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
-/// Runtime lifecycle state of the embedded Arti Tor subsystem.
+use arti_client::config::TorClientConfigBuilder;
+use arti_client::{IsolationToken, StreamPrefs, TorClient};
+use crossbeam_channel::Sender;
+use futures::StreamExt;
+use purse_config::socks::{SocksProxy, bypasses_proxy, socks5_connect};
+use purse_ctx::Ctx;
+use purse_wsrpc::DialFn;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+const SOCKS5_VERSION: u8 = 5;
+const AUTH_USER_PASS: u8 = 2;
+const AUTH_NO_ACCEPTABLE: u8 = 0xff;
+const CMD_CONNECT: u8 = 1;
+const ATYP_IPV4: u8 = 1;
+const ATYP_DOMAIN: u8 = 3;
+const ATYP_IPV6: u8 = 4;
+
+/// Live bootstrap and connectivity snapshot of the embedded Arti Tor client.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ArtiState {
-    /// Embedded Tor is inactive.
-    Stopped,
-    /// Bootstrapping Tor directory & guard circuits (`0..=100`).
-    Bootstrapping {
-        /// Bootstrap completion percentage.
-        percent: u8,
-        /// Human-readable phase description.
-        status: String,
-    },
-    /// Ready and serving authenticated loopback SOCKS5 streams.
-    Ready {
-        /// Bound ephemeral loopback SOCKS5 listener address.
-        socks_addr: SocketAddr,
-    },
-    /// Failed to bootstrap; fail-closed policy keeps outbound traffic blocked.
-    Failed {
-        /// Diagnostic error summary.
-        reason: String,
-    },
+pub struct ArtiStatus {
+    /// Bootstrap progress percentage (`0..=100`).
+    pub bootstrap_pct: u8,
+    /// Human-readable bootstrap stage or active status.
+    pub stage: String,
+    /// Whether the Tor circuit manager is fully bootstrapped and ready to dial.
+    pub ready: bool,
+    /// Bound ephemeral loopback SOCKS5 address (`127.0.0.1:<port>`).
+    pub socks_addr: Option<SocketAddr>,
+    /// Last fatal error if startup or bootstrap failed.
+    pub error: Option<String>,
 }
 
-/// Configuration for the embedded Arti Tor bridge.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArtiConfig {
-    /// Directory storing Arti's Tor state and consensus cache (outside repo).
-    pub state_dir: std::path::PathBuf,
-    /// Directory storing Arti's microdescriptor cache.
-    pub cache_dir: std::path::PathBuf,
-    /// Fail closed: never allow clearnet fallback if Tor fails or is booting.
-    pub fail_closed: bool,
+impl Default for ArtiStatus {
+    fn default() -> Self {
+        Self {
+            bootstrap_pct: 0,
+            stage: "Starting Built-In Tor (Arti)...".to_string(),
+            ready: false,
+            socks_addr: None,
+            error: None,
+        }
+    }
+}
+
+/// Running embedded Arti Tor client + authenticated ephemeral loopback SOCKS5
+/// bridge. Shuts down cleanly when dropped.
+pub struct ArtiBridge {
+    status: Arc<Mutex<ArtiStatus>>,
+    ready_flag: Arc<AtomicBool>,
+    socks_addr: SocketAddr,
+    auth_secret: Arc<String>,
+    iso_seq: Arc<AtomicU64>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ArtiBridge {
+    /// Spawns a confined Tokio runtime on a dedicated OS thread, binds an
+    /// ephemeral loopback SOCKS5 listener (`127.0.0.1:0`), and asynchronously
+    /// bootstraps an embedded Arti Tor client storing state under `tor_dir`.
+    ///
+    /// # Errors
+    /// Returns an error if the local loopback socket or Tokio runtime cannot be
+    /// initialized.
+    pub fn start(tor_dir: PathBuf, on_update: Option<Sender<()>>) -> Result<Self, String> {
+        let auth_secret = Arc::new(generate_session_secret()?);
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|err| format!("Failed to bind local Arti SOCKS5 bridge: {err}"))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|err| format!("Failed to set non-blocking mode on SOCKS5 bridge: {err}"))?;
+        let socks_addr = std_listener
+            .local_addr()
+            .map_err(|err| format!("Failed to read SOCKS5 bridge local address: {err}"))?;
+
+        let status = Arc::new(Mutex::new(ArtiStatus {
+            bootstrap_pct: 2,
+            stage: "Bootstrapping Built-In Tor (Arti)...".to_string(),
+            ready: false,
+            socks_addr: Some(socks_addr),
+            error: None,
+        }));
+        let ready_flag = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let status_bg = Arc::clone(&status);
+        let ready_bg = Arc::clone(&ready_flag);
+        let secret_bg = Arc::clone(&auth_secret);
+
+        let worker = thread::Builder::new()
+            .name("koban-arti".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("koban-arti-rt")
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        set_arti_error(
+                            &status_bg,
+                            &ready_bg,
+                            &on_update,
+                            format!("Failed to initialize Arti runtime: {err}"),
+                        );
+                        return;
+                    }
+                };
+                rt.block_on(run_arti_loop(
+                    tor_dir,
+                    std_listener,
+                    secret_bg,
+                    status_bg,
+                    ready_bg,
+                    on_update,
+                    shutdown_rx,
+                ));
+            })
+            .map_err(|err| format!("Failed to spawn Arti worker thread: {err}"))?;
+
+        Ok(Self {
+            status,
+            ready_flag,
+            socks_addr,
+            auth_secret,
+            iso_seq: Arc::new(AtomicU64::new(1)),
+            shutdown_tx: Some(shutdown_tx),
+            worker: Some(worker),
+        })
+    }
+
+    /// Returns the current live bootstrap status snapshot.
+    #[must_use]
+    pub fn status(&self) -> ArtiStatus {
+        self.status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` once Arti has finished bootstrapping circuits.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.ready_flag.load(Ordering::Acquire)
+    }
+
+    /// Returns the bound ephemeral loopback SOCKS5 address (`127.0.0.1:<port>`).
+    #[must_use]
+    pub const fn socks_addr(&self) -> SocketAddr {
+        self.socks_addr
+    }
+
+    /// Returns the per-session RFC 1929 password required to authenticate with
+    /// this loopback SOCKS5 bridge (for passing to a supervised `dcroxide`).
+    #[must_use]
+    pub fn auth_secret(&self) -> &str {
+        self.auth_secret.as_str()
+    }
+
+    /// Builds a **fail-closed** [`DialFn`] that routes all non-local TCP dials
+    /// through this authenticated Arti SOCKS5 bridge with a unique per-connection
+    /// isolation username.
+    ///
+    /// If Arti is still bootstrapping or errored, non-local dials immediately
+    /// fail with `ErrorKind::NotConnected` — never falling back to clearnet.
+    #[must_use]
+    pub fn dial_fn(&self) -> DialFn {
+        build_fail_closed_dial_fn(
+            self.socks_addr,
+            Arc::clone(&self.auth_secret),
+            Arc::clone(&self.ready_flag),
+            Arc::clone(&self.iso_seq),
+        )
+    }
+
+    /// Gracefully shuts down the loopback SOCKS5 bridge and embedded Arti runtime.
+    pub fn shutdown(&mut self) {
+        self.ready_flag.store(false, Ordering::Release);
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ArtiBridge {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn build_fail_closed_dial_fn(
+    socks_addr: SocketAddr,
+    auth_secret: Arc<String>,
+    ready_flag: Arc<AtomicBool>,
+    iso_seq: Arc<AtomicU64>,
+) -> DialFn {
+    let proxy_addr = socks_addr.to_string();
+    Arc::new(move |ctx: &Ctx, address: &str| {
+        if bypasses_proxy(address) {
+            return purse_config::socks::direct_dial(ctx, address);
+        }
+        if !ready_flag.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Built-in Tor (Arti) is still bootstrapping — clearnet blocked",
+            ));
+        }
+        let seq = iso_seq.fetch_add(1, Ordering::Relaxed);
+        let proxy = SocksProxy {
+            addr: proxy_addr.clone(),
+            username: format!("koban-iso-{seq}"),
+            password: (*auth_secret).clone(),
+            tor_isolation: false,
+            circuit_limit: 0,
+        };
+        socks5_connect(ctx, &proxy, address)
+            .map_err(|err| io::Error::new(err.kind(), format!("Arti Tor dial {address}: {err}")))
+    })
+}
+
+async fn run_arti_loop(
+    tor_dir: PathBuf,
+    std_listener: std::net::TcpListener,
+    auth_secret: Arc<String>,
+    status: Arc<Mutex<ArtiStatus>>,
+    ready_flag: Arc<AtomicBool>,
+    on_update: Option<Sender<()>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let listener = match TcpListener::from_std(std_listener) {
+        Ok(l) => l,
+        Err(err) => {
+            set_arti_error(
+                &status,
+                &ready_flag,
+                &on_update,
+                format!("SOCKS5 listener adoption failed: {err}"),
+            );
+            return;
+        }
+    };
+
+    let state_dir = tor_dir.join("state");
+    let cache_dir = tor_dir.join("cache");
+    if let Err(err) = std::fs::create_dir_all(&state_dir)
+        .and_then(|()| std::fs::create_dir_all(&cache_dir))
+    {
+        set_arti_error(
+            &status,
+            &ready_flag,
+            &on_update,
+            format!("Failed to create Arti state directories: {err}"),
+        );
+        return;
+    }
+
+    let config = match TorClientConfigBuilder::from_directories(state_dir, cache_dir).build() {
+        Ok(c) => c,
+        Err(err) => {
+            set_arti_error(
+                &status,
+                &ready_flag,
+                &on_update,
+                format!("Invalid Arti configuration: {err}"),
+            );
+            return;
+        }
+    };
+
+    let tor_client = match TorClient::builder()
+        .config(config)
+        .bootstrap_behavior(arti_client::BootstrapBehavior::Manual)
+        .create_unbootstrapped()
+    {
+        Ok(c) => Arc::new(c),
+        Err(err) => {
+            set_arti_error(
+                &status,
+                &ready_flag,
+                &on_update,
+                format!("Failed to construct Arti TorClient: {err}"),
+            );
+            return;
+        }
+    };
+
+    // Stream bootstrap progress updates to UI while bootstrapping.
+    let mut events = tor_client.bootstrap_events();
+    let status_ev = Arc::clone(&status);
+    let ready_ev = Arc::clone(&ready_flag);
+    let update_ev = on_update.clone();
+    let mut shutdown_ev = shutdown_rx.clone();
+    let progress_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_ev.changed() => break,
+                maybe_st = events.next() => {
+                    let Some(bs) = maybe_st else { break };
+                    let pct = (bs.as_frac().clamp(0.0, 1.0) * 100.0).round() as u8;
+                    let ready = bs.ready_for_traffic();
+                    let stage = if ready {
+                        "Built-In Tor (Arti) · Ready".to_string()
+                    } else {
+                        format!("Bootstrapping Tor ({pct}%): {bs}")
+                    };
+                    if let Ok(mut g) = status_ev.lock() {
+                        g.bootstrap_pct = pct;
+                        g.ready = ready;
+                        g.stage = stage;
+                        g.error = None;
+                    }
+                    ready_ev.store(ready, Ordering::Release);
+                    if let Some(ref tx) = update_ev {
+                        let _ = tx.try_send(());
+                    }
+                    if ready {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // Bootstrap Arti (cancellable on shutdown).
+    let bootstrap_res = tokio::select! {
+        _ = shutdown_rx.changed() => {
+            progress_task.abort();
+            return;
+        }
+        res = tor_client.bootstrap() => res,
+    };
+    progress_task.abort();
+
+    if let Err(err) = bootstrap_res {
+        set_arti_error(
+            &status,
+            &ready_flag,
+            &on_update,
+            format!("Tor bootstrap failed: {err}"),
+        );
+        return;
+    }
+
+    if let Ok(mut g) = status.lock() {
+        g.bootstrap_pct = 100;
+        g.ready = true;
+        g.stage = "Built-In Tor (Arti) · Connected".to_string();
+        g.error = None;
+    }
+    ready_flag.store(true, Ordering::Release);
+    if let Some(ref tx) = on_update {
+        let _ = tx.try_send(());
+    }
+
+    // Serve authenticated SOCKS5 connections until shutdown.
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            accepted = listener.accept() => {
+                let Ok((mut stream, _peer)) = accepted else { continue };
+                let client = Arc::clone(&tor_client);
+                let secret = Arc::clone(&auth_secret);
+                tokio::spawn(async move {
+                    let Ok((target_host, target_port)) =
+                        handshake_socks5_client(&mut stream, &secret).await
+                    else {
+                        return;
+                    };
+                    // Every authenticated connection receives a fresh Tor IsolationToken for
+                    // strict per-stream circuit isolation.
+                    let mut prefs = StreamPrefs::new();
+                    prefs.set_isolation(IsolationToken::new());
+                    let mut tor_stream = match client
+                        .connect_with_prefs((target_host.as_str(), target_port), &prefs)
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let _ = write_socks5_reply(&mut stream, 0x05).await;
+                            return;
+                        }
+                    };
+                    if write_socks5_reply(&mut stream, 0x00).await.is_ok() {
+                        let _ = copy_bidirectional(&mut stream, &mut tor_stream).await;
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn handshake_socks5_client(
+    stream: &mut TcpStream,
+    expected_secret: &str,
+) -> io::Result<(String, u16)> {
+    // 1. Greeting: VER, NMETHODS, METHODS...
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).await?;
+    if head[0] != SOCKS5_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid SOCKS5 version",
+        ));
+    }
+    let mut methods = vec![0u8; usize::from(head[1])];
+    stream.read_exact(&mut methods).await?;
+    if !methods.contains(&AUTH_USER_PASS) {
+        let _ = stream.write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE]).await;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "RFC 1929 authentication required",
+        ));
+    }
+    stream.write_all(&[SOCKS5_VERSION, AUTH_USER_PASS]).await?;
+
+    // 2. RFC 1929 Username/Password subnegotiation.
+    let mut auth_ver = [0u8; 2];
+    stream.read_exact(&mut auth_ver).await?;
+    if auth_ver[0] != 1 {
+        let _ = stream.write_all(&[1, 1]).await;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid RFC 1929 version",
+        ));
+    }
+    let mut user_bytes = vec![0u8; usize::from(auth_ver[1])];
+    stream.read_exact(&mut user_bytes).await?;
+
+    let mut pass_len = [0u8; 1];
+    stream.read_exact(&mut pass_len).await?;
+    let mut pass_bytes = vec![0u8; usize::from(pass_len[0])];
+    stream.read_exact(&mut pass_bytes).await?;
+
+    if !ct_eq(&pass_bytes, expected_secret.as_bytes()) {
+        let _ = stream.write_all(&[1, 1]).await;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "invalid SOCKS5 bridge secret",
+        ));
+    }
+    stream.write_all(&[1, 0]).await?;
+
+    // 3. CONNECT request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT
+    let mut req_hdr = [0u8; 4];
+    stream.read_exact(&mut req_hdr).await?;
+    if req_hdr[0] != SOCKS5_VERSION || req_hdr[1] != CMD_CONNECT {
+        let _ = write_socks5_reply(stream, 0x07).await;
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "only SOCKS5 CONNECT is supported",
+        ));
+    }
+
+    read_socks5_target(stream, req_hdr[3]).await
+}
+
+async fn read_socks5_target(stream: &mut TcpStream, atyp: u8) -> io::Result<(String, u16)> {
+    let host = match atyp {
+        ATYP_IPV4 => {
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).await?;
+            IpAddr::V4(Ipv4Addr::from(buf)).to_string()
+        }
+        ATYP_IPV6 => {
+            let mut buf = [0u8; 16];
+            stream.read_exact(&mut buf).await?;
+            IpAddr::V6(Ipv6Addr::from(buf)).to_string()
+        }
+        ATYP_DOMAIN => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await?;
+            let mut buf = vec![0u8; usize::from(len[0])];
+            stream.read_exact(&mut buf).await?;
+            String::from_utf8(buf).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 SOCKS5 domain")
+            })?
+        }
+        _ => {
+            let _ = write_socks5_reply(stream, 0x08).await;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported SOCKS5 ATYP",
+            ));
+        }
+    };
+    let mut port_buf = [0u8; 2];
+    stream.read_exact(&mut port_buf).await?;
+    Ok((host, u16::from_be_bytes(port_buf)))
+}
+
+async fn write_socks5_reply(stream: &mut TcpStream, rep: u8) -> io::Result<()> {
+    // VER=5, REP, RSV=0, ATYP=IPv4, BND.ADDR=0.0.0.0, BND.PORT=0
+    stream
+        .write_all(&[SOCKS5_VERSION, rep, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
+        .await
+}
+
+fn set_arti_error(
+    status: &Arc<Mutex<ArtiStatus>>,
+    ready_flag: &Arc<AtomicBool>,
+    on_update: &Option<Sender<()>>,
+    msg: String,
+) {
+    ready_flag.store(false, Ordering::Release);
+    if let Ok(mut g) = status.lock() {
+        g.ready = false;
+        g.stage = msg.clone();
+        g.error = Some(msg);
+    }
+    if let Some(tx) = on_update {
+        let _ = tx.try_send(());
+    }
+}
+
+fn generate_session_secret() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| format!("OS CSPRNG failed for Arti bridge secret: {err}"))?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fail_closed_dialer_blocks_clearnet_before_bootstrap() {
+        let addr: SocketAddr = "127.0.0.1:19999".parse().unwrap();
+        let ready = Arc::new(AtomicBool::new(false));
+        let dial = build_fail_closed_dial_fn(
+            addr,
+            Arc::new("secret".to_string()),
+            ready,
+            Arc::new(AtomicU64::new(1)),
+        );
+        let ctx = Ctx::background();
+        let err = dial(&ctx, "api.decred.org:443").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        assert!(err.to_string().contains("clearnet blocked"));
+    }
+
+    #[test]
+    fn session_secret_and_constant_time_eq_work() {
+        let s1 = generate_session_secret().unwrap();
+        let s2 = generate_session_secret().unwrap();
+        assert_eq!(s1.len(), 32);
+        assert_ne!(s1, s2);
+        assert!(ct_eq(s1.as_bytes(), s1.as_bytes()));
+        assert!(!ct_eq(s1.as_bytes(), s2.as_bytes()));
+        assert!(!ct_eq(b"abc", b"abcd"));
+    }
 }

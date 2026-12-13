@@ -11,11 +11,13 @@
 
 pub mod mock;
 pub mod session;
+pub mod settings;
 pub mod types;
 pub mod wallets;
 
 pub use mock::MockWalletEngine;
 pub use session::PurseSession;
+pub use settings::AppSettings;
 pub use types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ParsedPaymentUri,

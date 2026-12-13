@@ -10,3 +10,13 @@ description = "Embedded Arti Tor client and authenticated loopback SOCKS5 bridge
 
 [lints]
 workspace = true
+
+[dependencies]
+arti-client.workspace = true
+crossbeam-channel.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+purse-config.workspace = true
+purse-ctx.workspace = true
+purse-wsrpc.workspace = true
+tokio.workspace = true
