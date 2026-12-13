@@ -108,6 +108,7 @@ impl ManagedNodeSupervisor {
         let bin = resolve_node_binary(cfg.binary_path.as_deref())?;
         fs::create_dir_all(&cfg.data_dir)
             .map_err(|err| format!("Failed to create node data dir: {err}"))?;
+        tighten_dir_permissions(&cfg.data_dir)?;
 
         let rpc_port = pick_free_loopback_port()?;
         let rpc_addr = format!("127.0.0.1:{rpc_port}");
@@ -115,6 +116,7 @@ impl ManagedNodeSupervisor {
         let rpc_pass = generate_rpc_secret()?;
         let cert_path = cfg.data_dir.join("rpc.cert");
 
+        write_managed_node_config(&cfg, &rpc_user, &rpc_pass)?;
         let args = build_node_args(&cfg, &rpc_addr, &rpc_user, &rpc_pass);
         let mut cmd = Command::new(&bin);
         cmd.args(&args)
@@ -331,19 +333,88 @@ impl Drop for ManagedNodeSupervisor {
     }
 }
 
+/// Name of the owner-only config file written inside `data_dir` for managed
+/// node credentials so secrets never appear on process `argv`.
+const MANAGED_CONF_NAME: &str = "koban-managed.conf";
+
+fn tighten_dir_permissions(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            format!(
+                "Failed to set 0700 permissions on {}: {err}",
+                path.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn write_managed_node_config(
+    cfg: &ManagedNodeConfig,
+    rpc_user: &str,
+    rpc_pass: &str,
+) -> Result<PathBuf, String> {
+    if rpc_user.contains(['\r', '\n']) || rpc_pass.contains(['\r', '\n']) {
+        return Err("RPC credentials must not contain newlines".to_string());
+    }
+    let mut conf = format!("[Application Options]\nrpcuser={rpc_user}\nrpcpass={rpc_pass}\n");
+    if let Some((_, ref user, ref pass)) = cfg.socks_proxy {
+        if user.contains(['\r', '\n']) || pass.contains(['\r', '\n']) {
+            return Err("Proxy credentials must not contain newlines".to_string());
+        }
+        if !user.is_empty() {
+            conf.push_str(&format!("proxyuser={user}\n"));
+        }
+        if !pass.is_empty() {
+            conf.push_str(&format!("proxypass={pass}\n"));
+        }
+    }
+    let conf_path = cfg.data_dir.join(MANAGED_CONF_NAME);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&conf_path)
+            .map_err(|err| format!("Failed to create managed node config: {err}"))?;
+        f.write_all(conf.as_bytes())
+            .map_err(|err| format!("Failed to write managed node config: {err}"))?;
+        fs::set_permissions(&conf_path, fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("Failed to set 0600 permissions on node config: {err}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&conf_path, conf.as_bytes())
+            .map_err(|err| format!("Failed to write managed node config: {err}"))?;
+    }
+    Ok(conf_path)
+}
+
 /// Builds CLI arguments for launching `dcroxide` / `dcrd`.
+///
+/// Credentials (`rpcuser`, `rpcpass`, `proxyuser`, `proxypass`) are passed via
+/// the owner-only `--configfile` rather than process `argv`.
 #[must_use]
 pub fn build_node_args(
     cfg: &ManagedNodeConfig,
     rpc_addr: &str,
-    rpc_user: &str,
-    rpc_pass: &str,
+    _rpc_user: &str,
+    _rpc_pass: &str,
 ) -> Vec<String> {
+    let conf_path = cfg.data_dir.join(MANAGED_CONF_NAME);
     let mut args = vec![
         format!("--appdata={}", cfg.data_dir.display()),
+        format!("--configfile={}", conf_path.display()),
         format!("--rpclisten={rpc_addr}"),
-        format!("--rpcuser={rpc_user}"),
-        format!("--rpcpass={rpc_pass}"),
         "--nolisten".to_string(),
     ];
     if cfg.network.starts_with("test") {
@@ -351,14 +422,8 @@ pub fn build_node_args(
     } else if cfg.network.eq_ignore_ascii_case("simnet") {
         args.push("--simnet".to_string());
     }
-    if let Some((ref proxy_addr, ref user, ref pass)) = cfg.socks_proxy {
+    if let Some((ref proxy_addr, _, _)) = cfg.socks_proxy {
         args.push(format!("--proxy={proxy_addr}"));
-        if !user.is_empty() {
-            args.push(format!("--proxyuser={user}"));
-        }
-        if !pass.is_empty() {
-            args.push(format!("--proxypass={pass}"));
-        }
         if cfg.tor_isolation {
             args.push("--torisolation".to_string());
         }
@@ -730,13 +795,62 @@ mod tests {
         };
         let args = build_node_args(&cfg, "127.0.0.1:19109", "koban", "rpcpass");
         assert!(args.contains(&"--appdata=/tmp/koban-node-test".to_string()));
+        assert!(args.contains(&"--configfile=/tmp/koban-node-test/koban-managed.conf".to_string()));
         assert!(args.contains(&"--rpclisten=127.0.0.1:19109".to_string()));
         assert!(args.contains(&"--nolisten".to_string()));
         assert!(args.contains(&"--testnet".to_string()));
         assert!(args.contains(&"--proxy=127.0.0.1:19050".to_string()));
-        assert!(args.contains(&"--proxyuser=dcroxide".to_string()));
-        assert!(args.contains(&"--proxypass=secret123".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("--rpcpass=")));
+        assert!(!args.iter().any(|a| a.starts_with("--proxypass=")));
         assert!(!args.contains(&"--torisolation".to_string()));
+    }
+
+    #[test]
+    fn build_node_args_omits_secrets_from_argv() {
+        let dir = std::env::temp_dir().join(format!("koban-node-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        tighten_dir_permissions(&dir).unwrap();
+
+        let cfg = ManagedNodeConfig {
+            binary_path: None,
+            data_dir: dir.clone(),
+            network: "testnet3".to_string(),
+            socks_proxy: Some((
+                "127.0.0.1:19050".to_string(),
+                "dcroxide".to_string(),
+                "supersecretproxy".to_string(),
+            )),
+            tor_isolation: false,
+        };
+        let conf_path = write_managed_node_config(&cfg, "koban", "supersecretrpc").unwrap();
+        let conf_text = fs::read_to_string(&conf_path).unwrap();
+        assert!(conf_text.contains("rpcuser=koban\n"));
+        assert!(conf_text.contains("rpcpass=supersecretrpc\n"));
+        assert!(conf_text.contains("proxyuser=dcroxide\n"));
+        assert!(conf_text.contains("proxypass=supersecretproxy\n"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let conf_mode = fs::metadata(&conf_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(conf_mode, 0o600);
+        }
+
+        let args = build_node_args(&cfg, "127.0.0.1:19109", "koban", "supersecretrpc");
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("supersecretrpc") || a.contains("supersecretproxy")),
+            "RPC and proxy passwords must not appear on process argv: {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a.starts_with("--configfile=")),
+            "credentials must be passed via owner-only --configfile: {args:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
