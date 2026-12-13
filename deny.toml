@@ -1,0 +1,13 @@
+# cargo-deny configuration for Decred Koban
+# Run locally with: cargo deny check advisories
+
+[advisories]
+version = 2
+ignore = [
+    # Pulled in transitively by arti-client 0.49 (tor-llcrypto / tor-key-forge /
+    # ssh-key-fork-arti). The Marvin Attack targets RSA private-key decryption
+    # and signing timing side-channels; Arti as a Tor client only uses rsa for
+    # public-key verification of Tor directory/relay signatures. Remove once
+    # upstream arti moves to rsa 0.10+.
+    { id = "RUSTSEC-2023-0071", reason = "arti-client 0.49 transitive rsa 0.9.x is only used for client-side public-key verification" },
+]
