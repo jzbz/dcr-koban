@@ -400,15 +400,21 @@ async fn run_arti_loop(
         let _ = tx.try_send(());
     }
 
-    // Serve authenticated SOCKS5 connections until shutdown.
+    // Serve authenticated SOCKS5 connections until shutdown, capping concurrent tasks.
+    let conn_limiter = Arc::new(tokio::sync::Semaphore::new(MAX_SOCKS5_CONCURRENT_CONNS));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => break,
             accepted = listener.accept() => {
                 let Ok((mut stream, _peer)) = accepted else { continue };
+                let Ok(permit) = Arc::clone(&conn_limiter).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let client = Arc::clone(&tor_client);
                 let secret = Arc::clone(&auth_secret);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let Ok((target_host, target_port)) =
                         handshake_socks5_client(&mut stream, &secret).await
                     else {
@@ -437,7 +443,25 @@ async fn run_arti_loop(
     }
 }
 
+const MAX_SOCKS5_CONCURRENT_CONNS: usize = 128;
+#[cfg(not(test))]
+const SOCKS5_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+const SOCKS5_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
+
 async fn handshake_socks5_client(
+    stream: &mut TcpStream,
+    expected_secret: &str,
+) -> io::Result<(String, u16)> {
+    tokio::time::timeout(
+        SOCKS5_HANDSHAKE_TIMEOUT,
+        handshake_socks5_client_inner(stream, expected_secret),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out"))?
+}
+
+async fn handshake_socks5_client_inner(
     stream: &mut TcpStream,
     expected_secret: &str,
 ) -> io::Result<(String, u16)> {
@@ -622,6 +646,30 @@ mod tests {
         assert!(ct_eq(s1.as_bytes(), s1.as_bytes()));
         assert!(!ct_eq(s1.as_bytes(), s2.as_bytes()));
         assert!(!ct_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn socks5_handshake_times_out_for_stalled_local_client() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _idle_client = TcpStream::connect(addr).await.unwrap();
+            let (mut server_stream, _) = listener.accept().await.unwrap();
+
+            let res = tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                handshake_socks5_client(&mut server_stream, "secret"),
+            )
+            .await;
+            let inner =
+                res.expect("handshake_socks5_client must enforce its own timeout before 400ms");
+            let err = inner.expect_err("stalled client must fail handshake");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        });
     }
 
     #[test]
