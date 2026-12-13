@@ -444,8 +444,13 @@ fn apply_features(info: &mut HardwareDeviceInfo, feat: &ParsedFeatures) {
 }
 
 fn parse_public_key_xpub(network: HardwareNetwork, resp: &[u8]) -> Result<String, String> {
+    let expected_prefix = match network {
+        HardwareNetwork::Mainnet => "dpub",
+        HardwareNetwork::Testnet3 => "tpub",
+        HardwareNetwork::Simnet => "spub",
+    };
     if let Some(xpub) = pb_find_string(resp, 2)
-        && (xpub.starts_with("dpub") || xpub.starts_with("tpub") || xpub.starts_with("spub"))
+        && xpub.starts_with(expected_prefix)
     {
         return Ok(xpub);
     }
@@ -1020,5 +1025,27 @@ mod tests {
         ];
         let fields = pb_iter(&crafted);
         assert!(fields.is_empty());
+    }
+
+    #[test]
+    fn parse_public_key_xpub_reencodes_mismatched_network_prefix_for_simnet() {
+        let mut node = Vec::new();
+        pb_write_varint(&mut node, 1, 3);
+        pb_write_varint(&mut node, 2, 0x1122_3344);
+        pb_write_varint(&mut node, 3, 0x8000_0000);
+        pb_write_bytes(&mut node, 4, &[0x22u8; 32]);
+        let mut pubkey = [0x02u8; 33];
+        pubkey[32] = 0x05;
+        pb_write_bytes(&mut node, 6, &pubkey);
+
+        let mut resp = Vec::new();
+        pb_write_bytes(&mut resp, 1, &node);
+        pb_write_string(&mut resp, 2, "tpubWrongPrefixForSimnet");
+
+        let xpub = parse_public_key_xpub(HardwareNetwork::Simnet, &resp).unwrap();
+        assert!(
+            xpub.starts_with("spub"),
+            "Simnet must produce spub rather than returning mismatched tpub: {xpub}"
+        );
     }
 }
