@@ -11,26 +11,45 @@ export global Theme {
     // Surface hierarchy (translucent frosted layers)
     out property <color> bg-canvas:       light-mode ? #F3F1EA : #060911;
     out property <color> bg-canvas-alt:   light-mode ? #ECE9DF : #0C1220;
-    out property <color> bg-rail:         light-mode ? #EFECE4E0 : #0B101CD9;
-    out property <color> bg-header:       light-mode ? #F5F3ECC8 : #090D17B8;
-    out property <color> bg-surface:      light-mode ? #FFFFFFCC : #111827B8;
-    out property <color> bg-surface-hi:   light-mode ? #FFFFFFEB : #161F33CC;
-    out property <color> bg-elevated:     light-mode ? #F8F6F0CC : #192338B0;
-    out property <color> bg-input:        light-mode ? #FFFFFFE6 : #0A0F1BD0;
-    out property <color> bg-hover:        light-mode ? #EAE6DC99 : #1F2B4499;
-    out property <color> bg-nav-active:   light-mode ? #FFFFFFEB : #1A243BB8;
+    out property <color> bg-rail:         light-mode ? #F0EDE5D6 : #0B101CC8;
+    out property <color> bg-header:       light-mode ? #F6F4EDD0 : #090D17AD;
+    out property <color> bg-surface:      light-mode ? #FFFFFFBA : #111827A6;
+    out property <color> bg-surface-hi:   light-mode ? #FFFFFFE0 : #172136C2;
+    out property <color> bg-elevated:     light-mode ? #F7F5EEB8 : #1A243B9E;
+    out property <color> bg-input:        light-mode ? #FFFFFFCF : #0A0F1BBA;
+    out property <color> bg-hover:        light-mode ? #E8E3D89E : #22304DA6;
+    out property <color> bg-nav-active:   light-mode ? #FFFFFFE0 : #1C2740BD;
+    out property <color> bg-scrim:        light-mode ? #1216215C : #04070EC4;
     out property <color> bg-toast:        light-mode ? #FAF8F2FA : #121B2EF5;
     out property <color> bg-toast-top:    light-mode ? #FFFFFFFC : #1D2A44F7;
 
     // Glass rim, hairlines & ambient shadows
-    out property <color> glass-sheen:     light-mode ? #FFFFFFF0 : #FFFFFF1A;
-    out property <color> glass-sheen-end: light-mode ? #FFFFFF00 : #FFFFFF03;
-    out property <color> border-subtle:   light-mode ? #DCD8CEB8 : #FFFFFF16;
-    out property <color> border-strong:   light-mode ? #CBC5B7CC : #FFFFFF26;
-    out property <color> border-gold:     light-mode ? #C8942E77 : #E5B85C66;
-    out property <color> shadow-card:     light-mode ? #14182412 : #00000055;
-    out property <color> shadow-toast:    light-mode ? #1418242B : #00000099;
+    out property <color> glass-sheen:      light-mode ? #FFFFFFF2 : #FFFFFF22;
+    out property <color> glass-sheen-end:  light-mode ? #FFFFFF55 : #FFFFFF07;
+    out property <color> glass-bottom-rim: light-mode ? #FFFFFF99 : #FFFFFF0A;
+    out property <color> glass-btn-top:    light-mode ? #FFFFFFE8 : #243250B8;
+    out property <color> glass-rim-hi:     light-mode ? #FFFFFFF5 : #FFFFFF33;
+    out property <color> border-subtle:    light-mode ? #DCD8CEB8 : #FFFFFF16;
+    out property <color> border-strong:    light-mode ? #CBC5B7CC : #FFFFFF26;
+    out property <color> border-gold:      light-mode ? #C8942E77 : #E5B85C66;
+    out property <color> border-mint:      light-mode ? #15A07355 : #2ED6A152;
+    out property <color> border-cobalt:    light-mode ? #2463EB50 : #3B82F652;
+    out property <color> border-danger:    light-mode ? #D63B5155 : #EF5A6F55;
+    out property <color> shadow-card:      light-mode ? #14182412 : #00000055;
+    out property <color> shadow-toast:     light-mode ? #1418242B : #00000099;
     out property <color> shadow-glow-gold: light-mode ? #C8942E22 : #E5B85C28;
+
+    // Translucent liquid-glass tracks & bar fills
+    out property <color> glass-track:        light-mode ? #141A2914 : #FFFFFF12;
+    out property <color> glass-track-border: light-mode ? #141A291C : #FFFFFF1A;
+    out property <color> bar-gold:           light-mode ? #C58F28CC : #E6BA61C8;
+    out property <color> bar-gold-hi:        light-mode ? #DFA940E3 : #F5D082E3;
+    out property <color> bar-mint:           light-mode ? #15A073C4 : #2ED6A1C4;
+    out property <color> bar-mint-hi:        light-mode ? #22BD8BDC : #5CE6BBDC;
+    out property <color> bar-cobalt:         light-mode ? #2463EBC0 : #3B82F6C0;
+    out property <color> bar-cobalt-hi:      light-mode ? #4B83F2DC : #60A5FADC;
+    out property <color> bar-danger:         light-mode ? #D63B51B8 : #EF5A6FB8;
+    out property <color> bar-danger-track:   light-mode ? #D63B5124 : #EF5A6F26;
 
     // Typography
     out property <color> text-primary:    light-mode ? #121621 : #F4F6FA;

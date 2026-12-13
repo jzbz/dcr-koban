@@ -5,7 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { ProposalRow, AgendaRow, TSpendRow } from "../types.slint";
-import { KobanCard, KobanButton, KobanPill, FilterChip } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanProgressBar, FilterChip } from "../components.slint";
 
 export component GovernanceView inherits ScrollView {
     in property <[ProposalRow]> proposals;
@@ -83,8 +83,10 @@ export component GovernanceView inherits ScrollView {
 
                 for p[idx] in proposals : KobanCard {
                     selected: idx == root.selected-proposal;
+                    interactive: true;
+                    hovered: prop-ta.has-hover;
 
-                    TouchArea {
+                    prop-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.selected-proposal = idx; }
                     }
@@ -123,21 +125,13 @@ export component GovernanceView inherits ScrollView {
 
                         if p.status-code != 3 : HorizontalLayout {
                             spacing: 10px;
-                            Rectangle {
+                            KobanProgressBar {
                                 horizontal-stretch: 1;
-                                height: 6px;
-                                y: 5px;
-                                border-radius: 3px;
-                                background: Theme.accent-danger;
-                                clip: true;
-                                Rectangle {
-                                    x: 0; y: 0;
-                                    width: parent.width * p.yes-pct;
-                                    height: parent.height;
-                                    background: Theme.accent-mint;
-                                    border-radius: 3px;
-                                    animate width { duration: 320ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-                                }
+                                y: 4px;
+                                bar-height: 6px;
+                                progress: p.yes-pct;
+                                tone: 3;
+                                split-empty: p.quorum-pct <= 0.0 && p.yes-pct <= 0.0;
                             }
                             Text {
                                 text: p.yes-label;
@@ -210,15 +204,11 @@ export component GovernanceView inherits ScrollView {
                                             Text { text: "Approval Threshold"; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
                                             Text { text: p.yes-label + " · " + p.no-label; color: Theme.text-secondary; font-size: 12px; }
                                         }
-                                        Rectangle {
-                                            height: 8px; border-radius: 4px; background: Theme.accent-danger; clip: true;
-                                            Rectangle {
-                                                x: 0; y: 0; height: parent.height;
-                                                width: parent.width * p.yes-pct;
-                                                background: Theme.accent-mint;
-                                                border-radius: 4px;
-                                                animate width { duration: 320ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-                                            }
+                                        KobanProgressBar {
+                                            bar-height: 9px;
+                                            progress: p.yes-pct;
+                                            tone: 3;
+                                            split-empty: p.quorum-pct <= 0.0 && p.yes-pct <= 0.0;
                                         }
                                     }
 
@@ -229,15 +219,10 @@ export component GovernanceView inherits ScrollView {
                                             Text { text: "Voter Participation"; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
                                             Text { text: p.quorum-label; color: Theme.text-secondary; font-size: 12px; }
                                         }
-                                        Rectangle {
-                                            height: 8px; border-radius: 4px; background: Theme.bg-surface; clip: true;
-                                            Rectangle {
-                                                x: 0; y: 0; height: parent.height;
-                                                width: parent.width * p.quorum-pct;
-                                                background: Theme.accent-cobalt;
-                                                border-radius: 4px;
-                                                animate width { duration: 320ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-                                            }
+                                        KobanProgressBar {
+                                            bar-height: 9px;
+                                            progress: p.quorum-pct;
+                                            tone: 2;
                                         }
                                     }
                                 }

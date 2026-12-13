@@ -5,7 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { KobanLogo } from "../icons.slint";
-import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, FilterChip } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, KobanProgressBar, FilterChip } from "../components.slint";
 
 export component SettingsView inherits ScrollView {
     /// 0 = SPV, 1 = Managed dcroxide, 2 = External RPC
@@ -186,25 +186,28 @@ export component SettingsView inherits ScrollView {
                     VerticalLayout {
                         padding: 14px;
                         spacing: 10px;
-                        Text {
-                            text: "Embedded pure-Rust Arti client · Authenticated loopback SOCKS5 bridge · Per-circuit stream isolation across SPV, VSPs, Politeia, and dcroxide (fail-closed until 100%).";
-                            color: Theme.text-secondary;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                        }
-                        Rectangle {
-                            height: 6px;
-                            border-radius: 3px;
-                            background: Theme.bg-surface;
-                            clip: true;
-                            Rectangle {
-                                x: 0; y: 0;
-                                height: parent.height;
-                                width: parent.width * clamp(arti-bootstrap-pct / 100.0, 0.0, 1.0);
-                                border-radius: 3px;
-                                background: arti-bootstrap-pct >= 100 ? Theme.accent-mint : Theme.accent-gold;
-                                animate width { duration: 300ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "Embedded pure-Rust Arti client · Authenticated loopback SOCKS5 bridge (fail-closed until 100%).";
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
                             }
+                            Text {
+                                text: arti-bootstrap-pct + "%";
+                                color: arti-bootstrap-pct >= 100 ? Theme.accent-mint : Theme.accent-gold;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        KobanProgressBar {
+                            progress: arti-bootstrap-pct / 100.0;
+                            tone: arti-bootstrap-pct >= 100 ? 1 : 0;
+                            bar-height: 8px;
                         }
                     }
                 }
@@ -225,15 +228,24 @@ export component SettingsView inherits ScrollView {
                         compact: true;
                         clicked => { root.apply-socks5-addr(root.socks5-addr); }
                     }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text { text: "Tor Stream Isolation"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
-                        KobanToggle {
-                            checked <=> root.tor-isolation;
-                            accent: 1;
-                            y: 6px;
-                            toggled => { root.toggle-tor-isolation(); }
+                }
+
+                if tor-mode != 0 : HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Tor Stream Isolation"; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
+                        Text {
+                            text: "Assign distinct circuits across SPV peers, VSPs, Politeia, and managed dcroxide streams.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
                         }
+                    }
+                    KobanToggle {
+                        checked <=> root.tor-isolation;
+                        accent: 1;
+                        y: 6px;
+                        toggled => { root.toggle-tor-isolation(); }
                     }
                 }
 

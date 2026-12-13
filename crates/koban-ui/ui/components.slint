@@ -5,21 +5,29 @@
 import { Theme } from "tokens.slint";
 
 /// Frosted glass card container with soft ambient elevation, specular top sheen,
-/// and optional burnished gold edge highlight.
+/// subtle inner bottom rim, and optional interactive hover or burnished gold highlight.
 export component KobanCard inherits Rectangle {
     in property <bool> gold-accent: false;
     in property <bool> selected: false;
+    in property <bool> interactive: false;
+    in property <bool> hovered: false;
 
     background: @linear-gradient(165deg, Theme.bg-surface-hi 0%, Theme.bg-surface 100%);
     border-radius: Theme.radius-lg;
     border-width: 1px;
-    border-color: selected ? Theme.accent-gold : (gold-accent ? Theme.border-gold : Theme.border-subtle);
+    border-color: selected
+        ? Theme.accent-gold
+        : ((interactive && hovered)
+            ? (gold-accent ? Theme.accent-gold : Theme.border-gold)
+            : (gold-accent ? Theme.border-gold : Theme.border-subtle));
     drop-shadow-blur: 22px;
     drop-shadow-offset-y: 8px;
-    drop-shadow-color: selected ? Theme.shadow-glow-gold : Theme.shadow-card;
+    drop-shadow-color: (selected || (interactive && hovered))
+        ? Theme.shadow-glow-gold
+        : Theme.shadow-card;
     animate border-color, drop-shadow-color { duration: 220ms; easing: ease-out; }
 
-    // Clipped inner glass specular sheen & gold rim
+    // Clipped inner glass specular sheen, soft reflection wash, bottom rim & gold rim
     Rectangle {
         width: parent.width;
         height: parent.height;
@@ -40,8 +48,17 @@ export component KobanCard inherits Rectangle {
             x: 0;
             y: 0;
             width: parent.width;
-            height: 52px;
+            height: 60px;
             background: @linear-gradient(180deg, Theme.glass-sheen-end 0%, transparent 100%);
+        }
+
+        // Delicate bottom inner reflection edge
+        Rectangle {
+            x: 10px;
+            y: parent.height - 2px;
+            width: max(0px, parent.width - 20px);
+            height: 1px;
+            background: @linear-gradient(90deg, transparent 0%, Theme.glass-bottom-rim 30%, Theme.glass-bottom-rim 70%, transparent 100%);
         }
 
         if gold-accent : Rectangle {
@@ -69,23 +86,37 @@ export component KobanButton inherits Rectangle {
     border-radius: Theme.radius-md;
     background: variant == 0
         ? (ta.has-hover
-            ? @linear-gradient(180deg, Theme.accent-gold-hi 0%, Theme.accent-gold 100%)
-            : @linear-gradient(180deg, Theme.accent-gold 0%, Theme.accent-gold-lo 100%))
+            ? @linear-gradient(180deg, Theme.bar-gold-hi 0%, Theme.bar-gold 100%)
+            : @linear-gradient(180deg, Theme.bar-gold-hi 0%, Theme.accent-gold-lo 100%))
         : (variant == 3
-            ? (ta.has-hover ? Theme.accent-danger-soft : Theme.bg-elevated)
-            : (ta.has-hover ? Theme.bg-hover : (variant == 1 ? Theme.bg-elevated : transparent)));
+            ? (ta.has-hover ? Theme.bar-danger-track : Theme.accent-danger-soft)
+            : (variant == 1
+                ? (ta.has-hover
+                    ? Theme.bg-hover
+                    : @linear-gradient(180deg, Theme.glass-btn-top 0%, Theme.bg-elevated 100%))
+                : (ta.has-hover ? Theme.bg-hover : transparent)));
     border-width: 1px;
     border-color: variant == 0
-        ? #FFF1C455
+        ? #FFF4D266
         : (variant == 3
-            ? Theme.accent-danger
-            : (variant == 2 ? transparent : Theme.border-strong));
+            ? Theme.border-danger
+            : (variant == 2
+                ? transparent
+                : (ta.has-hover ? Theme.border-gold : Theme.border-strong)));
     drop-shadow-blur: variant == 0 ? 14px : 0px;
     drop-shadow-offset-y: variant == 0 ? 4px : 0px;
     drop-shadow-color: Theme.shadow-glow-gold;
     opacity: ta.pressed ? 0.86 : 1.0;
     animate background, border-color, drop-shadow-color { duration: 160ms; easing: ease-out; }
     animate opacity { duration: 90ms; easing: ease-out; }
+
+    if variant == 0 || variant == 1 : Rectangle {
+        x: 6px;
+        y: 1px;
+        width: max(0px, parent.width - 12px);
+        height: 1px;
+        background: variant == 0 ? #FFF9E666 : Theme.glass-sheen;
+    }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -125,11 +156,19 @@ export component KobanPill inherits Rectangle {
         : Theme.bg-elevated;
     border-width: 1px;
     border-color: tone == 1 ? Theme.border-gold
-        : tone == 2 ? #2ED6A14A
-        : tone == 3 ? #3B82F64A
-        : tone == 4 ? #EF5A6F4A
+        : tone == 2 ? Theme.border-mint
+        : tone == 3 ? Theme.border-cobalt
+        : tone == 4 ? Theme.border-danger
         : Theme.border-subtle;
     animate background, border-color { duration: 200ms; easing: ease-out; }
+
+    Rectangle {
+        x: 8px;
+        y: 1px;
+        width: max(0px, parent.width - 16px);
+        height: 1px;
+        background: Theme.glass-sheen;
+    }
 
     HorizontalLayout {
         padding-left: 10px;
@@ -163,7 +202,7 @@ export component KobanPill inherits Rectangle {
     }
 }
 
-/// Smooth Koban toggle switch with glassy thumb.
+/// Smooth Koban toggle switch with translucent glass track and pearl thumb.
 export component KobanToggle inherits Rectangle {
     in-out property <bool> checked: false;
     /// 0 = Gold, 1 = Mint
@@ -174,10 +213,10 @@ export component KobanToggle inherits Rectangle {
     height: 24px;
     border-radius: 12px;
     background: checked
-        ? (accent == 1 ? Theme.accent-mint : Theme.accent-gold)
-        : Theme.bg-elevated;
+        ? (accent == 1 ? Theme.bar-mint : Theme.bar-gold)
+        : Theme.glass-track;
     border-width: 1px;
-    border-color: checked ? #FFFFFF44 : Theme.border-strong;
+    border-color: checked ? Theme.glass-rim-hi : Theme.border-strong;
     animate background, border-color { duration: 200ms; easing: ease-in-out; }
 
     Rectangle {
@@ -186,8 +225,12 @@ export component KobanToggle inherits Rectangle {
         width: 18px;
         height: 18px;
         border-radius: 9px;
-        background: checked ? #0B0F18 : Theme.text-secondary;
-        drop-shadow-blur: 4px;
+        background: checked
+            ? #FAFBFD
+            : (Theme.light-mode ? #FFFFFF : #BCC7DC);
+        border-width: 1px;
+        border-color: #FFFFFF88;
+        drop-shadow-blur: 5px;
         drop-shadow-color: #00000044;
         animate x { duration: 200ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
         animate background { duration: 180ms; easing: ease-out; }
@@ -216,7 +259,17 @@ export component KobanInput inherits Rectangle {
     background: Theme.bg-input;
     border-width: 1px;
     border-color: ti.has-focus ? Theme.accent-gold : Theme.border-strong;
-    animate border-color, background { duration: 180ms; easing: ease-out; }
+    drop-shadow-blur: ti.has-focus ? 12px : 0px;
+    drop-shadow-color: Theme.shadow-glow-gold;
+    animate border-color, background, drop-shadow-blur { duration: 180ms; easing: ease-out; }
+
+    Rectangle {
+        x: 6px;
+        y: 1px;
+        width: max(0px, parent.width - 12px);
+        height: 1px;
+        background: Theme.glass-sheen;
+    }
 
     HorizontalLayout {
         padding-left: 12px;
@@ -253,38 +306,162 @@ export component KobanInput inherits Rectangle {
     }
 }
 
-/// Segmented horizontal allocation bar (Spendable / Staked / Mixing).
-export component AllocationBar inherits Rectangle {
-    in property <float> spendable-ratio: 0.26;
-    in property <float> staked-ratio: 0.73;
+/// Translucent liquid-glass progress bar with recessed smoked track and specular top sheen.
+export component KobanProgressBar inherits Rectangle {
+    in property <float> progress: 0.0;
+    /// 0 = Gold, 1 = Mint, 2 = Cobalt, 3 = Mint-over-Ruby split vote bar
+    in property <int> tone: 0;
+    /// When tone == 3 and split-empty is true, render a neutral smoked track instead of ruby.
+    in property <bool> split-empty: false;
+    in property <length> bar-height: 8px;
 
-    height: 8px;
-    border-radius: 4px;
-    background: Theme.accent-cobalt;
+    height: bar-height;
+    border-radius: bar-height / 2;
+    background: (tone == 3 && !split-empty) ? Theme.bar-danger-track : Theme.glass-track;
+    border-width: 1px;
+    border-color: Theme.glass-track-border;
     clip: true;
 
     Rectangle {
         x: 0px;
         y: 0px;
-        width: parent.width * clamp(spendable-ratio, 0.0, 1.0);
+        width: parent.width * clamp(progress, 0.0, 1.0);
         height: parent.height;
-        background: Theme.accent-mint;
-        border-radius: 4px;
-        animate width { duration: 360ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-    }
+        border-radius: parent.border-radius;
+        background: (tone == 1 || tone == 3)
+            ? @linear-gradient(90deg, Theme.bar-mint 0%, Theme.bar-mint-hi 100%)
+            : (tone == 2
+                ? @linear-gradient(90deg, Theme.bar-cobalt 0%, Theme.bar-cobalt-hi 100%)
+                : @linear-gradient(90deg, Theme.bar-gold 0%, Theme.bar-gold-hi 100%));
+        animate width { duration: 320ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
-    Rectangle {
-        x: parent.width * clamp(spendable-ratio, 0.0, 1.0) + 2px;
-        y: 0px;
-        width: max(0px, parent.width * clamp(staked-ratio, 0.0, 1.0) - 4px);
-        height: parent.height;
-        background: @linear-gradient(90deg, Theme.accent-gold 0%, Theme.accent-gold-hi 100%);
-        border-radius: 4px;
-        animate x, width { duration: 360ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        Rectangle {
+            x: 2px;
+            y: 1px;
+            width: max(0px, parent.width - 4px);
+            height: 1px;
+            background: #FFFFFF55;
+        }
     }
 }
 
-/// Frosted segmented tab / filter chip.
+/// Segmented translucent glass allocation bar (Spendable / Staked / Mixing).
+export component AllocationBar inherits Rectangle {
+    in property <float> spendable-ratio: 0.0;
+    in property <float> staked-ratio: 0.0;
+    in property <float> mixing-ratio: 0.0;
+
+    property <float> s-r: clamp(spendable-ratio, 0.0, 1.0);
+    property <float> k-r: clamp(staked-ratio, 0.0, max(0.0, 1.0 - s-r));
+    property <float> m-r: clamp(mixing-ratio, 0.0, max(0.0, 1.0 - s-r - k-r));
+
+    height: 10px;
+    border-radius: 5px;
+    background: Theme.glass-track;
+    border-width: 1px;
+    border-color: Theme.glass-track-border;
+    clip: true;
+
+    // Spendable segment (translucent emerald mint glass)
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width * root.s-r;
+        height: parent.height;
+        background: @linear-gradient(90deg, Theme.bar-mint 0%, Theme.bar-mint-hi 100%);
+        border-radius: 5px;
+        animate width { duration: 360ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    }
+
+    // Staked segment (translucent burnished gold glass)
+    Rectangle {
+        x: parent.width * root.s-r + (root.s-r > 0.005 ? 2px : 0px);
+        y: 0px;
+        width: max(0px, parent.width * root.k-r - (root.s-r > 0.005 && root.k-r > 0.005 ? 2px : 0px));
+        height: parent.height;
+        background: @linear-gradient(90deg, Theme.bar-gold 0%, Theme.bar-gold-hi 100%);
+        border-radius: 5px;
+        animate x, width { duration: 360ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    }
+
+    // Mixing / Immature segment (translucent cobalt glass)
+    Rectangle {
+        x: parent.width * (root.s-r + root.k-r) + ((root.s-r + root.k-r) > 0.005 ? 2px : 0px);
+        y: 0px;
+        width: max(0px, parent.width * root.m-r - ((root.s-r + root.k-r) > 0.005 && root.m-r > 0.005 ? 2px : 0px));
+        height: parent.height;
+        background: @linear-gradient(90deg, Theme.bar-cobalt 0%, Theme.bar-cobalt-hi 100%);
+        border-radius: 5px;
+        animate x, width { duration: 360ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    }
+
+    // Subtle specular glass highlight along the upper edge of the capsule
+    Rectangle {
+        x: 3px;
+        y: 1px;
+        width: max(0px, parent.width - 6px);
+        height: 1px;
+        background: #FFFFFF48;
+    }
+}
+
+/// Dynamic radial frosted-glass progress ring driven by a real 0..=100 percentage.
+export component KobanRingGauge inherits Rectangle {
+    in property <int> percent: 0;
+    in property <length> ring-size: 132px;
+    in property <length> ring-stroke: 9px;
+
+    property <float> clamped-p: clamp(percent / 100.0, 0.0, 0.9995);
+
+    width: ring-size;
+    height: ring-size;
+    border-radius: ring-size / 2;
+    background: Theme.glass-sheen-end;
+    border-width: 1px;
+    border-color: Theme.glass-track-border;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        stroke: Theme.glass-track;
+        stroke-width: root.ring-stroke;
+        fill: transparent;
+        commands: "M 50 8 A 42 42 0 1 1 49.99 8";
+    }
+
+    if percent > 0 : Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        stroke: Theme.bar-mint-hi;
+        stroke-width: root.ring-stroke;
+        fill: transparent;
+
+        MoveTo {
+            x: 50;
+            y: 8;
+        }
+        ArcTo {
+            radius-x: 42;
+            radius-y: 42;
+            x: 50 + 42 * Math.sin(root.clamped-p * 360deg);
+            y: 50 - 42 * Math.cos(root.clamped-p * 360deg);
+            large-arc: root.clamped-p > 0.5;
+            sweep: true;
+        }
+    }
+
+    @children
+}
+
+/// Frosted segmented tab / filter chip (unified translucent Koban Gold glass in both themes).
 export component FilterChip inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
@@ -293,15 +470,23 @@ export component FilterChip inherits Rectangle {
     height: 31px;
     border-radius: Theme.radius-pill;
     background: active
-        ? (Theme.light-mode ? #141824 : Theme.accent-gold-soft)
+        ? Theme.accent-gold-soft
         : (ta.has-hover ? Theme.bg-hover : Theme.bg-elevated);
     border-width: 1px;
     border-color: active
-        ? (Theme.light-mode ? #141824 : Theme.border-gold)
-        : Theme.border-subtle;
+        ? Theme.border-gold
+        : (ta.has-hover ? Theme.border-strong : Theme.border-subtle);
     opacity: ta.pressed ? 0.85 : 1.0;
     animate background, border-color { duration: 180ms; easing: ease-out; }
     animate opacity { duration: 90ms; easing: ease-out; }
+
+    if active : Rectangle {
+        x: 8px;
+        y: 1px;
+        width: max(0px, parent.width - 16px);
+        height: 1px;
+        background: Theme.glass-sheen;
+    }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -316,7 +501,7 @@ export component FilterChip inherits Rectangle {
         Text {
             text: root.label;
             color: active
-                ? (Theme.light-mode ? #FFFFFF : Theme.accent-gold)
+                ? (Theme.light-mode ? Theme.accent-gold-lo : Theme.accent-gold-hi)
                 : Theme.text-secondary;
             font-size: 12px;
             font-weight: active ? 600 : 500;

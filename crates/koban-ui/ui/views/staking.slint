@@ -245,6 +245,32 @@ export component StakingView inherits ScrollView {
                     }
                 }
 
+                if !hide-balances && tickets.length == 0 : Rectangle {
+                    height: 84px;
+                    border-radius: Theme.radius-md;
+                    background: Theme.glass-track;
+                    border-width: 1px;
+                    border-color: Theme.glass-track-border;
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        Text {
+                            text: "No tickets in wallet yet";
+                            color: Theme.text-primary;
+                            font-size: 13px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "Enable Automatic Staking or buy a ticket above to start earning PoS rewards.";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
                 for t in tickets : Rectangle {
                     property <bool> visible-row:
                         !hide-balances

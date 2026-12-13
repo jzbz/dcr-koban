@@ -1851,11 +1851,28 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_staked_balance(format!("{} DCR", snap.balances.staked.format_short()).into());
     ui.set_mixing_balance(format!("{} DCR", snap.balances.mixing_immature.format_short()).into());
 
-    let total_f = (total.0.max(1)) as f32;
-    ui.set_spendable_ratio((snap.balances.spendable.0.max(0) as f32 / total_f).clamp(0.02, 0.96));
-    ui.set_staked_ratio((snap.balances.staked.0.max(0) as f32 / total_f).clamp(0.02, 0.96));
+    if total.0 <= 0 {
+        ui.set_spendable_ratio(0.0);
+        ui.set_staked_ratio(0.0);
+        ui.set_mixing_ratio(0.0);
+    } else {
+        let total_f = total.0 as f32;
+        ui.set_spendable_ratio((snap.balances.spendable.0.max(0) as f32 / total_f).clamp(0.0, 1.0));
+        ui.set_staked_ratio((snap.balances.staked.0.max(0) as f32 / total_f).clamp(0.0, 1.0));
+        ui.set_mixing_ratio(
+            (snap.balances.mixing_immature.0.max(0) as f32 / total_f).clamp(0.0, 1.0),
+        );
+    }
 
     // Sync & Tor rail pill
+    ui.set_sync_pct(i32::from(snap.network.sync_pct));
+    ui.set_peer_count(snap.network.peer_count as i32);
+    ui.set_mix_tx_count(
+        snap.transactions
+            .iter()
+            .filter(|t| t.kind == TxKind::CoinJoinMix)
+            .count() as i32,
+    );
     let sync_prefix = match snap.network.sync_mode {
         SyncBackendMode::Spv => "SPV",
         SyncBackendMode::ManagedDcroxide => "dcroxide",
@@ -2064,7 +2081,11 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                 ProposalStatus::PreVote => ("Pre-Vote", 3),
             };
             let yes_pct = (f32::from(p.yes_tenths) / 1000.0).clamp(0.0, 1.0);
-            let no_tenths = 1000u16.saturating_sub(p.yes_tenths);
+            let no_tenths = if p.quorum_tenths == 0 && p.yes_tenths == 0 {
+                0
+            } else {
+                1000u16.saturating_sub(p.yes_tenths)
+            };
             let quorum_pct = (f32::from(p.quorum_tenths) / 1000.0).clamp(0.0, 1.0);
             let quorum_met = p.quorum_tenths >= p.quorum_required_tenths;
             ProposalRow {

@@ -171,24 +171,35 @@ export component TransactionsView inherits ScrollView {
                     HorizontalLayout {
                         alignment: center;
                         Rectangle {
-                            width: 156px;
-                            height: 156px;
-                            border-radius: 12px;
-                            background: #FFFFFF;
+                            width: 172px;
+                            height: 172px;
+                            border-radius: 16px;
+                            background: Theme.bg-elevated;
                             border-width: 1px;
-                            border-color: #E2DFD7;
-                            drop-shadow-blur: 14px;
-                            drop-shadow-offset-y: 4px;
-                            drop-shadow-color: #00000022;
+                            border-color: Theme.border-strong;
+                            drop-shadow-blur: 16px;
+                            drop-shadow-offset-y: 5px;
+                            drop-shadow-color: Theme.shadow-card;
 
-                            Image {
+                            Rectangle {
                                 x: 10px;
                                 y: 10px;
-                                width: 136px;
-                                height: 136px;
-                                source: root.receive-qr;
-                                image-fit: contain;
-                                image-rendering: pixelated;
+                                width: 152px;
+                                height: 152px;
+                                border-radius: 11px;
+                                background: #FFFFFF;
+                                border-width: 1px;
+                                border-color: #E2DFD7;
+
+                                Image {
+                                    x: 8px;
+                                    y: 8px;
+                                    width: 136px;
+                                    height: 136px;
+                                    source: root.receive-qr;
+                                    image-fit: contain;
+                                    image-rendering: pixelated;
+                                }
                             }
                         }
                     }
@@ -419,7 +430,9 @@ export component TransactionsView inherits ScrollView {
                         background: idx == root.selected-tx-index
                             ? Theme.accent-gold-soft
                             : (tx-ta.has-hover ? Theme.bg-hover : transparent);
-                        animate background { duration: 150ms; easing: ease-out; }
+                        border-width: 1px;
+                        border-color: idx == root.selected-tx-index ? Theme.border-gold : transparent;
+                        animate background, border-color { duration: 150ms; easing: ease-out; }
 
                         tx-ta := TouchArea {
                             mouse-cursor: pointer;

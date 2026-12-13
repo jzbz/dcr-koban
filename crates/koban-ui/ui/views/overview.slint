@@ -6,7 +6,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TxRow } from "../types.slint";
 import { IconReceived, IconSent, IconShuffle, IconTicket } from "../icons.slint";
-import { KobanCard, KobanButton, KobanPill, AllocationBar, FilterChip } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, AllocationBar, KobanRingGauge, FilterChip } from "../components.slint";
 
 export component OverviewView inherits ScrollView {
     in property <string> total-balance;
@@ -14,8 +14,9 @@ export component OverviewView inherits ScrollView {
     in property <string> spendable-balance;
     in property <string> staked-balance;
     in property <string> mixing-balance;
-    in property <float> spendable-ratio: 0.26;
-    in property <float> staked-ratio: 0.73;
+    in property <float> spendable-ratio: 0.0;
+    in property <float> staked-ratio: 0.0;
+    in property <float> mixing-ratio: 0.0;
     in property <bool> hide-balances: false;
     in property <bool> strict-privacy: false;
 
@@ -101,6 +102,7 @@ export component OverviewView inherits ScrollView {
                 AllocationBar {
                     spendable-ratio: root.spendable-ratio;
                     staked-ratio: root.staked-ratio;
+                    mixing-ratio: root.mixing-ratio;
                 }
 
                 HorizontalLayout {
@@ -168,7 +170,9 @@ export component OverviewView inherits ScrollView {
             // Card 1: Privacy Mixing
             KobanCard {
                 horizontal-stretch: 1;
-                TouchArea {
+                interactive: true;
+                hovered: mix-bento-ta.has-hover;
+                mix-bento-ta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { root.navigate-to(2); }
                 }
@@ -202,28 +206,11 @@ export component OverviewView inherits ScrollView {
                             }
                         }
 
-                        // Compact radial ring badge
-                        Rectangle {
-                            width: 44px;
-                            height: 44px;
-                            Path {
-                                width: 44px;
-                                height: 44px;
-                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 44; viewbox-height: 44;
-                                stroke: Theme.bg-elevated;
-                                stroke-width: 4px;
-                                fill: transparent;
-                                commands: "M 22 4 A 18 18 0 1 1 21.99 4";
-                            }
-                            Path {
-                                width: 44px;
-                                height: 44px;
-                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 44; viewbox-height: 44;
-                                stroke: Theme.accent-mint;
-                                stroke-width: 4px;
-                                fill: transparent;
-                                commands: "M 22 4 A 18 18 0 1 1 11 7.8";
-                            }
+                        // Dynamic translucent frosted-glass radial ring gauge
+                        KobanRingGauge {
+                            percent: root.privacy-pct;
+                            ring-size: 46px;
+                            ring-stroke: 4.5px;
                         }
                     }
                 }
@@ -232,7 +219,9 @@ export component OverviewView inherits ScrollView {
             // Card 2: Auto-Staking
             KobanCard {
                 horizontal-stretch: 1;
-                TouchArea {
+                interactive: true;
+                hovered: stake-bento-ta.has-hover;
+                stake-bento-ta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { root.navigate-to(3); }
                 }
@@ -269,7 +258,9 @@ export component OverviewView inherits ScrollView {
             // Card 3: Governance
             KobanCard {
                 horizontal-stretch: 1;
-                TouchArea {
+                interactive: true;
+                hovered: gov-bento-ta.has-hover;
+                gov-bento-ta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { root.navigate-to(4); }
                 }
@@ -323,6 +314,32 @@ export component OverviewView inherits ScrollView {
                             variant: 2;
                             compact: true;
                             clicked => { root.navigate-to(1); }
+                        }
+                    }
+
+                    if recent-txs.length == 0 : Rectangle {
+                        height: 156px;
+                        border-radius: Theme.radius-md;
+                        background: Theme.glass-track;
+                        border-width: 1px;
+                        border-color: Theme.glass-track-border;
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 6px;
+                            Text {
+                                text: "No recent activity yet";
+                                color: Theme.text-primary;
+                                font-size: 14px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "Receive DCR or open Transactions to make your first transfer.";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                            }
                         }
                     }
 
@@ -437,7 +454,7 @@ export component OverviewView inherits ScrollView {
                             width: parent.width;
                             height: parent.height;
                             viewbox-x: 0; viewbox-y: 0; viewbox-width: 300; viewbox-height: 120;
-                            fill: @linear-gradient(180deg, #E5B85C44 0%, #E5B85C05 100%);
+                            fill: @linear-gradient(180deg, #E6BA6138 0%, #E6BA6103 100%);
                             stroke: transparent;
                             commands: chart-range == 0
                                 ? "M 0 105 C 45 96, 85 92, 120 74 C 155 56, 200 60, 240 36 C 268 22, 285 16, 300 10 L 300 120 L 0 120 Z"
@@ -449,11 +466,33 @@ export component OverviewView inherits ScrollView {
                             height: parent.height;
                             viewbox-x: 0; viewbox-y: 0; viewbox-width: 300; viewbox-height: 120;
                             fill: transparent;
-                            stroke: Theme.accent-gold;
+                            stroke: Theme.bar-gold-hi;
                             stroke-width: 2.2px;
                             commands: chart-range == 0
                                 ? "M 0 105 C 45 96, 85 92, 120 74 C 155 56, 200 60, 240 36 C 268 22, 285 16, 300 10"
                                 : "M 0 110 C 60 92, 110 80, 160 58 C 210 38, 255 24, 300 8";
+                        }
+
+                        // Luminous Koban Gold endpoint halo & dot
+                        Rectangle {
+                            x: parent.width - 14px;
+                            y: (chart-range == 0 ? 12px : 10px) - 7px;
+                            width: 14px;
+                            height: 14px;
+                            border-radius: 7px;
+                            background: Theme.accent-gold-soft;
+                            border-width: 1px;
+                            border-color: Theme.border-gold;
+                            animate y { duration: 240ms; easing: ease-out; }
+
+                            Rectangle {
+                                x: 4px;
+                                y: 4px;
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.accent-gold-hi;
+                            }
                         }
                     }
 
