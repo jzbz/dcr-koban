@@ -626,13 +626,36 @@ fn send_rpc_stop(
         .map_err(|e| format!("tls write: {e}"))?;
     tls.flush().map_err(|e| format!("tls flush: {e}"))?;
 
-    let mut resp = [0u8; 256];
-    let n = tls.read(&mut resp).map_err(|e| format!("tls read: {e}"))?;
-    let status = String::from_utf8_lossy(&resp[..n]);
-    if n > 0 && status.contains("200") {
+    read_rpc_stop_status(&mut tls)
+}
+
+fn read_rpc_stop_status<R: Read>(reader: &mut R) -> Result<(), String> {
+    const MAX_STATUS_BYTES: usize = 1024;
+    let mut buf = Vec::with_capacity(64);
+    let mut chunk = [0u8; 64];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| format!("tls read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let remain = MAX_STATUS_BYTES.saturating_sub(buf.len());
+        buf.extend_from_slice(&chunk[..n.min(remain)]);
+        if buf.contains(&b'\n') || buf.len() >= MAX_STATUS_BYTES {
+            break;
+        }
+    }
+    let line_end = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
+    let status_line = String::from_utf8_lossy(&buf[..line_end]);
+    let trimmed = status_line.trim_end_matches('\r');
+    let mut parts = trimmed.split_whitespace();
+    let proto = parts.next().unwrap_or("");
+    let code = parts.next().unwrap_or("");
+    if (proto == "HTTP/1.1" || proto == "HTTP/1.0") && code == "200" {
         Ok(())
     } else {
-        Err(format!("unexpected RPC reply ({n} bytes): {status}"))
+        Err(format!("unexpected RPC reply: {trimmed}"))
     }
 }
 
@@ -933,6 +956,38 @@ mod tests {
         assert_eq!(captured[0].len(), MAX_LOG_LINE_BYTES);
         assert!(captured[1].contains("New valid peer"));
         assert_eq!(status.lock().unwrap().peer_count, 1);
+    }
+
+    #[test]
+    fn rpc_stop_status_rejects_non_200_and_handles_split_reads() {
+        struct OneByteReader<'a>(&'a [u8]);
+        impl Read for OneByteReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
+
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !code.contains("status.contains(\"200\")"),
+            "send_rpc_stop must parse HTTP status code strictly rather than substring-matching \"200\""
+        );
+
+        let mut split_ok = OneByteReader(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        assert!(read_rpc_stop_status(&mut split_ok).is_ok());
+
+        let mut err_with_200 =
+            std::io::Cursor::new(b"HTTP/1.1 500 Internal Server Error (took 200ms)\r\n\r\n");
+        assert!(read_rpc_stop_status(&mut err_with_200).is_err());
+
+        let mut unauth = std::io::Cursor::new(b"HTTP/1.1 401 Unauthorized\r\n\r\n");
+        assert!(read_rpc_stop_status(&mut unauth).is_err());
     }
 
     #[test]
