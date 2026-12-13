@@ -101,6 +101,44 @@ impl Atoms {
         }
     }
 
+    /// Formats the exact 8-decimal DCR quantity without thousands separators
+    /// (lossless round-trip with [`Atoms::parse_dcr`]).
+    #[must_use]
+    pub fn format_exact(self) -> String {
+        let neg = self.0 < 0;
+        let abs = self.0.unsigned_abs();
+        let whole = abs / (ATOMS_PER_DCR as u64);
+        let frac = abs % (ATOMS_PER_DCR as u64);
+        if neg {
+            format!("-{whole}.{frac:08}")
+        } else {
+            format!("{whole}.{frac:08}")
+        }
+    }
+
+    /// Formats the quantity with thousands separators and at least 4 decimal
+    /// places, preserving all non-zero digits down to the 8th decimal place.
+    #[must_use]
+    pub fn format_precise(self) -> String {
+        let neg = self.0 < 0;
+        let abs = self.0.unsigned_abs();
+        let whole = abs / (ATOMS_PER_DCR as u64);
+        let frac = abs % (ATOMS_PER_DCR as u64);
+        let whole_sep = format_with_commas(whole);
+        let full_frac = format!("{frac:08}");
+        let trimmed = full_frac.trim_end_matches('0');
+        let frac_str = if trimmed.len() <= 4 {
+            &full_frac[..4]
+        } else {
+            trimmed
+        };
+        if neg {
+            format!("-{whole_sep}.{frac_str}")
+        } else {
+            format!("{whole_sep}.{frac_str}")
+        }
+    }
+
     /// Approximate fiat string given a USD-per-DCR rate in whole cents.
     #[must_use]
     pub fn format_usd_approx(self, usd_cents_per_dcr: i64) -> String {
@@ -689,6 +727,16 @@ mod tests {
         assert!(Atoms::parse_dcr("-1").is_err());
         assert!(Atoms::parse_dcr("1.123456789").is_err());
         assert!(Atoms::parse_dcr("").is_err());
+
+        for atoms in [1, 5_000, 12_000, 25_400, 123_456_789, 1_250_000_000] {
+            let a = Atoms(atoms);
+            assert_eq!(Atoms::parse_dcr(&a.format_exact()).unwrap(), a);
+        }
+        assert_eq!(Atoms(123_456_789).format_exact(), "1.23456789");
+        assert_eq!(Atoms(5_000).format_exact(), "0.00005000");
+        assert_eq!(Atoms(123_456_789).format_precise(), "1.23456789");
+        assert_eq!(Atoms(2_540).format_precise(), "0.0000254");
+        assert_eq!(Atoms(125_000_000_000).format_precise(), "1,250.0000");
     }
 
     #[test]

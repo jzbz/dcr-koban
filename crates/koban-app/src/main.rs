@@ -757,11 +757,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             match preview_res {
                 Ok(p) => {
-                    let amt_exact = p.amount.format_ledger().replace(',', "");
+                    let amt_exact = p.amount.format_exact();
                     w.set_confirm_send_recipient(p.recipient.clone().into());
-                    w.set_confirm_send_amount(format!("{} DCR", p.amount.format_ledger()).into());
+                    w.set_confirm_send_amount(format!("{} DCR", p.amount.format_precise()).into());
                     w.set_confirm_send_fee(
-                        format!("{} DCR", p.estimated_fee.format_ledger()).into(),
+                        format!("{} DCR", p.estimated_fee.format_precise()).into(),
                     );
                     w.set_confirm_send_account(p.source_account_name.clone().into());
                     s.pending_send = Some((p, amt_exact));
@@ -2159,5 +2159,21 @@ mod tests {
                 "{ctor} must activate via shared activate_live_session helper: {arm_snippet}"
             );
         }
+    }
+
+    #[test]
+    fn preview_send_preserves_full_eight_decimal_precision() {
+        let src = include_str!("main.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let start = code.find("ui.on_preview_send(").expect("on_preview_send");
+        let snippet = &code[start..code.len().min(start + 900)];
+        assert!(
+            !snippet.contains("p.amount.format_ledger()"),
+            "on_preview_send must not truncate send amount via format_ledger(): {snippet}"
+        );
+        assert!(
+            !snippet.contains("p.estimated_fee.format_ledger()"),
+            "on_preview_send must not truncate send fee via format_ledger(): {snippet}"
+        );
     }
 }
