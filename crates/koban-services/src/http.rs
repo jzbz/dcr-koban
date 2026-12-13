@@ -54,7 +54,16 @@ fn http_request(
     dial: Option<&DialFn>,
 ) -> Result<Vec<u8>, String> {
     let (is_https, host, port, path) = parse_url(url)?;
-    let addr = format!("{host}:{port}");
+    let addr = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let host_header = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
 
     let stream = if let Some(dial_fn) = dial {
         let ctx = Ctx::background();
@@ -74,7 +83,7 @@ fn http_request(
 
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\n\
-         Host: {host}\r\n\
+         Host: {host_header}\r\n\
          User-Agent: dcr-koban/0.1.0\r\n\
          Accept: application/json\r\n\
          Accept-Encoding: gzip\r\n\
@@ -136,6 +145,9 @@ fn build_tls_config() -> Result<Arc<ClientConfig>, String> {
 
 fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
     let trimmed = url.trim();
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("URL contains invalid control or whitespace characters".to_string());
+    }
     let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = trimmed.strip_prefix("http://") {
@@ -143,22 +155,41 @@ fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
     } else {
         return Err(format!("unsupported URL scheme: {trimmed}"));
     };
-    let (authority, path) = match rest.find('/') {
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(idx) if rest.as_bytes()[idx] == b'?' => (&rest[..idx], format!("/{}", &rest[idx..])),
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
     let default_port = if is_https { 443 } else { 80 };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.contains(']') => {
-            let parsed = p
-                .parse::<u16>()
-                .map_err(|_| format!("invalid port in URL: {trimmed}"))?;
-            (h.to_string(), parsed)
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, tail)) = after_open.split_once(']') else {
+            return Err(format!("unclosed IPv6 bracket in URL: {trimmed}"));
+        };
+        if ipv6_host.is_empty() {
+            return Err(format!("missing host in URL: {trimmed}"));
         }
-        _ => (authority.to_string(), default_port),
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| format!("invalid port in URL: {trimmed}"))?
+        } else {
+            return Err(format!("invalid authority in URL: {trimmed}"));
+        };
+        (ipv6_host.to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                let parsed = p
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid port in URL: {trimmed}"))?;
+                (h.to_string(), parsed)
+            }
+            None => (authority.to_string(), default_port),
+        }
     };
-    if host.is_empty() {
-        return Err(format!("missing host in URL: {trimmed}"));
+    if host.is_empty() || host.contains(['[', ']']) {
+        return Err(format!("missing or invalid host in URL: {trimmed}"));
     }
     Ok((is_https, host, port, path))
 }
@@ -375,5 +406,33 @@ mod tests {
             read_chunked_body(&mut bad_chunk).is_err(),
             "chunk without trailing CRLF must return Err"
         );
+    }
+
+    #[test]
+    fn parse_url_rejects_crlf_and_parses_ipv6_and_query_without_slash() {
+        assert!(
+            parse_url("https://vsp.example.com/api\r\nX-Injected: 1").is_err(),
+            "URL containing CRLF must be rejected to prevent HTTP header injection"
+        );
+        assert!(
+            parse_url("https://vsp.example.com/api HTTP/1.1").is_err(),
+            "URL containing whitespace must be rejected"
+        );
+        let (is_https, host, port, path) = parse_url("http://[::1]:8080/api/v3/vspinfo").unwrap();
+        assert!(!is_https);
+        assert_eq!(host, "::1");
+        assert_eq!(port, 8080);
+        assert_eq!(path, "/api/v3/vspinfo");
+
+        let (is_https2, host2, port2, path2) = parse_url("https://[2001:db8::1]").unwrap();
+        assert!(is_https2);
+        assert_eq!(host2, "2001:db8::1");
+        assert_eq!(port2, 443);
+        assert_eq!(path2, "/");
+
+        let (_, host3, port3, path3) = parse_url("https://example.com?c=vsp").unwrap();
+        assert_eq!(host3, "example.com");
+        assert_eq!(port3, 443);
+        assert_eq!(path3, "/?c=vsp");
     }
 }
