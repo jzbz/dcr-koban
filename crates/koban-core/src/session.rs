@@ -2574,6 +2574,7 @@ impl PurseSession {
             amount_str,
             op_return_raw,
         )?;
+        let has_op_return = req.outputs.iter().any(|o| o.op_return_data.is_some());
         let signed = device.sign_transaction(&req)?;
         if signed.script_sigs.len() != tx.tx_in.len() {
             return Err("Hardware signer returned mismatched input signature count".to_string());
@@ -2591,11 +2592,19 @@ impl PurseSession {
             .publish_transaction(&ctx, &tx, &*backend)
             .map_err(|err| format!("Broadcast of hardware-signed transaction failed: {err}"))?;
         let short = truncate_middle(&hash.to_string(), 8, 6);
-        Ok(format!(
-            "Signed on {} & broadcast {} DCR from {acct_name} ({short})",
-            device.device_info().model,
-            amount.format_short()
-        ))
+        if has_op_return {
+            Ok(format!(
+                "Signed on {} & broadcast {} DCR with OP_RETURN from {acct_name} ({short})",
+                device.device_info().model,
+                amount.format_short()
+            ))
+        } else {
+            Ok(format!(
+                "Signed on {} & broadcast {} DCR from {acct_name} ({short})",
+                device.device_info().model,
+                amount.format_short()
+            ))
+        }
     }
 
     /// Signs a message using the connected Trezor/Ledger hardware wallet.

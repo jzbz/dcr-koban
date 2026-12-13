@@ -712,10 +712,21 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
 #[must_use]
 pub fn parse_decred_uri(raw: &str) -> ParsedPaymentUri {
     let trimmed = raw.trim();
-    let without_scheme = trimmed
-        .strip_prefix("decred:")
-        .or_else(|| trimmed.strip_prefix("DECRED:"))
-        .unwrap_or(trimmed);
+    let without_fragment = match trimmed.split_once('#') {
+        Some((before, _)) => before,
+        None => trimmed,
+    };
+    let without_scheme = if without_fragment.len() >= 7
+        && without_fragment
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"decred:"))
+    {
+        let rest = &without_fragment[7..];
+        rest.strip_prefix("//").unwrap_or(rest)
+    } else {
+        without_fragment
+    };
     let (addr_part, query_part) = match without_scheme.split_once('?') {
         Some((a, q)) => (a, Some(q)),
         None => (without_scheme, None),
@@ -1344,11 +1355,21 @@ mod tests {
         assert_eq!(parsed.amount.as_deref(), Some("12.5"));
         assert_eq!(parsed.op_return_hex.as_deref(), Some("00010203deadbeef"));
 
-        // Uppercase scheme & query keys
-        let upper = parse_decred_uri("DECRED:TsAddr123456?AMOUNT=1.25&OP_RETURN=0xCAFE");
+        // Uppercase / mixed-case scheme, optional //, query keys, and trailing #fragment
+        let upper =
+            parse_decred_uri("Decred://TsAddr123456?AMOUNT=1.25&OP_RETURN=0xCAFE#bridge-lock");
         assert_eq!(upper.address, "TsAddr123456");
         assert_eq!(upper.amount.as_deref(), Some("1.25"));
         assert_eq!(upper.op_return_hex.as_deref(), Some("0xCAFE"));
+
+        // Single-byte small-int canonical encodings (OP_0, OP_1..OP_16, OP_1NEGATE, OP_DATA_1)
+        assert_eq!(build_op_return_script(&[0x00]).unwrap(), vec![0x6a, 0x00]);
+        assert_eq!(extract_op_return_payload(0, &[0x6a, 0x00]), Some(Vec::new()));
+        assert_eq!(build_op_return_script(&[0x05]).unwrap(), vec![0x6a, 0x55]);
+        assert_eq!(extract_op_return_payload(0, &[0x6a, 0x55]), Some(vec![0x05]));
+        assert_eq!(build_op_return_script(&[0x81]).unwrap(), vec![0x6a, 0x4f]);
+        assert_eq!(extract_op_return_payload(0, &[0x6a, 0x4f]), Some(vec![0x81]));
+        assert_eq!(extract_op_return_payload(0, &[0x6a, 0x50]), None);
 
         // Validation boundaries: 38B, 75B (direct push), 76B (OP_PUSHDATA1), 256B (OP_PUSHDATA2)
         for len in [1usize, 38, 75, 76, 255, 256] {

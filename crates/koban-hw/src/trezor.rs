@@ -556,6 +556,12 @@ fn build_tx_ack_payload(
                                 .to_string(),
                         );
                     }
+                    if trezor_compiled_op_return_script(data) != out.script_pk {
+                        return Err(
+                            "Trezor PAYTOOPRETURN cannot canonically encode 1-byte small-integer OP_RETURN scripts (0x01..0x10, 0x81) — use at least 2 bytes or sign with software/Ledger"
+                                .to_string(),
+                        );
+                    }
                     pb_write_varint(&mut tx_out, 3, 0);
                     pb_write_varint(&mut tx_out, 4, SCRIPT_PAYTOOPRETURN);
                     pb_write_bytes(&mut tx_out, 6, data);
@@ -650,6 +656,26 @@ fn build_tx_ack_payload(
     let mut ack = Vec::new();
     pb_write_bytes(&mut ack, 1, &tx_type);
     Ok(ack)
+}
+
+/// Reproduces Trezor firmware's `output_script_paytoopreturn(data)` byte-for-byte
+/// (`0x6a || op_push(len(data)) || data`) so we never ask Trezor to sign an output
+/// whose on-device compiled `pk_script` differs from Decred's canonical `out.script_pk`.
+fn trezor_compiled_op_return_script(data: &[u8]) -> Vec<u8> {
+    let n = data.len();
+    let mut out = Vec::with_capacity(4 + n);
+    out.push(0x6a);
+    if n < 0x4c {
+        out.push(n as u8);
+    } else if n <= 0xff {
+        out.push(0x4c);
+        out.push(n as u8);
+    } else {
+        out.push(0x4d);
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+    }
+    out.extend_from_slice(data);
+    out
 }
 
 fn call_handling_prompts(
@@ -1114,8 +1140,17 @@ mod tests {
         assert_eq!(unsigned.tx_out[0].pk_script, op_script);
 
         // Non-zero OP_RETURN output must be rejected for Trezor.
-        let mut bad_req = req;
+        let mut bad_req = req.clone();
         bad_req.outputs[0].amount = 1000;
         assert!(build_tx_ack_payload(&bad_req, &tx_req).is_err());
+
+        // 1-byte small-integer OP_RETURN (e.g. 0x05 -> canonical [0x6a, 0x55], whereas Trezor
+        // compiles [0x6a, 0x01, 0x05]) must fail closed rather than mis-signing prefixHash.
+        let small_int_script =
+            dcroxide_txscript::stdscript::provably_pruneable_script_v0(&[0x05]).unwrap();
+        let mut small_req = req;
+        small_req.outputs[0].script_pk = small_int_script;
+        small_req.outputs[0].op_return_data = Some(vec![0x05]);
+        assert!(build_tx_ack_payload(&small_req, &tx_req).is_err());
     }
 }

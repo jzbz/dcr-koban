@@ -102,8 +102,10 @@ impl AppState {
 
 fn startup_payment_uri_from_args<I: IntoIterator<Item = String>>(args: I) -> Option<String> {
     args.into_iter().skip(1).find(|arg| {
-        let t = arg.trim();
-        t.starts_with("decred:") || t.starts_with("DECRED:")
+        arg.trim()
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"decred:"))
     })
 }
 
@@ -3189,6 +3191,15 @@ mod tests {
         assert_eq!(
             uri.as_deref(),
             Some("decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=1.5&op_return=00cafe")
+        );
+        assert_eq!(
+            super::startup_payment_uri_from_args(
+                ["dcr-koban", "Decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x"]
+                    .into_iter()
+                    .map(str::to_string)
+            )
+            .as_deref(),
+            Some("Decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x")
         );
         assert_eq!(
             super::startup_payment_uri_from_args(["dcr-koban", "--demo"].into_iter().map(str::to_string)),
