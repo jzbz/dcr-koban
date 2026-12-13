@@ -298,3 +298,44 @@ fn hardware_wallet_pairing_address_verification_and_message_signing() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn activate_with_settings_installs_socks5_dialer_before_starting_sync() {
+    let dir = unique_test_dir("activate-settings");
+    let registry = WalletRegistry::new(dir.clone());
+    let seed = GeneratedSeed::generate().expect("generate seed");
+
+    let mut sess = PurseSession::create_new(
+        &registry,
+        "No Leak Wallet",
+        NetworkKind::Simnet,
+        seed.bytes.as_bytes(),
+        b"no-leak-pass-123",
+        false,
+        None,
+    )
+    .expect("create offline wallet");
+    assert_eq!(sess.snapshot().network.tor_mode, TorMode::Direct);
+    assert!(sess.snapshot().network.sync_stage.contains("Offline"));
+
+    let settings = AppSettings {
+        tor_mode: TorMode::ExternalSocks5,
+        socks5_addr: "127.0.0.1:19992".to_string(),
+        strict_privacy: true,
+        ..AppSettings::default()
+    };
+    sess.activate_with_settings(&settings)
+        .expect("activate with socks5 settings");
+
+    let snap = sess.snapshot();
+    assert_eq!(snap.network.tor_mode, TorMode::ExternalSocks5);
+    assert!(snap.network.strict_privacy);
+    assert!(
+        snap.network.sync_stage.contains("SOCKS5 (127.0.0.1:19992)"),
+        "expected SOCKS5 sync stage without clearnet start, got: {}",
+        snap.network.sync_stage
+    );
+
+    drop(sess);
+    let _ = fs::remove_dir_all(&dir);
+}

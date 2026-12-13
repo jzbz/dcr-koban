@@ -234,9 +234,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             s.backend = ActiveBackend::None;
             s.tx_search_query.clear();
             let notify = Some(s.spv_notify_tx.clone());
-            match PurseSession::open_existing(entry, true, notify) {
+            match PurseSession::open_existing(entry, false, notify) {
                 Ok(mut session) => {
-                    session.apply_settings(&s.settings);
+                    let start_err = activate_live_session(&mut session, &s.settings);
                     let name = session.entry().name.clone();
                     s.backend = ActiveBackend::Live(Box::new(session));
                     if let Some(w) = ui_weak.upgrade() {
@@ -246,7 +246,15 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         w.set_has_active_wallet(true);
                         w.set_launcher_error(SharedString::new());
                         w.set_show_launcher(false);
-                        show_toast(&w, &format!("Opened \"{name}\" — SPV sync started"), false);
+                        if let Some(err) = start_err {
+                            show_toast(
+                                &w,
+                                &format!("Opened \"{name}\" (sync paused: {err})"),
+                                true,
+                            );
+                        } else {
+                            show_toast(&w, &format!("Opened \"{name}\" — sync started"), false);
+                        }
                     }
                 }
                 Err(err) => {
@@ -318,11 +326,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 net,
                 &seed_bytes,
                 pass1.as_bytes(),
-                true,
+                false,
                 notify,
             ) {
                 Ok(mut session) => {
-                    session.apply_settings(&s.settings);
+                    let start_err = activate_live_session(&mut session, &s.settings);
                     let wallet_name = session.entry().name.clone();
                     s.backend = ActiveBackend::Live(Box::new(session));
                     s.refresh_wallet_list();
@@ -335,14 +343,22 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         w.set_has_active_wallet(true);
                         w.set_launcher_error(SharedString::new());
                         w.set_show_launcher(false);
-                        show_toast(
-                            &w,
-                            &format!(
-                                "Created \"{wallet_name}\" on {} — SPV sync active",
-                                net.display_name()
-                            ),
-                            false,
-                        );
+                        if let Some(err) = start_err {
+                            show_toast(
+                                &w,
+                                &format!("Created \"{wallet_name}\" (sync paused: {err})"),
+                                true,
+                            );
+                        } else {
+                            show_toast(
+                                &w,
+                                &format!(
+                                    "Created \"{wallet_name}\" on {} — sync active",
+                                    net.display_name()
+                                ),
+                                false,
+                            );
+                        }
                     }
                 }
                 Err(err) => {
@@ -394,10 +410,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     seed_input.as_str(),
                     pass1.as_bytes(),
                     birthday_height,
-                    true,
+                    false,
                     notify,
                 ) {
-                    Ok(session) => {
+                    Ok(mut session) => {
+                        let start_err = activate_live_session(&mut session, &s.settings);
                         let wallet_name = session.entry().name.clone();
                         s.backend = ActiveBackend::Live(Box::new(session));
                         s.refresh_wallet_list();
@@ -409,13 +426,19 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             w.set_has_active_wallet(true);
                             w.set_launcher_error(SharedString::new());
                             w.set_show_launcher(false);
-                            show_toast(
-                                &w,
-                                &format!(
-                                    "Restored \"{wallet_name}\" — discovering accounts via SPV"
-                                ),
-                                false,
-                            );
+                            if let Some(err) = start_err {
+                                show_toast(
+                                    &w,
+                                    &format!("Restored \"{wallet_name}\" (sync paused: {err})"),
+                                    true,
+                                );
+                            } else {
+                                show_toast(
+                                    &w,
+                                    &format!("Restored \"{wallet_name}\" — discovering accounts"),
+                                    false,
+                                );
+                            }
                         }
                     }
                     Err(err) => {
@@ -443,10 +466,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 name.as_str(),
                 net,
                 xpub.as_str(),
-                true,
+                false,
                 notify,
             ) {
-                Ok(session) => {
+                Ok(mut session) => {
+                    let start_err = activate_live_session(&mut session, &s.settings);
                     let wallet_name = session.entry().name.clone();
                     s.backend = ActiveBackend::Live(Box::new(session));
                     s.refresh_wallet_list();
@@ -458,11 +482,21 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         w.set_has_active_wallet(true);
                         w.set_launcher_error(SharedString::new());
                         w.set_show_launcher(false);
-                        show_toast(
-                            &w,
-                            &format!("Created watch-only wallet \"{wallet_name}\""),
-                            false,
-                        );
+                        if let Some(err) = start_err {
+                            show_toast(
+                                &w,
+                                &format!(
+                                    "Created watch-only wallet \"{wallet_name}\" (sync paused: {err})"
+                                ),
+                                true,
+                            );
+                        } else {
+                            show_toast(
+                                &w,
+                                &format!("Created watch-only wallet \"{wallet_name}\""),
+                                false,
+                            );
+                        }
                     }
                 }
                 Err(err) => {
@@ -536,11 +570,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 name.as_str(),
                 net,
                 device.as_ref(),
-                true,
+                false,
                 notify,
             ) {
                 Ok(mut session) => {
-                    session.apply_settings(&s.settings);
+                    let start_err = activate_live_session(&mut session, &s.settings);
                     let wallet_name = session.entry().name.clone();
                     let hw_model = info.model.clone();
                     s.backend = ActiveBackend::Live(Box::new(session));
@@ -553,11 +587,21 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         w.set_has_active_wallet(true);
                         w.set_launcher_error(SharedString::new());
                         w.set_show_launcher(false);
-                        show_toast(
-                            &w,
-                            &format!("Paired {hw_model} as \"{wallet_name}\" — SPV sync started"),
-                            false,
-                        );
+                        if let Some(err) = start_err {
+                            show_toast(
+                                &w,
+                                &format!(
+                                    "Paired {hw_model} as \"{wallet_name}\" (sync paused: {err})"
+                                ),
+                                true,
+                            );
+                        } else {
+                            show_toast(
+                                &w,
+                                &format!("Paired {hw_model} as \"{wallet_name}\" — sync started"),
+                                false,
+                            );
+                        }
                     }
                 }
                 Err(err) => {
@@ -2080,4 +2124,40 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         })
         .collect();
     ui.set_accounts(ModelRc::new(VecModel::from(acct_rows)));
+}
+
+fn activate_live_session(session: &mut PurseSession, settings: &AppSettings) -> Option<String> {
+    session.activate_with_settings(settings).err()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn all_wallet_constructors_apply_settings_before_starting_sync() {
+        let src = include_str!("main.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let constructors = [
+            "PurseSession::open_existing(",
+            "PurseSession::create_new(",
+            "PurseSession::restore_from_seed(",
+            "PurseSession::create_watch_only(",
+            "PurseSession::create_hardware_wallet(",
+        ];
+        for ctor in constructors {
+            let start = code
+                .find(ctor)
+                .unwrap_or_else(|| panic!("missing constructor call {ctor}"));
+            let call_end = code[start..].find(") {").expect("call block");
+            let call_snippet = &code[start..start + call_end];
+            assert!(
+                !call_snippet.contains("true,"),
+                "{ctor} must pass start_spv=false before applying saved settings: {call_snippet}"
+            );
+            let arm_snippet = &code[start + call_end..code.len().min(start + call_end + 320)];
+            assert!(
+                arm_snippet.contains("activate_live_session("),
+                "{ctor} must activate via shared activate_live_session helper: {arm_snippet}"
+            );
+        }
+    }
 }

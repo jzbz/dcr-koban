@@ -578,6 +578,38 @@ impl PurseSession {
         }
     }
 
+    /// Enables chain synchronization and starts the configured sync backend.
+    ///
+    /// # Errors
+    /// Returns an error if the active Tor dialer or sync backend fails to start.
+    pub fn start_sync(&mut self) -> Result<(), String> {
+        self.start_sync_enabled = true;
+        self.restart_sync_backend()
+    }
+
+    /// Applies saved application settings before enabling chain synchronization
+    /// so Tor/SOCKS5 and Strict Privacy policies are installed prior to any
+    /// outbound network dial.
+    ///
+    /// # Errors
+    /// Returns an error if Tor/SOCKS5 setup or starting the sync backend fails.
+    pub fn activate_with_settings(&mut self, settings: &AppSettings) -> Result<(), String> {
+        self.theme = settings.theme;
+        self.block_explorer = settings.block_explorer;
+        self.socks5_addr = settings.socks5_addr.clone();
+        self.strict_privacy = settings.strict_privacy;
+        self.external_rpc_addr = settings.external_rpc_addr.clone();
+        self.external_rpc_user = settings.external_rpc_user.clone();
+        self.external_rpc_cert_path = settings.external_rpc_cert_path.clone();
+        if settings.tor_mode != self.tor_mode {
+            self.set_tor_mode(settings.tor_mode)?;
+        }
+        if settings.sync_mode != self.sync_mode {
+            self.set_sync_mode(settings.sync_mode)?;
+        }
+        self.start_sync()
+    }
+
     /// Returns the active [`DialFn`] matching the wallet's Tor / SOCKS5 policy.
     ///
     /// When Built-In Tor (Arti) is selected, returns a **fail-closed** dialer
