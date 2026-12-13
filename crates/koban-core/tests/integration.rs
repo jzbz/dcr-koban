@@ -371,3 +371,42 @@ fn mock_hardware_signer_signs_and_verifies_300_byte_message() {
     drop(sess);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persist_meta_preserves_hardware_wallet_pairing_metadata() {
+    let dir = unique_test_dir("hw-persist-meta");
+    let registry = WalletRegistry::new(dir.clone());
+    let hw = koban_hw::mock::MockHardwareSigner::new_test_device();
+    let mut sess = PurseSession::create_hardware_wallet(
+        &registry,
+        "Trezor Meta Vault",
+        NetworkKind::Simnet,
+        &hw,
+        false,
+        None,
+    )
+    .expect("pair hardware wallet");
+
+    sess.set_liquid_reserve("100.00")
+        .expect("update liquid reserve triggers persist_meta");
+    drop(sess);
+
+    let wallets = registry.list_wallets();
+    assert_eq!(wallets.len(), 1);
+    assert_eq!(
+        wallets[0].hardware_vendor.as_deref(),
+        Some("mock"),
+        "persist_meta must preserve hardware_vendor"
+    );
+    assert_eq!(
+        wallets[0].hardware_model.as_deref(),
+        Some("Trezor Safe 3 (Virtual)"),
+        "persist_meta must preserve hardware_model"
+    );
+    let reopened = PurseSession::open_existing(wallets[0].clone(), false, None)
+        .expect("reopen hardware wallet");
+    assert!(reopened.is_hardware_wallet());
+    drop(reopened);
+
+    let _ = fs::remove_dir_all(&dir);
+}

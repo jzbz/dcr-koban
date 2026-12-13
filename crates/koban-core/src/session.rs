@@ -1043,13 +1043,15 @@ impl PurseSession {
     }
 
     fn persist_meta(&self) -> Result<(), String> {
-        WalletRegistry::write_wallet_meta(
+        WalletRegistry::write_wallet_meta_full(
             &self.entry.dir_path,
             &self.entry.name,
             self.entry.watch_only,
             self.auto_mix_enabled,
             self.auto_staking_enabled,
             self.liquid_reserve.0,
+            self.entry.hardware_vendor.as_deref(),
+            self.entry.hardware_model.as_deref(),
         )
     }
 
