@@ -23,6 +23,6 @@ pub use types::{
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ParsedPaymentUri,
     ProposalStatus, SendPreview, StakingConfig, SyncBackendMode, ThemeMode, TicketRecord,
     TicketStatus, TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, WalletSnapshot,
-    format_transactions_csv, parse_decred_uri,
+    format_transactions_csv, format_with_commas, parse_decred_uri,
 };
 pub use wallets::{GeneratedSeed, NetworkKind, WalletEntry, WalletRegistry, decode_seed_input};

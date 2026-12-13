@@ -119,7 +119,10 @@ impl fmt::Display for Atoms {
     }
 }
 
-fn format_with_commas(value: u64) -> String {
+/// Formats an unsigned integer with ASCII comma thousands separators
+/// (e.g. `1_126_408` -> `"1,126,408"`).
+#[must_use]
+pub fn format_with_commas(value: u64) -> String {
     let digits = value.to_string();
     let len = digits.len();
     let mut out = String::with_capacity(len + len / 3);
@@ -677,6 +680,10 @@ mod tests {
             Atoms::parse_dcr("4,285.40").unwrap().format_short(),
             "4,285.40"
         );
+        assert_eq!(format_with_commas(0), "0");
+        assert_eq!(format_with_commas(999), "999");
+        assert_eq!(format_with_commas(1_000), "1,000");
+        assert_eq!(format_with_commas(1_126_408), "1,126,408");
         assert!(Atoms::parse_dcr("-1").is_err());
         assert!(Atoms::parse_dcr("1.123456789").is_err());
         assert!(Atoms::parse_dcr("").is_err());

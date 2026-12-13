@@ -11,7 +11,7 @@ export component StakingView inherits ScrollView {
     in-out property <bool> auto-staking-enabled: true;
     in-out property <string> liquid-reserve-input: "500.00";
     in property <string> vsp-badge-label: "Auto-VSP · 1.5% fee · 99.98% uptime";
-    in property <int> live-tickets: 14;
+    in property <string> live-tickets-label: "14";
     in property <string> staked-locked-label: "3,140.00 DCR locked";
     in property <string> ticket-price-label: "224.35 DCR";
     in property <string> next-window-label: "Next window in 4h 12m";
@@ -175,7 +175,7 @@ export component StakingView inherits ScrollView {
             KpiCard {
                 horizontal-stretch: 1;
                 title: "Live Tickets";
-                value: live-tickets + "";
+                value: live-tickets-label;
                 subtitle: staked-locked-label;
             }
             KpiCard {

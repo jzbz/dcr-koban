@@ -4,7 +4,7 @@
   <metadata_license>FSFAP</metadata_license>
   <project_license>ISC</project_license>
   <name>Decred Koban</name>
-  <summary>Pure-Rust Decred desktop wallet with SPV, StakeShuffle privacy, automated staking, and built-in Tor</summary>
+  <summary>Pure-Rust Decred wallet with privacy, staking, and Tor</summary>
   <description>
     <p>
       Decred Koban is a native Rust desktop wallet for Decred powered by dcr-purse,

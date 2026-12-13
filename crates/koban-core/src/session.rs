@@ -65,7 +65,7 @@ use crate::types::{
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
     SendPreview, StakingConfig, SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TorMode,
     TreasurySpend, TxKind, TxRecord, VoteChoice, WalletSnapshot, format_transactions_csv,
-    parse_decred_uri,
+    format_with_commas, parse_decred_uri,
 };
 use crate::wallets::{NetworkKind, WalletEntry, WalletRegistry, decode_seed_input};
 
@@ -662,7 +662,7 @@ impl PurseSession {
         self.usd_cents_per_dcr = cents;
         Ok(format!(
             "Updated DCR/USD rate: ${}.{:02}",
-            cents / 100,
+            format_with_commas(cents / 100),
             cents % 100
         ))
     }
@@ -698,7 +698,9 @@ impl PurseSession {
                 .unwrap_or_default();
             lines.push(format!(
                 "[spv] {} ({} peers · height #{})",
-                sync.stage, sync.peer_count, sync.block_height
+                sync.stage,
+                format_with_commas(u64::from(sync.peer_count)),
+                format_with_commas(u64::from(sync.block_height))
             ));
         }
         lines
@@ -964,7 +966,10 @@ impl PurseSession {
             }
         }
         let ticket_note = if synced_tickets > 0 {
-            format!(" · synced {synced_tickets} ticket(s)")
+            format!(
+                " · synced {} ticket(s)",
+                format_with_commas(synced_tickets as u64)
+            )
         } else {
             String::new()
         };
@@ -1243,8 +1248,9 @@ impl PurseSession {
             .filter(|p| p.status == ProposalStatus::VotingActive)
             .count();
         Ok(format!(
-            "Synced {} Politeia proposal(s) ({active_count} active for voting)",
-            self.proposals.len()
+            "Synced {} Politeia proposal(s) ({} active for voting)",
+            format_with_commas(self.proposals.len() as u64),
+            format_with_commas(active_count as u64)
         ))
     }
 
@@ -1334,7 +1340,8 @@ impl PurseSession {
         }
         Ok(format!(
             "Cast {label} vote on {token}: {} accepted, {} already voted",
-            outcome.accepted, outcome.already_voted
+            format_with_commas(outcome.accepted as u64),
+            format_with_commas(outcome.already_voted as u64)
         ))
     }
 
@@ -2428,7 +2435,7 @@ impl PurseSession {
                         (
                             TxKind::CoinJoinMix,
                             Atoms(vol),
-                            format!("{mix_cnt} mixed outputs"),
+                            format!("{} mixed outputs", format_with_commas(mix_cnt as u64)),
                         )
                     } else {
                         let kind = match tx.tx_type {
@@ -2445,8 +2452,10 @@ impl PurseSession {
                                 }
                             }
                         };
-                        let cp = block_height
-                            .map_or_else(|| "Mempool".to_string(), |h| format!("Block #{h}"));
+                        let cp = block_height.map_or_else(
+                            || "Mempool".to_string(),
+                            |h| format!("Block #{}", format_with_commas(u64::from(h))),
+                        );
                         (kind, Atoms(net), cp)
                     };
                 let acct_idx = tx
@@ -2511,10 +2520,11 @@ fn format_next_stake_window(tip_height: i32, params: &Params) -> String {
     let secs = rem_blocks.saturating_mul(params.target_time_per_block_secs);
     let hours = secs / 3600;
     let mins = (secs % 3600) / 60;
+    let rem_fmt = format_with_commas(u64::try_from(rem_blocks.max(0)).unwrap_or(0));
     if hours > 0 {
-        format!("{hours}h {mins}m ({rem_blocks} blks)")
+        format!("{hours}h {mins}m ({rem_fmt} blks)")
     } else {
-        format!("{mins}m ({rem_blocks} blks)")
+        format!("{mins}m ({rem_fmt} blks)")
     }
 }
 
@@ -2755,7 +2765,8 @@ fn build_rpc_callbacks(
     let p_hdr = ping.clone();
     let fetch_headers_progress = Arc::new(move |added: i32, _time: i64| {
         if let Ok(mut g) = s_hdr.lock() {
-            g.stage = format!("RPC Headers (+{added})");
+            let added_u = u64::try_from(added.max(0)).unwrap_or(0);
+            g.stage = format!("RPC Headers (+{})", format_with_commas(added_u));
         }
         p_hdr();
     });
@@ -2764,8 +2775,9 @@ fn build_rpc_callbacks(
     let p_cf = ping.clone();
     let fetch_missing_cfilters_progress = Arc::new(move |_start: i32, end: i32| {
         if let Ok(mut g) = s_cf.lock() {
-            g.block_height = u32::try_from(end.max(0)).unwrap_or(0);
-            g.stage = format!("RPC Filters #{end}");
+            let h = u32::try_from(end.max(0)).unwrap_or(0);
+            g.block_height = h;
+            g.stage = format!("RPC Filters #{}", format_with_commas(u64::from(h)));
         }
         p_cf();
     });
@@ -2774,8 +2786,9 @@ fn build_rpc_callbacks(
     let p_rescan = ping;
     let rescan_progress = Arc::new(move |height: i32| {
         if let Ok(mut g) = s_rescan.lock() {
-            g.block_height = u32::try_from(height.max(0)).unwrap_or(0);
-            g.stage = format!("RPC Rescan #{height}");
+            let h = u32::try_from(height.max(0)).unwrap_or(0);
+            g.block_height = h;
+            g.stage = format!("RPC Rescan #{}", format_with_commas(u64::from(h)));
         }
         p_rescan();
     });
@@ -2835,8 +2848,9 @@ fn build_spv_notifications(
     let p_hdr = ping.clone();
     let fetch_headers_progress = Arc::new(move |height: i32, _time: i64| {
         if let Ok(mut g) = s_hdr.lock() {
-            g.block_height = u32::try_from(height.max(0)).unwrap_or(0);
-            g.stage = format!("Headers #{height}");
+            let h = u32::try_from(height.max(0)).unwrap_or(0);
+            g.block_height = h;
+            g.stage = format!("Headers #{}", format_with_commas(u64::from(h)));
         }
         p_hdr();
     });
@@ -2845,7 +2859,8 @@ fn build_spv_notifications(
     let p_cf = ping.clone();
     let fetch_missing_cfilters_progress = Arc::new(move |_start: i32, end: i32| {
         if let Ok(mut g) = s_cf.lock() {
-            g.stage = format!("Filters #{end}");
+            let h = u32::try_from(end.max(0)).unwrap_or(0);
+            g.stage = format!("Filters #{}", format_with_commas(u64::from(h)));
         }
         p_cf();
     });
@@ -2863,8 +2878,9 @@ fn build_spv_notifications(
     let p_rescan = ping.clone();
     let rescan_progress = Arc::new(move |height: i32| {
         if let Ok(mut g) = s_rescan.lock() {
-            g.block_height = u32::try_from(height.max(0)).unwrap_or(0);
-            g.stage = format!("Rescan #{height}");
+            let h = u32::try_from(height.max(0)).unwrap_or(0);
+            g.block_height = h;
+            g.stage = format!("Rescan #{}", format_with_commas(u64::from(h)));
         }
         p_rescan();
     });
@@ -2876,7 +2892,7 @@ fn build_spv_notifications(
             if let Ok(mut g) = s_tip.lock() {
                 g.block_height = hdr.height;
                 if g.synced {
-                    g.stage = format!("Synced · #{}", hdr.height);
+                    g.stage = format!("Synced · #{}", format_with_commas(u64::from(hdr.height)));
                 }
             }
             p_tip();
@@ -2925,7 +2941,7 @@ fn format_unix_approx(unix_secs: i64) -> String {
     } else if delta < 86_400 {
         format!("{}h ago", delta / 3600)
     } else {
-        format!("{}d ago", delta / 86_400)
+        format!("{}d ago", format_with_commas((delta / 86_400) as u64))
     }
 }
 

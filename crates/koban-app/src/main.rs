@@ -19,7 +19,7 @@ use koban_core::{
     AccountRole, AppSettings, BlockExplorer, GeneratedSeed, MixEpochStage, MockWalletEngine,
     NetworkKind, ProposalStatus, PurseSession, SendPreview, SyncBackendMode, ThemeMode,
     TicketStatus, TorMode, TxKind, VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot,
-    format_transactions_csv,
+    format_transactions_csv, format_with_commas,
 };
 use koban_ui::{
     AccountRow, AgendaRow, MainWindow, ProposalRow, TSpendRow, Theme, TicketRow, TxRow,
@@ -1617,7 +1617,8 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_sync_status_label(
         format!(
             "{sync_prefix}{tor_suffix} · {}p · {}",
-            snap.network.peer_count, snap.network.sync_stage
+            format_with_commas(u64::from(snap.network.peer_count)),
+            snap.network.sync_stage
         )
         .into(),
     );
@@ -1634,11 +1635,12 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_privacy_pct(i32::from(snap.balances.privacy_percent()));
     ui.set_mixed_balance(format!("{} DCR", snap.balances.mixed.format_short()).into());
     ui.set_unmixed_balance(format!("{} DCR", snap.balances.unmixed.format_short()).into());
-    ui.set_epoch_label(format!("Epoch #{}", snap.mix.epoch_number).into());
+    ui.set_epoch_label(format!("Epoch #{}", format_with_commas(snap.mix.epoch_number)).into());
     ui.set_mixpool_status(
         format!(
             "P2P Mixpool · {} peers · Next epoch: {}",
-            snap.mix.active_peers, snap.mix.next_epoch_in
+            format_with_commas(u64::from(snap.mix.active_peers)),
+            snap.mix.next_epoch_in
         )
         .into(),
     );
@@ -1663,7 +1665,8 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         )
         .into(),
     );
-    ui.set_live_tickets(live_count as i32);
+    let live_count_label = format_with_commas(live_count as u64);
+    ui.set_live_tickets_label(live_count_label.clone().into());
     ui.set_staked_locked_label(
         format!("{} DCR locked", snap.balances.staked.format_short()).into(),
     );
@@ -1675,7 +1678,7 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         format!("+{} DCR", snap.staking.total_rewards.format_short()).into(),
     );
     ui.set_est_apy_label(format!("Est. {} APY", snap.staking.est_apy).into());
-    ui.set_vsp_fee_summary(format!("{live_count} / {live_count} Paid").into());
+    ui.set_vsp_fee_summary(format!("{live_count_label} / {live_count_label} Paid").into());
 
     // Receive address + live QR code generation (only re-rendered when address changes)
     ui.set_receive_address(snap.receive_address.clone().into());
@@ -1742,7 +1745,10 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
             let status_label = if t.confirmations == 0 {
                 "Pending (mempool)".to_string()
             } else {
-                format!("Confirmed · {} confs", t.confirmations)
+                format!(
+                    "Confirmed · {} confs",
+                    format_with_commas(u64::from(t.confirmations))
+                )
             };
             TxRow {
                 txid: t.txid.clone().into(),
@@ -1757,7 +1763,10 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                 confirmed: t.confirmations > 0,
                 block_label: t
                     .block_height
-                    .map_or_else(|| "Unmined".to_string(), |h| format!("Block #{h}"))
+                    .map_or_else(
+                        || "Unmined".to_string(),
+                        |h| format!("Block #{}", format_with_commas(u64::from(h))),
+                    )
                     .into(),
                 counterparty: t.counterparty.clone().into(),
             }
@@ -1830,6 +1839,7 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                 )
                 .into(),
                 eligible_tickets: p.eligible_tickets as i32,
+                eligible_tickets_label: format_with_commas(u64::from(p.eligible_tickets)).into(),
                 user_vote: match p.user_vote {
                     VoteChoice::Abstain => 0,
                     VoteChoice::Yes => 1,
