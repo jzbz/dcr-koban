@@ -68,6 +68,7 @@ const REQ_TXORIGOUTPUT: u64 = 6;
 // InputScriptType / OutputScriptType enum values
 const SCRIPT_SPENDADDRESS: u64 = 0;
 const SCRIPT_PAYTOADDRESS: u64 = 0;
+const SCRIPT_PAYTOOPRETURN: u64 = 3;
 
 #[derive(Debug, Deserialize)]
 struct BridgeDevice {
@@ -545,16 +546,32 @@ fn build_tx_ack_payload(
                     )
                 })?;
                 let mut tx_out = Vec::new();
-                if let Some(ref change) = out.change_derivation {
-                    for &n in change.as_slice() {
-                        pb_write_varint(&mut tx_out, 2, u64::from(n));
+                if let Some(ref data) = out.op_return_data {
+                    if out.amount != 0 {
+                        return Err("Trezor OP_RETURN output must carry 0 amount".to_string());
                     }
-                } else if let Some(ref addr) = out.address {
-                    pb_write_string(&mut tx_out, 1, addr);
+                    if out.address.is_some() || out.change_derivation.is_some() {
+                        return Err(
+                            "Trezor OP_RETURN output must not set an address or change path"
+                                .to_string(),
+                        );
+                    }
+                    pb_write_varint(&mut tx_out, 3, 0);
+                    pb_write_varint(&mut tx_out, 4, SCRIPT_PAYTOOPRETURN);
+                    pb_write_bytes(&mut tx_out, 6, data);
+                    pb_write_varint(&mut tx_out, 7, u64::from(out.script_version));
+                } else {
+                    if let Some(ref change) = out.change_derivation {
+                        for &n in change.as_slice() {
+                            pb_write_varint(&mut tx_out, 2, u64::from(n));
+                        }
+                    } else if let Some(ref addr) = out.address {
+                        pb_write_string(&mut tx_out, 1, addr);
+                    }
+                    pb_write_varint(&mut tx_out, 3, out.amount.max(0) as u64);
+                    pb_write_varint(&mut tx_out, 4, SCRIPT_PAYTOADDRESS);
+                    pb_write_varint(&mut tx_out, 7, u64::from(out.script_version));
                 }
-                pb_write_varint(&mut tx_out, 3, out.amount.max(0) as u64);
-                pb_write_varint(&mut tx_out, 4, SCRIPT_PAYTOADDRESS);
-                pb_write_varint(&mut tx_out, 7, u64::from(out.script_version));
                 pb_write_bytes(&mut tx_type, 5, &tx_out);
             }
             other => {
@@ -1054,5 +1071,51 @@ mod tests {
             xpub.starts_with("spub"),
             "Simnet must produce spub rather than returning mismatched tpub: {xpub}"
         );
+    }
+
+    #[test]
+    fn trezor_tx_ack_encodes_pay_to_op_return_and_rejects_nonzero_amount() {
+        let payload = vec![0x01, 0x02, 0xde, 0xad, 0xbe, 0xef];
+        let op_script = dcroxide_txscript::stdscript::provably_pruneable_script_v0(&payload).unwrap();
+        let req = HardwareSignTxRequest {
+            network: HardwareNetwork::Mainnet,
+            tx_version: 1,
+            lock_time: 0,
+            expiry: 0,
+            inputs: Vec::new(),
+            outputs: vec![crate::HardwareTxOutput {
+                amount: 0,
+                script_pk: op_script.clone(),
+                script_version: 0,
+                address: None,
+                change_derivation: None,
+                op_return_data: Some(payload.clone()),
+            }],
+        };
+        let tx_req = ParsedTxRequest {
+            request_type: REQ_TXOUTPUT,
+            request_index: 0,
+            ..ParsedTxRequest::default()
+        };
+
+        let ack = build_tx_ack_payload(&req, &tx_req).unwrap();
+        let tx_type = pb_find_bytes(&ack, 1).expect("TxAck.tx");
+        let tx_out = pb_find_bytes(&tx_type, 5).expect("TransactionType.outputs");
+        assert_eq!(pb_find_varint(&tx_out, 3), Some(0));
+        assert_eq!(pb_find_varint(&tx_out, 4), Some(SCRIPT_PAYTOOPRETURN));
+        assert_eq!(pb_find_bytes(&tx_out, 6), Some(payload));
+        assert_eq!(pb_find_varint(&tx_out, 7), Some(0));
+
+        // Ledger path builds an unsigned MsgTx preserving exact OP_RETURN bytes.
+        let unsigned = crate::build_unsigned_msg_tx(&req);
+        assert_eq!(unsigned.tx_out.len(), 1);
+        assert_eq!(unsigned.tx_out[0].value, 0);
+        assert_eq!(unsigned.tx_out[0].version, 0);
+        assert_eq!(unsigned.tx_out[0].pk_script, op_script);
+
+        // Non-zero OP_RETURN output must be rejected for Trezor.
+        let mut bad_req = req;
+        bad_req.outputs[0].amount = 1000;
+        assert!(build_tx_ack_payload(&bad_req, &tx_req).is_err());
     }
 }

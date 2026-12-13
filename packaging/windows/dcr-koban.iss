@@ -55,6 +55,10 @@ Name: "{autoprograms}\Decred Koban"; Filename: "{app}\dcr-koban.exe"; WorkingDir
 
 [Registry]
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\dcr-koban.exe"; ValueType: string; ValueName: ""; ValueData: "{app}\dcr-koban.exe"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\decred"; ValueType: string; ValueName: ""; ValueData: "URL:Decred Payment Protocol"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\decred"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\decred\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\dcr-koban.exe,0"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\decred\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\dcr-koban.exe"" ""%1"""; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\dcr-koban.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,Decred Koban}"; Flags: nowait postinstall skipifsilent

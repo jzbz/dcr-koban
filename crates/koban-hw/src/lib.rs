@@ -276,6 +276,9 @@ pub struct HardwareTxOutput {
     /// Change BIP-44 derivation path when this output returns change to the
     /// same hardware wallet (lets Trezor/Ledger verify change silently).
     pub change_derivation: Option<DerivationPath>,
+    /// Optional raw `OP_RETURN` payload bytes (`amount == 0`), encoded as
+    /// `PAYTOOPRETURN` on Trezor devices.
+    pub op_return_data: Option<Vec<u8>>,
 }
 
 /// Unsigned Decred transaction signing request for a hardware wallet.

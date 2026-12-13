@@ -18,7 +18,7 @@ export component TransactionsView inherits ScrollView {
     in property <string> hardware-device: "";
     in property <[TxRow]> transactions;
 
-    callback preview-send(string, string);
+    callback preview-send(string, string, string);
     callback new-receive-address();
     callback copy-address();
     callback verify-receive-on-device();
@@ -30,6 +30,7 @@ export component TransactionsView inherits ScrollView {
 
     in-out property <string> recipient-input: "";
     in-out property <string> amount-input: "";
+    in-out property <string> op-return-input: "";
     in-out property <string> search-query: "";
     in-out property <int> active-filter: 0; // 0=All, 1=Sent, 2=Received, 3=Staking, 4=Mixes
     in-out property <int> selected-tx-index: -1;
@@ -71,7 +72,7 @@ export component TransactionsView inherits ScrollView {
                         KobanInput {
                             text <=> root.recipient-input;
                             monospace: true;
-                            placeholder: "Ds... / Ts... or decred:<addr>?amount=...";
+                            placeholder: "Ds... / Ts... or decred:<addr>?amount=...&op_return=...";
                         }
                     }
 
@@ -142,8 +143,23 @@ export component TransactionsView inherits ScrollView {
                                 }
                             }
 
+                            if show-advanced || root.op-return-input != "" : VerticalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: "OP_RETURN Data (optional hex, ≤ 256 bytes)";
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                }
+                                KobanInput {
+                                    text <=> root.op-return-input;
+                                    monospace: true;
+                                    placeholder: "Optional hex payload (auto-filled from ?op_return=...)";
+                                }
+                            }
+
                             if show-advanced : Text {
-                                text: "Supports decred: payment URIs (auto-parses ?amount=), automatic change routing to Unmixed when Privacy is enabled, and exact pre-sign fee estimation.";
+                                text: "Supports decred: payment URIs (auto-parses ?amount= and ?op_return=), automatic change routing to Unmixed when Privacy is enabled, and exact pre-sign fee estimation.";
                                 color: Theme.text-muted;
                                 font-size: 11px;
                                 wrap: word-wrap;
@@ -155,7 +171,7 @@ export component TransactionsView inherits ScrollView {
                         label: "Review & Send";
                         variant: 0;
                         clicked => {
-                            root.preview-send(root.recipient-input, root.amount-input);
+                            root.preview-send(root.recipient-input, root.amount-input, root.op-return-input);
                         }
                     }
                 }

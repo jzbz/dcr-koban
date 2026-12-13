@@ -179,6 +179,10 @@ export component MainWindow inherits Window {
     in property <string> confirm-send-amount: "";
     in property <string> confirm-send-fee: "";
     in property <string> confirm-send-account: "";
+    in property <string> confirm-send-op-return: "";
+    in-out property <string> send-recipient-input: "";
+    in-out property <string> send-amount-input: "";
+    in-out property <string> send-op-return-input: "";
     in property <[WalletListItem]> available-wallets;
     in property <[HardwareDeviceItem]> hardware-devices;
     in property <string> hardware-device-label: "";
@@ -306,7 +310,7 @@ export component MainWindow inherits Window {
     callback toggle-hide-balances();
     callback toggle-lock();
     callback set-light-mode(bool);
-    callback preview-send(string, string);
+    callback preview-send(string, string, string);
     callback confirm-send();
     callback new-receive-address();
     callback copy-address();
@@ -920,8 +924,11 @@ export component MainWindow inherits Window {
                         explorer-label: root.explorer-label;
                         hardware-device: root.hardware-device-label;
                         selected-tx-index <=> root.selected-tx-index;
+                        recipient-input <=> root.send-recipient-input;
+                        amount-input <=> root.send-amount-input;
+                        op-return-input <=> root.send-op-return-input;
                         transactions: root.transactions;
-                        preview-send(addr, amt) => { root.preview-send(addr, amt); }
+                        preview-send(addr, amt, op-ret) => { root.preview-send(addr, amt, op-ret); }
                         new-receive-address => { root.new-receive-address(); }
                         copy-address => { root.copy-address(); }
                         verify-receive-on-device => { root.verify-receive-on-device(); }
@@ -1157,6 +1164,18 @@ export component MainWindow inherits Window {
                             alignment: space-between;
                             Text { text: "Source Account"; color: Theme.text-muted; font-size: 12px; }
                             Text { text: root.confirm-send-account; color: Theme.accent-mint; font-size: 12px; font-weight: 600; }
+                        }
+                        if root.confirm-send-op-return != "" : VerticalLayout {
+                            spacing: 4px;
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+                            Text { text: "Attached OP_RETURN Data (0 DCR)"; color: Theme.text-muted; font-size: 11px; font-weight: 600; }
+                            Text {
+                                text: root.confirm-send-op-return;
+                                color: Theme.accent-gold;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
                         }
                     }
                 }

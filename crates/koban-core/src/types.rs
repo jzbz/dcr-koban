@@ -652,6 +652,8 @@ pub struct SendPreview {
     pub source_account: u32,
     /// Source account display name.
     pub source_account_name: String,
+    /// Optional canonical lowercase hex payload for an attached 0-DCR `OP_RETURN` output.
+    pub op_return_hex: Option<String>,
 }
 
 /// Parsed `decred:` payment URI or plain Decred address.
@@ -661,10 +663,52 @@ pub struct ParsedPaymentUri {
     pub address: String,
     /// Optional prefilled amount string from `?amount=...`.
     pub amount: Option<String>,
+    /// Optional raw hex payload from `?op_return=<hex>`.
+    pub op_return_hex: Option<String>,
+}
+
+fn percent_decode_uri_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Encodes a byte slice as lowercase hexadecimal.
+#[must_use]
+pub fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    out
 }
 
 /// Parses either a plain Decred address (`Ds...`, `Ts...`) or a BIP-21-style
-/// `decred:<address>?amount=<dcr>` payment URI.
+/// `decred:<address>?amount=<dcr>&op_return=<hex>` payment URI.
 #[must_use]
 pub fn parse_decred_uri(raw: &str) -> ParsedPaymentUri {
     let trimmed = raw.trim();
@@ -677,19 +721,133 @@ pub fn parse_decred_uri(raw: &str) -> ParsedPaymentUri {
         None => (without_scheme, None),
     };
     let mut amount = None;
+    let mut op_return_hex = None;
     if let Some(q) = query_part {
         for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k.eq_ignore_ascii_case("amount")
-                && !v.trim().is_empty()
-            {
-                amount = Some(v.trim().to_string());
+            if let Some((k, v)) = pair.split_once('=') {
+                let decoded = percent_decode_uri_value(v);
+                let val = decoded.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("amount") {
+                    amount = Some(val.to_string());
+                } else if k.eq_ignore_ascii_case("op_return") {
+                    op_return_hex = Some(val.to_string());
+                }
             }
         }
     }
     ParsedPaymentUri {
         address: addr_part.trim().to_string(),
         amount,
+        op_return_hex,
+    }
+}
+
+/// Parses and validates an optional `OP_RETURN` hex payload against Decred's
+/// 256-byte standard null-data carrier limit (`MaxDataCarrierSizeV0`).
+///
+/// Empty or whitespace-only input returns `Ok(None)`. An optional `0x` / `0X`
+/// prefix is stripped.
+///
+/// # Errors
+/// Returns a user-facing error if the hex string is empty after `0x`, has an
+/// odd length, contains non-hex characters, or exceeds 256 bytes.
+pub fn parse_op_return_hex(hex_raw: &str) -> Result<Option<Vec<u8>>, String> {
+    let trimmed = hex_raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return Err("OP_RETURN data cannot be empty".to_string());
+    }
+    if !stripped.len().is_multiple_of(2) {
+        return Err("OP_RETURN hex must have an even number of hex digits".to_string());
+    }
+    let bytes = stripped.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for pair in pairs {
+        let Some(hi) = hex_nibble(pair[0]) else {
+            return Err("OP_RETURN data must be valid hexadecimal".to_string());
+        };
+        let Some(lo) = hex_nibble(pair[1]) else {
+            return Err("OP_RETURN data must be valid hexadecimal".to_string());
+        };
+        out.push((hi << 4) | lo);
+    }
+    if out.len() > dcroxide_txscript::stdscript::MAX_DATA_CARRIER_SIZE_V0 {
+        return Err(format!(
+            "OP_RETURN payload exceeds Decred's {}-byte standard limit",
+            dcroxide_txscript::stdscript::MAX_DATA_CARRIER_SIZE_V0
+        ));
+    }
+    Ok(Some(out))
+}
+
+/// Resolves an optional `OP_RETURN` payload from both a parsed `decred:` URI
+/// and an explicit input field, rejecting conflicting non-empty values.
+///
+/// # Errors
+/// Returns an error if either hex string is invalid or if both are provided
+/// with different decoded payloads.
+pub fn resolve_op_return_payload(
+    uri_op_return: Option<&str>,
+    explicit_op_return: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let from_uri = match uri_op_return {
+        Some(raw) => parse_op_return_hex(raw)?,
+        None => None,
+    };
+    let from_field = parse_op_return_hex(explicit_op_return)?;
+    match (from_uri, from_field) {
+        (Some(a), Some(b)) if a != b => Err(
+            "Conflicting OP_RETURN data in URI and OP_RETURN field — clear one before sending"
+                .to_string(),
+        ),
+        (_, Some(b)) => Ok(Some(b)),
+        (Some(a), None) => Ok(Some(a)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Builds a standard version-0 provably-pruneable `OP_RETURN` script (`STNullData`)
+/// carrying `data` (at most 256 bytes) using `dcroxide_txscript`.
+///
+/// # Errors
+/// Returns a user-facing error if `data` exceeds 256 bytes or fails script assembly.
+pub fn build_op_return_script(data: &[u8]) -> Result<Vec<u8>, String> {
+    dcroxide_txscript::stdscript::provably_pruneable_script_v0(data)
+        .map_err(|err| format!("Invalid OP_RETURN payload: {err}"))
+}
+
+/// Extracts the raw pushed payload bytes from a standard version-0 `OP_RETURN`
+/// null-data script, returning `None` if `script_version != 0` or `script` is
+/// not a canonical null-data script.
+#[must_use]
+pub fn extract_op_return_payload(script_version: u16, script: &[u8]) -> Option<Vec<u8>> {
+    if script_version != 0 || !dcroxide_txscript::stdscript::is_null_data_script_v0(script) {
+        return None;
+    }
+    match script {
+        [0x6a] | [0x6a, 0x00] => Some(Vec::new()),
+        [0x6a, 0x4f] => Some(vec![0x81]),
+        [0x6a, op @ 0x51..=0x60] => Some(vec![op - 0x50]),
+        [0x6a, len @ 0x01..=0x4b, rest @ ..] if rest.len() == usize::from(*len) => {
+            Some(rest.to_vec())
+        }
+        [0x6a, 0x4c, len, rest @ ..] if rest.len() == usize::from(*len) => Some(rest.to_vec()),
+        [0x6a, 0x4d, lo, hi, rest @ ..]
+            if rest.len() == usize::from(u16::from_le_bytes([*lo, *hi])) =>
+        {
+            Some(rest.to_vec())
+        }
+        _ => None,
     }
 }
 
@@ -1176,5 +1334,43 @@ mod tests {
         assert_eq!(format_utc_timestamp(1_582_247_835), "2020-02-21 01:17 UTC");
         // Leap day: 2024-02-29 12:34:00 UTC = 1709210040
         assert_eq!(format_utc_timestamp(1_709_210_040), "2024-02-29 12:34 UTC");
+    }
+
+    #[test]
+    fn parse_decred_uri_and_op_return_helpers_roundtrip() {
+        let uri = "decred:Dsf8k2Q9mL4p?amount=12.5&op_return=00010203deadbeef%20";
+        let parsed = parse_decred_uri(uri);
+        assert_eq!(parsed.address, "Dsf8k2Q9mL4p");
+        assert_eq!(parsed.amount.as_deref(), Some("12.5"));
+        assert_eq!(parsed.op_return_hex.as_deref(), Some("00010203deadbeef"));
+
+        // Uppercase scheme & query keys
+        let upper = parse_decred_uri("DECRED:TsAddr123456?AMOUNT=1.25&OP_RETURN=0xCAFE");
+        assert_eq!(upper.address, "TsAddr123456");
+        assert_eq!(upper.amount.as_deref(), Some("1.25"));
+        assert_eq!(upper.op_return_hex.as_deref(), Some("0xCAFE"));
+
+        // Validation boundaries: 38B, 75B (direct push), 76B (OP_PUSHDATA1), 256B (OP_PUSHDATA2)
+        for len in [1usize, 38, 75, 76, 255, 256] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 7 + 0x11) & 0xff) as u8).collect();
+            let hex = encode_hex_lower(&payload);
+            assert_eq!(parse_op_return_hex(&hex).unwrap(), Some(payload.clone()));
+            let script = build_op_return_script(&payload).unwrap();
+            assert_eq!(script[0], 0x6a);
+            assert_eq!(extract_op_return_payload(0, &script), Some(payload));
+            assert_eq!(extract_op_return_payload(1, &script), None);
+        }
+
+        // Reject >256 bytes, odd length, non-hex, empty after 0x, and conflicting URI/field
+        assert!(parse_op_return_hex(&"aa".repeat(257)).is_err());
+        assert!(parse_op_return_hex("abc").is_err());
+        assert!(parse_op_return_hex("zzzz").is_err());
+        assert!(parse_op_return_hex("0x").is_err());
+        assert_eq!(parse_op_return_hex("   ").unwrap(), None);
+        assert!(resolve_op_return_payload(Some("aabb"), "ccdd").is_err());
+        assert_eq!(
+            resolve_op_return_payload(Some("aabb"), "AABB").unwrap(),
+            Some(vec![0xaa, 0xbb])
+        );
     }
 }

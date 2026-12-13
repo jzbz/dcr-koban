@@ -26,7 +26,7 @@ use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr::{
     Address, decode_address, hash160, new_address_pub_key_hash_ecdsa_secp256k1_v0,
 };
-use dcroxide_txscript::stdscript::extract_pub_key_hash_v0;
+use dcroxide_txscript::stdscript::{extract_addrs_v0, extract_pub_key_hash_v0};
 use dcroxide_wire::{MsgTx, TxOut};
 use koban_hw::{
     DerivationPath, HardwareSignTxRequest, HardwareSigner, HardwareTxInput, HardwareTxOutput,
@@ -78,8 +78,9 @@ use crate::types::{
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
     SendPreview, StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode, TicketRecord,
     TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord,
-    VoteChoice, VspOption, WalletSnapshot, format_transactions_csv, format_with_commas,
-    parse_decred_uri,
+    VoteChoice, VspOption, WalletSnapshot, build_op_return_script, encode_hex_lower,
+    extract_op_return_payload, format_transactions_csv, format_with_commas, parse_decred_uri,
+    resolve_op_return_payload,
 };
 use crate::wallets::{
     BIRTHDAY_HEIGHT_SAFETY_BLOCKS, NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday,
@@ -2122,13 +2123,30 @@ impl PurseSession {
     /// Authors an unsigned preview transaction via `Wallet::new_unsigned_transaction`
     /// to verify inputs and calculate the exact fee before user confirmation.
     ///
+    /// Supports `decred:<addr>?amount=<dcr>&op_return=<hex>` payment URIs.
+    ///
     /// # Errors
-    /// Returns an error if the wallet is locked, the address/amount is invalid,
-    /// or spendable funds are insufficient.
+    /// Returns an error if the wallet is locked, the address/amount/`OP_RETURN`
+    /// is invalid, or spendable funds are insufficient.
     pub fn preview_send(
         &self,
         recipient_raw: &str,
         amount_str: &str,
+    ) -> Result<SendPreview, String> {
+        self.preview_send_with_op_return(recipient_raw, amount_str, "")
+    }
+
+    /// Authors an unsigned preview transaction with an optional `OP_RETURN` hex
+    /// payload (either from `op_return_raw` or `?op_return=` inside `recipient_raw`).
+    ///
+    /// # Errors
+    /// Returns an error if the wallet is locked, the address/amount/`OP_RETURN`
+    /// is invalid or conflicting, or spendable funds are insufficient.
+    pub fn preview_send_with_op_return(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
     ) -> Result<SendPreview, String> {
         if self.wallet.watching_only() && !self.is_hardware_wallet() {
             return Err("Watch-only wallets cannot sign or send transactions".to_string());
@@ -2148,12 +2166,25 @@ impl PurseSession {
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
+        let op_return_bytes =
+            resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
 
         let (version, pk_script) = addr.payment_script();
-        let tx_out = TxOut {
+        let mut outputs = vec![TxOut {
             value: amount.0,
             version,
             pk_script,
+        }];
+        let op_return_hex = if let Some(ref data) = op_return_bytes {
+            let op_script = build_op_return_script(data)?;
+            outputs.push(TxOut {
+                value: 0,
+                version: 0,
+                pk_script: op_script,
+            });
+            Some(encode_hex_lower(data))
+        } else {
+            None
         };
         let (acct_idx, acct_name) = self.default_spend_account();
         let relay_fee = self.wallet.relay_fee();
@@ -2161,7 +2192,7 @@ impl PurseSession {
         let authored = self
             .wallet
             .new_unsigned_transaction(
-                &[tx_out],
+                &outputs,
                 relay_fee,
                 acct_idx,
                 1,
@@ -2180,14 +2211,31 @@ impl PurseSession {
             estimated_fee: Atoms(fee),
             source_account: acct_idx,
             source_account_name: acct_name,
+            op_return_hex,
         })
     }
 
     /// Signs, records, and broadcasts a DCR transfer via `Wallet::send_outputs`.
     ///
+    /// Supports `decred:<addr>?amount=<dcr>&op_return=<hex>` payment URIs.
+    ///
     /// # Errors
-    /// Returns an error if locked, offline, invalid address/amount, or broadcast fails.
+    /// Returns an error if locked, offline, invalid address/amount/`OP_RETURN`, or broadcast fails.
     pub fn send_dcr(&self, recipient_raw: &str, amount_str: &str) -> Result<String, String> {
+        self.send_dcr_with_op_return(recipient_raw, amount_str, "")
+    }
+
+    /// Signs, records, and broadcasts a DCR transfer with an optional 0-DCR
+    /// version-0 `OP_RETURN` output via `Wallet::send_outputs`.
+    ///
+    /// # Errors
+    /// Returns an error if locked, offline, invalid address/amount/`OP_RETURN`, or broadcast fails.
+    pub fn send_dcr_with_op_return(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+    ) -> Result<String, String> {
         if self.wallet.watching_only() {
             return Err("Watch-only wallets cannot send transactions".to_string());
         }
@@ -2197,28 +2245,50 @@ impl PurseSession {
         let parsed = parse_decred_uri(recipient_raw);
         let addr = decode_address(&parsed.address, &self.params)
             .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
-        let amount = Atoms::parse_dcr(amount_str).map_err(str::to_string)?;
+        let effective_amt = if amount_str.trim().is_empty() {
+            parsed.amount.as_deref().unwrap_or("")
+        } else {
+            amount_str
+        };
+        let amount = Atoms::parse_dcr(effective_amt).map_err(str::to_string)?;
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
+        let op_return_bytes =
+            resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
         let (version, pk_script) = addr.payment_script();
-        let tx_out = TxOut {
+        let mut outputs = vec![TxOut {
             value: amount.0,
             version,
             pk_script,
-        };
+        }];
+        if let Some(ref data) = op_return_bytes {
+            let op_script = build_op_return_script(data)?;
+            outputs.push(TxOut {
+                value: 0,
+                version: 0,
+                pk_script: op_script,
+            });
+        }
         let (acct_idx, acct_name) = self.default_spend_account();
         let change_acct = self.default_change_account(acct_idx);
         let ctx = Ctx::background();
         let hash = self
             .wallet
-            .send_outputs(&ctx, &[tx_out], acct_idx, change_acct, 1)
+            .send_outputs(&ctx, &outputs, acct_idx, change_acct, 1)
             .map_err(|err| format!("Send failed: {err}"))?;
         let short = truncate_middle(&hash.to_string(), 8, 6);
-        Ok(format!(
-            "Broadcast {} DCR from {acct_name} ({short})",
-            amount.format_short()
-        ))
+        if op_return_bytes.is_some() {
+            Ok(format!(
+                "Broadcast {} DCR with OP_RETURN from {acct_name} ({short})",
+                amount.format_short()
+            ))
+        } else {
+            Ok(format!(
+                "Broadcast {} DCR from {acct_name} ({short})",
+                amount.format_short()
+            ))
+        }
     }
 
     /// Displays the current receive address on a connected Trezor/Ledger screen
@@ -2308,34 +2378,66 @@ impl PurseSession {
     /// Builds an unsigned `MsgTx` and matching [`HardwareSignTxRequest`] with
     /// exact BIP-44 input/change derivation paths and previous transaction data.
     ///
+    /// Supports `decred:<addr>?amount=<dcr>&op_return=<hex>` payment URIs.
+    ///
     /// # Errors
-    /// Returns an error if the address/amount is invalid, funds are insufficient,
-    /// or input derivation paths cannot be resolved.
+    /// Returns an error if the address/amount/`OP_RETURN` is invalid, funds are
+    /// insufficient, or input derivation paths cannot be resolved.
     pub fn build_hardware_sign_request(
         &self,
         recipient_raw: &str,
         amount_str: &str,
     ) -> Result<(MsgTx, HardwareSignTxRequest, String, Atoms), String> {
+        self.build_hardware_sign_request_with_op_return(recipient_raw, amount_str, "")
+    }
+
+    /// Builds an unsigned `MsgTx` and matching [`HardwareSignTxRequest`] with an
+    /// optional 0-DCR version-0 `OP_RETURN` output.
+    ///
+    /// # Errors
+    /// Returns an error if the address/amount/`OP_RETURN` is invalid, funds are
+    /// insufficient, or input derivation paths cannot be resolved.
+    pub fn build_hardware_sign_request_with_op_return(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+    ) -> Result<(MsgTx, HardwareSignTxRequest, String, Atoms), String> {
         let parsed = parse_decred_uri(recipient_raw);
         let addr = decode_address(&parsed.address, &self.params)
             .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
-        let amount = Atoms::parse_dcr(amount_str).map_err(str::to_string)?;
+        let effective_amt = if amount_str.trim().is_empty() {
+            parsed.amount.as_deref().unwrap_or("")
+        } else {
+            amount_str
+        };
+        let amount = Atoms::parse_dcr(effective_amt).map_err(str::to_string)?;
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
+        let op_return_bytes =
+            resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
         let (version, pk_script) = addr.payment_script();
-        let tx_out = TxOut {
+        let mut outputs = vec![TxOut {
             value: amount.0,
             version,
             pk_script,
-        };
+        }];
+        if let Some(ref data) = op_return_bytes {
+            let op_script = build_op_return_script(data)?;
+            outputs.push(TxOut {
+                value: 0,
+                version: 0,
+                pk_script: op_script,
+            });
+        }
         let (acct_idx, acct_name) = self.default_spend_account();
         let relay_fee = self.wallet.relay_fee();
         let mut rng = ProcessRandom;
         let authored = self
             .wallet
             .new_unsigned_transaction(
-                &[tx_out],
+                &outputs,
                 relay_fee,
                 acct_idx,
                 1,
@@ -2392,9 +2494,23 @@ impl PurseSession {
 
         let mut hw_outputs = Vec::with_capacity(authored.tx.tx_out.len());
         for (idx, out) in authored.tx.tx_out.iter().enumerate() {
-            let out_addr = extract_pub_key_hash_v0(&out.pk_script).and_then(|pkh| {
-                new_address_pub_key_hash_ecdsa_secp256k1_v0(pkh, &self.params).ok()
-            });
+            if let Some(payload) = extract_op_return_payload(out.version, &out.pk_script) {
+                hw_outputs.push(HardwareTxOutput {
+                    amount: out.value,
+                    script_pk: out.pk_script.clone(),
+                    script_version: out.version,
+                    address: None,
+                    change_derivation: None,
+                    op_return_data: Some(payload),
+                });
+                continue;
+            }
+            let out_addr = if out.version == 0 {
+                let (_, addrs) = extract_addrs_v0(&out.pk_script, &self.params);
+                addrs.into_iter().next()
+            } else {
+                None
+            };
             let change_derivation = if i64::try_from(idx).ok() == Some(authored.change_index) {
                 out_addr
                     .as_ref()
@@ -2408,6 +2524,7 @@ impl PurseSession {
                 script_version: out.version,
                 address: out_addr.map(|a| a.to_string()),
                 change_derivation,
+                op_return_data: None,
             });
         }
 
@@ -2435,8 +2552,28 @@ impl PurseSession {
         amount_str: &str,
         device: &dyn HardwareSigner,
     ) -> Result<String, String> {
-        let (mut tx, req, acct_name, amount) =
-            self.build_hardware_sign_request(recipient_raw, amount_str)?;
+        self.send_dcr_hardware_with_op_return(recipient_raw, amount_str, "", device)
+    }
+
+    /// Authors an unsigned transaction with an optional 0-DCR version-0
+    /// `OP_RETURN` output, signs every input on the connected Trezor/Ledger
+    /// hardware device, and broadcasts the signed transaction.
+    ///
+    /// # Errors
+    /// Returns an error if transaction authoring, on-device confirmation/signing,
+    /// or network broadcast fails.
+    pub fn send_dcr_hardware_with_op_return(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        device: &dyn HardwareSigner,
+    ) -> Result<String, String> {
+        let (mut tx, req, acct_name, amount) = self.build_hardware_sign_request_with_op_return(
+            recipient_raw,
+            amount_str,
+            op_return_raw,
+        )?;
         let signed = device.sign_transaction(&req)?;
         if signed.script_sigs.len() != tx.tx_in.len() {
             return Err("Hardware signer returned mismatched input signature count".to_string());

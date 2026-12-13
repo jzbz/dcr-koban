@@ -471,6 +471,20 @@ impl MockWalletEngine {
     /// Returns a user-facing validation error if the address or amount is
     /// invalid, the wallet is locked, or funds are insufficient.
     pub fn send_dcr(&mut self, recipient: &str, amount_str: &str) -> Result<String, String> {
+        self.send_dcr_with_op_return(recipient, amount_str, "")
+    }
+
+    /// Simulates sending DCR with an optional `OP_RETURN` hex payload.
+    ///
+    /// # Errors
+    /// Returns a user-facing validation error if the address, amount, or
+    /// `OP_RETURN` hex is invalid, the wallet is locked, or funds are insufficient.
+    pub fn send_dcr_with_op_return(
+        &mut self,
+        recipient: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+    ) -> Result<String, String> {
         if self.snapshot.locked {
             return Err("Unlock wallet before sending DCR".to_string());
         }
@@ -492,7 +506,12 @@ impl MockWalletEngine {
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
-        let fee = Atoms(12_000);
+        let op_return =
+            crate::resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
+        let extra_fee = op_return
+            .as_ref()
+            .map_or(0, |d| ((12 + d.len()) as i64) * 10);
+        let fee = Atoms(12_000 + extra_fee);
         let total_needed = amount.0.saturating_add(fee.0);
         if total_needed > self.snapshot.balances.spendable.0 {
             return Err("Insufficient spendable balance".to_string());
@@ -530,6 +549,10 @@ impl MockWalletEngine {
         } else {
             recipient.to_string()
         };
+        let counterparty = match &op_return {
+            Some(d) => format!("{short_recip} · OP_RETURN ({} B)", d.len()),
+            None => short_recip,
+        };
         let short_txid = format!("a{:03x}...{:04x}", self.tx_counter, self.tx_counter * 17);
         let account = if self.snapshot.mix.enabled {
             "Mixed"
@@ -548,13 +571,20 @@ impl MockWalletEngine {
                 account: account.to_string(),
                 confirmations: 0,
                 block_height: None,
-                counterparty: short_recip,
+                counterparty,
             },
         );
-        Ok(format!(
-            "Broadcast {} DCR from {account} ({short_txid})",
-            amount.format_short()
-        ))
+        if op_return.is_some() {
+            Ok(format!(
+                "Broadcast {} DCR with OP_RETURN from {account} ({short_txid})",
+                amount.format_short()
+            ))
+        } else {
+            Ok(format!(
+                "Broadcast {} DCR from {account} ({short_txid})",
+                amount.format_short()
+            ))
+        }
     }
 
     /// Toggles automatic StakeShuffle privacy mixing.
@@ -920,6 +950,19 @@ impl MockWalletEngine {
         recipient: &str,
         amount_str: &str,
     ) -> Result<crate::SendPreview, String> {
+        self.preview_send_with_op_return(recipient, amount_str, "")
+    }
+
+    /// Builds a send preview with an optional `OP_RETURN` hex payload.
+    ///
+    /// # Errors
+    /// Returns a validation error if locked, address/`OP_RETURN` invalid, or insufficient balance.
+    pub fn preview_send_with_op_return(
+        &self,
+        recipient: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+    ) -> Result<crate::SendPreview, String> {
         if self.snapshot.locked {
             return Err("Unlock wallet before sending DCR".to_string());
         }
@@ -940,7 +983,12 @@ impl MockWalletEngine {
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
-        let fee = Atoms(12_000);
+        let op_return =
+            crate::resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
+        let extra_fee = op_return
+            .as_ref()
+            .map_or(0, |d| ((12 + d.len()) as i64) * 10);
+        let fee = Atoms(12_000 + extra_fee);
         if amount.0.saturating_add(fee.0) > self.snapshot.balances.spendable.0 {
             return Err("Insufficient spendable balance".to_string());
         }
@@ -955,6 +1003,7 @@ impl MockWalletEngine {
             estimated_fee: fee,
             source_account,
             source_account_name,
+            op_return_hex: op_return.as_deref().map(crate::encode_hex_lower),
         })
     }
 
@@ -1399,5 +1448,40 @@ mod tests {
             .expect("offline json verify");
         assert_eq!(offline.status, TimestampStatus::Anchored);
         assert!(offline.merkle_verified);
+    }
+
+    #[test]
+    fn mock_send_with_op_return_supports_uri_explicit_and_rejects_conflict() {
+        let mut engine = MockWalletEngine::new();
+        let uri = "decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=2.5&op_return=00deadbeef";
+        let preview = engine
+            .preview_send_with_op_return(uri, "", "")
+            .expect("preview URI with op_return");
+        assert_eq!(preview.recipient, "Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x");
+        assert_eq!(preview.amount, Atoms(250_000_000));
+        assert_eq!(preview.op_return_hex.as_deref(), Some("00deadbeef"));
+
+        // Matching explicit op_return is accepted; conflicting op_return is rejected.
+        let matching = engine
+            .preview_send_with_op_return(uri, "2.5", "0x00DEADBEEF")
+            .expect("matching explicit op_return should succeed");
+        assert_eq!(matching.op_return_hex.as_deref(), Some("00deadbeef"));
+        assert!(
+            engine
+                .preview_send_with_op_return(uri, "2.5", "cafebabe")
+                .is_err(),
+            "conflicting URI and explicit op_return must be rejected"
+        );
+
+        let sent = engine
+            .send_dcr_with_op_return(uri, "", "")
+            .expect("send with op_return");
+        assert!(sent.contains("2.50 DCR"));
+        assert!(sent.contains("OP_RETURN"));
+        assert!(
+            engine.snapshot().transactions[0]
+                .counterparty
+                .contains("OP_RETURN")
+        );
     }
 }

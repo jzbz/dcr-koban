@@ -217,6 +217,7 @@ mod tests {
                 script_version: 0,
                 address: Some(addr_str),
                 change_derivation: None,
+                op_return_data: None,
             }],
         };
 

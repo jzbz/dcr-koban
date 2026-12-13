@@ -23,7 +23,7 @@ use koban_core::{
     SendPreview, SyncBackendMode, ThemeMode, TicketStatus, TimestampRecord, TimestampStatus,
     TorMode, TxKind, VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot, enumerate_devices,
     format_byte_size, format_transactions_csv, format_with_commas, normalize_sha256_hex,
-    open_device, parse_birthday_input, resolve_target_digest, short_hex_id,
+    open_device, parse_birthday_input, parse_decred_uri, resolve_target_digest, short_hex_id,
 };
 use koban_ui::{
     AccountRow, AgendaRow, HardwareDeviceItem, MainWindow, ProposalRow, RewardChartSeries,
@@ -50,6 +50,7 @@ struct AppState {
     seed_format: SeedFormat,
     pending_seed: Option<GeneratedSeed>,
     pending_send: Option<(SendPreview, String)>,
+    pending_payment_uri: Option<String>,
     tx_search_query: String,
     last_qr_text: String,
     last_gauge_key: Option<(u8, bool)>,
@@ -58,7 +59,7 @@ struct AppState {
 }
 
 impl AppState {
-    fn new(spv_notify_tx: Sender<()>) -> Self {
+    fn new(spv_notify_tx: Sender<()>, pending_payment_uri: Option<String>) -> Self {
         let data_dir = WalletRegistry::default_data_dir();
         let settings = AppSettings::load(&data_dir);
         let registry = WalletRegistry::new(data_dir);
@@ -73,6 +74,7 @@ impl AppState {
             seed_format,
             pending_seed,
             pending_send: None,
+            pending_payment_uri,
             tx_search_query: String::new(),
             last_qr_text: String::new(),
             last_gauge_key: None,
@@ -98,10 +100,35 @@ impl AppState {
     }
 }
 
+fn startup_payment_uri_from_args<I: IntoIterator<Item = String>>(args: I) -> Option<String> {
+    args.into_iter().skip(1).find(|arg| {
+        let t = arg.trim();
+        t.starts_with("decred:") || t.starts_with("DECRED:")
+    })
+}
+
+fn apply_pending_payment_uri(ui: &MainWindow, state: &mut AppState) -> bool {
+    let Some(raw_uri) = state.pending_payment_uri.take() else {
+        return false;
+    };
+    let parsed = parse_decred_uri(&raw_uri);
+    ui.set_send_recipient_input(parsed.address.into());
+    ui.set_send_amount_input(parsed.amount.unwrap_or_default().into());
+    ui.set_send_op_return_input(parsed.op_return_hex.unwrap_or_default().into());
+    ui.set_active_route(1);
+    show_toast(
+        ui,
+        "Loaded decred: payment URI — review details before sending",
+        false,
+    );
+    true
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
     let (spv_tx, spv_rx) = bounded::<()>(8);
-    let state = Rc::new(RefCell::new(AppState::new(spv_tx)));
+    let startup_uri = startup_payment_uri_from_args(std::env::args());
+    let state = Rc::new(RefCell::new(AppState::new(spv_tx, startup_uri)));
 
     {
         let s = state.borrow();
@@ -311,7 +338,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 w.set_has_active_wallet(true);
                 w.set_launcher_error(SharedString::new());
                 w.set_show_launcher(false);
-                show_toast(&w, "Interactive Demo loaded (mock data)", false);
+                if !apply_pending_payment_uri(&w, &mut s) {
+                    show_toast(&w, "Interactive Demo loaded (mock data)", false);
+                }
             }
         });
     }
@@ -345,13 +374,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         w.set_has_active_wallet(true);
                         w.set_launcher_error(SharedString::new());
                         w.set_show_launcher(false);
+                        let loaded_uri = apply_pending_payment_uri(&w, &mut s);
                         if let Some(err) = start_err {
                             show_toast(
                                 &w,
                                 &format!("Opened \"{name}\" (sync paused: {err})"),
                                 true,
                             );
-                        } else {
+                        } else if !loaded_uri {
                             show_toast(&w, &format!("Opened \"{name}\" — sync started"), false);
                         }
                     }
@@ -481,13 +511,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             w.set_has_active_wallet(true);
                             w.set_launcher_error(SharedString::new());
                             w.set_show_launcher(false);
+                            let loaded_uri = apply_pending_payment_uri(&w, &mut s);
                             if let Some(err) = start_err {
                                 show_toast(
                                     &w,
                                     &format!("Created \"{wallet_name}\" (sync paused: {err})"),
                                     true,
                                 );
-                            } else {
+                            } else if !loaded_uri {
                                 show_toast(
                                     &w,
                                     &format!(
@@ -568,13 +599,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             w.set_has_active_wallet(true);
                             w.set_launcher_error(SharedString::new());
                             w.set_show_launcher(false);
+                            let loaded_uri = apply_pending_payment_uri(&w, &mut s);
                             if let Some(err) = start_err {
                                 show_toast(
                                     &w,
                                     &format!("Restored \"{wallet_name}\" (sync paused: {err})"),
                                     true,
                                 );
-                            } else {
+                            } else if !loaded_uri {
                                 show_toast(
                                     &w,
                                     &format!("Restored \"{wallet_name}\" — discovering accounts"),
@@ -734,6 +766,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         w.set_has_active_wallet(true);
                         w.set_launcher_error(SharedString::new());
                         w.set_show_launcher(false);
+                        let loaded_uri = apply_pending_payment_uri(&w, &mut s);
                         if let Some(err) = start_err {
                             show_toast(
                                 &w,
@@ -742,7 +775,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 ),
                                 true,
                             );
-                        } else {
+                        } else if !loaded_uri {
                             show_toast(
                                 &w,
                                 &format!("Paired {hw_model} as \"{wallet_name}\" — sync started"),
@@ -892,14 +925,18 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
-        ui.on_preview_send(move |addr, amt| {
+        ui.on_preview_send(move |addr, amt, op_ret| {
             let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
             let preview_res = match &s.backend {
-                ActiveBackend::Demo(mock) => mock.preview_send(addr.as_str(), amt.as_str()),
-                ActiveBackend::Live(live) => live.preview_send(addr.as_str(), amt.as_str()),
+                ActiveBackend::Demo(mock) => {
+                    mock.preview_send_with_op_return(addr.as_str(), amt.as_str(), op_ret.as_str())
+                }
+                ActiveBackend::Live(live) => {
+                    live.preview_send_with_op_return(addr.as_str(), amt.as_str(), op_ret.as_str())
+                }
                 ActiveBackend::None => return,
             };
             match preview_res {
@@ -911,6 +948,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         format!("{} DCR", p.estimated_fee.format_precise()).into(),
                     );
                     w.set_confirm_send_account(p.source_account_name.clone().into());
+                    let op_display = match &p.op_return_hex {
+                        Some(hex) => format!("{} B · {hex}", hex.len() / 2),
+                        None => String::new(),
+                    };
+                    w.set_confirm_send_op_return(op_display.into());
                     s.pending_send = Some((p, amt_exact));
                     w.set_show_send_confirm(true);
                 }
@@ -931,21 +973,37 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some((preview, amt_str)) = s.pending_send.take() else {
                 return;
             };
+            let op_hex = preview.op_return_hex.as_deref().unwrap_or("");
             let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => mock.send_dcr(&preview.recipient, &amt_str),
+                ActiveBackend::Demo(mock) => {
+                    mock.send_dcr_with_op_return(&preview.recipient, &amt_str, op_hex)
+                }
                 ActiveBackend::Live(live) if live.is_hardware_wallet() => {
                     connect_matching_hardware(live.hardware_vendor()).and_then(|dev| {
-                        live.send_dcr_hardware(&preview.recipient, &amt_str, dev.as_ref())
+                        live.send_dcr_hardware_with_op_return(
+                            &preview.recipient,
+                            &amt_str,
+                            op_hex,
+                            dev.as_ref(),
+                        )
                     })
                 }
-                ActiveBackend::Live(live) => live.send_dcr(&preview.recipient, &amt_str),
+                ActiveBackend::Live(live) => {
+                    live.send_dcr_with_op_return(&preview.recipient, &amt_str, op_hex)
+                }
                 ActiveBackend::None => return,
             };
             if let Some(snap) = s.snapshot() {
                 sync_ui(&w, &snap, &mut s);
             }
             match res {
-                Ok(msg) => show_toast(&w, &msg, false),
+                Ok(msg) => {
+                    w.set_send_recipient_input(SharedString::new());
+                    w.set_send_amount_input(SharedString::new());
+                    w.set_send_op_return_input(SharedString::new());
+                    w.set_confirm_send_op_return(SharedString::new());
+                    show_toast(&w, &msg, false);
+                }
                 Err(err) => show_toast(&w, &err, true),
             }
         });
@@ -3114,6 +3172,42 @@ mod tests {
                 && dcrtime_view.contains("callback refresh-timestamps()")
                 && dcrtime_view.contains("callback export-timestamp-proof(string, string)"),
             "DcrtimeView must expose file picker, timestamp, verify, refresh, and proof export callbacks"
+        );
+    }
+
+    #[test]
+    fn op_return_and_payment_uri_deep_link_are_wired() {
+        let uri = super::startup_payment_uri_from_args(
+            [
+                "dcr-koban",
+                "--demo",
+                "decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=1.5&op_return=00cafe",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+        assert_eq!(
+            uri.as_deref(),
+            Some("decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=1.5&op_return=00cafe")
+        );
+        assert_eq!(
+            super::startup_payment_uri_from_args(["dcr-koban", "--demo"].into_iter().map(str::to_string)),
+            None
+        );
+
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        assert!(
+            app.contains("in property <string> confirm-send-op-return")
+                && app.contains("in-out property <string> send-op-return-input")
+                && app.contains("Attached OP_RETURN Data (0 DCR)"),
+            "MainWindow must wire OP_RETURN send input and confirmation modal display"
+        );
+        let txs = include_str!("../../koban-ui/ui/views/transactions.slint");
+        assert!(
+            txs.contains("callback preview-send(string, string, string)")
+                && txs.contains("in-out property <string> op-return-input")
+                && txs.contains("OP_RETURN Data"),
+            "TransactionsView must expose the 3-arg preview-send callback and OP_RETURN field"
         );
     }
 }
