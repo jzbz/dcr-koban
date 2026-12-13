@@ -381,11 +381,21 @@ impl MockWalletEngine {
         if self.snapshot.locked {
             return Err("Unlock wallet before sending DCR".to_string());
         }
-        let recipient = recipient.trim();
-        if recipient.len() < 10 || !recipient.starts_with('D') {
+        let parsed = crate::parse_decred_uri(recipient);
+        let recipient = parsed.address.as_str();
+        if recipient.len() < 10
+            || !recipient.starts_with('D')
+            || !recipient.is_ascii()
+            || !recipient.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
             return Err("Enter a valid Decred address starting with 'D'".to_string());
         }
-        let amount = Atoms::parse_dcr(amount_str).map_err(str::to_string)?;
+        let effective_amt = if amount_str.trim().is_empty() {
+            parsed.amount.as_deref().unwrap_or("")
+        } else {
+            amount_str
+        };
+        let amount = Atoms::parse_dcr(effective_amt).map_err(str::to_string)?;
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
@@ -413,12 +423,17 @@ impl MockWalletEngine {
         }
 
         self.tx_counter += 1;
-        let short_recip = if recipient.len() > 12 {
-            format!(
-                "{}...{}",
-                &recipient[..6],
-                &recipient[recipient.len() - 5..]
-            )
+        let short_recip = if recipient.chars().count() > 12 {
+            let prefix: String = recipient.chars().take(6).collect();
+            let suffix: String = recipient
+                .chars()
+                .rev()
+                .take(5)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("{prefix}...{suffix}")
         } else {
             recipient.to_string()
         };
@@ -701,10 +716,19 @@ impl MockWalletEngine {
             return Err("Unlock wallet before sending DCR".to_string());
         }
         let parsed = crate::parse_decred_uri(recipient);
-        if parsed.address.len() < 10 || !parsed.address.starts_with('D') {
+        if parsed.address.len() < 10
+            || !parsed.address.starts_with('D')
+            || !parsed.address.is_ascii()
+            || !parsed.address.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
             return Err("Enter a valid Decred address starting with 'D'".to_string());
         }
-        let amount = Atoms::parse_dcr(amount_str).map_err(str::to_string)?;
+        let effective_amt = if amount_str.trim().is_empty() {
+            parsed.amount.as_deref().unwrap_or("")
+        } else {
+            amount_str
+        };
+        let amount = Atoms::parse_dcr(effective_amt).map_err(str::to_string)?;
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
@@ -814,5 +838,30 @@ mod tests {
         let tor_msg = engine.set_tor_mode(TorMode::BuiltInArti);
         assert!(tor_msg.contains("Arti"));
         assert_eq!(engine.snapshot().network.tor_mode, TorMode::BuiltInArti);
+    }
+
+    #[test]
+    fn mock_send_rejects_multibyte_utf8_without_panic_and_honors_uri_amount() {
+        let mut engine = MockWalletEngine::new();
+        assert!(
+            engine
+                .send_dcr("D1234\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}", "1.0")
+                .is_err(),
+            "non-ASCII recipient must return Err instead of panicking on UTF-8 byte slicing"
+        );
+        let preview = engine
+            .preview_send(
+                "decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=1.25",
+                "",
+            )
+            .expect("preview_send must adopt URI amount when amount input is empty");
+        assert_eq!(preview.amount, Atoms(125_000_000));
+        let sent = engine
+            .send_dcr(
+                "decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=1.25",
+                "",
+            )
+            .expect("send_dcr must parse decred: URI and adopt URI amount");
+        assert!(sent.contains("1.25 DCR"));
     }
 }
