@@ -801,6 +801,16 @@ impl MockWalletEngine {
         }
     }
 
+    /// Toggles Tor Stream Isolation in Demo Mode.
+    pub fn toggle_tor_isolation(&mut self) -> &'static str {
+        self.snapshot.network.tor_isolation = !self.snapshot.network.tor_isolation;
+        if self.snapshot.network.tor_isolation {
+            "Tor Stream Isolation enabled"
+        } else {
+            "Tor Stream Isolation disabled"
+        }
+    }
+
     /// Runs a simulated atomic verified `.redb` snapshot backup.
     pub fn run_verified_backup(&mut self) -> String {
         self.snapshot.last_backup_label = "Verified just now · BLAKE-256 digest OK".to_string();

@@ -29,6 +29,7 @@ export component SettingsView inherits ScrollView {
     callback apply-socks5-addr(string);
     callback apply-external-rpc(string, string, string, string);
     callback set-block-explorer(int);
+    callback toggle-tor-isolation();
     callback toggle-strict-privacy();
     callback refresh-rate();
 
@@ -231,6 +232,7 @@ export component SettingsView inherits ScrollView {
                             checked <=> root.tor-isolation;
                             accent: 1;
                             y: 6px;
+                            toggled => { root.toggle-tor-isolation(); }
                         }
                     }
                 }

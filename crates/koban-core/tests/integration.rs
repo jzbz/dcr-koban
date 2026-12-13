@@ -148,6 +148,7 @@ fn settings_persistence_and_external_socks5_dialer_routing() {
         tor_mode: TorMode::ExternalSocks5,
         block_explorer: BlockExplorer::DcrdataOrg,
         socks5_addr: "127.0.0.1:19991".to_string(),
+        tor_isolation: false,
         strict_privacy: false,
         external_rpc_addr: "127.0.0.1:19109".to_string(),
         external_rpc_user: "koban".to_string(),
@@ -174,6 +175,7 @@ fn settings_persistence_and_external_socks5_dialer_routing() {
     assert_eq!(snap.network.tor_mode, TorMode::ExternalSocks5);
     assert_eq!(snap.network.block_explorer, BlockExplorer::DcrdataOrg);
     assert_eq!(snap.network.socks5_addr, "127.0.0.1:19991");
+    assert!(!snap.network.tor_isolation);
 
     // Attempting an outbound dial with a closed local SOCKS5 port must fail through the proxy
     // rather than falling back to clearnet.

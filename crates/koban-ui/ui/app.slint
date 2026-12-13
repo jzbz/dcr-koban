@@ -209,6 +209,7 @@ export component MainWindow inherits Window {
     in-out property <string> external-rpc-addr: "127.0.0.1:9109";
     in-out property <string> external-rpc-user: "";
     in-out property <string> external-rpc-cert: "";
+    in-out property <bool> tor-isolation: true;
     in-out property <bool> strict-privacy: false;
     in property <string> last-backup-label: "Not yet backed up";
     in property <string> diagnostic-logs: "Click Refresh Logs to inspect SPV, Arti Tor, or Managed dcroxide diagnostics.";
@@ -271,6 +272,7 @@ export component MainWindow inherits Window {
     callback apply-socks5-addr(string);
     callback apply-external-rpc(string, string, string, string);
     callback set-block-explorer(int);
+    callback toggle-tor-isolation();
     callback toggle-strict-privacy();
     callback refresh-rate();
     callback refresh-logs();
@@ -821,6 +823,7 @@ export component MainWindow inherits Window {
                         external-rpc-addr <=> root.external-rpc-addr;
                         external-rpc-user <=> root.external-rpc-user;
                         external-rpc-cert <=> root.external-rpc-cert;
+                        tor-isolation <=> root.tor-isolation;
                         strict-privacy <=> root.strict-privacy;
                         set-light-mode(v) => { root.set-light-mode(v); }
                         set-sync-mode(m) => { root.set-sync-mode(m); }
@@ -828,6 +831,7 @@ export component MainWindow inherits Window {
                         apply-socks5-addr(a) => { root.apply-socks5-addr(a); }
                         apply-external-rpc(a, u, p, c) => { root.apply-external-rpc(a, u, p, c); }
                         set-block-explorer(e) => { root.set-block-explorer(e); }
+                        toggle-tor-isolation => { root.toggle-tor-isolation(); }
                         toggle-strict-privacy => { root.toggle-strict-privacy(); }
                         refresh-rate => { root.refresh-rate(); }
                     }

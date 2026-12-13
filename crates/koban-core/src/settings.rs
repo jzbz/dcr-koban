@@ -22,6 +22,8 @@ pub struct AppSettings {
     pub block_explorer: BlockExplorer,
     /// External SOCKS5 proxy `host:port` (default `127.0.0.1:9050`).
     pub socks5_addr: String,
+    /// Per-stream Tor circuit isolation (default `true`).
+    pub tor_isolation: bool,
     /// Strict Privacy Mode (disables fiat rate fetches, Politeia, and explorer links).
     pub strict_privacy: bool,
     /// External `dcroxide`/`dcrd` RPC `host:port` (used when `sync_mode == ExternalRpc`).
@@ -40,6 +42,7 @@ impl Default for AppSettings {
             tor_mode: TorMode::Direct,
             block_explorer: BlockExplorer::DataDcrPw,
             socks5_addr: "127.0.0.1:9050".to_string(),
+            tor_isolation: true,
             strict_privacy: false,
             external_rpc_addr: "127.0.0.1:9109".to_string(),
             external_rpc_user: String::new(),
@@ -119,6 +122,7 @@ impl AppSettings {
                     };
                 }
                 "socks5_addr" if !val.is_empty() => s.socks5_addr = val.to_string(),
+                "tor_isolation" => s.tor_isolation = val != "false",
                 "strict_privacy" => s.strict_privacy = val == "true",
                 "external_rpc_addr" if !val.is_empty() => s.external_rpc_addr = val.to_string(),
                 "external_rpc_user" => s.external_rpc_user = val.to_string(),
@@ -155,11 +159,13 @@ impl AppSettings {
              tor_mode={tor_mode}\n\
              block_explorer={explorer}\n\
              socks5_addr={}\n\
+             tor_isolation={}\n\
              strict_privacy={}\n\
              external_rpc_addr={}\n\
              external_rpc_user={}\n\
              external_rpc_cert_path={}\n",
             self.socks5_addr.replace(['\r', '\n'], ""),
+            self.tor_isolation,
             self.strict_privacy,
             self.external_rpc_addr.replace(['\r', '\n'], ""),
             self.external_rpc_user.replace(['\r', '\n'], ""),
@@ -180,6 +186,7 @@ mod tests {
             tor_mode: TorMode::BuiltInArti,
             block_explorer: BlockExplorer::DcrdataOrg,
             socks5_addr: "127.0.0.1:9150".to_string(),
+            tor_isolation: false,
             strict_privacy: true,
             external_rpc_addr: "127.0.0.1:19109".to_string(),
             external_rpc_user: "dcr".to_string(),

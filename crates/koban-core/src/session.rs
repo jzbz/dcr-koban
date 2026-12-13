@@ -148,6 +148,7 @@ pub struct PurseSession {
     theme: ThemeMode,
     hide_balances: bool,
     strict_privacy: bool,
+    tor_isolation: bool,
     tor_mode: TorMode,
     block_explorer: BlockExplorer,
     socks5_addr: String,
@@ -497,6 +498,7 @@ impl PurseSession {
             theme: ThemeMode::ObsidianGold,
             hide_balances: false,
             strict_privacy: false,
+            tor_isolation: true,
             tor_mode: TorMode::Direct,
             block_explorer: BlockExplorer::DataDcrPw,
             socks5_addr: "127.0.0.1:9050".to_string(),
@@ -567,10 +569,14 @@ impl PurseSession {
         self.theme = settings.theme;
         self.block_explorer = settings.block_explorer;
         self.socks5_addr = settings.socks5_addr.clone();
+        self.tor_isolation = settings.tor_isolation;
         self.strict_privacy = settings.strict_privacy;
         self.external_rpc_addr = settings.external_rpc_addr.clone();
         self.external_rpc_user = settings.external_rpc_user.clone();
         self.external_rpc_cert_path = settings.external_rpc_cert_path.clone();
+        if let Some(ref bridge) = self.arti_bridge {
+            bridge.set_stream_isolation(self.tor_isolation);
+        }
         if settings.tor_mode != self.tor_mode {
             let _ = self.set_tor_mode(settings.tor_mode);
         }
@@ -598,10 +604,14 @@ impl PurseSession {
         self.theme = settings.theme;
         self.block_explorer = settings.block_explorer;
         self.socks5_addr = settings.socks5_addr.clone();
+        self.tor_isolation = settings.tor_isolation;
         self.strict_privacy = settings.strict_privacy;
         self.external_rpc_addr = settings.external_rpc_addr.clone();
         self.external_rpc_user = settings.external_rpc_user.clone();
         self.external_rpc_cert_path = settings.external_rpc_cert_path.clone();
+        if let Some(ref bridge) = self.arti_bridge {
+            bridge.set_stream_isolation(self.tor_isolation);
+        }
         if settings.tor_mode != self.tor_mode {
             self.set_tor_mode(settings.tor_mode)?;
         }
@@ -637,7 +647,7 @@ impl PurseSession {
                     addr: addr.to_string(),
                     username: String::new(),
                     password: String::new(),
-                    tor_isolation: true,
+                    tor_isolation: self.tor_isolation,
                     circuit_limit: 32,
                 };
                 Ok(Some(build_dial_fn(Some(proxy))))
@@ -666,7 +676,10 @@ impl PurseSession {
                 if self.arti_bridge.is_none() {
                     let tor_dir = self.app_root_dir().join("arti");
                     let bridge = ArtiBridge::start(tor_dir, self.on_update.clone())?;
+                    bridge.set_stream_isolation(self.tor_isolation);
                     self.arti_bridge = Some(bridge);
+                } else if let Some(ref bridge) = self.arti_bridge {
+                    bridge.set_stream_isolation(self.tor_isolation);
                 }
                 let dial = self.active_dial_fn()?;
                 self.wallet.set_dialer(dial);
@@ -714,6 +727,28 @@ impl PurseSession {
             self.restart_sync_backend()?;
         }
         Ok(format!("SOCKS5 proxy address saved ({trimmed})"))
+    }
+
+    /// Toggles Tor Stream Isolation for both Built-In Tor (Arti) and External SOCKS5,
+    /// reloading the active dialer and sync backend as needed.
+    ///
+    /// # Errors
+    /// Returns an error if reloading the active proxy dialer or sync backend fails.
+    pub fn toggle_tor_isolation(&mut self) -> Result<&'static str, String> {
+        self.tor_isolation = !self.tor_isolation;
+        if let Some(ref bridge) = self.arti_bridge {
+            bridge.set_stream_isolation(self.tor_isolation);
+        }
+        if self.tor_mode == TorMode::ExternalSocks5 {
+            let dial = self.active_dial_fn()?;
+            self.wallet.set_dialer(dial);
+            self.restart_sync_backend()?;
+        }
+        if self.tor_isolation {
+            Ok("Tor Stream Isolation enabled")
+        } else {
+            Ok("Tor Stream Isolation disabled")
+        }
     }
 
     /// Switches the chain synchronization backend (`Spv`, `ManagedDcroxide`, or `ExternalRpc`).
@@ -906,7 +941,7 @@ impl PurseSession {
                         .join(self.entry.network.dir_name()),
                     network: self.entry.network.dir_name().to_string(),
                     socks_proxy,
-                    tor_isolation: self.tor_mode == TorMode::ExternalSocks5,
+                    tor_isolation: self.tor_mode == TorMode::ExternalSocks5 && self.tor_isolation,
                 };
                 let mut supervisor = ManagedNodeSupervisor::start(cfg, self.on_update.clone())?;
                 let st = supervisor.status();
@@ -2711,7 +2746,7 @@ impl PurseSession {
                 block_explorer: self.block_explorer,
                 arti_bootstrap_pct,
                 socks5_addr: self.socks5_addr.clone(),
-                tor_isolation: true,
+                tor_isolation: self.tor_isolation,
                 strict_privacy: self.strict_privacy,
                 network_name: self.entry.network.display_name().to_string(),
                 peer_count: effective_peer_count,

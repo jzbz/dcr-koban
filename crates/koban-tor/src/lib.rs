@@ -68,6 +68,7 @@ impl Default for ArtiStatus {
 pub struct ArtiBridge {
     status: Arc<Mutex<ArtiStatus>>,
     ready_flag: Arc<AtomicBool>,
+    stream_isolation: Arc<AtomicBool>,
     socks_addr: SocketAddr,
     auth_secret: Arc<String>,
     iso_seq: Arc<AtomicU64>,
@@ -106,10 +107,12 @@ impl ArtiBridge {
             error: None,
         }));
         let ready_flag = Arc::new(AtomicBool::new(false));
+        let stream_isolation = Arc::new(AtomicBool::new(true));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let status_bg = Arc::clone(&status);
         let ready_bg = Arc::clone(&ready_flag);
+        let iso_bg = Arc::clone(&stream_isolation);
         let secret_bg = Arc::clone(&auth_secret);
 
         let worker = thread::Builder::new()
@@ -137,12 +140,15 @@ impl ArtiBridge {
                 let update_panic = on_update.clone();
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     rt.block_on(run_arti_loop(
-                        tor_dir,
-                        std_listener,
-                        secret_bg,
-                        status_bg,
-                        ready_bg,
-                        on_update,
+                        ArtiLoopConfig {
+                            tor_dir,
+                            std_listener,
+                            auth_secret: secret_bg,
+                            status: status_bg,
+                            ready_flag: ready_bg,
+                            stream_isolation: iso_bg,
+                            on_update,
+                        },
                         shutdown_rx,
                     ));
                 })) {
@@ -164,6 +170,7 @@ impl ArtiBridge {
         Ok(Self {
             status,
             ready_flag,
+            stream_isolation,
             socks_addr,
             auth_secret,
             iso_seq: Arc::new(AtomicU64::new(1)),
@@ -182,6 +189,17 @@ impl ArtiBridge {
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.ready_flag.load(Ordering::Acquire)
+    }
+
+    /// Updates whether new Arti streams use distinct per-connection `IsolationToken`s.
+    pub fn set_stream_isolation(&self, enabled: bool) {
+        self.stream_isolation.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether per-connection Arti stream isolation is enabled.
+    #[must_use]
+    pub fn stream_isolation(&self) -> bool {
+        self.stream_isolation.load(Ordering::Relaxed)
     }
 
     /// Returns the bound ephemeral loopback SOCKS5 address (`127.0.0.1:<port>`).
@@ -261,15 +279,26 @@ fn build_fail_closed_dial_fn(
     })
 }
 
-async fn run_arti_loop(
+struct ArtiLoopConfig {
     tor_dir: PathBuf,
     std_listener: std::net::TcpListener,
     auth_secret: Arc<String>,
     status: Arc<Mutex<ArtiStatus>>,
     ready_flag: Arc<AtomicBool>,
+    stream_isolation: Arc<AtomicBool>,
     on_update: Option<Sender<()>>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
+}
+
+async fn run_arti_loop(cfg: ArtiLoopConfig, mut shutdown_rx: watch::Receiver<bool>) {
+    let ArtiLoopConfig {
+        tor_dir,
+        std_listener,
+        auth_secret,
+        status,
+        ready_flag,
+        stream_isolation,
+        on_update,
+    } = cfg;
     let listener = match TcpListener::from_std(std_listener) {
         Ok(l) => l,
         Err(err) => {
@@ -413,6 +442,7 @@ async fn run_arti_loop(
                 };
                 let client = Arc::clone(&tor_client);
                 let secret = Arc::clone(&auth_secret);
+                let iso_flag = Arc::clone(&stream_isolation);
                 tokio::spawn(async move {
                     let _permit = permit;
                     let Ok((target_host, target_port)) =
@@ -420,10 +450,11 @@ async fn run_arti_loop(
                     else {
                         return;
                     };
-                    // Every authenticated connection receives a fresh Tor IsolationToken for
-                    // strict per-stream circuit isolation.
+                    // Apply per-stream IsolationToken whenever Tor Stream Isolation is enabled.
                     let mut prefs = StreamPrefs::new();
-                    prefs.set_isolation(IsolationToken::new());
+                    if iso_flag.load(Ordering::Relaxed) {
+                        prefs.set_isolation(IsolationToken::new());
+                    }
                     let mut tor_stream = match client
                         .connect_with_prefs((target_host.as_str(), target_port), &prefs)
                         .await

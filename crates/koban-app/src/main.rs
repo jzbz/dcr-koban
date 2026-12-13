@@ -1646,6 +1646,32 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
+        ui.on_toggle_tor_isolation(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => Ok(mock.toggle_tor_isolation()),
+                ActiveBackend::Live(live) => live.toggle_tor_isolation(),
+                ActiveBackend::None => return,
+            };
+            match res {
+                Ok(msg) => {
+                    if let Some(snap) = s.snapshot() {
+                        s.settings.tor_isolation = snap.network.tor_isolation;
+                        s.save_settings();
+                        sync_ui(&w, &snap, &mut s);
+                    }
+                    show_toast(&w, msg, false);
+                }
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
         ui.on_toggle_strict_privacy(move || {
             let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
@@ -1936,6 +1962,7 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_explorer_label(snap.network.block_explorer.label().into());
     ui.set_socks5_addr(snap.network.socks5_addr.clone().into());
     ui.set_arti_bootstrap_pct(i32::from(snap.network.arti_bootstrap_pct));
+    ui.set_tor_isolation(snap.network.tor_isolation);
     ui.set_strict_privacy(snap.network.strict_privacy);
     ui.set_last_backup_label(snap.last_backup_label.clone().into());
 
@@ -2219,6 +2246,24 @@ mod tests {
         assert!(
             !code.contains("seed.bytes.as_bytes().to_vec()"),
             "on_create_wallet must pass seed.bytes.as_bytes() directly without un-zeroized Vec<u8> clone"
+        );
+    }
+
+    #[test]
+    fn tor_isolation_toggle_is_wired_end_to_end() {
+        let settings_rs = include_str!("../../koban-core/src/settings.rs");
+        assert!(
+            settings_rs.contains("pub tor_isolation: bool"),
+            "AppSettings must persist tor_isolation"
+        );
+        let app_slint = include_str!("../../koban-ui/ui/app.slint");
+        assert!(
+            app_slint.contains("tor-isolation <=> root.tor-isolation"),
+            "MainWindow must bind SettingsView.tor-isolation"
+        );
+        assert!(
+            app_slint.contains("toggle-tor-isolation"),
+            "MainWindow must wire toggle-tor-isolation callback"
         );
     }
 }
