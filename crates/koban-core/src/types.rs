@@ -349,6 +349,128 @@ pub struct MixStatus {
     pub mix_change: bool,
 }
 
+/// Pre-rendered cumulative staking reward summary and SVG curves for one chart timeframe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StakingRangeChart {
+    /// Total staking rewards earned within this window.
+    pub earned: Atoms,
+    /// SVG `Path` commands (`300 × 120` viewbox) for the stroke curve.
+    pub line_svg: String,
+    /// SVG `Path` commands (`300 × 120` viewbox) for the closed gradient area fill.
+    pub area_svg: String,
+    /// Endpoint vertical position in tenths of a viewbox unit (`120..=1080`, i.e. `12.0..=108.0`).
+    pub end_y_tenths: u16,
+}
+
+/// Real historical staking reward curves across `30D`, `90D`, `1Y`, and `ALL` windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StakingRewardSeries {
+    /// Four precomputed timeframes in UI tab order: `[30D, 90D, 1Y, ALL]`.
+    pub ranges: [StakingRangeChart; 4],
+}
+
+impl StakingRewardSeries {
+    /// Returns a zero-reward flat-baseline series across all four timeframes.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::from_events(&[], 0)
+    }
+
+    /// Builds cumulative reward totals and monotone cubic-Bezier SVG paths for
+    /// `30D`, `90D`, `1Y`, and `ALL` from `(unix_secs, reward_atoms)` vote events.
+    #[must_use]
+    pub fn from_events(events: &[(i64, i64)], now_secs: i64) -> Self {
+        const SECS_PER_DAY: i64 = 86_400;
+        let now = now_secs.max(1_000_000);
+        let min_positive_ts = events
+            .iter()
+            .filter(|(ts, atoms)| *ts > 0 && *atoms > 0)
+            .map(|(ts, _)| *ts)
+            .min()
+            .unwrap_or(now - 30 * SECS_PER_DAY);
+        let all_start = (min_positive_ts.saturating_sub(SECS_PER_DAY)).min(now - 7 * SECS_PER_DAY);
+        let starts = [
+            now - 30 * SECS_PER_DAY,
+            now - 90 * SECS_PER_DAY,
+            now - 365 * SECS_PER_DAY,
+            all_start,
+        ];
+
+        let ranges = std::array::from_fn(|idx| {
+            let start_ts = starts[idx];
+            let is_all = idx == 3;
+            let mut filtered: Vec<(i64, i64)> = events
+                .iter()
+                .filter_map(|&(ts, atoms)| {
+                    if atoms <= 0 {
+                        return None;
+                    }
+                    if is_all {
+                        let clamped = if ts <= start_ts {
+                            start_ts + 1
+                        } else {
+                            ts.min(now)
+                        };
+                        Some((clamped, atoms))
+                    } else if ts >= start_ts {
+                        Some((ts.min(now), atoms))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            filtered.sort_unstable_by_key(|(ts, _)| *ts);
+
+            let earned_atoms = filtered
+                .iter()
+                .map(|(_, a)| *a)
+                .fold(0i64, i64::saturating_add);
+            if earned_atoms <= 0 {
+                return StakingRangeChart {
+                    earned: Atoms::ZERO,
+                    line_svg: "M 0.0 108.0 L 294.0 108.0".to_string(),
+                    area_svg: "M 0.0 108.0 L 294.0 108.0 L 294.0 120.0 L 0.0 120.0 Z".to_string(),
+                    end_y_tenths: 1080,
+                };
+            }
+
+            let span = (now - start_ts).max(1);
+            let mut line_svg = String::from("M 0.0 108.0");
+            let mut prev_y = 108.0f64;
+            for step in 1..=12usize {
+                let cum = if step == 12 {
+                    earned_atoms
+                } else {
+                    let cutoff = start_ts + (span.saturating_mul(step as i64)) / 12;
+                    filtered
+                        .iter()
+                        .take_while(|(ts, _)| *ts <= cutoff)
+                        .map(|(_, a)| *a)
+                        .fold(0i64, i64::saturating_add)
+                };
+                let ratio = (cum as f64 / earned_atoms as f64).clamp(0.0, 1.0);
+                let curr_y = 108.0 - 96.0 * ratio;
+                let prev_x = ((step - 1) as f64) * 24.5;
+                let curr_x = (step as f64) * 24.5;
+                let mid_x = (prev_x + curr_x) * 0.5;
+                line_svg.push_str(&format!(
+                    " C {mid_x:.1} {prev_y:.1}, {mid_x:.1} {curr_y:.1}, {curr_x:.1} {curr_y:.1}"
+                ));
+                prev_y = curr_y;
+            }
+            let area_svg = format!("{line_svg} L 294.0 120.0 L 0.0 120.0 Z");
+            StakingRangeChart {
+                earned: Atoms(earned_atoms),
+                line_svg,
+                area_svg,
+                end_y_tenths: 120,
+            }
+        });
+
+        Self { ranges }
+    }
+}
+
 /// Automated staking configuration and live metrics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StakingConfig {
@@ -372,6 +494,8 @@ pub struct StakingConfig {
     pub active_vsp_uptime: String,
     /// Whether Koban automatically chooses the healthiest low-fee VSP.
     pub auto_vsp: bool,
+    /// Real historical staking reward curves for `30D`, `90D`, `1Y`, and `ALL`.
+    pub reward_series: StakingRewardSeries,
 }
 
 /// Status of a Politeia governance proposal.
@@ -789,5 +913,36 @@ mod tests {
             Some("https://testnet.dcrdata.org/tx/abcd")
         );
         assert_eq!(BlockExplorer::DataDcrPw.tx_url("Simnet", "abcd"), None);
+    }
+
+    #[test]
+    fn staking_reward_series_computes_window_totals_and_zero_baseline() {
+        let empty = StakingRewardSeries::empty();
+        for range in &empty.ranges {
+            assert_eq!(range.earned, Atoms::ZERO);
+            assert_eq!(range.end_y_tenths, 1080);
+            assert!(range.line_svg.contains("108.0"));
+            assert!(range.area_svg.ends_with("L 0.0 120.0 Z"));
+        }
+
+        let now = 1_800_000_000i64;
+        let day = 86_400i64;
+        let events = [
+            (now - 500 * day, Atoms::from_dcr_cents(20, 0).0),
+            (now - 200 * day, Atoms::from_dcr_cents(15, 0).0),
+            (now - 60 * day, Atoms::from_dcr_cents(10, 0).0),
+            (now - 10 * day, Atoms::from_dcr_cents(5, 0).0),
+        ];
+        let series = StakingRewardSeries::from_events(&events, now);
+        assert_eq!(series.ranges[0].earned, Atoms::from_dcr_cents(5, 0));
+        assert_eq!(series.ranges[1].earned, Atoms::from_dcr_cents(15, 0));
+        assert_eq!(series.ranges[2].earned, Atoms::from_dcr_cents(30, 0));
+        assert_eq!(series.ranges[3].earned, Atoms::from_dcr_cents(50, 0));
+        for range in &series.ranges {
+            assert_eq!(range.end_y_tenths, 120);
+            assert!(range.line_svg.starts_with("M 0.0 108.0"));
+            assert!(range.line_svg.ends_with("294.0 12.0"));
+            assert!(range.area_svg.ends_with("L 294.0 120.0 L 0.0 120.0 Z"));
+        }
     }
 }

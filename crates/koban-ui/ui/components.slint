@@ -140,12 +140,48 @@ export component KobanButton inherits Rectangle {
     }
 }
 
+/// Live status indicator dot with optional zero-idle-cost breathing glass halo when active.
+export component PulsingDot inherits Rectangle {
+    in property <color> dot-color: Theme.accent-mint;
+    in property <bool> pulsing: false;
+    in property <length> dot-size: 7px;
+
+    property <float> breath: root.pulsing
+        ? (0.5 - 0.5 * Math.cos((Math.mod(animation-tick(), 2200ms) / 2200ms) * 360deg))
+        : 0.0;
+
+    width: dot-size;
+    height: dot-size;
+    background: transparent;
+
+    if pulsing : Rectangle {
+        property <length> halo-d: root.dot-size + 7px * root.breath;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: self.halo-d;
+        height: self.halo-d;
+        border-radius: self.halo-d / 2;
+        background: root.dot-color;
+        opacity: 0.38 * (1.0 - root.breath * 0.75);
+    }
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: parent.width / 2;
+        background: root.dot-color;
+        opacity: root.pulsing ? (0.72 + 0.28 * root.breath) : 1.0;
+        animate background { duration: 200ms; easing: ease-out; }
+    }
+}
+
 /// Compact frosted pill status badge (neutral, gold, mint, cobalt, or danger).
 export component KobanPill inherits Rectangle {
     in property <string> label;
     /// 0 = Neutral, 1 = Gold, 2 = Mint, 3 = Cobalt, 4 = Danger
     in property <int> tone: 0;
     in property <bool> show-dot: false;
+    in property <bool> pulse-dot: false;
 
     height: 25px;
     border-radius: Theme.radius-pill;
@@ -176,16 +212,15 @@ export component KobanPill inherits Rectangle {
         spacing: 6px;
         alignment: center;
 
-        if show-dot : Rectangle {
-            width: 6px;
-            height: 6px;
-            border-radius: 3px;
+        if show-dot : PulsingDot {
+            dot-size: 6px;
             y: (parent.height - self.height) / 2;
-            background: tone == 1 ? Theme.accent-gold
+            dot-color: tone == 1 ? Theme.accent-gold
                 : tone == 2 ? Theme.accent-mint
                 : tone == 3 ? Theme.accent-cobalt
                 : tone == 4 ? Theme.accent-danger
                 : Theme.text-muted;
+            pulsing: root.pulse-dot;
         }
 
         Text {

@@ -25,8 +25,9 @@ pub use settings::AppSettings;
 pub use types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ParsedPaymentUri,
-    ProposalStatus, SendPreview, StakingConfig, SyncBackendMode, ThemeMode, TicketRecord,
-    TicketStatus, TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, WalletSnapshot,
-    format_transactions_csv, format_with_commas, parse_decred_uri,
+    ProposalStatus, SendPreview, StakingConfig, StakingRangeChart, StakingRewardSeries,
+    SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TorMode, TreasurySpend, TxKind,
+    TxRecord, VoteChoice, WalletSnapshot, format_transactions_csv, format_with_commas,
+    parse_decred_uri,
 };
 pub use wallets::{GeneratedSeed, NetworkKind, WalletEntry, WalletRegistry, decode_seed_input};

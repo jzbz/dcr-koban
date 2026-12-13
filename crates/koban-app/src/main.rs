@@ -23,8 +23,8 @@ use koban_core::{
     open_device,
 };
 use koban_ui::{
-    AccountRow, AgendaRow, HardwareDeviceItem, MainWindow, ProposalRow, TSpendRow, Theme,
-    TicketRow, TxRow, WalletListItem,
+    AccountRow, AgendaRow, HardwareDeviceItem, MainWindow, ProposalRow, RewardChartSeries,
+    TSpendRow, Theme, TicketRow, TxRow, WalletListItem,
 };
 use qrcode::{Color as QrColor, QrCode};
 use slint::{
@@ -1946,6 +1946,24 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_total_rewards_label(
         format!("+{} DCR", snap.staking.total_rewards.format_short()).into(),
     );
+    let r = &snap.staking.reward_series.ranges;
+    ui.set_reward_chart(RewardChartSeries {
+        label_30d: format!("+{} DCR", r[0].earned.format_short()).into(),
+        label_90d: format!("+{} DCR", r[1].earned.format_short()).into(),
+        label_1y: format!("+{} DCR", r[2].earned.format_short()).into(),
+        line_30d: r[0].line_svg.clone().into(),
+        line_90d: r[1].line_svg.clone().into(),
+        line_1y: r[2].line_svg.clone().into(),
+        line_all: r[3].line_svg.clone().into(),
+        area_30d: r[0].area_svg.clone().into(),
+        area_90d: r[1].area_svg.clone().into(),
+        area_1y: r[2].area_svg.clone().into(),
+        area_all: r[3].area_svg.clone().into(),
+        end_y_30d: f32::from(r[0].end_y_tenths) / 1200.0,
+        end_y_90d: f32::from(r[1].end_y_tenths) / 1200.0,
+        end_y_1y: f32::from(r[2].end_y_tenths) / 1200.0,
+        end_y_all: f32::from(r[3].end_y_tenths) / 1200.0,
+    });
     ui.set_est_apy_label(format!("Est. {} APY", snap.staking.est_apy).into());
     ui.set_vsp_fee_summary(format!("{live_count_label} / {live_count_label} Paid").into());
 
@@ -2289,6 +2307,27 @@ mod tests {
         assert!(
             app_slint.contains("toggle-tor-isolation"),
             "MainWindow must wire toggle-tor-isolation callback"
+        );
+    }
+
+    #[test]
+    fn keyboard_shortcuts_pulsing_indicators_and_reward_series_are_wired() {
+        let app_slint = include_str!("../../koban-ui/ui/app.slint");
+        assert!(
+            app_slint.contains("capture-key-pressed") && app_slint.contains("Key.Escape"),
+            "MainWindow must handle Escape and keyboard shortcuts via FocusScope"
+        );
+        let components_slint = include_str!("../../koban-ui/ui/components.slint");
+        assert!(
+            components_slint.contains("export component PulsingDot")
+                && components_slint.contains("root.pulsing")
+                && components_slint.contains("animation-tick()"),
+            "PulsingDot must gate animation-tick() behind root.pulsing"
+        );
+        let overview_slint = include_str!("../../koban-ui/ui/views/overview.slint");
+        assert!(
+            overview_slint.contains("in property <RewardChartSeries> reward-chart"),
+            "OverviewView must bind live RewardChartSeries"
         );
     }
 }

@@ -5,7 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TxRow } from "../types.slint";
-import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanRingGauge } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanRingGauge, PulsingDot } from "../components.slint";
 
 export component PrivacyView inherits ScrollView {
     in-out property <bool> auto-mix-enabled: true;
@@ -48,6 +48,7 @@ export component PrivacyView inherits ScrollView {
                     label: (auto-mix-enabled && !mix-paused) ? "Auto-Mix: Active" : "Auto-Mix: Paused";
                     tone: (auto-mix-enabled && !mix-paused) ? 2 : 0;
                     show-dot: true;
+                    pulse-dot: auto-mix-enabled && !mix-paused;
                     y: 4px;
                 }
                 KobanToggle {
@@ -217,6 +218,11 @@ export component PrivacyView inherits ScrollView {
                                 border-color: !mix-paused ? Theme.border-mint : Theme.glass-track-border;
                                 animate background, border-color { duration: 220ms; easing: ease-out; }
                                 if !mix-paused && mix-stage > 0 : Text { text: "✓"; color: Theme.text-on-gold; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                if !mix-paused && mix-stage == 0 : PulsingDot {
+                                    x: 10px; y: 10px; dot-size: 10px;
+                                    dot-color: Theme.bar-mint-hi;
+                                    pulsing: true;
+                                }
                             }
                         }
                         Text { text: "1. Queue"; color: Theme.text-primary; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
@@ -249,6 +255,11 @@ export component PrivacyView inherits ScrollView {
                                 border-color: (!mix-paused && mix-stage >= 1) ? Theme.border-mint : Theme.glass-track-border;
                                 animate background, border-color { duration: 220ms; easing: ease-out; }
                                 if !mix-paused && mix-stage > 1 : Text { text: "✓"; color: Theme.text-on-gold; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                if !mix-paused && mix-stage == 1 : PulsingDot {
+                                    x: 10px; y: 10px; dot-size: 10px;
+                                    dot-color: Theme.bar-mint-hi;
+                                    pulsing: true;
+                                }
                             }
                         }
                         Text { text: "2. Pairings"; color: Theme.text-primary; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
@@ -281,9 +292,10 @@ export component PrivacyView inherits ScrollView {
                                 border-color: (!mix-paused && mix-stage >= 2) ? Theme.border-mint : Theme.glass-track-border;
                                 animate background, border-color { duration: 220ms; easing: ease-out; }
                                 if !mix-paused && mix-stage > 2 : Text { text: "✓"; color: Theme.text-on-gold; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-                                if !mix-paused && mix-stage == 2 : Rectangle {
-                                    x: 9px; y: 9px; width: 12px; height: 12px; border-radius: 6px;
-                                    background: Theme.bar-mint-hi;
+                                if !mix-paused && mix-stage == 2 : PulsingDot {
+                                    x: 10px; y: 10px; dot-size: 10px;
+                                    dot-color: Theme.bar-mint-hi;
+                                    pulsing: true;
                                 }
                             }
                         }
@@ -332,10 +344,11 @@ export component PrivacyView inherits ScrollView {
                     alignment: space-between;
                     HorizontalLayout {
                         spacing: 8px;
-                        Rectangle {
-                            width: 8px; height: 8px; border-radius: 4px;
+                        PulsingDot {
+                            dot-size: 8px;
                             y: 12px;
-                            background: mix-paused ? Theme.text-muted : Theme.accent-mint;
+                            dot-color: mix-paused ? Theme.text-muted : Theme.accent-mint;
+                            pulsing: !mix-paused;
                         }
                         Text { text: mixpool-status; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
                     }

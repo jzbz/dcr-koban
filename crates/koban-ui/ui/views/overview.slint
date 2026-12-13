@@ -4,7 +4,7 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
-import { TxRow } from "../types.slint";
+import { TxRow, RewardChartSeries } from "../types.slint";
 import { IconReceived, IconSent, IconShuffle, IconTicket } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, AllocationBar, KobanRingGauge, FilterChip } from "../components.slint";
 
@@ -26,6 +26,23 @@ export component OverviewView inherits ScrollView {
     in property <string> live-tickets-label: "14";
     in property <string> liquid-reserve-label: "500.00 DCR";
     in property <string> total-rewards-label: "+0.00 DCR";
+    in property <RewardChartSeries> reward-chart: {
+        label-30d: "+0.00 DCR",
+        label-90d: "+0.00 DCR",
+        label-1y: "+0.00 DCR",
+        line-30d: "M 0.0 108.0 L 294.0 108.0",
+        line-90d: "M 0.0 108.0 L 294.0 108.0",
+        line-1y: "M 0.0 108.0 L 294.0 108.0",
+        line-all: "M 0.0 108.0 L 294.0 108.0",
+        area-30d: "M 0.0 108.0 L 294.0 108.0 L 294.0 120.0 L 0.0 120.0 Z",
+        area-90d: "M 0.0 108.0 L 294.0 108.0 L 294.0 120.0 L 0.0 120.0 Z",
+        area-1y: "M 0.0 108.0 L 294.0 108.0 L 294.0 120.0 L 0.0 120.0 Z",
+        area-all: "M 0.0 108.0 L 294.0 108.0 L 294.0 120.0 L 0.0 120.0 Z",
+        end-y-30d: 0.9,
+        end-y-90d: 0.9,
+        end-y-1y: 0.9,
+        end-y-all: 0.9,
+    };
     in property <int> open-proposals: 2;
 
     in property <[TxRow]> recent-txs;
@@ -186,6 +203,8 @@ export component OverviewView inherits ScrollView {
                         KobanPill {
                             label: auto-mix-active ? "Active" : "Paused";
                             tone: auto-mix-active ? 2 : 0;
+                            show-dot: true;
+                            pulse-dot: auto-mix-active;
                         }
                     }
 
@@ -434,14 +453,39 @@ export component OverviewView inherits ScrollView {
 
                     Text {
                         text: hide-balances ? "+•••• DCR"
-                            : (root.total-rewards-label + " (all-time)");
+                            : (chart-range == 0
+                                ? ((reward-chart.label-30d != "" ? reward-chart.label-30d : "+0.00 DCR") + " (30d)")
+                                : chart-range == 1
+                                    ? ((reward-chart.label-90d != "" ? reward-chart.label-90d : "+0.00 DCR") + " (90d)")
+                                    : chart-range == 2
+                                        ? ((reward-chart.label-1y != "" ? reward-chart.label-1y : "+0.00 DCR") + " (1y)")
+                                        : (root.total-rewards-label + " (all-time)"));
                         color: Theme.accent-gold;
                         font-size: 20px;
                         font-weight: 700;
                     }
 
-                    // Crisp vector area chart in Koban Gold
+                    // Crisp live vector area chart in Koban Gold
                     Rectangle {
+                        property <float> active-end-y: clamp(
+                            chart-range == 0 ? reward-chart.end-y-30d
+                            : chart-range == 1 ? reward-chart.end-y-90d
+                            : chart-range == 2 ? reward-chart.end-y-1y
+                            : reward-chart.end-y-all,
+                            0.08,
+                            0.92
+                        );
+                        property <string> active-line:
+                            chart-range == 0 ? reward-chart.line-30d
+                            : chart-range == 1 ? reward-chart.line-90d
+                            : chart-range == 2 ? reward-chart.line-1y
+                            : reward-chart.line-all;
+                        property <string> active-area:
+                            chart-range == 0 ? reward-chart.area-30d
+                            : chart-range == 1 ? reward-chart.area-90d
+                            : chart-range == 2 ? reward-chart.area-1y
+                            : reward-chart.area-all;
+
                         height: 148px;
                         background: transparent;
 
@@ -454,36 +498,38 @@ export component OverviewView inherits ScrollView {
                             width: parent.width;
                             height: parent.height;
                             viewbox-x: 0; viewbox-y: 0; viewbox-width: 300; viewbox-height: 120;
+                            fit: fill;
                             fill: @linear-gradient(180deg, #E6BA6138 0%, #E6BA6103 100%);
                             stroke: transparent;
-                            commands: chart-range == 0
-                                ? "M 0 105 C 45 96, 85 92, 120 74 C 155 56, 200 60, 240 36 C 268 22, 285 16, 300 10 L 300 120 L 0 120 Z"
-                                : "M 0 110 C 60 92, 110 80, 160 58 C 210 38, 255 24, 300 8 L 300 120 L 0 120 Z";
+                            commands: parent.active-area != ""
+                                ? parent.active-area
+                                : "M 0.0 108.0 L 294.0 108.0 L 294.0 120.0 L 0.0 120.0 Z";
                         }
 
                         Path {
                             width: parent.width;
                             height: parent.height;
                             viewbox-x: 0; viewbox-y: 0; viewbox-width: 300; viewbox-height: 120;
+                            fit: fill;
                             fill: transparent;
                             stroke: Theme.bar-gold-hi;
                             stroke-width: 2.2px;
-                            commands: chart-range == 0
-                                ? "M 0 105 C 45 96, 85 92, 120 74 C 155 56, 200 60, 240 36 C 268 22, 285 16, 300 10"
-                                : "M 0 110 C 60 92, 110 80, 160 58 C 210 38, 255 24, 300 8";
+                            commands: parent.active-line != ""
+                                ? parent.active-line
+                                : "M 0.0 108.0 L 294.0 108.0";
                         }
 
-                        // Luminous Koban Gold endpoint halo & dot
+                        // Luminous Koban Gold endpoint halo & dot anchored to live curve tip
                         Rectangle {
-                            x: parent.width - 14px;
-                            y: (chart-range == 0 ? 12px : 10px) - 7px;
+                            x: parent.width * 0.98 - 7px;
+                            y: parent.height * parent.active-end-y - 7px;
                             width: 14px;
                             height: 14px;
                             border-radius: 7px;
                             background: Theme.accent-gold-soft;
                             border-width: 1px;
                             border-color: Theme.border-gold;
-                            animate y { duration: 240ms; easing: ease-out; }
+                            animate y { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
                             Rectangle {
                                 x: 4px;

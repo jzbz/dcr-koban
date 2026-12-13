@@ -12,8 +12,8 @@
 use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
-    StakingConfig, SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TorMode, TreasurySpend,
-    TxKind, TxRecord, VoteChoice, WalletSnapshot,
+    StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode, TicketRecord, TicketStatus,
+    TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, WalletSnapshot,
 };
 
 const RECEIVE_ADDR_POOL: &[&str] = &[
@@ -77,6 +77,26 @@ impl MockWalletEngine {
                 active_vsp_fee: "1.5%".to_string(),
                 active_vsp_uptime: "99.98%".to_string(),
                 auto_vsp: true,
+                reward_series: {
+                    let now = 1_800_000_000i64;
+                    let day = 86_400i64;
+                    StakingRewardSeries::from_events(
+                        &[
+                            (now - 420 * day, Atoms::from_dcr_cents(11, 20).0),
+                            (now - 380 * day, Atoms::from_dcr_cents(9, 40).0),
+                            (now - 310 * day, Atoms::from_dcr_cents(8, 60).0),
+                            (now - 245 * day, Atoms::from_dcr_cents(10, 30).0),
+                            (now - 175 * day, Atoms::from_dcr_cents(9, 80).0),
+                            (now - 110 * day, Atoms::from_dcr_cents(8, 40).0),
+                            (now - 74 * day, Atoms::from_dcr_cents(7, 12).0),
+                            (now - 48 * day, Atoms::from_dcr_cents(6, 90).0),
+                            (now - 22 * day, Atoms::from_dcr_cents(4, 30).0),
+                            (now - 13 * day, Atoms::from_dcr_cents(4, 50).0),
+                            (now - 4 * day, Atoms::from_dcr_cents(4, 10).0),
+                        ],
+                        now,
+                    )
+                },
             },
             network: NetworkPrivacyConfig {
                 sync_mode: SyncBackendMode::Spv,

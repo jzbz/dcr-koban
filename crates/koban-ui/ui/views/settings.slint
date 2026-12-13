@@ -167,6 +167,7 @@ export component SettingsView inherits ScrollView {
                                 : "SOCKS5 Proxy");
                         tone: tor-mode == 0 ? 0 : (tor-mode == 1 && arti-bootstrap-pct < 100 ? 1 : 2);
                         show-dot: true;
+                        pulse-dot: tor-mode == 1 && arti-bootstrap-pct < 100;
                     }
                 }
 

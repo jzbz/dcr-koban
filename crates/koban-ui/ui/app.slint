@@ -11,14 +11,14 @@ import "../assets/fonts/JetBrainsMono-Medium.ttf";
 import { Theme } from "tokens.slint";
 import {
     TxRow, TicketRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem,
-    HardwareDeviceItem
+    HardwareDeviceItem, RewardChartSeries
 } from "types.slint";
 import {
     KobanLogo, IconOverview, IconTransactions, IconStaking, IconPrivacy,
     IconGovernance, IconAccounts, IconTools, IconSettings, IconLock, IconUnlock,
     IconEye, IconEyeOff, IconSun, IconMoon
 } from "icons.slint";
-import { KobanCard, KobanButton, KobanInput } from "components.slint";
+import { KobanCard, KobanButton, KobanInput, PulsingDot } from "components.slint";
 import { LauncherView } from "views/launcher.slint";
 import { OverviewView } from "views/overview.slint";
 import { TransactionsView } from "views/transactions.slint";
@@ -29,13 +29,14 @@ import { AccountsView } from "views/accounts.slint";
 import { ToolsView } from "views/tools.slint";
 import { SettingsView } from "views/settings.slint";
 
-export { Theme, TxRow, TicketRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem, HardwareDeviceItem }
+export { Theme, TxRow, TicketRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem, HardwareDeviceItem, RewardChartSeries }
 
 component NavRow inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
     in property <bool> show-mint-dot: false;
     in property <int> badge-count: 0;
+    in property <string> shortcut-hint: "";
     callback clicked();
 
     height: 40px;
@@ -91,10 +92,11 @@ component NavRow inherits Rectangle {
             }
         }
 
-        if show-mint-dot : Rectangle {
-            width: 8px; height: 8px; border-radius: 4px;
+        if show-mint-dot : PulsingDot {
+            dot-size: 8px;
             y: (parent.height - self.height) / 2;
-            background: Theme.accent-mint;
+            dot-color: Theme.accent-mint;
+            pulsing: true;
         }
 
         if badge-count > 0 : Rectangle {
@@ -111,6 +113,14 @@ component NavRow inherits Rectangle {
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
+        }
+
+        if ta.has-hover && !active && !show-mint-dot && badge-count == 0 && shortcut-hint != "" : Text {
+            text: shortcut-hint;
+            color: Theme.text-muted;
+            font-family: Theme.font-mono;
+            font-size: 10px;
+            vertical-alignment: center;
         }
     }
 }
@@ -202,10 +212,12 @@ export component MainWindow inherits Window {
     in property <string> ticket-price-label: "—";
     in property <string> next-window-label: "Syncing";
     in property <string> total-rewards-label: "+0.00 DCR";
+    in property <RewardChartSeries> reward-chart;
     in property <string> est-apy-label: "—";
     in property <string> vsp-fee-summary: "0 / 0 Paid";
 
     // Transactions / Receive
+    in-out property <int> selected-tx-index: -1;
     in property <string> receive-address: "";
     in property <image> receive-qr;
     in property <string> last-signature: "";
@@ -289,6 +301,63 @@ export component MainWindow inherits Window {
     callback refresh-rate();
     callback refresh-logs();
     callback dismiss-toast();
+
+    // Global keyboard shortcut & modal-escape scope (zero focus interference on click/tab)
+    key-scope := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        init => { self.focus(); }
+
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.show-send-confirm {
+                    root.show-send-confirm = false;
+                    self.focus();
+                    return accept;
+                }
+                if root.show-unlock-modal {
+                    root.unlock-pass-input = "";
+                    root.show-unlock-modal = false;
+                    self.focus();
+                    return accept;
+                }
+                if root.show-launcher && root.has-active-wallet {
+                    root.show-launcher = false;
+                    self.focus();
+                    return accept;
+                }
+                if !root.show-launcher && root.active-route == 1 && root.selected-tx-index >= 0 {
+                    root.selected-tx-index = -1;
+                    return accept;
+                }
+                if root.toast-visible {
+                    root.dismiss-toast();
+                    return accept;
+                }
+            }
+
+            if !root.show-launcher
+                && !root.show-send-confirm
+                && !root.show-unlock-modal
+                && (event.modifiers.control || event.modifiers.meta)
+                && !event.modifiers.alt
+                && !event.modifiers.shift
+            {
+                if event.text == "1" { root.active-route = 0; return accept; }
+                if event.text == "2" { root.active-route = 1; return accept; }
+                if event.text == "3" { root.active-route = 2; return accept; }
+                if event.text == "4" { root.active-route = 3; return accept; }
+                if event.text == "5" { root.active-route = 4; return accept; }
+                if event.text == "6" { root.active-route = 5; return accept; }
+                if event.text == "7" { root.active-route = 6; return accept; }
+                if event.text == "8" { root.active-route = 7; return accept; }
+            }
+
+            return reject;
+        }
 
     // Atmospheric ambient backdrop behind frosted glass surfaces
     Rectangle {
@@ -443,18 +512,21 @@ export component MainWindow inherits Window {
 
                         NavRow {
                             label: "Overview";
+                            shortcut-hint: "^1";
                             active: active-route == 0;
                             clicked => { active-route = 0; }
                             IconOverview { y: 11px; icon-color: active-route == 0 ? Theme.accent-gold : Theme.text-secondary; }
                         }
                         NavRow {
                             label: "Transactions";
+                            shortcut-hint: "^2";
                             active: active-route == 1;
                             clicked => { active-route = 1; }
                             IconTransactions { y: 11px; icon-color: active-route == 1 ? Theme.accent-gold : Theme.text-secondary; }
                         }
                         NavRow {
                             label: "Privacy";
+                            shortcut-hint: "^3";
                             active: active-route == 2;
                             show-mint-dot: auto-mix-enabled && !mix-paused;
                             clicked => { active-route = 2; }
@@ -462,12 +534,14 @@ export component MainWindow inherits Window {
                         }
                         NavRow {
                             label: "Staking";
+                            shortcut-hint: "^4";
                             active: active-route == 3;
                             clicked => { active-route = 3; }
                             IconStaking { y: 11px; icon-color: active-route == 3 ? Theme.accent-gold : Theme.text-secondary; }
                         }
                         NavRow {
                             label: "Governance";
+                            shortcut-hint: "^5";
                             active: active-route == 4;
                             badge-count: root.open-proposals;
                             clicked => { active-route = 4; }
@@ -475,6 +549,7 @@ export component MainWindow inherits Window {
                         }
                         NavRow {
                             label: "Accounts";
+                            shortcut-hint: "^6";
                             active: active-route == 5;
                             clicked => { active-route = 5; }
                             IconAccounts { y: 11px; icon-color: active-route == 5 ? Theme.accent-gold : Theme.text-secondary; }
@@ -490,12 +565,14 @@ export component MainWindow inherits Window {
 
                     NavRow {
                         label: "Tools";
+                        shortcut-hint: "^7";
                         active: active-route == 6;
                         clicked => { active-route = 6; }
                         IconTools { y: 11px; icon-color: active-route == 6 ? Theme.accent-gold : Theme.text-secondary; }
                     }
                     NavRow {
                         label: "Settings";
+                        shortcut-hint: "^8";
                         active: active-route == 7;
                         clicked => { active-route = 7; }
                         IconSettings { y: 11px; icon-color: active-route == 7 ? Theme.accent-gold : Theme.text-secondary; }
@@ -520,15 +597,16 @@ export component MainWindow inherits Window {
                             padding-right: 10px;
                             padding-bottom: 2px;
                             spacing: 7px;
-                            Rectangle {
-                                width: 7px; height: 7px; border-radius: 4px;
+                            PulsingDot {
+                                dot-size: 7px;
                                 y: (parent.height - self.height) / 2;
-                                background: peer-count == 0
+                                dot-color: (peer-count == 0 && !(tor-mode == 1 && arti-bootstrap-pct < 100))
                                     ? Theme.text-muted
                                     : (((tor-mode == 1 && arti-bootstrap-pct < 100) || sync-pct < 100)
                                         ? Theme.accent-gold
                                         : Theme.accent-mint);
-                                animate background { duration: 200ms; easing: ease-out; }
+                                pulsing: (peer-count > 0 || (tor-mode == 1 && arti-bootstrap-pct < 100))
+                                    && ((tor-mode == 1 && arti-bootstrap-pct < 100) || sync-pct < 100);
                             }
                             Text {
                                 text: root.sync-status-label;
@@ -747,6 +825,7 @@ export component MainWindow inherits Window {
                         live-tickets-label: root.live-tickets-label;
                         liquid-reserve-label: root.liquid-reserve-label;
                         total-rewards-label: root.total-rewards-label;
+                        reward-chart: root.reward-chart;
                         open-proposals: root.open-proposals;
                         recent-txs: root.transactions;
                         navigate-to(r) => { root.active-route = r; }
@@ -767,6 +846,7 @@ export component MainWindow inherits Window {
                         strict-privacy: root.strict-privacy;
                         explorer-label: root.explorer-label;
                         hardware-device: root.hardware-device-label;
+                        selected-tx-index <=> root.selected-tx-index;
                         transactions: root.transactions;
                         preview-send(addr, amt) => { root.preview-send(addr, amt); }
                         new-receive-address => { root.new-receive-address(); }
@@ -1143,5 +1223,6 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
     }
 }

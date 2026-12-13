@@ -71,9 +71,9 @@ use crate::settings::AppSettings;
 use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
-    SendPreview, StakingConfig, SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TorMode,
-    TreasurySpend, TxKind, TxRecord, VoteChoice, WalletSnapshot, format_transactions_csv,
-    format_with_commas, parse_decred_uri,
+    SendPreview, StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode, TicketRecord,
+    TicketStatus, TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, WalletSnapshot,
+    format_transactions_csv, format_with_commas, parse_decred_uri,
 };
 use crate::wallets::{NetworkKind, WalletEntry, WalletRegistry, decode_seed_input};
 
@@ -2617,7 +2617,18 @@ impl PurseSession {
                 .unwrap_or(Atoms::ZERO)
         };
         let next_window_in = format_next_stake_window(tip_height, &self.params);
-        let tickets = self.read_tickets();
+        let (tickets, vote_rewards) = self.read_tickets_and_rewards();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let reward_series = StakingRewardSeries::from_events(&vote_rewards, now_secs);
+        let total_rewards = Atoms(
+            stake_info
+                .total_subsidy
+                .0
+                .max(reward_series.ranges[3].earned.0),
+        );
         let agendas = self.read_agendas();
         let tspends = self.read_tspends(tip_height);
         let live_ticket_count = tickets
@@ -2733,7 +2744,7 @@ impl PurseSession {
                 liquid_reserve: self.liquid_reserve,
                 current_ticket_price: ticket_price,
                 next_window_in,
-                total_rewards: Atoms(stake_info.total_subsidy.0),
+                total_rewards,
                 est_apy: if stake_info.pool_size > 0 {
                     "~6.4%".to_string()
                 } else {
@@ -2743,6 +2754,7 @@ impl PurseSession {
                 active_vsp_fee: vsp_fee,
                 active_vsp_uptime: vsp_uptime,
                 auto_vsp: true,
+                reward_series,
             },
             network: NetworkPrivacyConfig {
                 sync_mode: self.sync_mode,
@@ -2770,15 +2782,36 @@ impl PurseSession {
         }
     }
 
-    fn read_tickets(&self) -> Vec<TicketRecord> {
+    fn read_tickets_and_rewards(&self) -> (Vec<TicketRecord>, Vec<(i64, i64)>) {
         let mut out = Vec::new();
+        let mut vote_rewards = Vec::new();
         let _ = self.wallet.get_tickets(
             Some(BlockIdentifier::from_height(-1)),
             Some(BlockIdentifier::from_height(0)),
             |summaries, _hdr| {
                 for s in summaries {
+                    if s.status == PurseTicketStatus::Voted
+                        && let Some(ref vote_tx) = s.spender
+                    {
+                        let total_in: i64 =
+                            vote_tx.my_inputs.iter().map(|i| i.previous_amount.0).sum();
+                        let total_out: i64 = vote_tx.my_outputs.iter().map(|o| o.amount.0).sum();
+                        let net = total_out.saturating_sub(total_in);
+                        let subsidy = if net > 0 {
+                            net
+                        } else {
+                            MsgTx::from_bytes(&vote_tx.transaction)
+                                .ok()
+                                .and_then(|(m, _)| m.tx_in.first().map(|i| i.value_in.max(0)))
+                                .unwrap_or(0)
+                        };
+                        if subsidy > 0 {
+                            vote_rewards.push((vote_tx.timestamp, subsidy));
+                        }
+                    }
+
                     if out.len() >= 100 {
-                        break;
+                        continue;
                     }
                     let status = match s.status {
                         PurseTicketStatus::Live | PurseTicketStatus::Unspent => TicketStatus::Live,
@@ -2817,10 +2850,10 @@ impl PurseSession {
                         age: format_unix_approx(s.ticket.timestamp),
                     });
                 }
-                Ok(out.len() >= 100)
+                Ok(false)
             },
         );
-        out
+        (out, vote_rewards)
     }
 
     fn default_receive_account(&self) -> u32 {
