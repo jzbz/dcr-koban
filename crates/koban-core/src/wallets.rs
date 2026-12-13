@@ -17,6 +17,7 @@ use purse_seed::walletseed::{
 };
 use purse_seed::{SecretBytes, SeedErrorExt};
 use purse_store::STORE_FILE_NAME;
+use zeroize::Zeroize;
 
 /// Supported Decred networks for Koban wallets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -156,6 +157,20 @@ impl GeneratedSeed {
             words,
             verify_indices: (idx1, idx2),
         })
+    }
+}
+
+fn wipe_generated_seed_strings(mnemonic: &mut String, words: &mut Vec<String>) {
+    mnemonic.zeroize();
+    for w in words.iter_mut() {
+        w.zeroize();
+    }
+    words.clear();
+}
+
+impl Drop for GeneratedSeed {
+    fn drop(&mut self) {
+        wipe_generated_seed_strings(&mut self.mnemonic, &mut self.words);
     }
 }
 
@@ -463,6 +478,16 @@ mod tests {
         assert_eq!(seed.words.len(), 33);
         let decoded = decode_seed_input(&seed.mnemonic).unwrap();
         assert_eq!(decoded.as_bytes(), seed.bytes.as_bytes());
+    }
+
+    #[test]
+    fn wipe_generated_seed_strings_zeroes_mnemonic_and_words() {
+        let mut seed = GeneratedSeed::generate().unwrap();
+        assert!(!seed.mnemonic.is_empty());
+        assert_eq!(seed.words.len(), 33);
+        wipe_generated_seed_strings(&mut seed.mnemonic, &mut seed.words);
+        assert!(seed.mnemonic.is_empty());
+        assert!(seed.words.is_empty());
     }
 
     #[test]

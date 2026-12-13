@@ -239,7 +239,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     let start_err = activate_live_session(&mut session, &s.settings);
                     let name = session.entry().name.clone();
                     s.backend = ActiveBackend::Live(Box::new(session));
+                    s.pending_seed = None;
                     if let Some(w) = ui_weak.upgrade() {
+                        sync_launcher(&w, &s);
                         if let Some(snap) = s.snapshot() {
                             sync_ui(&w, &snap, &mut s);
                         }
@@ -285,7 +287,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let st = Rc::clone(state);
         ui.on_create_wallet(move |name, net_code, word1, word2, pass1, pass2| {
             let mut s = st.borrow_mut();
-            let Some(ref seed) = s.pending_seed else {
+            let Some(seed) = s.pending_seed.take() else {
                 if let Some(w) = ui_weak.upgrade() {
                     w.set_launcher_error("Seed generator unavailable".into());
                 }
@@ -298,6 +300,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             if !word1.trim().eq_ignore_ascii_case(expected1)
                 || !word2.trim().eq_ignore_ascii_case(expected2)
             {
+                s.pending_seed = Some(seed);
                 if let Some(w) = ui_weak.upgrade() {
                     w.set_launcher_error(
                         format!(
@@ -309,13 +312,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             }
             if pass1 != pass2 {
+                s.pending_seed = Some(seed);
                 if let Some(w) = ui_weak.upgrade() {
                     w.set_launcher_error("Private passphrases do not match".into());
                 }
                 return;
             }
 
-            let seed_bytes = seed.bytes.as_bytes().to_vec();
             let net = NetworkKind::from_ui_code(net_code);
             let notify = Some(s.spv_notify_tx.clone());
             s.backend = ActiveBackend::None;
@@ -324,17 +327,17 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 &s.registry,
                 name.as_str(),
                 net,
-                &seed_bytes,
+                seed.bytes.as_bytes(),
                 pass1.as_bytes(),
                 false,
                 notify,
             ) {
                 Ok(mut session) => {
+                    drop(seed);
                     let start_err = activate_live_session(&mut session, &s.settings);
                     let wallet_name = session.entry().name.clone();
                     s.backend = ActiveBackend::Live(Box::new(session));
                     s.refresh_wallet_list();
-                    s.pending_seed = GeneratedSeed::generate().ok();
                     if let Some(w) = ui_weak.upgrade() {
                         sync_launcher(&w, &s);
                         if let Some(snap) = s.snapshot() {
@@ -362,6 +365,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     }
                 }
                 Err(err) => {
+                    s.pending_seed = Some(seed);
                     if let Some(w) = ui_weak.upgrade() {
                         w.set_launcher_error(err.into());
                     }
@@ -417,6 +421,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         let start_err = activate_live_session(&mut session, &s.settings);
                         let wallet_name = session.entry().name.clone();
                         s.backend = ActiveBackend::Live(Box::new(session));
+                        s.pending_seed = None;
                         s.refresh_wallet_list();
                         if let Some(w) = ui_weak.upgrade() {
                             sync_launcher(&w, &s);
@@ -578,6 +583,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     let wallet_name = session.entry().name.clone();
                     let hw_model = info.model.clone();
                     s.backend = ActiveBackend::Live(Box::new(session));
+                    s.pending_seed = None;
                     s.refresh_wallet_list();
                     if let Some(w) = ui_weak.upgrade() {
                         sync_launcher(&w, &s);
@@ -1734,6 +1740,8 @@ fn sync_launcher(ui: &MainWindow, state: &AppState) {
         ui.set_generated_mnemonic(seed.mnemonic.clone().into());
         ui.set_verify_idx_1(seed.verify_indices.0 as i32);
         ui.set_verify_idx_2(seed.verify_indices.1 as i32);
+    } else {
+        ui.set_generated_mnemonic(SharedString::new());
     }
 }
 
@@ -2196,6 +2204,21 @@ mod tests {
         assert!(
             drawer_snippet.contains("hide-balances"),
             "TransactionsView detail drawer must mask amount and fee when hide-balances is true: {drawer_snippet}"
+        );
+    }
+
+    #[test]
+    fn generated_seed_implements_drop_zeroize_and_main_avoids_unzeroized_seed_vec() {
+        let wallets_src = include_str!("../../koban-core/src/wallets.rs");
+        assert!(
+            wallets_src.contains("impl Drop for GeneratedSeed"),
+            "GeneratedSeed must implement Drop to zeroize mnemonic and word strings"
+        );
+        let main_src = include_str!("main.rs");
+        let code = main_src.split("#[cfg(test)]").next().unwrap_or(main_src);
+        assert!(
+            !code.contains("seed.bytes.as_bytes().to_vec()"),
+            "on_create_wallet must pass seed.bytes.as_bytes() directly without un-zeroized Vec<u8> clone"
         );
     }
 }

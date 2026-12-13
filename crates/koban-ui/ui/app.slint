@@ -378,7 +378,10 @@ export component MainWindow inherits Window {
 
                         ws-ta := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.show-launcher = true; }
+                            clicked => {
+                                root.regenerate-seed();
+                                root.show-launcher = true;
+                            }
                         }
 
                         HorizontalLayout {
