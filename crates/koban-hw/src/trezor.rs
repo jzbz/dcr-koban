@@ -29,6 +29,9 @@ use crate::{
 /// Default Trezor Bridge loopback host & port.
 pub const TREZOR_BRIDGE_ADDR: &str = "127.0.0.1:21325";
 
+const MAX_TREZOR_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_TREZOR_BRIDGE_HTTP_BYTES: usize = 2 * 1024 * 1024;
+
 /// Trezor USB Vendor/Product IDs.
 const TREZOR_ONE_VID: u16 = 0x534c;
 const TREZOR_ONE_PID: u16 = 0x0001;
@@ -303,6 +306,13 @@ impl HardwareSigner for TrezorSigner {
                 signatures[idx] = Some(sig.clone());
             }
             if !tx_req.serialized_tx.is_empty() {
+                if serialized_tx
+                    .len()
+                    .saturating_add(tx_req.serialized_tx.len())
+                    > MAX_TREZOR_FRAME_BYTES
+                {
+                    return Err("Trezor serialized_tx exceeds 1 MiB safety limit".to_string());
+                }
                 serialized_tx.extend_from_slice(&tx_req.serialized_tx);
             }
             if tx_req.request_type == REQ_TXFINISHED {
@@ -693,7 +703,12 @@ impl TrezorTransport {
                 }
                 let r_type = u16::from_be_bytes([raw[0], raw[1]]);
                 let r_len = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]) as usize;
-                if raw.len() < 6 + r_len {
+                if r_len > MAX_TREZOR_FRAME_BYTES {
+                    return Err(format!(
+                        "Trezor Bridge frame length {r_len} exceeds safety limit"
+                    ));
+                }
+                if raw.len() < 6usize.saturating_add(r_len) {
                     return Err("Trezor Bridge frame length mismatch".to_string());
                 }
                 Ok((r_type, raw[6..6 + r_len].to_vec()))
@@ -744,6 +759,11 @@ fn hid_exchange(
     }
     let r_type = u16::from_be_bytes([first[3], first[4]]);
     let r_len = u32::from_be_bytes([first[5], first[6], first[7], first[8]]) as usize;
+    if r_len > MAX_TREZOR_FRAME_BYTES {
+        return Err(format!(
+            "Trezor HID frame length {r_len} exceeds safety limit"
+        ));
+    }
     let mut out = Vec::with_capacity(r_len);
     let take_first = (n - 9).min(r_len);
     out.extend_from_slice(&first[9..9 + take_first]);
@@ -780,8 +800,12 @@ fn bridge_post(path: &str, body: &str) -> Result<String, String> {
         .map_err(|e| format!("Trezor Bridge write error: {e}"))?;
     let mut raw = Vec::new();
     stream
+        .take((MAX_TREZOR_BRIDGE_HTTP_BYTES + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|e| format!("Trezor Bridge read error: {e}"))?;
+    if raw.len() > MAX_TREZOR_BRIDGE_HTTP_BYTES {
+        return Err("Trezor Bridge HTTP response exceeds safety limit".to_string());
+    }
     let text = String::from_utf8_lossy(&raw);
     let (head, resp_body) = text
         .split_once("\r\n\r\n")
@@ -867,8 +891,10 @@ fn pb_iter(data: &[u8]) -> Vec<(u32, PbValue<'_>)> {
                 }
             }
             1 => {
-                if pos + 8 <= data.len() {
-                    pos += 8;
+                if let Some(end) = pos.checked_add(8)
+                    && end <= data.len()
+                {
+                    pos = end;
                 } else {
                     break;
                 }
@@ -877,17 +903,23 @@ fn pb_iter(data: &[u8]) -> Vec<(u32, PbValue<'_>)> {
                 let Some(len) = pb_read_varint(data, &mut pos) else {
                     break;
                 };
-                let len = len as usize;
-                if pos + len <= data.len() {
-                    out.push((field, PbValue::Bytes(&data[pos..pos + len])));
-                    pos += len;
+                let Ok(len) = usize::try_from(len) else {
+                    break;
+                };
+                if let Some(end) = pos.checked_add(len)
+                    && end <= data.len()
+                {
+                    out.push((field, PbValue::Bytes(&data[pos..end])));
+                    pos = end;
                 } else {
                     break;
                 }
             }
             5 => {
-                if pos + 4 <= data.len() {
-                    pos += 4;
+                if let Some(end) = pos.checked_add(4)
+                    && end <= data.len()
+                {
+                    pos = end;
                 } else {
                     break;
                 }
@@ -978,5 +1010,15 @@ mod tests {
             Some(&[0x30, 0x44, 0x02, 0x20][..])
         );
         assert_eq!(parsed.serialized_tx, vec![0x01, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn pb_iter_handles_overflowing_length_without_panic() {
+        // field 1, wire type 2 (length-delimited), varint length = u64::MAX (0xff * 9, 0x01)
+        let crafted = [
+            0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0xaa,
+        ];
+        let fields = pb_iter(&crafted);
+        assert!(fields.is_empty());
     }
 }
