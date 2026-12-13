@@ -154,10 +154,7 @@ impl ArtiBridge {
     /// Returns the current live bootstrap status snapshot.
     #[must_use]
     pub fn status(&self) -> ArtiStatus {
-        self.status
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.status.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// Returns `true` once Arti has finished bootstrapping circuits.
@@ -267,8 +264,8 @@ async fn run_arti_loop(
 
     let state_dir = tor_dir.join("state");
     let cache_dir = tor_dir.join("cache");
-    if let Err(err) = std::fs::create_dir_all(&state_dir)
-        .and_then(|()| std::fs::create_dir_all(&cache_dir))
+    if let Err(err) =
+        std::fs::create_dir_all(&state_dir).and_then(|()| std::fs::create_dir_all(&cache_dir))
     {
         set_arti_error(
             &status,
@@ -430,7 +427,9 @@ async fn handshake_socks5_client(
     let mut methods = vec![0u8; usize::from(head[1])];
     stream.read_exact(&mut methods).await?;
     if !methods.contains(&AUTH_USER_PASS) {
-        let _ = stream.write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE]).await;
+        let _ = stream
+            .write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE])
+            .await;
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "RFC 1929 authentication required",
@@ -496,9 +495,8 @@ async fn read_socks5_target(stream: &mut TcpStream, atyp: u8) -> io::Result<(Str
             stream.read_exact(&mut len).await?;
             let mut buf = vec![0u8; usize::from(len[0])];
             stream.read_exact(&mut buf).await?;
-            String::from_utf8(buf).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 SOCKS5 domain")
-            })?
+            String::from_utf8(buf)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 SOCKS5 domain"))?
         }
         _ => {
             let _ = write_socks5_reply(stream, 0x08).await;

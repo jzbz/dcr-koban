@@ -179,7 +179,11 @@ impl PurseSession {
         ));
 
         let wallet = loader
-            .create_new_wallet(INSECURE_PUB_PASSPHRASE.as_bytes(), priv_pass, Some(seed_bytes))
+            .create_new_wallet(
+                INSECURE_PUB_PASSPHRASE.as_bytes(),
+                priv_pass,
+                Some(seed_bytes),
+            )
             .map_err(|err| format!("Failed to create wallet: {err}"))?;
 
         // Stamp current UTC time as wallet birthday so new wallets skip genesis cfilters.
@@ -214,7 +218,9 @@ impl PurseSession {
             auto_stake: false,
             liquid_reserve_atoms: Atoms::from_dcr_cents(500, 0).0,
         };
-        Ok(Self::finish_open(entry, params, loader, wallet, start_spv, on_update))
+        Ok(Self::finish_open(
+            entry, params, loader, wallet, start_spv, on_update,
+        ))
     }
 
     /// Restores a wallet from a 33-word PGP mnemonic or hex seed string, with
@@ -246,7 +252,11 @@ impl PurseSession {
         ));
 
         let wallet = loader
-            .create_new_wallet(INSECURE_PUB_PASSPHRASE.as_bytes(), priv_pass, Some(seed_bytes.as_bytes()))
+            .create_new_wallet(
+                INSECURE_PUB_PASSPHRASE.as_bytes(),
+                priv_pass,
+                Some(seed_bytes.as_bytes()),
+            )
             .map_err(|err| format!("Failed to restore wallet: {err}"))?;
 
         if let Some(height) = birthday_height {
@@ -278,7 +288,9 @@ impl PurseSession {
             auto_stake: false,
             liquid_reserve_atoms: Atoms::from_dcr_cents(500, 0).0,
         };
-        Ok(Self::finish_open(entry, params, loader, wallet, start_spv, on_update))
+        Ok(Self::finish_open(
+            entry, params, loader, wallet, start_spv, on_update,
+        ))
     }
 
     /// Creates a watching-only wallet from an extended public key (`dpub...`).
@@ -320,7 +332,9 @@ impl PurseSession {
             auto_stake: false,
             liquid_reserve_atoms: 0,
         };
-        Ok(Self::finish_open(entry, params, loader, wallet, start_spv, on_update))
+        Ok(Self::finish_open(
+            entry, params, loader, wallet, start_spv, on_update,
+        ))
     }
 
     /// Opens an existing `wallet.redb` entry from the registry and starts SPV sync.
@@ -341,7 +355,9 @@ impl PurseSession {
         let wallet = loader
             .open_existing_wallet(INSECURE_PUB_PASSPHRASE.as_bytes())
             .map_err(|err| format!("Failed to open wallet \"{}\": {err}", entry.name))?;
-        Ok(Self::finish_open(entry, params, loader, wallet, start_spv, on_update))
+        Ok(Self::finish_open(
+            entry, params, loader, wallet, start_spv, on_update,
+        ))
     }
 
     fn finish_open(
@@ -567,7 +583,10 @@ impl PurseSession {
     pub fn set_socks5_addr(&mut self, addr: &str) -> Result<String, String> {
         let trimmed = addr.trim();
         if !trimmed.contains(':') {
-            return Err("SOCKS5 proxy address must be in host:port format (e.g. 127.0.0.1:9050)".to_string());
+            return Err(
+                "SOCKS5 proxy address must be in host:port format (e.g. 127.0.0.1:9050)"
+                    .to_string(),
+            );
         }
         self.socks5_addr = trimmed.to_string();
         if self.tor_mode == TorMode::ExternalSocks5 {
@@ -596,7 +615,10 @@ impl PurseSession {
                 "Managed dcroxide full node launched — connecting over loopback TLS RPC".to_string()
             }
             SyncBackendMode::ExternalRpc => {
-                format!("Sync backend switched to External RPC ({})", self.external_rpc_addr)
+                format!(
+                    "Sync backend switched to External RPC ({})",
+                    self.external_rpc_addr
+                )
             }
         })
     }
@@ -669,7 +691,11 @@ impl PurseSession {
             }
         }
         if lines.is_empty() {
-            let sync = self.sync_state.lock().map(|g| g.clone()).unwrap_or_default();
+            let sync = self
+                .sync_state
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             lines.push(format!(
                 "[spv] {} ({} peers · height #{})",
                 sync.stage, sync.peer_count, sync.block_height
@@ -713,7 +739,9 @@ impl PurseSession {
                 if let Ok(mut g) = self.sync_state.lock() {
                     g.synced = false;
                     g.stage = match self.tor_mode {
-                        TorMode::BuiltInArti => "SPV waiting for Built-In Tor (Arti)...".to_string(),
+                        TorMode::BuiltInArti => {
+                            "SPV waiting for Built-In Tor (Arti)...".to_string()
+                        }
                         TorMode::ExternalSocks5 => {
                             format!("SPV connecting via SOCKS5 ({})...", self.socks5_addr)
                         }
@@ -742,11 +770,9 @@ impl PurseSession {
                             b.auth_secret().to_string(),
                         )
                     }),
-                    TorMode::ExternalSocks5 => Some((
-                        self.socks5_addr.clone(),
-                        String::new(),
-                        String::new(),
-                    )),
+                    TorMode::ExternalSocks5 => {
+                        Some((self.socks5_addr.clone(), String::new(), String::new()))
+                    }
                 };
                 let cfg = ManagedNodeConfig {
                     binary_path: None,
@@ -1058,10 +1084,9 @@ impl PurseSession {
         }
         let (source_account, _) = self.default_spend_account();
         let change_account = self.default_change_account(source_account);
-        let backend = self
-            .wallet
-            .network_backend()
-            .map_err(|_| "Wallet must be synced to the network before purchasing tickets".to_string())?;
+        let backend = self.wallet.network_backend().map_err(|_| {
+            "Wallet must be synced to the network before purchasing tickets".to_string()
+        })?;
         let mut req = PurchaseTicketsRequest {
             count: 1,
             source_account,
@@ -1523,7 +1548,10 @@ impl PurseSession {
         let mut hashes = Vec::new();
         let _ = self.wallet.get_tickets(None, None, |summaries, _hdr| {
             for s in summaries {
-                if matches!(s.status, PurseTicketStatus::Live | PurseTicketStatus::Unspent) {
+                if matches!(
+                    s.status,
+                    PurseTicketStatus::Live | PurseTicketStatus::Unspent
+                ) {
                     hashes.push(s.ticket.hash);
                 }
             }
@@ -1751,7 +1779,11 @@ impl PurseSession {
     /// # Errors
     /// Returns an error if the wallet is locked, the address/amount is invalid,
     /// or spendable funds are insufficient.
-    pub fn preview_send(&self, recipient_raw: &str, amount_str: &str) -> Result<SendPreview, String> {
+    pub fn preview_send(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+    ) -> Result<SendPreview, String> {
         if self.wallet.watching_only() {
             return Err("Watch-only wallets cannot sign or send transactions".to_string());
         }
@@ -1848,11 +1880,15 @@ impl PurseSession {
     /// # Errors
     /// Returns an error if the hash is invalid or the transaction is mined.
     pub fn abandon_transaction(&self, txid: &str) -> Result<String, String> {
-        let hash = Hash::from_str(txid.trim()).map_err(|_| "Invalid transaction hash".to_string())?;
+        let hash =
+            Hash::from_str(txid.trim()).map_err(|_| "Invalid transaction hash".to_string())?;
         self.wallet
             .abandon_transaction(&hash)
             .map_err(|err| format!("Could not abandon transaction: {err}"))?;
-        Ok(format!("Abandoned transaction {}", truncate_middle(txid.trim(), 8, 6)))
+        Ok(format!(
+            "Abandoned transaction {}",
+            truncate_middle(txid.trim(), 8, 6)
+        ))
     }
 
     /// Changes the wallet's private encryption passphrase via
@@ -2127,11 +2163,7 @@ impl PurseSession {
             .max(u32::try_from(tip_height.max(0)).unwrap_or(0));
 
         let (epoch_number, next_epoch_in) = current_mix_epoch(self.wallet.mixpool().epoch_secs());
-        let mix_live = self
-            .mix_state
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let mix_live = self.mix_state.lock().map(|g| g.clone()).unwrap_or_default();
         let locked = self.wallet.locked();
 
         let stake_info = self.wallet.stake_info().unwrap_or_default();
@@ -2168,14 +2200,21 @@ impl PurseSession {
                 format!("{:.1}%", v.fee_percent),
                 format!("{:.2}%", v.uptime * 100.0),
             ),
-            None => ("Auto-VSP (click Sync VSPs)".to_string(), "—".to_string(), "—".to_string()),
+            None => (
+                "Auto-VSP (click Sync VSPs)".to_string(),
+                "—".to_string(),
+                "—".to_string(),
+            ),
         };
 
         let arti_status = self.arti_bridge.as_ref().map(ArtiBridge::status);
-        let arti_bootstrap_pct = arti_status
-            .as_ref()
-            .map(|s| s.bootstrap_pct)
-            .unwrap_or(if self.tor_mode == TorMode::BuiltInArti { 0 } else { 100 });
+        let arti_bootstrap_pct = arti_status.as_ref().map(|s| s.bootstrap_pct).unwrap_or(
+            if self.tor_mode == TorMode::BuiltInArti {
+                0
+            } else {
+                100
+            },
+        );
         let sync_stage = if self.tor_mode == TorMode::BuiltInArti
             && let Some(ref ast) = arti_status
             && !ast.ready
@@ -2186,7 +2225,11 @@ impl PurseSession {
         };
 
         WalletSnapshot {
-            wallet_name: format!("{} ({})", self.entry.name, self.entry.network.display_name()),
+            wallet_name: format!(
+                "{} ({})",
+                self.entry.name,
+                self.entry.network.display_name()
+            ),
             locked,
             hide_balances: self.hide_balances,
             theme: self.theme,
@@ -2276,12 +2319,7 @@ impl PurseSession {
                 };
                 let full_hash = s.ticket.hash.to_string();
                 let short_hash = truncate_middle(&full_hash, 6, 4);
-                let price: i64 = s
-                    .ticket
-                    .my_outputs
-                    .first()
-                    .map(|o| o.amount.0)
-                    .unwrap_or(0);
+                let price: i64 = s.ticket.my_outputs.first().map(|o| o.amount.0).unwrap_or(0);
                 let (vsp_host, fee_paid) = match self.wallet.new_vsp_ticket(s.ticket.hash) {
                     Ok(vt) => match vt.vsp_ticket_info() {
                         Ok(info) => (
@@ -2377,40 +2415,39 @@ impl PurseSession {
                     None
                 };
 
-                let (kind, display_amount, counterparty) = if let Some((_, mix_amt, mix_cnt)) =
-                    coinjoin_info
-                {
-                    let my_mixed: i64 = tx
-                        .my_outputs
-                        .iter()
-                        .filter(|o| o.amount.0 == mix_amt)
-                        .map(|o| o.amount.0)
-                        .sum();
-                    let vol = if my_mixed > 0 { my_mixed } else { mix_amt };
-                    (
-                        TxKind::CoinJoinMix,
-                        Atoms(vol),
-                        format!("{mix_cnt} mixed outputs"),
-                    )
-                } else {
-                    let kind = match tx.tx_type {
-                        TransactionType::TicketPurchase => TxKind::TicketPurchase,
-                        TransactionType::Vote => TxKind::TicketVote,
-                        TransactionType::Revocation => TxKind::SelfTransfer,
-                        TransactionType::Regular | TransactionType::Coinbase => {
-                            if total_in == 0 {
-                                TxKind::Received
-                            } else if net < 0 {
-                                TxKind::Sent
-                            } else {
-                                TxKind::SelfTransfer
+                let (kind, display_amount, counterparty) =
+                    if let Some((_, mix_amt, mix_cnt)) = coinjoin_info {
+                        let my_mixed: i64 = tx
+                            .my_outputs
+                            .iter()
+                            .filter(|o| o.amount.0 == mix_amt)
+                            .map(|o| o.amount.0)
+                            .sum();
+                        let vol = if my_mixed > 0 { my_mixed } else { mix_amt };
+                        (
+                            TxKind::CoinJoinMix,
+                            Atoms(vol),
+                            format!("{mix_cnt} mixed outputs"),
+                        )
+                    } else {
+                        let kind = match tx.tx_type {
+                            TransactionType::TicketPurchase => TxKind::TicketPurchase,
+                            TransactionType::Vote => TxKind::TicketVote,
+                            TransactionType::Revocation => TxKind::SelfTransfer,
+                            TransactionType::Regular | TransactionType::Coinbase => {
+                                if total_in == 0 {
+                                    TxKind::Received
+                                } else if net < 0 {
+                                    TxKind::Sent
+                                } else {
+                                    TxKind::SelfTransfer
+                                }
                             }
-                        }
+                        };
+                        let cp = block_height
+                            .map_or_else(|| "Mempool".to_string(), |h| format!("Block #{h}"));
+                        (kind, Atoms(net), cp)
                     };
-                    let cp = block_height
-                        .map_or_else(|| "Mempool".to_string(), |h| format!("Block #{h}"));
-                    (kind, Atoms(net), cp)
-                };
                 let acct_idx = tx
                     .my_outputs
                     .first()
@@ -2639,16 +2676,22 @@ fn spawn_spv_thread(
         .spawn(move || {
             let mixing_hook: Arc<dyn SpvMixingHook> =
                 Arc::new(WalletSpvMixingHook::new(Arc::clone(&wallet)));
-            spv_sync_loop(&ctx, wallet, addr_book, opts, move |syncer: Option<Arc<Syncer>>| {
-                let Some(syncer) = syncer else {
-                    return;
-                };
-                syncer.set_mixing_hook(Some(Arc::clone(&mixing_hook)));
-                syncer.set_notifications(Some(build_spv_notifications(
-                    Arc::clone(&sync_state),
-                    on_update.clone(),
-                )));
-            });
+            spv_sync_loop(
+                &ctx,
+                wallet,
+                addr_book,
+                opts,
+                move |syncer: Option<Arc<Syncer>>| {
+                    let Some(syncer) = syncer else {
+                        return;
+                    };
+                    syncer.set_mixing_hook(Some(Arc::clone(&mixing_hook)));
+                    syncer.set_notifications(Some(build_spv_notifications(
+                        Arc::clone(&sync_state),
+                        on_update.clone(),
+                    )));
+                },
+            );
         })
         .ok()
 }
@@ -2924,19 +2967,38 @@ mod tests {
         let addr1 = session.next_receive_address().unwrap();
         let addr2 = session.next_receive_address().unwrap();
         assert_ne!(addr1, addr2);
-        assert!(session.validate_address(&addr1).unwrap().contains("belongs to this wallet"));
+        assert!(
+            session
+                .validate_address(&addr1)
+                .unwrap()
+                .contains("belongs to this wallet")
+        );
 
         // Real Base64 message sign & verify roundtrip (valid + tampered)
         let sig = session.sign_message(&addr1, "Decred Koban M2").unwrap();
-        assert!(session.verify_message(&addr1, "Decred Koban M2", &sig).unwrap());
-        assert!(!session.verify_message(&addr1, "Tampered message", &sig).unwrap());
+        assert!(
+            session
+                .verify_message(&addr1, "Decred Koban M2", &sig)
+                .unwrap()
+        );
+        assert!(
+            !session
+                .verify_message(&addr1, "Tampered message", &sig)
+                .unwrap()
+        );
 
         // Real BIP0044 account creation, xpub export, and rename
         let xpub0 = session.account_xpub(0).unwrap();
         assert!(!xpub0.is_empty());
         session.create_account("Savings").unwrap();
         session.rename_account(1, "Vault").unwrap();
-        assert!(session.snapshot().accounts.iter().any(|a| a.name == "Vault"));
+        assert!(
+            session
+                .snapshot()
+                .accounts
+                .iter()
+                .any(|a| a.name == "Vault")
+        );
 
         // Real private passphrase change + re-unlock
         session
@@ -2994,7 +3056,10 @@ mod tests {
         assert_eq!(listed[0].name, "Test Simnet");
         assert!(listed[0].auto_mix);
         assert!(listed[0].auto_stake);
-        assert_eq!(listed[0].liquid_reserve_atoms, Atoms::from_dcr_cents(250, 0).0);
+        assert_eq!(
+            listed[0].liquid_reserve_atoms,
+            Atoms::from_dcr_cents(250, 0).0
+        );
 
         let reopened = PurseSession::open_existing(entry, false, None).unwrap();
         let reopened_snap = reopened.snapshot();

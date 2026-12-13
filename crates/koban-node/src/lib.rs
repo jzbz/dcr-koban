@@ -94,12 +94,9 @@ impl ManagedNodeSupervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().map_err(|err| {
-            format!(
-                "Failed to launch managed node ({}): {err}",
-                bin.display()
-            )
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("Failed to launch managed node ({}): {err}", bin.display()))?;
 
         let binary_name = bin
             .file_name()

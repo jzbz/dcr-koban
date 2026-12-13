@@ -396,8 +396,7 @@ impl MockWalletEngine {
 
         self.snapshot.balances.spendable.0 -= total_needed;
         if self.snapshot.mix.enabled {
-            self.snapshot.balances.mixed.0 =
-                (self.snapshot.balances.mixed.0 - total_needed).max(0);
+            self.snapshot.balances.mixed.0 = (self.snapshot.balances.mixed.0 - total_needed).max(0);
         } else {
             self.snapshot.balances.unmixed.0 =
                 (self.snapshot.balances.unmixed.0 - total_needed).max(0);
@@ -414,7 +413,11 @@ impl MockWalletEngine {
 
         self.tx_counter += 1;
         let short_recip = if recipient.len() > 12 {
-            format!("{}...{}", &recipient[..6], &recipient[recipient.len() - 5..])
+            format!(
+                "{}...{}",
+                &recipient[..6],
+                &recipient[recipient.len() - 5..]
+            )
         } else {
             recipient.to_string()
         };
@@ -594,10 +597,7 @@ impl MockWalletEngine {
             VoteChoice::No => "No",
             VoteChoice::Abstain => "Abstain",
         };
-        Ok(format!(
-            "Treasury spend {} set to {label}",
-            ts.hash
-        ))
+        Ok(format!("Treasury spend {} set to {label}", ts.hash))
     }
 
     /// Creates a new BIP0044 account.
@@ -691,7 +691,11 @@ impl MockWalletEngine {
     ///
     /// # Errors
     /// Returns a validation error if locked, address invalid, or insufficient balance.
-    pub fn preview_send(&self, recipient: &str, amount_str: &str) -> Result<crate::SendPreview, String> {
+    pub fn preview_send(
+        &self,
+        recipient: &str,
+        amount_str: &str,
+    ) -> Result<crate::SendPreview, String> {
         if self.snapshot.locked {
             return Err("Unlock wallet before sending DCR".to_string());
         }
@@ -774,8 +778,7 @@ impl MockWalletEngine {
 
     /// Runs a simulated atomic verified `.redb` snapshot backup.
     pub fn run_verified_backup(&mut self) -> String {
-        self.snapshot.last_backup_label =
-            "Verified just now · BLAKE-256 digest OK".to_string();
+        self.snapshot.last_backup_label = "Verified just now · BLAKE-256 digest OK".to_string();
         "Atomic wallet.redb backup created and verified (BLAKE-256 OK)".to_string()
     }
 }

@@ -1,0 +1,81 @@
+name: Release checksums
+
+# One SHA256SUMS over every artifact in a release, written after all assets
+# (including the Developer ID signed/notarized macOS bundle) are attached.
+#
+#   1. tag        -> release.yml builds and attaches what CI can, as a draft
+#   2. by hand    -> sign and notarize the macOS bundle, upload it to the draft
+#   3. this       -> hash everything attached, upload SHA256SUMS
+#   4. by hand    -> gpg --detach-sign --armor SHA256SUMS, upload SHA256SUMS.asc
+#   5. by hand    -> publish the draft
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag whose release assets to hash (e.g. v0.1.0)"
+        required: true
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  checksums:
+    name: Hash every attached artifact
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Collect, hash and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name') || {
+            echo "::error::could not read the release for $TAG."
+            exit 1
+          }
+
+          if grep -qx 'SHA256SUMS.asc' <<<"$assets"; then
+            echo "::error::$TAG already has SHA256SUMS.asc. Delete it first before re-hashing:"
+            echo "::error::  gh release delete-asset $TAG SHA256SUMS.asc --repo $GITHUB_REPOSITORY"
+            exit 1
+          fi
+
+          mkdir -p dist && cd dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern '*' --clobber
+          rm -f SHA256SUMS SHA256SUMS.asc
+
+          shopt -s nullglob dotglob
+          files=(*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::$TAG has no assets to hash"
+            exit 1
+          fi
+
+          ls -lh
+          sha256sum -- "${files[@]}" > SHA256SUMS
+          echo "--- SHA256SUMS ---"
+          cat SHA256SUMS
+
+          gh release upload "$TAG" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+          {
+            echo "## SHA256SUMS written for $TAG"
+            echo
+            echo "Covering ${#files[@]} artifact(s):"
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -39,7 +39,11 @@ pub fn http_get(url: &str, dial: Option<&DialFn>) -> Result<Vec<u8>, String> {
 /// # Errors
 /// Returns a user-facing error on malformed URL, TLS failure, timeout, or
 /// non-`2xx` HTTP status.
-pub fn http_post_json(url: &str, json_body: &[u8], dial: Option<&DialFn>) -> Result<Vec<u8>, String> {
+pub fn http_post_json(
+    url: &str,
+    json_body: &[u8],
+    dial: Option<&DialFn>,
+) -> Result<Vec<u8>, String> {
     http_request("POST", url, Some(json_body), dial)
 }
 
@@ -281,7 +285,8 @@ mod tests {
         assert_eq!(port, 443);
         assert_eq!(path, "/?c=vsp");
 
-        let (https2, host2, port2, path2) = parse_url("http://127.0.0.1:8080/api/v3/vspinfo").unwrap();
+        let (https2, host2, port2, path2) =
+            parse_url("http://127.0.0.1:8080/api/v3/vspinfo").unwrap();
         assert!(!https2);
         assert_eq!(host2, "127.0.0.1");
         assert_eq!(port2, 8080);

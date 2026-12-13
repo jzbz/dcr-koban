@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>pw.dcr.Koban</id>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>ISC</project_license>
+  <name>Decred Koban</name>
+  <summary>Pure-Rust Decred desktop wallet with SPV, StakeShuffle privacy, automated staking, and built-in Tor</summary>
+  <description>
+    <p>
+      Decred Koban is a native Rust desktop wallet for Decred powered by dcr-purse,
+      dcroxide, Arti, and Slint. It offers zero-config SPV sync, optional managed
+      dcroxide full-node supervision, one-click StakeShuffle CoinJoin privacy,
+      automated liquid-reserve PoS staking with Auto-VSP selection, Politeia and
+      on-chain governance voting, and fail-closed built-in Tor (Arti) or external
+      SOCKS5 routing.
+    </p>
+  </description>
+  <launchable type="desktop-id">pw.dcr.Koban.desktop</launchable>
+  <url type="homepage">https://koban.dcr.pw/</url>
+  <url type="vcs-browser">https://github.com/jzbz/dcr-koban</url>
+  <url type="bugtracker">https://github.com/jzbz/dcr-koban/issues</url>
+  <developer id="pw.dcr">
+    <name>The Decred Koban developers</name>
+  </developer>
+  <provides>
+    <binary>dcr-koban</binary>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-12">
+      <description>
+        <p>Initial release of Decred Koban with SPV sync, StakeShuffle privacy, automated PoS staking, Politeia and on-chain governance, managed dcroxide full-node support, and built-in Tor via Arti.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1" />
+</component>

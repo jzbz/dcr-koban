@@ -1,0 +1,240 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+//! End-to-end integration, security, and privacy-leak tests for `koban-core`
+//! running against real in-process `dcr-purse` (`wallet.redb`) databases.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use koban_core::{
+    AppSettings, BlockExplorer, GeneratedSeed, NetworkKind, PurseSession, SyncBackendMode,
+    ThemeMode, TorMode, VoteChoice, WalletRegistry,
+};
+
+fn unique_test_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("koban-m7-{tag}-{}-{nanos}", std::process::id()))
+}
+
+#[test]
+fn end_to_end_wallet_xpub_watch_only_and_security_boundaries() {
+    let dir = unique_test_dir("watch-only");
+    let registry = WalletRegistry::new(dir.clone());
+    let seed = GeneratedSeed::generate().expect("generate 33-word PGP seed");
+
+    // 1. Create a real Simnet wallet, unlock, export real BIP0044 xpub, sign & verify.
+    let mut full = PurseSession::create_new(
+        &registry,
+        "Sovereign Primary",
+        NetworkKind::Simnet,
+        seed.bytes.as_bytes(),
+        b"alpha-passphrase-99",
+        false,
+        None,
+    )
+    .expect("create primary wallet");
+    full.unlock("alpha-passphrase-99").expect("unlock primary");
+
+    let addr = full
+        .next_receive_address()
+        .expect("derive fresh simnet address");
+    assert!(addr.starts_with('S'));
+    let sig = full
+        .sign_message(&addr, "Decred Koban M7 integration check")
+        .expect("sign message");
+    assert!(
+        full.verify_message(&addr, "Decred Koban M7 integration check", &sig)
+            .expect("verify valid sig")
+    );
+    assert!(
+        !full
+            .verify_message(&addr, "tampered payload", &sig)
+            .expect("verify tampered sig")
+    );
+
+    let snap = full.snapshot();
+    let default_xpub = snap
+        .accounts
+        .iter()
+        .find(|a| a.index == 0)
+        .map(|a| a.xpub_full.clone())
+        .expect("default account present");
+    assert!(
+        !default_xpub.is_empty(),
+        "default account must expose real extended public key"
+    );
+
+    // 2. Import that xpub as a watch-only wallet and verify all private-key operations fail safely.
+    let mut watch = PurseSession::create_watch_only(
+        &registry,
+        "Cold Watch Mirror",
+        NetworkKind::Simnet,
+        &default_xpub,
+        false,
+        None,
+    )
+    .expect("create watch-only wallet from xpub");
+
+    assert!(watch.snapshot().network.watch_only);
+    assert!(watch.unlock("alpha-passphrase-99").is_err());
+    assert!(watch.toggle_auto_mix().is_err());
+    assert!(watch.toggle_auto_staking().is_err());
+    assert!(watch.buy_ticket_now().is_err());
+    assert!(watch.vote_proposal(0, VoteChoice::Yes).is_err());
+
+    // Watch-only can still derive valid receive addresses on the same network.
+    let watch_addr = watch
+        .next_receive_address()
+        .expect("derive watch-only addr");
+    assert!(watch_addr.starts_with('S'));
+
+    drop(watch);
+    drop(full);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strict_privacy_mode_blocks_all_optional_external_services() {
+    let dir = unique_test_dir("strict-privacy");
+    let registry = WalletRegistry::new(dir.clone());
+    let seed = GeneratedSeed::generate().expect("generate seed");
+
+    let mut sess = PurseSession::create_new(
+        &registry,
+        "Strict Privacy Vault",
+        NetworkKind::Mainnet,
+        seed.bytes.as_bytes(),
+        b"strict-pass-1234",
+        false,
+        None,
+    )
+    .expect("create mainnet wallet");
+
+    sess.toggle_strict_privacy();
+    let snap = sess.snapshot();
+    assert!(snap.network.strict_privacy);
+    assert_eq!(snap.usd_cents_per_dcr, 0);
+
+    // Politeia sync, Politeia voting, and DCR/USD spot price must all refuse immediately.
+    let pi_err = sess.sync_politeia().unwrap_err();
+    assert!(pi_err.contains("Strict Privacy"));
+
+    let rate_err = sess.refresh_exchange_rate().unwrap_err();
+    assert!(rate_err.contains("Strict Privacy"));
+
+    sess.unlock("strict-pass-1234").expect("unlock");
+    let vote_err = sess.vote_proposal(0, VoteChoice::Yes).unwrap_err();
+    assert!(vote_err.contains("Strict Privacy"));
+
+    drop(sess);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settings_persistence_and_external_socks5_dialer_routing() {
+    let dir = unique_test_dir("settings-socks5");
+    let registry = WalletRegistry::new(dir.clone());
+    let seed = GeneratedSeed::generate().expect("generate seed");
+
+    let saved = AppSettings {
+        theme: ThemeMode::WashiInk,
+        sync_mode: SyncBackendMode::Spv,
+        tor_mode: TorMode::ExternalSocks5,
+        block_explorer: BlockExplorer::DcrdataOrg,
+        socks5_addr: "127.0.0.1:19991".to_string(),
+        strict_privacy: false,
+        external_rpc_addr: "127.0.0.1:19109".to_string(),
+        external_rpc_user: "koban".to_string(),
+        external_rpc_cert_path: String::new(),
+    };
+    saved.save(registry.root_dir()).expect("save settings.toml");
+    let reloaded = AppSettings::load(registry.root_dir());
+    assert_eq!(reloaded, saved);
+
+    let mut sess = PurseSession::create_new(
+        &registry,
+        "Proxy Routed Wallet",
+        NetworkKind::Testnet3,
+        seed.bytes.as_bytes(),
+        b"proxy-pass-1234",
+        false,
+        None,
+    )
+    .expect("create wallet");
+    sess.apply_settings(&reloaded);
+
+    let snap = sess.snapshot();
+    assert_eq!(snap.theme, ThemeMode::WashiInk);
+    assert_eq!(snap.network.tor_mode, TorMode::ExternalSocks5);
+    assert_eq!(snap.network.block_explorer, BlockExplorer::DcrdataOrg);
+    assert_eq!(snap.network.socks5_addr, "127.0.0.1:19991");
+
+    // Attempting an outbound dial with a closed local SOCKS5 port must fail through the proxy
+    // rather than falling back to clearnet.
+    let dial = sess
+        .active_dial_fn()
+        .expect("build socks5 dial fn")
+        .expect("socks5 dial fn present");
+    let ctx = purse_ctx::Ctx::background();
+    let err = dial(&ctx, "api.decred.org:443").unwrap_err();
+    assert!(
+        err.to_string().contains("proxy dial"),
+        "expected proxy dial error without clearnet fallback, got: {err}"
+    );
+
+    // Rejects malformed proxy addresses cleanly.
+    assert!(sess.set_socks5_addr("missing-port").is_err());
+
+    drop(sess);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn backup_verification_and_restore_from_seed_roundtrip() {
+    let dir = unique_test_dir("backup-restore");
+    let registry = WalletRegistry::new(dir.clone());
+    let seed = GeneratedSeed::generate().expect("generate seed");
+    let mnemonic = seed.mnemonic.clone();
+
+    let orig = PurseSession::create_new(
+        &registry,
+        "Original Wallet",
+        NetworkKind::Simnet,
+        seed.bytes.as_bytes(),
+        b"backup-pass-123",
+        false,
+        None,
+    )
+    .expect("create original");
+    let first_addr = orig.next_receive_address().expect("derive addr 0");
+    let mut orig = orig;
+    let backup_msg = orig.run_verified_backup().expect("run verified backup");
+    assert!(backup_msg.contains("BLAKE-256"));
+    drop(orig);
+
+    // Restore from the 33-word PGP mnemonic into a second wallet and verify identical deterministic address.
+    let restored = PurseSession::restore_from_seed(
+        &registry,
+        "Restored Wallet",
+        NetworkKind::Simnet,
+        &mnemonic,
+        b"restored-pass-456",
+        None,
+        false,
+        None,
+    )
+    .expect("restore from mnemonic");
+    let restored_addr = restored
+        .next_receive_address()
+        .expect("derive restored addr 0");
+    assert_eq!(first_addr, restored_addr);
+
+    drop(restored);
+    let _ = fs::remove_dir_all(&dir);
+}

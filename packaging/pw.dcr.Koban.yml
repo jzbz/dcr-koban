@@ -1,0 +1,61 @@
+# Flatpak manifest for Decred Koban.
+#
+# Flathub builds with no network access, so every crate (including pinned git
+# dependencies) is declared up front in cargo-sources.json (generated from
+# Cargo.lock by packaging/cargo-sources.py) and cargo runs --offline against
+# a vendored registry.
+app-id: pw.dcr.Koban
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: dcr-koban
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/dcr-koban/cargo
+
+finish-args:
+  # Wayland first, X11 as the fallback; shared IPC is needed for X11.
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # Hardware-accelerated GPU rendering (OpenGL/Vulkan via femtovg/wgpu),
+  # with automatic software fallback.
+  - --device=dri
+  # Required for Decred SPV peers, StakeShuffle mixpool, VSPs, Politeia,
+  # and built-in Tor (Arti) guard connections.
+  - --share=network
+
+modules:
+  - name: dcr-koban
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_NET_OFFLINE: 'true'
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline build --release --verbose -p koban-app
+      - install -Dm755 target/release/dcr-koban /app/bin/dcr-koban
+      - install -Dm644 packaging/linux/pw.dcr.Koban.desktop
+        /app/share/applications/pw.dcr.Koban.desktop
+      - install -Dm644 packaging/linux/pw.dcr.Koban.metainfo.xml
+        /app/share/metainfo/pw.dcr.Koban.metainfo.xml
+      - install -Dm644 packaging/icons/pw.dcr.Koban-64.png
+        /app/share/icons/hicolor/64x64/apps/pw.dcr.Koban.png
+      - install -Dm644 packaging/icons/pw.dcr.Koban-128.png
+        /app/share/icons/hicolor/128x128/apps/pw.dcr.Koban.png
+      - install -Dm644 packaging/icons/pw.dcr.Koban-256.png
+        /app/share/icons/hicolor/256x256/apps/pw.dcr.Koban.png
+      - install -Dm644 packaging/icons/pw.dcr.Koban.svg
+        /app/share/icons/hicolor/scalable/apps/pw.dcr.Koban.svg
+    sources:
+      - type: git
+        url: https://github.com/jzbz/dcr-koban.git
+        tag: v0.1.0
+        # Rewritten by release.yml to `git rev-parse HEAD` before building;
+        # pin to the tagged commit when cutting a Flathub submission.
+        commit: 0000000000000000000000000000000000000000
+      - cargo-sources.json

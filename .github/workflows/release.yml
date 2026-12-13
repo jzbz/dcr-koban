@@ -1,0 +1,566 @@
+# Builds Flatpak bundles + Linux runtime tarballs (x86_64 & aarch64),
+# Windows x86_64 standalone + Inno Setup 7.1.0 installer, and unsigned
+# macOS universal .app bundle, attaching Linux & Windows assets to a draft
+# GitHub Release (macOS is signed/notarized offline via packaging/macos-sign.sh
+# and SHA256SUMS is generated afterwards by checksums.yml).
+#
+# Only GitHub-owned actions pinned to full commit SHAs; no cargo cache restored.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag or commit to build"
+        required: true
+
+concurrency:
+  group: release-${{ inputs.ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUNTIME_VERSION: "26.08"
+  TAG: ${{ inputs.ref || github.ref_name }}
+
+jobs:
+  resolve:
+    name: Resolve the commit to build
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Resolve
+        id: resolve
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          tag=
+          if tagged=$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}"); then
+            if [ "$tagged" != "$head" ]; then
+              echo "::error::$TAG names $tagged, but the checkout is $head"
+              exit 1
+            fi
+            tag=$TAG
+          fi
+          echo "sha=$head" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "building $head${tag:+ as $tag}"
+
+  version:
+    name: Tag matches the version
+    needs: resolve
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Compare the tag with Cargo.toml and the metainfo
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            v*) ;;
+            *)
+              echo "$TAG is not a release tag; there is no version to compare"
+              exit 0
+              ;;
+          esac
+          python3 - "${TAG#v}" <<'PY'
+          import sys, tomllib
+          import xml.etree.ElementTree as ET
+
+          want = sys.argv[1]
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)["workspace"]["package"]["version"]
+          metainfo = "packaging/linux/pw.dcr.Koban.metainfo.xml"
+          releases = [r.get("version") for r in ET.parse(metainfo).getroot().iter("release")]
+
+          ok = True
+          if cargo != want:
+              print(f"::error::the tag says {want} but Cargo.toml's workspace version is {cargo}")
+              ok = False
+          if want not in releases:
+              print(f"::error::{metainfo} has no <release version=\"{want}\">; it lists {', '.join(releases) or 'none'}")
+              ok = False
+          if not ok:
+              sys.exit(1)
+          print(f"{want}: Cargo.toml and the metainfo agree")
+          PY
+
+  bundle:
+    name: Flatpak (${{ matrix.arch }})
+    needs: [resolve, version]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x86_64 }
+          - { os: ubuntu-26.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install flatpak-builder
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          opts=(
+            -o Acquire::Retries=2
+            -o Acquire::http::Timeout=15
+            -o Acquire::https::Timeout=15
+            -o Acquire::Languages=none
+          )
+          attempts=2
+          for attempt in $(seq 1 $attempts); do
+            rc=0
+            sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15s 180s \
+              apt-get "${opts[@]}" update || rc=$?
+            if [ "$rc" -eq 0 ] || [ "$attempt" -eq "$attempts" ]; then
+              rc=0
+              sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15s 300s \
+                apt-get "${opts[@]}" install -y flatpak flatpak-builder || rc=$?
+              if [ "$rc" -ne 0 ]; then
+                sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 60s \
+                  dpkg --configure -a || true
+              fi
+            fi
+            if [ "$rc" -eq 0 ]; then
+              exit 0
+            fi
+            echo "::warning::apt attempt $attempt failed with $rc"
+            if [ "$attempt" -lt "$attempts" ]; then sleep 5; fi
+          done
+          echo "::error::apt failed twice"
+          exit 1
+
+      - name: Install the freedesktop runtime and the Rust SDK extension
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          flatpak remote-add --if-not-exists --user \
+            flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+
+          attempts=3
+          for attempt in $(seq 1 $attempts); do
+            rc=0
+            flatpak install --user --noninteractive --arch=${{ matrix.arch }} flathub \
+              org.freedesktop.Platform//"$RUNTIME_VERSION" \
+              org.freedesktop.Sdk//"$RUNTIME_VERSION" \
+              org.freedesktop.Sdk.Extension.rust-stable//"$RUNTIME_VERSION" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              exit 0
+            fi
+            echo "::warning::flatpak install attempt $attempt failed with $rc"
+            if [ "$attempt" -lt "$attempts" ]; then sleep 120; fi
+          done
+          echo "::error::could not install Flatpak runtime after $attempts attempts"
+          exit 1
+
+      - name: Generate the offline cargo sources
+        run: python3 packaging/cargo-sources.py > packaging/cargo-sources.json
+
+      - name: Point the manifest at this commit
+        env:
+          BUILD_SHA: ${{ needs.resolve.outputs.sha }}
+          BUILD_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$BUILD_SHA" ]; then
+            echo "::error::the checkout is $head, but resolve named $BUILD_SHA"
+            exit 1
+          fi
+          python3 - "$head" "$BUILD_TAG" <<'PY'
+          import pathlib, re, sys
+          sha, tag = sys.argv[1], sys.argv[2]
+          p = pathlib.Path("packaging/pw.dcr.Koban.yml")
+          s = p.read_text()
+          s, n = re.subn(r"^        commit: [0-9a-f]{40}$",
+                         f"        commit: {sha}", s, flags=re.M)
+          assert n == 1, f"expected one commit: line in manifest, found {n}"
+          if tag:
+              s, n = re.subn(r"^        tag: \S+$", f"        tag: {tag}", s, flags=re.M)
+          else:
+              s, n = re.subn(r"^        tag: \S+\n", "", s, flags=re.M)
+          assert n == 1, f"expected one tag: line in manifest, found {n}"
+          p.write_text(s)
+          print(f"building {sha} as {tag}" if tag else f"building {sha}, untagged")
+          PY
+
+      - name: Build
+        timeout-minutes: 60
+        run: |
+          flatpak-builder --force-clean --disable-rofiles-fuse \
+            --arch=${{ matrix.arch }} --repo=repo build \
+            packaging/pw.dcr.Koban.yml
+
+      - name: Bundle
+        run: |
+          set -euo pipefail
+          NAME="dcr-koban-${TAG}-${{ matrix.arch }}.flatpak"
+          flatpak build-bundle --arch=${{ matrix.arch }} \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            repo "$NAME" pw.dcr.Koban master
+          sha256sum "$NAME"
+          ls -lh "$NAME"
+
+      - name: Archive
+        run: |
+          set -euo pipefail
+          ROOT="dcr-koban-${TAG}-linux-${{ matrix.arch }}"
+          STAGE=$(mktemp -d)
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$STAGE/$ROOT"
+          cp -a build/files/. "$STAGE/$ROOT/"
+          rm -rf "$STAGE/$ROOT/lib/debug" "$STAGE/$ROOT/manifest.json" "$STAGE/$ROOT/share/app-info"
+          rmdir --ignore-fail-on-non-empty "$STAGE/$ROOT/lib" 2>/dev/null || true
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            -C "$STAGE" -czf "${ROOT}.tar.gz" "$ROOT"
+          sha256sum "${ROOT}.tar.gz"
+          ls -lh "${ROOT}.tar.gz"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: flatpak-${{ matrix.arch }}
+          path: |
+            dcr-koban-${{ env.TAG }}-${{ matrix.arch }}.flatpak
+            dcr-koban-${{ env.TAG }}-linux-${{ matrix.arch }}.tar.gz
+
+  windows:
+    name: Windows (x86_64)
+    needs: [resolve, version]
+    timeout-minutes: 60
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Build
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p koban-app
+
+      - name: No Visual C++ runtime imports
+        shell: pwsh
+        run: ./packaging/windows-imports.ps1 target/release/dcr-koban.exe
+
+      - name: Stage the binary
+        id: stage
+        shell: pwsh
+        run: |
+          $name = "dcr-koban-$env:TAG-x86_64.exe"
+          Copy-Item target\release\dcr-koban.exe $name
+          Get-Item $name | Select-Object Name, Length
+          $hash = (Get-FileHash -Algorithm SHA256 $name).Hash
+          $hash
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha256=$hash"
+
+      - name: Install Inno Setup
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-7_1_0/innosetup-7.1.0-x64.exe
+          INNO_SHA256: 0362a383ed217d4c4239b5933866dd96d3eb2102737da92f80f6057a4b40df2f
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          $inno = Join-Path $env:RUNNER_TEMP 'inno'
+          $log = Join-Path $env:RUNNER_TEMP 'innosetup.log'
+          $attempts = 3
+          foreach ($attempt in 1..$attempts) {
+            try {
+              Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri $env:INNO_URL -OutFile $installer
+              break
+            } catch {
+              if ($attempt -eq $attempts) { throw }
+              Start-Sleep -Seconds 10
+            }
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash
+          if ($hash -ne $env:INNO_SHA256) {
+            throw "$env:INNO_URL has SHA-256 $hash, not pinned $env:INNO_SHA256"
+          }
+          $p = Start-Process -FilePath $installer -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
+            '/CURRENTUSER', '/PORTABLE=1', "/DIR=`"$inno`"", "/LOG=`"$log`"")
+          $null = $p.Handle
+          if (-not $p.WaitForExit(240000)) { throw 'Inno Setup installer timed out' }
+          if ($p.ExitCode -ne 0) {
+            Get-Content -LiteralPath $log -ErrorAction SilentlyContinue
+            throw "Inno Setup installer exited $($p.ExitCode)"
+          }
+          & (Join-Path $inno 'ISCC.exe') --version
+
+      - name: Build the installer
+        id: setup
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path -LiteralPath "dcr-koban-$env:TAG-x86_64.exe").Path
+          $version = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "exe ProductVersion is '$version', not X.Y.Z"
+          }
+          if ($env:TAG -like 'v*' -and "v$version" -ne $env:TAG) {
+            throw "exe is version $version, but building $env:TAG"
+          }
+          $iscc = Join-Path $env:RUNNER_TEMP 'inno\ISCC.exe'
+          $name = "dcr-koban-$env:TAG-x86_64-setup"
+          $again = Join-Path $env:RUNNER_TEMP 'setup-again'
+          $copy = Join-Path $again 'source\dcr-koban.exe'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $copy) | Out-Null
+          Copy-Item -LiteralPath $exe -Destination $copy
+          function Compile([string] $source, [string] $dir) {
+            & $iscc --quiet "--define=AppVersion=$version" "--define=SourceExe=$source" `
+              "--output-dir=$dir" "--output-filename=$name" packaging\windows\dcr-koban.iss
+            if ($LASTEXITCODE -ne 0) { throw "ISCC exited $LASTEXITCODE" }
+          }
+          Compile $exe $PWD.Path
+          Compile $copy $again
+          $first = (Get-FileHash -Algorithm SHA256 -LiteralPath "$name.exe").Hash
+          $second = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $again "$name.exe")).Hash
+          if ($first -ne $second) {
+            throw "two compiles of the same exe and script differ: $first and $second"
+          }
+          Get-Item -LiteralPath "$name.exe" | Select-Object Name, Length
+          $first
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$version", "sha256=$first"
+
+      - name: Exercise the installer
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          KOBAN_VERSION: ${{ steps.setup.outputs.version }}
+          STAGED_SHA256: ${{ steps.stage.outputs.sha256 }}
+          SETUP_SHA256: ${{ steps.setup.outputs.sha256 }}
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $setup = (Resolve-Path -LiteralPath "dcr-koban-$env:TAG-x86_64-setup.exe").Path
+          $exe = (Resolve-Path -LiteralPath "dcr-koban-$env:TAG-x86_64.exe").Path
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\Decred Koban'
+          $lnk = Join-Path ([Environment]::GetFolderPath('Programs', 'DoNotVerify')) 'Decred Koban.lnk'
+          $arp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DecredKoban.DecredKoban_is1'
+          $appPaths = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\dcr-koban.exe'
+          $walletStore = Join-Path $env:APPDATA 'dcr-koban'
+          $logs = (Join-Path $env:RUNNER_TEMP 'setup.log'), (Join-Path $env:RUNNER_TEMP 'uninstall.log')
+
+          New-Item -ItemType Directory -Force -Path (Join-Path $walletStore 'wallets') | Out-Null
+          $sentinel = Join-Path $walletStore 'settings.toml'
+          Set-Content -LiteralPath $sentinel -Value "sentinel=$([guid]::NewGuid())"
+          $sentinelHash = (Get-FileHash -LiteralPath $sentinel).Hash
+
+          function Invoke-Bounded([string] $file, [string[]] $arguments) {
+            $p = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(300000)) { throw "$file timed out" }
+            $p.ExitCode
+          }
+
+          $code = Invoke-Bounded $setup @('/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$($logs[0])`"")
+          if ($code -ne 0) { throw "installer exited $code" }
+
+          $installed = Join-Path $app 'dcr-koban.exe'
+          if ((Get-FileHash -LiteralPath $installed).Hash -ne $env:STAGED_SHA256) {
+            throw "$installed hash mismatch"
+          }
+          if (-not (Test-Path -LiteralPath $lnk)) { throw "missing Start Menu shortcut at $lnk" }
+          if ((Get-Item -LiteralPath $appPaths).GetValue('') -ne $installed) { throw "App Paths mismatch" }
+          $entry = Get-ItemProperty -LiteralPath $arp
+          if ($entry.DisplayName -cne 'Decred Koban') { throw "unexpected DisplayName $($entry.DisplayName)" }
+          if ($entry.DisplayVersion -cne $env:KOBAN_VERSION) { throw "unexpected DisplayVersion $($entry.DisplayVersion)" }
+
+          $uninst = Join-Path $app 'unins000.exe'
+          $ucode = Invoke-Bounded $uninst @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$($logs[1])`"")
+          if ($ucode -ne 0) { throw "uninstaller exited $ucode" }
+          for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $app); $i++) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path -LiteralPath $app) { throw "$app was not removed by uninstall" }
+          if ((Get-FileHash -LiteralPath $sentinel).Hash -ne $sentinelHash) {
+            throw "uninstaller altered or deleted wallet data sentinel at $sentinel"
+          }
+          if ((Get-FileHash -LiteralPath $setup).Hash -ne $env:SETUP_SHA256) {
+            throw "setup exe hash changed after exercise"
+          }
+          "install, uninstall, and wallet-data preservation verified"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-x86_64
+          path: |
+            dcr-koban-${{ env.TAG }}-x86_64.exe
+            dcr-koban-${{ env.TAG }}-x86_64-setup.exe
+
+  macos:
+    name: macOS (universal)
+    needs: [resolve, version]
+    timeout-minutes: 60
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Add the Intel target
+        run: rustup target add x86_64-apple-darwin
+
+      - name: Build both architectures
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '12.0'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p koban-app --target aarch64-apple-darwin
+          cargo build --release --locked -p koban-app --target x86_64-apple-darwin
+
+      - name: Assemble the app bundle
+        run: |
+          set -euo pipefail
+          ./packaging/macos-bundle.sh
+
+          APP="dist/Decred Koban.app"
+          plutil -lint "$APP/Contents/Info.plist"
+          lipo -archs "$APP/Contents/MacOS/dcr-koban"
+          otool -L "$APP/Contents/MacOS/dcr-koban"
+
+          NAME="dcr-koban-${TAG}-macos-universal-unsigned.zip"
+          ditto -c -k --keepParent "$APP" "$NAME"
+          ls -lh "$NAME"
+          shasum -a 256 "$NAME"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: macos-universal
+          path: 'dcr-koban-*-macos-universal-unsigned.zip'
+
+  release:
+    name: Attach to the release
+    needs: [resolve, bundle, windows]
+    if: >-
+      !cancelled()
+      && startsWith(inputs.ref || github.ref_name, 'v')
+      && needs.windows.result == 'success'
+      && needs.bundle.result != 'skipped'
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: flatpak-*
+          merge-multiple: true
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: windows-*
+          merge-multiple: true
+
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t files < <(
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%P\n' | sort
+          )
+
+          shopt -s nullglob
+          exes=(*.exe)
+          flatpaks=(*.flatpak)
+          tarballs=(*.tar.gz)
+          if [ "${#exes[@]}" -eq 0 ] || [ "${#flatpaks[@]}" -eq 0 ] || [ "${#tarballs[@]}" -eq 0 ]; then
+            echo "::error::missing required release artifacts (exes=${#exes[@]}, flatpaks=${#flatpaks[@]}, tarballs=${#tarballs[@]})"
+            exit 1
+          fi
+          ls -lh "${files[@]}"
+
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" \
+            -H 'Accept: application/vnd.github.sha') || {
+            echo "::error::could not find commit for tag $TAG"
+            exit 1
+          }
+          if [ "$tagged" != "$BUILD_SHA" ]; then
+            echo "::error::$TAG names $tagged, but these files were built from $BUILD_SHA"
+            exit 1
+          fi
+
+          ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | .id') || {
+            echo "::error::could not list releases"
+            exit 1
+          }
+          marker="<!-- built from $BUILD_SHA -->"
+          count=$(grep -c . <<<"$ids" || true)
+          case $count in
+          0)
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --draft \
+              --title "Decred Koban $TAG" \
+              --notes "$marker" \
+              --generate-notes
+            state=$(printf 'true\n%s' "$BUILD_SHA")
+            ;;
+          1)
+            state=$(gh api "repos/$GITHUB_REPOSITORY/releases/$ids" \
+              --jq '(.draft | tostring),
+                ((.body // "" | capture("<!-- built from (?<sha>[0-9a-f]{40}) -->") | .sha) // ""),
+                .assets[].name') || {
+              echo "::error::could not read release $TAG"
+              exit 1
+            }
+            ;;
+          *)
+            echo "::error::$TAG has $count releases"
+            exit 1
+            ;;
+          esac
+          draft=$(sed -n 1p <<<"$state")
+          built=$(sed -n 2p <<<"$state")
+          assets=$(tail -n +3 <<<"$state")
+
+          if [ "$draft" != true ]; then
+            echo "::error::$TAG is already published; refusing to replace assets"
+            exit 1
+          fi
+          if grep -qx 'SHA256SUMS.asc' <<<"$assets"; then
+            echo "::error::$TAG already has SHA256SUMS.asc; delete signature before replacing assets"
+            exit 1
+          fi
+          if grep -qx 'SHA256SUMS' <<<"$assets"; then
+            gh release delete-asset "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY" --yes
+          fi
+
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+
+          if [ "$built" != "$BUILD_SHA" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/$ids" --jq '.body // ""' > notes.md || exit 1
+            if grep -q '<!-- built from [0-9a-f]\{40\} -->' notes.md; then
+              sed -i "s/<!-- built from [0-9a-f]\{40\} -->/$marker/" notes.md
+            else
+              printf '%s\n\n%s\n' "$marker" "$(cat notes.md)" > notes.new && mv notes.new notes.md
+            fi
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          fi

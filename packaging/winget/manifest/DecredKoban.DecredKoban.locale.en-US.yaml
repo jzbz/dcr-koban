@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.12.0.schema.json
+
+PackageIdentifier: DecredKoban.DecredKoban
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: The Decred Koban developers
+PublisherUrl: https://koban.dcr.pw/
+PublisherSupportUrl: https://github.com/jzbz/dcr-koban/issues
+Author: The Decred Koban developers
+PackageName: Decred Koban
+PackageUrl: https://koban.dcr.pw/
+License: ISC
+LicenseUrl: https://github.com/jzbz/dcr-koban/blob/v0.1.0/LICENSE
+Copyright: Copyright (c) 2026 The Decred Koban developers
+ShortDescription: Pure-Rust Decred desktop wallet with SPV, StakeShuffle privacy, staking, and built-in Tor
+Description: Pure-Rust desktop wallet for Decred powered by dcr-purse, dcroxide, Arti, and Slint. Includes zero-config SPV sync, optional managed dcroxide full-node supervision, one-click StakeShuffle privacy, automated PoS staking with Auto-VSP selection, Politeia and consensus governance, and fail-closed built-in Tor (Arti) or external SOCKS5 routing.
+Moniker: dcr-koban
+Tags:
+- decred
+- dcr
+- wallet
+- staking
+- stakeshuffle
+- privacy
+- tor
+ReleaseNotesUrl: https://github.com/jzbz/dcr-koban/releases/tag/v0.1.0
+ManifestType: defaultLocale
+ManifestVersion: 1.12.0

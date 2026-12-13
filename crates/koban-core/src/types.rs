@@ -104,9 +104,9 @@ impl Atoms {
     /// Approximate fiat string given a USD-per-DCR rate in whole cents.
     #[must_use]
     pub fn format_usd_approx(self, usd_cents_per_dcr: i64) -> String {
-        let total_cents =
-            (i128::from(self.0.unsigned_abs()) * i128::from(usd_cents_per_dcr.unsigned_abs()))
-                / i128::from(ATOMS_PER_DCR as u64);
+        let total_cents = (i128::from(self.0.unsigned_abs())
+            * i128::from(usd_cents_per_dcr.unsigned_abs()))
+            / i128::from(ATOMS_PER_DCR as u64);
         let dollars = (total_cents / 100) as u64;
         let cents = (total_cents % 100) as u64;
         format!("${}.{cents:02} USD", format_with_commas(dollars))
@@ -673,7 +673,10 @@ mod tests {
         assert_eq!(Atoms::parse_dcr("25").unwrap(), Atoms(2_500_000_000));
         assert_eq!(Atoms::parse_dcr("25.5").unwrap(), Atoms(2_550_000_000));
         assert_eq!(Atoms::parse_dcr("0.00012").unwrap(), Atoms(12_000));
-        assert_eq!(Atoms::parse_dcr("4,285.40").unwrap().format_short(), "4,285.40");
+        assert_eq!(
+            Atoms::parse_dcr("4,285.40").unwrap().format_short(),
+            "4,285.40"
+        );
         assert!(Atoms::parse_dcr("-1").is_err());
         assert!(Atoms::parse_dcr("1.123456789").is_err());
         assert!(Atoms::parse_dcr("").is_err());
@@ -717,11 +720,15 @@ mod tests {
         assert!(csv.contains("\"Today, 14:22\",abc123,received,Mixed,10.0000,0.0001,6,100,Ds...1"));
 
         assert_eq!(
-            BlockExplorer::DataDcrPw.tx_url("Mainnet", "abcd").as_deref(),
+            BlockExplorer::DataDcrPw
+                .tx_url("Mainnet", "abcd")
+                .as_deref(),
             Some("https://data.dcr.pw/tx/abcd")
         );
         assert_eq!(
-            BlockExplorer::DcrdataOrg.tx_url("Testnet3", "abcd").as_deref(),
+            BlockExplorer::DcrdataOrg
+                .tx_url("Testnet3", "abcd")
+                .as_deref(),
             Some("https://testnet.dcrdata.org/tx/abcd")
         );
         assert_eq!(BlockExplorer::DataDcrPw.tx_url("Simnet", "abcd"), None);

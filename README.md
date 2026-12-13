@@ -27,12 +27,32 @@ A pure-Rust, Slint-powered desktop wallet for [Decred](https://decred.org), buil
 cargo run -p koban-app
 ```
 
-Run checks and tests:
+Run checks, unit tests, and integration tests:
 
 ```sh
 cargo test --workspace
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+Build an optimized distribution binary:
+
+```sh
+cargo build --profile dist -p koban-app
+```
+
+## Desktop Packaging
+
+- **Linux:** Nix flake (`flake.nix` / `flake.lock`), Flatpak manifest (`packaging/pw.dcr.Koban.yml`) + offline `packaging/cargo-sources.py`, Arch AUR (`packaging/aur/PKGBUILD`), desktop entry (`packaging/linux/pw.dcr.Koban.desktop`), AppStream metainfo (`packaging/linux/pw.dcr.Koban.metainfo.xml`), and rendered icon set (`packaging/icons.sh` / `packaging/icons/`).
+- **macOS:** Universal `.app` bundle builder (`packaging/macos-bundle.sh`), offline Developer ID signing/notarization (`packaging/macos-sign.sh`), and Homebrew cask (`packaging/homebrew/`).
+- **Windows:** Static-CRT standalone `.exe` + per-user Inno Setup 7.1.0 installer (`packaging/windows/dcr-koban.iss`, `packaging/windows-imports.ps1`) and winget manifests (`packaging/winget/manifest/`).
+- **CI & Releases:** Multi-platform CI (`.github/workflows/ci.yml`), draft release builder (`.github/workflows/release.yml`), and unified checksum generator (`.github/workflows/checksums.yml`).
+
+## Privacy & Network Security
+
+- **Zero-config SPV** (`purse-spv`) by default, with one-click switching to a **Managed `dcroxide` Full Node** or **External RPC** (`purse-rpcsync`).
+- **Built-In Tor via Arti** (`koban-tor`): embeds `arti-client` behind an authenticated ephemeral loopback SOCKS5 bridge (`127.0.0.1:0`) with per-connection `IsolationToken` circuit isolation and a **fail-closed leak guard** that blocks clearnet until Tor circuits are ready.
+- **External SOCKS5 Proxy**: supports an external Tor daemon or SOCKS5 proxy with stream isolation across SPV, RPC, VSPs, Politeia, and managed `dcroxide`.
+- **Strict Privacy Mode**: disables optional fiat exchange rate lookups, Politeia sync, and external block explorer links (`data.dcr.pw` default / `dcrdata.org`).
 
 ## License & Attribution
 

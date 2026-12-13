@@ -2,6 +2,8 @@
 // Use of this source code is governed by an ISC license that can be found in
 // the LICENSE file.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Desktop application entrypoint (`dcr-koban`) bridging live `dcr-purse`
 //! sessions (`PurseSession`), the Multi-Wallet Launcher, real QR rendering,
 //! OS clipboard, SPV background notifications, and the Slint UI (`koban-ui`).
@@ -24,7 +26,9 @@ use koban_ui::{
     WalletListItem,
 };
 use qrcode::{Color as QrColor, QrCode};
-use slint::{ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use slint::{
+    ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel,
+};
 
 enum ActiveBackend {
     None,
@@ -155,8 +159,8 @@ fn main() -> Result<(), slint::PlatformError> {
 }
 
 fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    let mut cb = arboard::Clipboard::new()
-        .map_err(|err| format!("Clipboard unavailable: {err}"))?;
+    let mut cb =
+        arboard::Clipboard::new().map_err(|err| format!("Clipboard unavailable: {err}"))?;
     cb.set_text(text.to_string())
         .map_err(|err| format!("Failed to write clipboard: {err}"))
 }
@@ -351,70 +355,74 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
-        ui.on_restore_wallet(move |name, net_code, seed_input, birthday_str, pass1, pass2| {
-            if pass1 != pass2 {
-                if let Some(w) = ui_weak.upgrade() {
-                    w.set_launcher_error("Private passphrases do not match".into());
+        ui.on_restore_wallet(
+            move |name, net_code, seed_input, birthday_str, pass1, pass2| {
+                if pass1 != pass2 {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_launcher_error("Private passphrases do not match".into());
+                    }
+                    return;
                 }
-                return;
-            }
-            let birthday_height = if birthday_str.trim().is_empty() {
-                None
-            } else {
-                match birthday_str.trim().parse::<u32>() {
-                    Ok(h) => Some(h),
-                    Err(_) => {
+                let birthday_height = if birthday_str.trim().is_empty() {
+                    None
+                } else {
+                    match birthday_str.trim().parse::<u32>() {
+                        Ok(h) => Some(h),
+                        Err(_) => {
+                            if let Some(w) = ui_weak.upgrade() {
+                                w.set_launcher_error(
+                                    "Birthday height must be a positive block number".into(),
+                                );
+                            }
+                            return;
+                        }
+                    }
+                };
+
+                let mut s = st.borrow_mut();
+                let net = NetworkKind::from_ui_code(net_code);
+                let notify = Some(s.spv_notify_tx.clone());
+                s.backend = ActiveBackend::None;
+
+                match PurseSession::restore_from_seed(
+                    &s.registry,
+                    name.as_str(),
+                    net,
+                    seed_input.as_str(),
+                    pass1.as_bytes(),
+                    birthday_height,
+                    true,
+                    notify,
+                ) {
+                    Ok(session) => {
+                        let wallet_name = session.entry().name.clone();
+                        s.backend = ActiveBackend::Live(Box::new(session));
+                        s.refresh_wallet_list();
                         if let Some(w) = ui_weak.upgrade() {
-                            w.set_launcher_error(
-                                "Birthday height must be a positive block number".into(),
+                            sync_launcher(&w, &s);
+                            if let Some(snap) = s.snapshot() {
+                                sync_ui(&w, &snap, &mut s);
+                            }
+                            w.set_has_active_wallet(true);
+                            w.set_launcher_error(SharedString::new());
+                            w.set_show_launcher(false);
+                            show_toast(
+                                &w,
+                                &format!(
+                                    "Restored \"{wallet_name}\" — discovering accounts via SPV"
+                                ),
+                                false,
                             );
                         }
-                        return;
                     }
-                }
-            };
-
-            let mut s = st.borrow_mut();
-            let net = NetworkKind::from_ui_code(net_code);
-            let notify = Some(s.spv_notify_tx.clone());
-            s.backend = ActiveBackend::None;
-
-            match PurseSession::restore_from_seed(
-                &s.registry,
-                name.as_str(),
-                net,
-                seed_input.as_str(),
-                pass1.as_bytes(),
-                birthday_height,
-                true,
-                notify,
-            ) {
-                Ok(session) => {
-                    let wallet_name = session.entry().name.clone();
-                    s.backend = ActiveBackend::Live(Box::new(session));
-                    s.refresh_wallet_list();
-                    if let Some(w) = ui_weak.upgrade() {
-                        sync_launcher(&w, &s);
-                        if let Some(snap) = s.snapshot() {
-                            sync_ui(&w, &snap, &mut s);
+                    Err(err) => {
+                        if let Some(w) = ui_weak.upgrade() {
+                            w.set_launcher_error(err.into());
                         }
-                        w.set_has_active_wallet(true);
-                        w.set_launcher_error(SharedString::new());
-                        w.set_show_launcher(false);
-                        show_toast(
-                            &w,
-                            &format!("Restored \"{wallet_name}\" — discovering accounts via SPV"),
-                            false,
-                        );
                     }
                 }
-                Err(err) => {
-                    if let Some(w) = ui_weak.upgrade() {
-                        w.set_launcher_error(err.into());
-                    }
-                }
-            }
-        });
+            },
+        );
     }
 
     // Create Watch-Only Wallet
@@ -725,7 +733,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             if snap.network.strict_privacy {
-                show_toast(&w, "External explorer links are disabled in Strict Privacy Mode", true);
+                show_toast(
+                    &w,
+                    "External explorer links are disabled in Strict Privacy Mode",
+                    true,
+                );
                 return;
             }
             match snap
@@ -736,7 +748,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 Some(url) => match webbrowser::open(&url) {
                     Ok(()) => show_toast(
                         &w,
-                        &format!("Opened transaction on {}", snap.network.block_explorer.label()),
+                        &format!(
+                            "Opened transaction on {}",
+                            snap.network.block_explorer.label()
+                        ),
                         false,
                     ),
                     Err(err) => show_toast(&w, &format!("Could not open browser: {err}"), true),
@@ -869,9 +884,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             let res = match &mut s.backend {
-                ActiveBackend::Demo(_) => Ok(
-                    "Auto-VSP synced: dcrvsp.com (1.5% fee · 99.98% uptime)".to_string(),
-                ),
+                ActiveBackend::Demo(_) => {
+                    Ok("Auto-VSP synced: dcrvsp.com (1.5% fee · 99.98% uptime)".to_string())
+                }
                 ActiveBackend::Live(live) => live.sync_vsps(),
                 ActiveBackend::None => return,
             };
@@ -1219,7 +1234,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             match &s.backend {
                 ActiveBackend::Live(live) => {
                     match live.verify_message(addr.as_str(), msg.as_str(), sig.as_str()) {
-                        Ok(true) => show_toast(&w, "Valid signature — message matches address", false),
+                        Ok(true) => {
+                            show_toast(&w, "Valid signature — message matches address", false)
+                        }
                         Ok(false) => show_toast(&w, "Signature does NOT match this address", true),
                         Err(err) => show_toast(&w, &err, true),
                     }
@@ -1396,9 +1413,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             let res = match &mut s.backend {
-                ActiveBackend::Live(live) => {
-                    live.set_external_rpc(addr.as_str(), user.as_str(), pass.as_str(), cert.as_str())
-                }
+                ActiveBackend::Live(live) => live.set_external_rpc(
+                    addr.as_str(),
+                    user.as_str(),
+                    pass.as_str(),
+                    cert.as_str(),
+                ),
                 ActiveBackend::Demo(_) => Ok(format!("Demo External RPC set to {}", addr.trim())),
                 ActiveBackend::None => Ok(format!("External RPC saved ({})", addr.trim())),
             };

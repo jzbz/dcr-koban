@@ -150,10 +150,7 @@ pub fn fetch_proposals(
                 .iter()
                 .map(|t| RecordItemRequest {
                     token: t.clone(),
-                    filenames: vec![
-                        "proposalmetadata.json".to_string(),
-                        "index.md".to_string(),
-                    ],
+                    filenames: vec!["proposalmetadata.json".to_string(), "index.md".to_string()],
                 })
                 .collect(),
         };
@@ -169,14 +166,21 @@ pub fn fetch_proposals(
         };
         let sum_body = serde_json::to_vec(&sum_req)
             .map_err(|err| format!("failed to encode summaries request: {err}"))?;
-        let sum_bytes =
-            http_post_json(&format!("{api_base}/ticketvote/v1/summaries"), &sum_body, dial)?;
+        let sum_bytes = http_post_json(
+            &format!("{api_base}/ticketvote/v1/summaries"),
+            &sum_body,
+            dial,
+        )?;
         let sum_reply: SummariesReply = serde_json::from_slice(&sum_bytes)
             .map_err(|err| format!("failed to parse Politeia vote summaries: {err}"))?;
         all_summaries.extend(sum_reply.summaries);
     }
 
-    let block_secs: u64 = if network.starts_with("test") { 120 } else { 300 };
+    let block_secs: u64 = if network.starts_with("test") {
+        120
+    } else {
+        300
+    };
     Ok(assemble_proposals(
         &tokens,
         &all_records,
@@ -516,8 +520,14 @@ fn assemble_proposals(
             yes_votes,
             no_votes,
             eligible_tickets: sum.map(|s| s.eligibletickets).unwrap_or(0),
-            quorum_percentage: sum.map(|s| s.quorumpercentage).filter(|&q| q > 0).unwrap_or(20),
-            pass_percentage: sum.map(|s| s.passpercentage).filter(|&p| p > 0).unwrap_or(60),
+            quorum_percentage: sum
+                .map(|s| s.quorumpercentage)
+                .filter(|&q| q > 0)
+                .unwrap_or(20),
+            pass_percentage: sum
+                .map(|s| s.passpercentage)
+                .filter(|&p| p > 0)
+                .unwrap_or(60),
             yes_bit,
             no_bit,
         });
@@ -653,10 +663,7 @@ mod tests {
             b"# Overview\n\nThis proposal funds pure-Rust Decred infrastructure.\n\nIncludes SPV and StakeShuffle hardening.",
         );
         let inv = InventoryReply {
-            vetted: BTreeMap::from([(
-                "started".to_string(),
-                vec!["a1b2c3d4e5f67890".to_string()],
-            )]),
+            vetted: BTreeMap::from([("started".to_string(), vec!["a1b2c3d4e5f67890".to_string()])]),
             bestblock: 1000,
         };
         let tokens = select_inventory_tokens(&inv, 10);

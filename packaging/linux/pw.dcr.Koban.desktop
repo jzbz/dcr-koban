@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Decred Koban
+GenericName=Decred Wallet
+Comment=Pure-Rust Decred desktop wallet with SPV, StakeShuffle privacy, automated staking, and built-in Tor
+Exec=dcr-koban %u
+Icon=pw.dcr.Koban
+Terminal=false
+Categories=Finance;Network;
+Keywords=decred;dcr;wallet;staking;stakeshuffle;privacy;tor;
+MimeType=x-scheme-handler/decred;
+StartupWMClass=dcr-koban
