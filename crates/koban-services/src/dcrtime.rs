@@ -332,7 +332,16 @@ fn unescape_file_uri(raw: &str) -> String {
         decoded.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(decoded).unwrap_or_else(|_| stripped.to_string())
+    let out = String::from_utf8(decoded).unwrap_or_else(|_| stripped.to_string());
+    let out_bytes = out.as_bytes();
+    if out_bytes.len() >= 3
+        && out_bytes[0] == b'/'
+        && out_bytes[1].is_ascii_alphabetic()
+        && out_bytes[2] == b':'
+    {
+        return out[1..].to_string();
+    }
+    out
 }
 
 /// Resolves user input as either an existing local file (hashed locally with
@@ -1021,6 +1030,11 @@ mod tests {
             resolve_target_digest(&expected.to_ascii_uppercase()).expect("resolve raw hex");
         assert_eq!(raw_target.digest, expected);
         assert_eq!(raw_target.file_size, None);
+
+        assert_eq!(
+            unescape_file_uri("file:///C:/Users/Alice/My%20Doc.pdf"),
+            "C:/Users/Alice/My Doc.pdf"
+        );
 
         let _ = std::fs::remove_file(&tmp);
     }

@@ -872,8 +872,13 @@ mod tests {
             tor_isolation: false,
         };
         let args = build_node_args(&cfg, "127.0.0.1:19109", "koban", "rpcpass");
-        assert!(args.contains(&"--appdata=/tmp/koban-node-test".to_string()));
-        assert!(args.contains(&"--configfile=/tmp/koban-node-test/koban-managed.conf".to_string()));
+        let expected_appdata = format!("--appdata={}", cfg.data_dir.display());
+        let expected_conf = format!(
+            "--configfile={}",
+            cfg.data_dir.join("koban-managed.conf").display()
+        );
+        assert!(args.contains(&expected_appdata));
+        assert!(args.contains(&expected_conf));
         assert!(args.contains(&"--rpclisten=127.0.0.1:19109".to_string()));
         assert!(args.contains(&"--nolisten".to_string()));
         assert!(args.contains(&"--testnet".to_string()));
