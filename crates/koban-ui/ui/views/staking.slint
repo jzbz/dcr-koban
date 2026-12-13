@@ -245,6 +245,7 @@ export component StakingView inherits ScrollView {
                         height: 48px;
                         border-radius: Theme.radius-sm;
                         background: row-ta.has-hover ? Theme.bg-hover : transparent;
+                        animate background { duration: 150ms; easing: ease-out; }
                         row-ta := TouchArea { }
 
                         HorizontalLayout {

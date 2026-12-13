@@ -112,8 +112,9 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             if let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade()) {
                 let mut s = st.borrow_mut();
+                let toast_visible = win.get_toast_visible();
                 let current_toast = win.get_toast_message().to_string();
-                if current_toast.is_empty() {
+                if !toast_visible || current_toast.is_empty() {
                     s.last_toast_text.clear();
                     s.toast_deadline = None;
                 } else if current_toast != s.last_toast_text {
@@ -124,7 +125,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 {
                     s.last_toast_text.clear();
                     s.toast_deadline = None;
-                    win.set_toast_message(SharedString::new());
+                    win.set_toast_visible(false);
                 }
                 if dirty && let Some(snap) = s.snapshot() {
                     sync_ui(&win, &snap, &mut s);
@@ -936,7 +937,29 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Governance callbacks (M5 wires live Politeia + agendas)
+    // Governance callbacks (Politeia sync + signed castballot, Consensus Agendas, Treasury Spends)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_refresh_governance(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(_) => Ok("Demo Politeia proposals are up to date".to_string()),
+                ActiveBackend::Live(sess) => sess.sync_politeia(),
+                ActiveBackend::None => Err("No wallet open".to_string()),
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -945,16 +968,24 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            if let ActiveBackend::Demo(mock) = &mut s.backend {
-                let res = usize::try_from(idx)
-                    .map_err(|_| "Invalid proposal index".to_string())
-                    .and_then(|i| mock.vote_proposal(i, decode_vote_choice(choice_code)));
-                if let Some(snap) = s.snapshot() {
-                    sync_ui(&w, &snap, &mut s);
-                }
-                match res {
-                    Ok(msg) => show_toast(&w, &msg, false),
-                    Err(err) => show_toast(&w, &err, true),
+            let choice = decode_vote_choice(choice_code);
+            let res = usize::try_from(idx)
+                .map_err(|_| "Invalid proposal index".to_string())
+                .and_then(|i| match &mut s.backend {
+                    ActiveBackend::Demo(mock) => mock.vote_proposal(i, choice),
+                    ActiveBackend::Live(sess) => sess.vote_proposal(i, choice),
+                    ActiveBackend::None => Err("No wallet open".to_string()),
+                });
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => {
+                    if err.contains("Unlock wallet") {
+                        w.set_show_unlock_modal(true);
+                    }
+                    show_toast(&w, &err, true);
                 }
             }
         });
@@ -967,17 +998,20 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            if let ActiveBackend::Demo(mock) = &mut s.backend {
-                let res = usize::try_from(idx)
-                    .map_err(|_| "Invalid agenda index".to_string())
-                    .and_then(|i| mock.vote_agenda(i, decode_vote_choice(choice_code)));
-                if let Some(snap) = s.snapshot() {
-                    sync_ui(&w, &snap, &mut s);
-                }
-                match res {
-                    Ok(msg) => show_toast(&w, &msg, false),
-                    Err(err) => show_toast(&w, &err, true),
-                }
+            let choice = decode_vote_choice(choice_code);
+            let res = usize::try_from(idx)
+                .map_err(|_| "Invalid agenda index".to_string())
+                .and_then(|i| match &mut s.backend {
+                    ActiveBackend::Demo(mock) => mock.vote_agenda(i, choice),
+                    ActiveBackend::Live(sess) => sess.set_agenda_vote(i, choice),
+                    ActiveBackend::None => Err("No wallet open".to_string()),
+                });
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
             }
         });
     }
@@ -989,17 +1023,20 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            if let ActiveBackend::Demo(mock) = &mut s.backend {
-                let res = usize::try_from(idx)
-                    .map_err(|_| "Invalid treasury spend index".to_string())
-                    .and_then(|i| mock.vote_tspend(i, decode_vote_choice(choice_code)));
-                if let Some(snap) = s.snapshot() {
-                    sync_ui(&w, &snap, &mut s);
-                }
-                match res {
-                    Ok(msg) => show_toast(&w, &msg, false),
-                    Err(err) => show_toast(&w, &err, true),
-                }
+            let choice = decode_vote_choice(choice_code);
+            let res = usize::try_from(idx)
+                .map_err(|_| "Invalid treasury spend index".to_string())
+                .and_then(|i| match &mut s.backend {
+                    ActiveBackend::Demo(mock) => mock.vote_tspend(i, choice),
+                    ActiveBackend::Live(sess) => sess.set_tspend_vote(i, choice),
+                    ActiveBackend::None => Err("No wallet open".to_string()),
+                });
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
             }
         });
     }
@@ -1335,9 +1372,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_dismiss_toast(move || {
-            st.borrow_mut().toast_deadline = None;
+            let mut s = st.borrow_mut();
+            s.toast_deadline = None;
+            s.last_toast_text.clear();
             if let Some(w) = ui_weak.upgrade() {
-                w.set_toast_message(SharedString::new());
+                w.set_toast_visible(false);
             }
         });
     }
@@ -1366,6 +1405,7 @@ fn sync_launcher(ui: &MainWindow, state: &AppState) {
 fn show_toast(ui: &MainWindow, message: &str, is_error: bool) {
     ui.set_toast_is_error(is_error);
     ui.set_toast_message(message.into());
+    ui.set_toast_visible(true);
 }
 
 fn show_toast_timed(ui: &MainWindow, state: &mut AppState, message: &str, is_error: bool) {

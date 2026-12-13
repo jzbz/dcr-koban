@@ -17,7 +17,7 @@ export component KobanCard inherits Rectangle {
     drop-shadow-blur: 22px;
     drop-shadow-offset-y: 8px;
     drop-shadow-color: selected ? Theme.shadow-glow-gold : Theme.shadow-card;
-    animate border-color { duration: 160ms; }
+    animate border-color, drop-shadow-color { duration: 220ms; easing: ease-out; }
 
     // Clipped inner glass specular sheen & gold rim
     Rectangle {
@@ -83,7 +83,9 @@ export component KobanButton inherits Rectangle {
     drop-shadow-blur: variant == 0 ? 14px : 0px;
     drop-shadow-offset-y: variant == 0 ? 4px : 0px;
     drop-shadow-color: Theme.shadow-glow-gold;
-    animate border-color { duration: 140ms; }
+    opacity: ta.pressed ? 0.86 : 1.0;
+    animate background, border-color, drop-shadow-color { duration: 160ms; easing: ease-out; }
+    animate opacity { duration: 90ms; easing: ease-out; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -127,6 +129,7 @@ export component KobanPill inherits Rectangle {
         : tone == 3 ? #3B82F64A
         : tone == 4 ? #EF5A6F4A
         : Theme.border-subtle;
+    animate background, border-color { duration: 200ms; easing: ease-out; }
 
     HorizontalLayout {
         padding-left: 10px;
@@ -175,7 +178,7 @@ export component KobanToggle inherits Rectangle {
         : Theme.bg-elevated;
     border-width: 1px;
     border-color: checked ? #FFFFFF44 : Theme.border-strong;
-    animate background { duration: 150ms; }
+    animate background, border-color { duration: 200ms; easing: ease-in-out; }
 
     Rectangle {
         x: checked ? parent.width - self.width - 3px : 3px;
@@ -186,7 +189,8 @@ export component KobanToggle inherits Rectangle {
         background: checked ? #0B0F18 : Theme.text-secondary;
         drop-shadow-blur: 4px;
         drop-shadow-color: #00000044;
-        animate x { duration: 140ms; easing: ease-out; }
+        animate x { duration: 200ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate background { duration: 180ms; easing: ease-out; }
     }
 
     TouchArea {
@@ -212,7 +216,7 @@ export component KobanInput inherits Rectangle {
     background: Theme.bg-input;
     border-width: 1px;
     border-color: ti.has-focus ? Theme.accent-gold : Theme.border-strong;
-    animate border-color { duration: 140ms; }
+    animate border-color, background { duration: 180ms; easing: ease-out; }
 
     HorizontalLayout {
         padding-left: 12px;
@@ -266,6 +270,7 @@ export component AllocationBar inherits Rectangle {
         height: parent.height;
         background: Theme.accent-mint;
         border-radius: 4px;
+        animate width { duration: 360ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
     }
 
     Rectangle {
@@ -275,6 +280,7 @@ export component AllocationBar inherits Rectangle {
         height: parent.height;
         background: @linear-gradient(90deg, Theme.accent-gold 0%, Theme.accent-gold-hi 100%);
         border-radius: 4px;
+        animate x, width { duration: 360ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
     }
 }
 
@@ -293,7 +299,9 @@ export component FilterChip inherits Rectangle {
     border-color: active
         ? (Theme.light-mode ? #141824 : Theme.border-gold)
         : Theme.border-subtle;
-    animate background, border-color { duration: 140ms; }
+    opacity: ta.pressed ? 0.85 : 1.0;
+    animate background, border-color { duration: 180ms; easing: ease-out; }
+    animate opacity { duration: 90ms; easing: ease-out; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -313,6 +321,7 @@ export component FilterChip inherits Rectangle {
             font-size: 12px;
             font-weight: active ? 600 : 500;
             vertical-alignment: center;
+            animate color { duration: 180ms; easing: ease-out; }
         }
     }
 }

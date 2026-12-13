@@ -44,16 +44,18 @@ component NavRow inherits Rectangle {
         : (ta.has-hover ? Theme.bg-hover : transparent);
     border-width: 1px;
     border-color: active ? Theme.border-strong : transparent;
-    animate background, border-color { duration: 140ms; }
+    animate background, border-color { duration: 180ms; easing: ease-out; }
 
-    // Gold left indicator bar on active route
-    if active : Rectangle {
+    // Gold left indicator bar on active route (smooth scale + fade)
+    Rectangle {
         x: 0;
-        y: 8px;
+        y: (parent.height - self.height) / 2;
         width: 3px;
-        height: parent.height - 16px;
+        height: active ? parent.height - 16px : 6px;
+        opacity: active ? 1.0 : 0.0;
         border-radius: 2px;
         background: Theme.accent-gold;
+        animate height, opacity { duration: 200ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
     }
 
     ta := TouchArea {
@@ -76,6 +78,7 @@ component NavRow inherits Rectangle {
                 font-size: 13px;
                 font-weight: active ? 600 : 500;
                 vertical-alignment: center;
+                animate color { duration: 180ms; easing: ease-out; }
             }
         }
 
@@ -103,6 +106,19 @@ component NavRow inherits Rectangle {
     }
 }
 
+component RoutePane inherits Rectangle {
+    in property <bool> active: false;
+    width: 100%;
+    height: 100%;
+    x: 0px;
+    y: active ? 0px : 10px;
+    opacity: active ? 1.0 : 0.0;
+    visible: self.opacity > 0.01;
+    animate opacity { duration: 180ms; easing: ease-out; }
+    animate y { duration: 210ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    @children
+}
+
 export component MainWindow inherits Window {
     title: "Decred Koban";
     default-font-family: Theme.font-sans;
@@ -111,6 +127,7 @@ export component MainWindow inherits Window {
     preferred-width: 1360px;
     preferred-height: 860px;
     background: Theme.bg-canvas;
+    animate background { duration: 240ms; easing: ease-in-out; }
 
     // Launcher & Modal state
     in-out property <bool> show-launcher: true;
@@ -137,6 +154,7 @@ export component MainWindow inherits Window {
     in property <bool> hide-balances: false;
     in property <string> sync-status-label: "SPV · 8 peers · Synced";
     in property <string> toast-message: "";
+    in-out property <bool> toast-visible: false;
     in property <bool> toast-is-error: false;
 
     // Overview & balances
@@ -227,6 +245,7 @@ export component MainWindow inherits Window {
     callback vote-proposal(int, int);
     callback vote-agenda(int, int);
     callback vote-tspend(int, int);
+    callback refresh-governance();
     callback create-account(string);
     callback rename-account(int, string);
     callback copy-xpub(string, string);
@@ -299,6 +318,7 @@ export component MainWindow inherits Window {
         Rectangle {
             width: Theme.rail-width;
             background: Theme.bg-rail;
+            animate background { duration: 240ms; easing: ease-in-out; }
 
             VerticalLayout {
                 padding: 16px;
@@ -481,6 +501,7 @@ export component MainWindow inherits Window {
             Rectangle {
                 height: 64px;
                 background: Theme.bg-header;
+                animate background { duration: 240ms; easing: ease-in-out; }
 
                 HorizontalLayout {
                     padding-left: 28px;
@@ -513,6 +534,7 @@ export component MainWindow inherits Window {
                             background: theme-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
                             border-width: 1px;
                             border-color: Theme.border-subtle;
+                            animate background, border-color { duration: 160ms; easing: ease-out; }
 
                             theme-ta := TouchArea {
                                 mouse-cursor: pointer;
@@ -541,6 +563,7 @@ export component MainWindow inherits Window {
                                 : (eye-ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
                             border-width: 1px;
                             border-color: hide-balances ? Theme.border-gold : Theme.border-subtle;
+                            animate background, border-color { duration: 160ms; easing: ease-out; }
 
                             eye-ta := TouchArea {
                                 mouse-cursor: pointer;
@@ -564,6 +587,7 @@ export component MainWindow inherits Window {
                                 : (lock-ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
                             border-width: 1px;
                             border-color: wallet-locked ? Theme.accent-danger : Theme.border-subtle;
+                            animate background, border-color { duration: 160ms; easing: ease-out; }
 
                             lock-ta := TouchArea {
                                 mouse-cursor: pointer;
@@ -590,150 +614,179 @@ export component MainWindow inherits Window {
 
             Rectangle { height: 1px; background: Theme.border-subtle; }
 
-            // Active Route Content
+            // Active Route Content (smooth cross-fade + gentle lift between views)
             Rectangle {
                 vertical-stretch: 1;
                 background: transparent;
+                clip: true;
 
-                if active-route == 0 : OverviewView {
-                    width: parent.width;
-                    height: parent.height;
-                    total-balance: root.total-balance;
-                    fiat-balance: root.fiat-balance;
-                    spendable-balance: root.spendable-balance;
-                    staked-balance: root.staked-balance;
-                    mixing-balance: root.mixing-balance;
-                    spendable-ratio: root.spendable-ratio;
-                    staked-ratio: root.staked-ratio;
-                    hide-balances: root.hide-balances;
-                    strict-privacy: root.strict-privacy;
-                    privacy-pct: root.privacy-pct;
-                    auto-mix-active: root.auto-mix-enabled && !root.mix-paused;
-                    auto-staking-active: root.auto-staking-enabled;
-                    live-tickets: root.live-tickets;
-                    liquid-reserve-label: root.liquid-reserve-label;
-                    open-proposals: root.open-proposals;
-                    recent-txs: root.transactions;
-                    navigate-to(r) => { root.active-route = r; }
-                    buy-ticket-now => { root.buy-ticket-now(); }
+                RoutePane {
+                    active: active-route == 0;
+                    OverviewView {
+                        width: parent.width;
+                        height: parent.height;
+                        total-balance: root.total-balance;
+                        fiat-balance: root.fiat-balance;
+                        spendable-balance: root.spendable-balance;
+                        staked-balance: root.staked-balance;
+                        mixing-balance: root.mixing-balance;
+                        spendable-ratio: root.spendable-ratio;
+                        staked-ratio: root.staked-ratio;
+                        hide-balances: root.hide-balances;
+                        strict-privacy: root.strict-privacy;
+                        privacy-pct: root.privacy-pct;
+                        auto-mix-active: root.auto-mix-enabled && !root.mix-paused;
+                        auto-staking-active: root.auto-staking-enabled;
+                        live-tickets: root.live-tickets;
+                        liquid-reserve-label: root.liquid-reserve-label;
+                        open-proposals: root.open-proposals;
+                        recent-txs: root.transactions;
+                        navigate-to(r) => { root.active-route = r; }
+                        buy-ticket-now => { root.buy-ticket-now(); }
+                    }
                 }
 
-                if active-route == 1 : TransactionsView {
-                    width: parent.width;
-                    height: parent.height;
-                    receive-address: root.receive-address;
-                    receive-qr: root.receive-qr;
-                    spendable-short: root.spendable-short;
-                    auto-mix-active: root.auto-mix-enabled;
-                    hide-balances: root.hide-balances;
-                    strict-privacy: root.strict-privacy;
-                    explorer-label: root.explorer-label;
-                    transactions: root.transactions;
-                    preview-send(addr, amt) => { root.preview-send(addr, amt); }
-                    new-receive-address => { root.new-receive-address(); }
-                    copy-address => { root.copy-address(); }
-                    copy-text(t, m) => { root.copy-text(t, m); }
-                    open-in-explorer(txid) => { root.open-in-explorer(txid); }
-                    export-csv => { root.export-csv(); }
-                    search-changed(q) => { root.search-changed(q); }
-                    abandon-tx(txid) => { root.abandon-tx(txid); }
+                RoutePane {
+                    active: active-route == 1;
+                    TransactionsView {
+                        width: parent.width;
+                        height: parent.height;
+                        receive-address: root.receive-address;
+                        receive-qr: root.receive-qr;
+                        spendable-short: root.spendable-short;
+                        auto-mix-active: root.auto-mix-enabled;
+                        hide-balances: root.hide-balances;
+                        strict-privacy: root.strict-privacy;
+                        explorer-label: root.explorer-label;
+                        transactions: root.transactions;
+                        preview-send(addr, amt) => { root.preview-send(addr, amt); }
+                        new-receive-address => { root.new-receive-address(); }
+                        copy-address => { root.copy-address(); }
+                        copy-text(t, m) => { root.copy-text(t, m); }
+                        open-in-explorer(txid) => { root.open-in-explorer(txid); }
+                        export-csv => { root.export-csv(); }
+                        search-changed(q) => { root.search-changed(q); }
+                        abandon-tx(txid) => { root.abandon-tx(txid); }
+                    }
                 }
 
-                if active-route == 2 : PrivacyView {
-                    width: parent.width;
-                    height: parent.height;
-                    auto-mix-enabled <=> root.auto-mix-enabled;
-                    mix-paused: root.mix-paused;
-                    mix-stage: root.mix-stage;
-                    privacy-pct: root.privacy-pct;
-                    mixed-balance: root.mixed-balance;
-                    unmixed-balance: root.unmixed-balance;
-                    epoch-label: root.epoch-label;
-                    mixpool-status: root.mixpool-status;
-                    transactions: root.transactions;
-                    toggle-auto-mix => { root.toggle-auto-mix(); }
-                    toggle-pause => { root.toggle-mix-pause(); }
+                RoutePane {
+                    active: active-route == 2;
+                    PrivacyView {
+                        width: parent.width;
+                        height: parent.height;
+                        auto-mix-enabled <=> root.auto-mix-enabled;
+                        mix-paused: root.mix-paused;
+                        mix-stage: root.mix-stage;
+                        privacy-pct: root.privacy-pct;
+                        mixed-balance: root.mixed-balance;
+                        unmixed-balance: root.unmixed-balance;
+                        epoch-label: root.epoch-label;
+                        mixpool-status: root.mixpool-status;
+                        transactions: root.transactions;
+                        toggle-auto-mix => { root.toggle-auto-mix(); }
+                        toggle-pause => { root.toggle-mix-pause(); }
+                    }
                 }
 
-                if active-route == 3 : StakingView {
-                    width: parent.width;
-                    height: parent.height;
-                    auto-staking-enabled <=> root.auto-staking-enabled;
-                    liquid-reserve-input <=> root.liquid-reserve-input;
-                    vsp-badge-label: root.vsp-badge-label;
-                    live-tickets: root.live-tickets;
-                    staked-locked-label: root.staked-locked-label;
-                    ticket-price-label: root.ticket-price-label;
-                    next-window-label: root.next-window-label;
-                    total-rewards-label: root.total-rewards-label;
-                    est-apy-label: root.est-apy-label;
-                    vsp-fee-summary: root.vsp-fee-summary;
-                    tickets: root.tickets;
-                    toggle-auto-staking => { root.toggle-auto-staking(); }
-                    apply-liquid-reserve(v) => { root.apply-liquid-reserve(v); }
-                    buy-ticket-now => { root.buy-ticket-now(); }
-                    sync-vsps => { root.sync-vsps(); }
-                    set-custom-vsp(u) => { root.set-custom-vsp(u); }
+                RoutePane {
+                    active: active-route == 3;
+                    StakingView {
+                        width: parent.width;
+                        height: parent.height;
+                        auto-staking-enabled <=> root.auto-staking-enabled;
+                        liquid-reserve-input <=> root.liquid-reserve-input;
+                        vsp-badge-label: root.vsp-badge-label;
+                        live-tickets: root.live-tickets;
+                        staked-locked-label: root.staked-locked-label;
+                        ticket-price-label: root.ticket-price-label;
+                        next-window-label: root.next-window-label;
+                        total-rewards-label: root.total-rewards-label;
+                        est-apy-label: root.est-apy-label;
+                        vsp-fee-summary: root.vsp-fee-summary;
+                        tickets: root.tickets;
+                        toggle-auto-staking => { root.toggle-auto-staking(); }
+                        apply-liquid-reserve(v) => { root.apply-liquid-reserve(v); }
+                        buy-ticket-now => { root.buy-ticket-now(); }
+                        sync-vsps => { root.sync-vsps(); }
+                        set-custom-vsp(u) => { root.set-custom-vsp(u); }
+                    }
                 }
 
-                if active-route == 4 : GovernanceView {
-                    width: parent.width;
-                    height: parent.height;
-                    proposals: root.proposals;
-                    agendas: root.agendas;
-                    tspends: root.tspends;
-                    vote-proposal(i, c) => { root.vote-proposal(i, c); }
-                    vote-agenda(i, c) => { root.vote-agenda(i, c); }
-                    vote-tspend(i, c) => { root.vote-tspend(i, c); }
+                RoutePane {
+                    active: active-route == 4;
+                    GovernanceView {
+                        width: parent.width;
+                        height: parent.height;
+                        proposals: root.proposals;
+                        agendas: root.agendas;
+                        tspends: root.tspends;
+                        vote-proposal(i, c) => { root.vote-proposal(i, c); }
+                        vote-agenda(i, c) => { root.vote-agenda(i, c); }
+                        vote-tspend(i, c) => { root.vote-tspend(i, c); }
+                        refresh-governance => { root.refresh-governance(); }
+                    }
                 }
 
-                if active-route == 5 : AccountsView {
-                    width: parent.width;
-                    height: parent.height;
-                    accounts: root.accounts;
-                    hide-balances: root.hide-balances;
-                    create-account(n) => { root.create-account(n); }
-                    rename-account(i, n) => { root.rename-account(i, n); }
-                    copy-xpub(n, x) => { root.copy-xpub(n, x); }
+                RoutePane {
+                    active: active-route == 5;
+                    AccountsView {
+                        width: parent.width;
+                        height: parent.height;
+                        accounts: root.accounts;
+                        hide-balances: root.hide-balances;
+                        create-account(n) => { root.create-account(n); }
+                        rename-account(i, n) => { root.rename-account(i, n); }
+                        copy-xpub(n, x) => { root.copy-xpub(n, x); }
+                    }
                 }
 
-                if active-route == 6 : ToolsView {
-                    width: parent.width;
-                    height: parent.height;
-                    last-backup-label: root.last-backup-label;
-                    last-signature: root.last-signature;
-                    run-verified-backup => { root.run-verified-backup(); }
-                    validate-address(a) => { root.validate-address(a); }
-                    sign-message(a, m) => { root.sign-message(a, m); }
-                    verify-message(a, m, s) => { root.verify-message(a, m, s); }
-                    copy-text(t, m) => { root.copy-text(t, m); }
-                    change-passphrase(o, n1, n2) => { root.change-passphrase(o, n1, n2); }
-                    optimize-utxos => { root.optimize-utxos(); }
+                RoutePane {
+                    active: active-route == 6;
+                    ToolsView {
+                        width: parent.width;
+                        height: parent.height;
+                        last-backup-label: root.last-backup-label;
+                        last-signature: root.last-signature;
+                        run-verified-backup => { root.run-verified-backup(); }
+                        validate-address(a) => { root.validate-address(a); }
+                        sign-message(a, m) => { root.sign-message(a, m); }
+                        verify-message(a, m, s) => { root.verify-message(a, m, s); }
+                        copy-text(t, m) => { root.copy-text(t, m); }
+                        change-passphrase(o, n1, n2) => { root.change-passphrase(o, n1, n2); }
+                        optimize-utxos => { root.optimize-utxos(); }
+                    }
                 }
 
-                if active-route == 7 : SettingsView {
-                    width: parent.width;
-                    height: parent.height;
-                    sync-mode <=> root.sync-mode;
-                    tor-mode <=> root.tor-mode;
-                    block-explorer <=> root.block-explorer;
-                    socks5-addr <=> root.socks5-addr;
-                    strict-privacy <=> root.strict-privacy;
-                    set-light-mode(v) => { root.set-light-mode(v); }
-                    set-sync-mode(m) => { root.set-sync-mode(m); }
-                    set-tor-mode(m) => { root.set-tor-mode(m); }
-                    set-block-explorer(e) => { root.set-block-explorer(e); }
-                    toggle-strict-privacy => { root.toggle-strict-privacy(); }
+                RoutePane {
+                    active: active-route == 7;
+                    SettingsView {
+                        width: parent.width;
+                        height: parent.height;
+                        sync-mode <=> root.sync-mode;
+                        tor-mode <=> root.tor-mode;
+                        block-explorer <=> root.block-explorer;
+                        socks5-addr <=> root.socks5-addr;
+                        strict-privacy <=> root.strict-privacy;
+                        set-light-mode(v) => { root.set-light-mode(v); }
+                        set-sync-mode(m) => { root.set-sync-mode(m); }
+                        set-tor-mode(m) => { root.set-tor-mode(m); }
+                        set-block-explorer(e) => { root.set-block-explorer(e); }
+                        toggle-strict-privacy => { root.toggle-strict-privacy(); }
+                    }
                 }
             }
         }
     }
 
-    // GLASSY CONFIRM SEND MODAL
-    if show-send-confirm : Rectangle {
+    // GLASSY CONFIRM SEND MODAL (smooth fade + gentle lift)
+    Rectangle {
         width: parent.width;
         height: parent.height;
         background: #04070ECC;
+        opacity: show-send-confirm ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        animate opacity { duration: 200ms; easing: ease-in-out; }
 
         TouchArea {
             clicked => { root.show-send-confirm = false; }
@@ -743,8 +796,11 @@ export component MainWindow inherits Window {
             width: 460px;
             height: 280px;
             x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
+            y: show-send-confirm
+                ? (parent.height - self.height) / 2
+                : (parent.height - self.height) / 2 + 12px;
             gold-accent: true;
+            animate y { duration: 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
             VerticalLayout {
                 padding: 24px;
@@ -808,11 +864,14 @@ export component MainWindow inherits Window {
         }
     }
 
-    // GLASSY UNLOCK PASSPHRASE MODAL
-    if show-unlock-modal : Rectangle {
+    // GLASSY UNLOCK PASSPHRASE MODAL (smooth fade + gentle lift)
+    Rectangle {
         width: parent.width;
         height: parent.height;
         background: #04070ECC;
+        opacity: show-unlock-modal ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
+        animate opacity { duration: 200ms; easing: ease-in-out; }
 
         TouchArea {
             clicked => { root.show-unlock-modal = false; }
@@ -822,8 +881,11 @@ export component MainWindow inherits Window {
             width: 420px;
             height: 224px;
             x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
+            y: show-unlock-modal
+                ? (parent.height - self.height) / 2
+                : (parent.height - self.height) / 2 + 12px;
             gold-accent: true;
+            animate y { duration: 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
             VerticalLayout {
                 padding: 24px;
@@ -877,14 +939,18 @@ export component MainWindow inherits Window {
         }
     }
 
-    // FLOATING FROSTED TOAST OVERLAY (centered in main content pane, high-opacity frost, never overlaps rail)
-    if toast-message != "" : Rectangle {
+    // FLOATING FROSTED TOAST OVERLAY (smooth fade-in/out + gentle rise, centered in content pane)
+    Rectangle {
         property <length> content-left: show-launcher ? 24px : Theme.rail-width + 24px;
         property <length> content-width: max(220px, parent.width - content-left - 24px);
         width: min(max(260px, toast-row.preferred-width), min(540px, content-width));
         x: content-left + (content-width - self.width) / 2;
-        y: parent.height - self.height - 26px;
+        y: toast-visible
+            ? parent.height - self.height - 26px
+            : parent.height - self.height - 12px;
         height: 44px;
+        opacity: toast-visible ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
         border-radius: Theme.radius-md;
         background: @linear-gradient(180deg, Theme.bg-toast-top 0%, Theme.bg-toast 100%);
         border-width: 1px;
@@ -892,6 +958,9 @@ export component MainWindow inherits Window {
         drop-shadow-blur: 28px;
         drop-shadow-offset-y: 10px;
         drop-shadow-color: Theme.shadow-toast;
+        animate opacity { duration: 280ms; easing: ease-in-out; }
+        animate y { duration: 280ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate border-color { duration: 200ms; easing: ease-out; }
 
         // Subtle frosted specular top edge
         Rectangle {

@@ -330,6 +330,7 @@ export component OverviewView inherits ScrollView {
                             height: 54px;
                             border-radius: Theme.radius-md;
                             background: row-ta.has-hover ? Theme.bg-hover : transparent;
+                            animate background { duration: 150ms; easing: ease-out; }
 
                             row-ta := TouchArea {
                                 mouse-cursor: pointer;

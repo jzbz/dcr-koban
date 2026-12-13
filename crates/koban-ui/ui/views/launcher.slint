@@ -90,6 +90,7 @@ export component LauncherView inherits ScrollView {
                     background: theme-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
                     border-width: 1px;
                     border-color: Theme.border-subtle;
+                    animate background, border-color { duration: 160ms; easing: ease-out; }
                     theme-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.set-light-mode(!Theme.light-mode); }
@@ -213,7 +214,7 @@ export component LauncherView inherits ScrollView {
                             background: w-ta.has-hover ? Theme.bg-hover : Theme.bg-elevated;
                             border-width: 1px;
                             border-color: w-ta.has-hover ? Theme.border-gold : Theme.border-subtle;
-                            animate border-color { duration: 140ms; }
+                            animate background, border-color { duration: 160ms; easing: ease-out; }
 
                             w-ta := TouchArea {
                                 mouse-cursor: pointer;

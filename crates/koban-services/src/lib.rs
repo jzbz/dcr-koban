@@ -11,6 +11,7 @@
 //! (Direct, Built-in Arti Tor, or External SOCKS5 proxy via `DialFn`).
 
 pub mod http;
+pub mod politeia;
 
 use std::collections::BTreeMap;
 

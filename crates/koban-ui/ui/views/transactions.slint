@@ -405,6 +405,7 @@ export component TransactionsView inherits ScrollView {
                         background: idx == root.selected-tx-index
                             ? Theme.accent-gold-soft
                             : (tx-ta.has-hover ? Theme.bg-hover : transparent);
+                        animate background { duration: 150ms; easing: ease-out; }
 
                         tx-ta := TouchArea {
                             mouse-cursor: pointer;

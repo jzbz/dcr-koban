@@ -12,6 +12,7 @@ description = "Pure-Rust HTTPS clients for Politeia, Decred VSP Registry, and op
 workspace = true
 
 [dependencies]
+base64.workspace = true
 dcroxide-tlscrypto.workspace = true
 flate2.workspace = true
 purse-ctx.workspace = true

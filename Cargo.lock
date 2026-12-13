@@ -3064,6 +3064,7 @@ version = "0.1.0"
 name = "koban-services"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "dcroxide-tlscrypto",
  "flate2",
  "purse-ctx",

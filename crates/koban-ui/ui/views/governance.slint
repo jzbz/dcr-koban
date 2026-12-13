@@ -15,6 +15,7 @@ export component GovernanceView inherits ScrollView {
     callback vote-proposal(int, int); // (index, 1=Yes | 2=No)
     callback vote-agenda(int, int);   // (index, 0=Abstain | 1=Yes | 2=No)
     callback vote-tspend(int, int);   // (index, 0=Abstain | 1=Yes | 2=No)
+    callback refresh-governance();
 
     property <int> sub-tab: 0; // 0=Politeia, 1=Consensus Agendas, 2=Treasury Spends
     in-out property <int> selected-proposal: 0;
@@ -40,11 +41,37 @@ export component GovernanceView inherits ScrollView {
                 FilterChip { label: "Politeia Proposals"; active: sub-tab == 0; clicked => { sub-tab = 0; } }
                 FilterChip { label: "Consensus Agendas"; active: sub-tab == 1; clicked => { sub-tab = 1; } }
                 FilterChip { label: "Treasury Spends"; active: sub-tab == 2; clicked => { sub-tab = 2; } }
+                KobanButton {
+                    label: "Sync Politeia";
+                    variant: 1;
+                    compact: true;
+                    clicked => { root.refresh-governance(); }
+                }
             }
         }
 
         // TAB 0: Politeia Master-Detail
-        if sub-tab == 0 : HorizontalLayout {
+        if sub-tab == 0 && proposals.length == 0 : KobanCard {
+            VerticalLayout {
+                padding: 28px;
+                spacing: 10px;
+                alignment: center;
+                Text {
+                    text: "No Politeia proposals loaded yet";
+                    color: Theme.text-primary;
+                    font-size: 16px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "Click Sync Politeia above to fetch active proposals, vote summaries, and quorum progress from proposals.decred.org.";
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if sub-tab == 0 && proposals.length > 0 : HorizontalLayout {
             spacing: 16px;
             alignment: stretch;
 
@@ -108,6 +135,7 @@ export component GovernanceView inherits ScrollView {
                                     height: parent.height;
                                     background: Theme.accent-mint;
                                     border-radius: 3px;
+                                    animate width { duration: 320ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
                                 }
                             }
                             Text {
@@ -188,6 +216,7 @@ export component GovernanceView inherits ScrollView {
                                                 width: parent.width * p.yes-pct;
                                                 background: Theme.accent-mint;
                                                 border-radius: 4px;
+                                                animate width { duration: 320ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
                                             }
                                         }
                                     }
@@ -206,6 +235,7 @@ export component GovernanceView inherits ScrollView {
                                                 width: parent.width * p.quorum-pct;
                                                 background: Theme.accent-cobalt;
                                                 border-radius: 4px;
+                                                animate width { duration: 320ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
                                             }
                                         }
                                     }
@@ -255,6 +285,15 @@ export component GovernanceView inherits ScrollView {
         if sub-tab == 1 : VerticalLayout {
             spacing: 12px;
 
+            if agendas.length == 0 : KobanCard {
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 8px;
+                    Text { text: "No consensus agendas found for current vote version"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                    Text { text: "All consensus rules for this network are currently up to date."; color: Theme.text-secondary; font-size: 13px; }
+                }
+            }
+
             for a[idx] in agendas : KobanCard {
                 HorizontalLayout {
                     padding: 20px;
@@ -287,6 +326,15 @@ export component GovernanceView inherits ScrollView {
         // TAB 2: Treasury Spends
         if sub-tab == 2 : VerticalLayout {
             spacing: 12px;
+
+            if tspends.length == 0 : KobanCard {
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 8px;
+                    Text { text: "No active treasury spends in mempool"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                    Text { text: "When decentralized treasury spend transactions are broadcast to the network, they appear here for ticket voting."; color: Theme.text-secondary; font-size: 13px; wrap: word-wrap; }
+                }
+            }
 
             for ts[idx] in tspends : KobanCard {
                 HorizontalLayout {

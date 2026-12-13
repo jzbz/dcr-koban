@@ -10,6 +10,7 @@
 //! and incoming transactions back to the GUI over a lock-free
 //! `crossbeam-channel`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -24,6 +25,9 @@ use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr::decode_address;
 use dcroxide_wire::{MsgTx, TxOut};
+use koban_services::politeia::{
+    PoliteiaCastVote, PoliteiaVoteStatus, cast_ballot, fetch_proposals, fetch_vote_details,
+};
 use koban_services::{VspListing, fetch_vsp_info, fetch_vsp_registry, select_best_vsp};
 use purse_config::INSECURE_PUB_PASSPHRASE;
 use purse_ctx::{Cancel, Ctx};
@@ -46,9 +50,10 @@ use purse_wallet::{
 use zeroize::Zeroizing;
 
 use crate::types::{
-    AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, MixEpochStage, MixStatus,
-    NetworkPrivacyConfig, SendPreview, StakingConfig, SyncBackendMode, ThemeMode, TicketRecord,
-    TicketStatus, TorMode, TxKind, TxRecord, WalletSnapshot, format_transactions_csv,
+    AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
+    GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
+    SendPreview, StakingConfig, SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TorMode,
+    TreasurySpend, TxKind, TxRecord, VoteChoice, WalletSnapshot, format_transactions_csv,
     parse_decred_uri,
 };
 use crate::wallets::{NetworkKind, WalletEntry, WalletRegistry, decode_seed_input};
@@ -109,6 +114,8 @@ pub struct PurseSession {
     tb_thread: Option<JoinHandle<()>>,
     active_vsp: Option<VspListing>,
     active_vsp_client: Option<Arc<VspClient>>,
+    proposals: Vec<GovernanceProposal>,
+    proposal_vote_bits: BTreeMap<String, (u64, u64)>,
     cached_passphrase: Option<Zeroizing<Vec<u8>>>,
     on_update: Option<Sender<()>>,
     auto_mix_enabled: bool,
@@ -369,6 +376,8 @@ impl PurseSession {
             tb_thread: None,
             active_vsp: None,
             active_vsp_client: None,
+            proposals: Vec::new(),
+            proposal_vote_bits: BTreeMap::new(),
             cached_passphrase: None,
             on_update,
             auto_mix_enabled,
@@ -722,6 +731,400 @@ impl PurseSession {
         if let Some(h) = self.tb_thread.take() {
             let _ = h.join();
         }
+    }
+
+    /// Fetches active, pre-vote, and recent Politeia governance proposals for
+    /// this wallet's network. Disabled in Strict Privacy Mode until Tor routing
+    /// is enabled.
+    ///
+    /// # Errors
+    /// Returns an error in Strict Privacy Mode, on Simnet, or on network failure.
+    pub fn sync_politeia(&mut self) -> Result<String, String> {
+        if self.strict_privacy {
+            return Err(
+                "Politeia sync is disabled in Strict Privacy Mode (enable Tor in M6 or disable Strict Privacy)"
+                    .to_string(),
+            );
+        }
+        let fetched = fetch_proposals(self.entry.network.dir_name(), 12, None)?;
+        let prev_votes: BTreeMap<String, VoteChoice> = self
+            .proposals
+            .iter()
+            .filter(|p| p.user_vote != VoteChoice::Abstain)
+            .map(|p| (p.token.clone(), p.user_vote))
+            .collect();
+
+        let live_ticket_count = self.live_ticket_hashes().len() as u32;
+        self.proposal_vote_bits.clear();
+        self.proposals = fetched
+            .into_iter()
+            .map(|p| {
+                self.proposal_vote_bits
+                    .insert(p.token.clone(), (p.yes_bit, p.no_bit));
+                let status = match p.status {
+                    PoliteiaVoteStatus::VotingActive => ProposalStatus::VotingActive,
+                    PoliteiaVoteStatus::Approved => ProposalStatus::Approved,
+                    PoliteiaVoteStatus::Rejected => ProposalStatus::Rejected,
+                    PoliteiaVoteStatus::PreVote => ProposalStatus::PreVote,
+                };
+                let total_votes = p.yes_votes.saturating_add(p.no_votes);
+                let yes_tenths = if total_votes > 0 {
+                    ((u128::from(p.yes_votes) * 1000 + u128::from(total_votes) / 2)
+                        / u128::from(total_votes))
+                    .min(1000) as u16
+                } else {
+                    0
+                };
+                let quorum_tenths = if p.eligible_tickets > 0 {
+                    ((u128::from(total_votes) * 1000 + u128::from(p.eligible_tickets) / 2)
+                        / u128::from(p.eligible_tickets))
+                    .min(1000) as u16
+                } else {
+                    0
+                };
+                let user_vote = prev_votes
+                    .get(&p.token)
+                    .copied()
+                    .unwrap_or(VoteChoice::Abstain);
+                GovernanceProposal {
+                    token: p.token,
+                    title: p.title,
+                    author: p.author,
+                    budget: p.budget,
+                    status,
+                    time_label: p.time_label,
+                    summary: p.summary,
+                    yes_tenths,
+                    quorum_tenths,
+                    quorum_required_tenths: (p.quorum_percentage.min(100) * 10) as u16,
+                    eligible_tickets: if status == ProposalStatus::VotingActive {
+                        live_ticket_count
+                    } else {
+                        0
+                    },
+                    user_vote,
+                }
+            })
+            .collect();
+
+        let active_count = self
+            .proposals
+            .iter()
+            .filter(|p| p.status == ProposalStatus::VotingActive)
+            .count();
+        Ok(format!(
+            "Synced {} Politeia proposal(s) ({active_count} active for voting)",
+            self.proposals.len()
+        ))
+    }
+
+    /// Signs and submits a batched Politeia ticket ballot (`/ticketvote/v1/castballot`)
+    /// for all wallet-owned eligible tickets on proposal `index`.
+    ///
+    /// # Errors
+    /// Returns an error if locked, watch-only, in Strict Privacy Mode, no owned
+    /// tickets are eligible, or Politeia rejects the ballot.
+    pub fn vote_proposal(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets cannot sign Politeia ticket votes".to_string());
+        }
+        if self.wallet.locked() {
+            return Err("Unlock wallet before casting Politeia votes".to_string());
+        }
+        if self.strict_privacy {
+            return Err("Politeia voting is disabled in Strict Privacy Mode".to_string());
+        }
+        if choice == VoteChoice::Abstain {
+            return Err("Select Yes or No to cast a Politeia vote".to_string());
+        }
+        let Some(prop) = self.proposals.get(index) else {
+            return Err("Selected proposal not found".to_string());
+        };
+        if prop.status != ProposalStatus::VotingActive {
+            return Err("Voting is not currently active for this proposal".to_string());
+        }
+        let token = prop.token.clone();
+        let details = fetch_vote_details(self.entry.network.dir_name(), &token, None)?;
+        let eligible_set: BTreeSet<&str> = details
+            .eligible_tickets
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        let bit = match choice {
+            VoteChoice::Yes => details.yes_bit,
+            VoteChoice::No => details.no_bit,
+            VoteChoice::Abstain => 0,
+        };
+        let votebit_hex = format!("{bit:x}");
+
+        let owned_tickets = self.live_ticket_hashes();
+        let mut signed_votes = Vec::new();
+        for th in owned_tickets {
+            let ticket_hex = th.to_string();
+            if !eligible_set.contains(ticket_hex.as_str()) {
+                continue;
+            }
+            let vsp_ticket = self
+                .wallet
+                .new_vsp_ticket(th)
+                .map_err(|err| format!("Failed to inspect ticket {ticket_hex}: {err}"))?;
+            let msg = format!("{token}{ticket_hex}{votebit_hex}");
+            let sig = self
+                .wallet
+                .sign_message(&msg, vsp_ticket.commitment_addr())
+                .map_err(|err| format!("Failed to sign Politeia ballot: {err}"))?;
+            signed_votes.push(PoliteiaCastVote {
+                token: token.clone(),
+                ticket: ticket_hex,
+                votebit: votebit_hex.clone(),
+                signature: hex_encode_lower(&sig),
+            });
+        }
+
+        if signed_votes.is_empty() {
+            return Err(
+                "No wallet tickets are eligible for this proposal's snapshot block".to_string(),
+            );
+        }
+
+        let outcome = cast_ballot(self.entry.network.dir_name(), &signed_votes, None)?;
+        if let Some(p) = self.proposals.get_mut(index) {
+            p.user_vote = choice;
+            p.eligible_tickets = signed_votes.len() as u32;
+        }
+        let label = match choice {
+            VoteChoice::Yes => "Yes",
+            VoteChoice::No => "No",
+            VoteChoice::Abstain => "Abstain",
+        };
+        if !outcome.errors.is_empty() && outcome.accepted == 0 && outcome.already_voted == 0 {
+            return Err(format!("Politeia rejected ballot: {}", outcome.errors[0]));
+        }
+        Ok(format!(
+            "Cast {label} vote on {token}: {} accepted, {} already voted",
+            outcome.accepted, outcome.already_voted
+        ))
+    }
+
+    /// Updates and persists the wallet's consensus agenda vote choice in
+    /// `wallet.redb` and syncs the choice to any active VSP-managed tickets.
+    ///
+    /// # Errors
+    /// Returns an error if the agenda index is out of range or persistence fails.
+    pub fn set_agenda_vote(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
+        let agendas = self.read_agendas();
+        let Some(agenda) = agendas.get(index) else {
+            return Err("Consensus agenda not found".to_string());
+        };
+        let choice_id = match choice {
+            VoteChoice::Abstain => "abstain",
+            VoteChoice::Yes => "yes",
+            VoteChoice::No => "no",
+        };
+        let mut updates = BTreeMap::new();
+        updates.insert(agenda.id.clone(), choice_id.to_string());
+        self.wallet
+            .set_agenda_choices(None, &updates)
+            .map_err(|err| format!("Failed to save agenda preference: {err}"))?;
+
+        let vsp_synced = self.push_vote_choices_to_vsp();
+        let label = match choice {
+            VoteChoice::Abstain => "Abstain",
+            VoteChoice::Yes => "Yes",
+            VoteChoice::No => "No",
+        };
+        if vsp_synced > 0 {
+            Ok(format!(
+                "Set agenda {} vote to {label} · synced {vsp_synced} VSP ticket(s)",
+                agenda.id
+            ))
+        } else {
+            Ok(format!("Set agenda {} vote to {label}", agenda.id))
+        }
+    }
+
+    /// Updates and persists the wallet's vote policy for an active mempool
+    /// decentralized treasury spend (`tspend`) and propagates it to any active VSP.
+    ///
+    /// # Errors
+    /// Returns an error if the treasury spend is no longer present or saving fails.
+    pub fn set_tspend_vote(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
+        let tspends = self.wallet.get_all_tspends();
+        let Some(tx) = tspends.get(index) else {
+            return Err("Treasury spend transaction not found in wallet cache".to_string());
+        };
+        let hash = tx.tx_hash();
+        let policy_byte: u8 = match choice {
+            VoteChoice::Abstain => 0,
+            VoteChoice::Yes => 1,
+            VoteChoice::No => 2,
+        };
+        self.wallet
+            .set_tspend_policy(&hash, policy_byte, None)
+            .map_err(|err| format!("Failed to save treasury spend policy: {err}"))?;
+
+        let vsp_synced = self.push_vote_choices_to_vsp();
+        let label = match choice {
+            VoteChoice::Abstain => "Abstain",
+            VoteChoice::Yes => "Approve",
+            VoteChoice::No => "Reject",
+        };
+        let short = truncate_middle(&hash.to_string(), 10, 6);
+        if vsp_synced > 0 {
+            Ok(format!(
+                "Set TSpend {short} policy to {label} · synced {vsp_synced} VSP ticket(s)"
+            ))
+        } else {
+            Ok(format!("Set TSpend {short} policy to {label}"))
+        }
+    }
+
+    fn push_vote_choices_to_vsp(&self) -> usize {
+        if self.wallet.locked() {
+            return 0;
+        }
+        let Some(ref client) = self.active_vsp_client else {
+            return 0;
+        };
+        let Ok((agenda_map, _)) = self.wallet.agenda_choices(None) else {
+            return 0;
+        };
+        let mut tspend_map = BTreeMap::new();
+        for tx in self.wallet.get_all_tspends() {
+            let h = tx.tx_hash();
+            let p = self.wallet.tspend_policy(&h, None);
+            if p == 1 || p == 2 {
+                tspend_map.insert(h.to_string(), if p == 1 { "yes" } else { "no" }.to_string());
+            }
+        }
+        let mut treasury_map = BTreeMap::new();
+        for pol in self.wallet.treasury_key_policies() {
+            if pol.ticket.is_none() && (pol.policy == 1 || pol.policy == 2) {
+                treasury_map.insert(
+                    hex_encode_lower(&pol.pi_key),
+                    if pol.policy == 1 { "yes" } else { "no" }.to_string(),
+                );
+            }
+        }
+        let Ok(tickets) = self.wallet.processed_tickets() else {
+            return 0;
+        };
+        let ctx = Ctx::background();
+        let mut updated = 0usize;
+        for t in tickets {
+            if client
+                .set_vote_choice(&ctx, &t, &agenda_map, &tspend_map, &treasury_map)
+                .is_ok()
+            {
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    fn read_agendas(&self) -> Vec<ConsensusAgenda> {
+        let Some((version, deployments)) = self
+            .params
+            .deployments
+            .iter()
+            .filter(|(_, deps)| !deps.is_empty())
+            .max_by_key(|(v, _)| *v)
+        else {
+            return Vec::new();
+        };
+        let saved = self
+            .wallet
+            .agenda_choices(None)
+            .map(|(m, _)| m)
+            .unwrap_or_default();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        deployments
+            .iter()
+            .map(|d| {
+                let choice = match saved.get(d.vote.id).map(String::as_str) {
+                    Some("yes") => VoteChoice::Yes,
+                    Some("no") => VoteChoice::No,
+                    _ => VoteChoice::Abstain,
+                };
+                let status = if !d.forced_choice_id.is_empty() {
+                    format!("v{version} · Forced ({})", d.forced_choice_id)
+                } else if now_secs < d.start_time {
+                    format!("v{version} · Defined")
+                } else if now_secs > d.expire_time {
+                    format!("v{version} · Locked / Finished")
+                } else {
+                    format!("v{version} · Voting")
+                };
+                ConsensusAgenda {
+                    id: d.vote.id.to_string(),
+                    title: d.vote.id.to_uppercase(),
+                    description: d.vote.description.to_string(),
+                    status,
+                    choice,
+                }
+            })
+            .collect()
+    }
+
+    fn read_tspends(&self, tip_height: i32) -> Vec<TreasurySpend> {
+        let tspends = self.wallet.get_all_tspends();
+        tspends
+            .into_iter()
+            .map(|tx| {
+                let hash = tx.tx_hash();
+                let total_atoms: i64 = tx
+                    .tx_out
+                    .iter()
+                    .map(|o| o.value)
+                    .fold(0i64, i64::saturating_add);
+                let policy = self.wallet.tspend_policy(&hash, None);
+                let choice = match policy {
+                    1 => VoteChoice::Yes,
+                    2 => VoteChoice::No,
+                    _ => VoteChoice::Abstain,
+                };
+                let rem_blocks = i64::from(tx.expiry).saturating_sub(i64::from(tip_height.max(0)));
+                let expires_in = if tx.expiry == 0 {
+                    "Active".to_string()
+                } else if rem_blocks <= 0 {
+                    "Expiring".to_string()
+                } else {
+                    let secs = rem_blocks.saturating_mul(self.params.target_time_per_block_secs);
+                    let days = secs / 86_400;
+                    let hours = (secs % 86_400) / 3_600;
+                    if days > 0 {
+                        format!("Expires in {days}d {hours}h")
+                    } else {
+                        format!("Expires in {}h", hours.max(1))
+                    }
+                };
+                let hash_str = hash.to_string();
+                TreasurySpend {
+                    hash: truncate_middle(&hash_str, 10, 6),
+                    label: format!("Treasury Spend {}", truncate_middle(&hash_str, 6, 6)),
+                    amount: Atoms(total_atoms),
+                    expires_in,
+                    choice,
+                }
+            })
+            .collect()
+    }
+
+    fn live_ticket_hashes(&self) -> Vec<Hash> {
+        let mut hashes = Vec::new();
+        let _ = self.wallet.get_tickets(None, None, |summaries, _hdr| {
+            for s in summaries {
+                if matches!(s.status, PurseTicketStatus::Live | PurseTicketStatus::Unspent) {
+                    hashes.push(s.ticket.hash);
+                }
+            }
+            Ok(false)
+        });
+        hashes
     }
 
     /// Toggles one-click Automatic Privacy (StakeShuffle):
@@ -1337,6 +1740,23 @@ impl PurseSession {
         };
         let next_window_in = format_next_stake_window(tip_height, &self.params);
         let tickets = self.read_tickets();
+        let agendas = self.read_agendas();
+        let tspends = self.read_tspends(tip_height);
+        let live_ticket_count = tickets
+            .iter()
+            .filter(|t| t.status == TicketStatus::Live)
+            .count() as u32;
+        let proposals = self
+            .proposals
+            .iter()
+            .cloned()
+            .map(|mut p| {
+                if p.status == ProposalStatus::VotingActive {
+                    p.eligible_tickets = live_ticket_count;
+                }
+                p
+            })
+            .collect();
         let (vsp_host, vsp_fee, vsp_uptime) = match &self.active_vsp {
             Some(v) => (
                 v.host.clone(),
@@ -1408,9 +1828,9 @@ impl PurseSession {
             },
             transactions,
             tickets,
-            proposals: Vec::new(),
-            agendas: Vec::new(),
-            tspends: Vec::new(),
+            proposals,
+            agendas,
+            tspends,
             accounts,
             last_backup_label: self.last_backup_label.clone(),
         }
@@ -1614,6 +2034,16 @@ impl Drop for PurseSession {
         self.wallet.stop_vsp_clients();
         let _ = self.loader.unload_wallet();
     }
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn format_next_stake_window(tip_height: i32, params: &Params) -> String {
@@ -2022,6 +2452,14 @@ mod tests {
         session.unlock("new-strong-pass-456").unwrap();
         assert!(session.snapshot().staking.auto_staking_enabled);
 
+        // Consensus agenda voting persistence across wallet reopen
+        let agendas_before = session.snapshot().agendas;
+        if !agendas_before.is_empty() {
+            let agenda_msg = session.set_agenda_vote(0, VoteChoice::Yes).unwrap();
+            assert!(agenda_msg.contains("Yes"));
+            assert_eq!(session.snapshot().agendas[0].choice, VoteChoice::Yes);
+        }
+
         let backup_msg = session.run_verified_backup().unwrap();
         assert!(backup_msg.contains("BLAKE-256"));
 
@@ -2037,7 +2475,11 @@ mod tests {
         assert_eq!(listed[0].liquid_reserve_atoms, Atoms::from_dcr_cents(250, 0).0);
 
         let reopened = PurseSession::open_existing(entry, false, None).unwrap();
-        assert!(!reopened.snapshot().accounts.is_empty());
+        let reopened_snap = reopened.snapshot();
+        assert!(!reopened_snap.accounts.is_empty());
+        if !reopened_snap.agendas.is_empty() {
+            assert_eq!(reopened_snap.agendas[0].choice, VoteChoice::Yes);
+        }
         drop(reopened);
 
         let _ = fs::remove_dir_all(&dir);
