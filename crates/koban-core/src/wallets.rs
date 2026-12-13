@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use dcroxide_chaincfg::{Params, mainnet_params, simnet_params, testnet3_params};
+use koban_hw::HardwareNetwork;
 use purse_seed::walletseed::{
     RECOMMENDED_SEED_LEN, decode_user_input, encode_mnemonic, encode_mnemonic_slice,
     generate_random_seed,
@@ -78,6 +79,16 @@ impl NetworkKind {
             Self::Simnet => simnet_params(),
         }
     }
+
+    /// Maps this wallet network to [`HardwareNetwork`] for Trezor/Ledger derivation.
+    #[must_use]
+    pub const fn to_hw_network(self) -> HardwareNetwork {
+        match self {
+            Self::Mainnet => HardwareNetwork::Mainnet,
+            Self::Testnet3 => HardwareNetwork::Testnet3,
+            Self::Simnet => HardwareNetwork::Simnet,
+        }
+    }
 }
 
 /// Discovered wallet entry shown in the Multi-Wallet Launcher.
@@ -99,6 +110,10 @@ pub struct WalletEntry {
     pub auto_stake: bool,
     /// Liquid spendable DCR reserve maintained by Auto-Staking (in atoms).
     pub liquid_reserve_atoms: i64,
+    /// Paired hardware wallet vendor (`"trezor"`, `"ledger"`, or `"mock"`), if any.
+    pub hardware_vendor: Option<String>,
+    /// Paired hardware wallet model label (e.g. `"Trezor Safe 3"`, `"Ledger Nano X"`).
+    pub hardware_model: Option<String>,
 }
 
 /// Freshly generated 256-bit seed + 33-word PGP mnemonic for wallet creation.
@@ -226,8 +241,15 @@ impl WalletRegistry {
                     continue;
                 }
                 let slug = item.file_name().to_string_lossy().to_string();
-                let (name, watch_only, auto_mix, auto_stake, liquid_reserve_atoms) =
-                    read_wallet_meta(&path, &slug);
+                let (
+                    name,
+                    watch_only,
+                    auto_mix,
+                    auto_stake,
+                    liquid_reserve_atoms,
+                    hardware_vendor,
+                    hardware_model,
+                ) = read_wallet_meta(&path, &slug);
                 entries.push(WalletEntry {
                     slug,
                     name,
@@ -237,6 +259,8 @@ impl WalletRegistry {
                     auto_mix,
                     auto_stake,
                     liquid_reserve_atoms,
+                    hardware_vendor,
+                    hardware_model,
                 });
             }
         }
@@ -288,7 +312,34 @@ impl WalletRegistry {
         auto_stake: bool,
         liquid_reserve_atoms: i64,
     ) -> Result<(), String> {
-        let content = format!(
+        Self::write_wallet_meta_full(
+            dir,
+            name,
+            watch_only,
+            auto_mix,
+            auto_stake,
+            liquid_reserve_atoms,
+            None,
+            None,
+        )
+    }
+
+    /// Writes `wallet.meta` including optional hardware wallet pairing metadata.
+    ///
+    /// # Errors
+    /// Returns an I/O error message if writing fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_wallet_meta_full(
+        dir: &Path,
+        name: &str,
+        watch_only: bool,
+        auto_mix: bool,
+        auto_stake: bool,
+        liquid_reserve_atoms: i64,
+        hardware_vendor: Option<&str>,
+        hardware_model: Option<&str>,
+    ) -> Result<(), String> {
+        let mut content = format!(
             "name={}\nwatch_only={}\nauto_mix={}\nauto_stake={}\nliquid_reserve={}\n",
             name.trim().replace(['\n', '\r'], " "),
             watch_only,
@@ -296,6 +347,22 @@ impl WalletRegistry {
             auto_stake,
             liquid_reserve_atoms,
         );
+        if let Some(v) = hardware_vendor
+            && !v.trim().is_empty()
+        {
+            content.push_str(&format!(
+                "hardware_vendor={}\n",
+                v.trim().replace(['\n', '\r'], " ")
+            ));
+        }
+        if let Some(m) = hardware_model
+            && !m.trim().is_empty()
+        {
+            content.push_str(&format!(
+                "hardware_model={}\n",
+                m.trim().replace(['\n', '\r'], " ")
+            ));
+        }
         fs::write(dir.join("wallet.meta"), content)
             .map_err(|err| format!("failed to save wallet metadata: {err}"))
     }
@@ -303,7 +370,17 @@ impl WalletRegistry {
 
 const DEFAULT_LIQUID_RESERVE_ATOMS: i64 = 50_000_000_000; // 500 DCR
 
-fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> (String, bool, bool, bool, i64) {
+type ParsedWalletMeta = (
+    String,
+    bool,
+    bool,
+    bool,
+    i64,
+    Option<String>,
+    Option<String>,
+);
+
+fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> ParsedWalletMeta {
     let Ok(text) = fs::read_to_string(dir.join("wallet.meta")) else {
         return (
             fallback_slug.to_string(),
@@ -311,6 +388,8 @@ fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> (String, bool, bool, boo
             false,
             false,
             DEFAULT_LIQUID_RESERVE_ATOMS,
+            None,
+            None,
         );
     };
     let mut name = fallback_slug.to_string();
@@ -318,6 +397,8 @@ fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> (String, bool, bool, boo
     let mut auto_mix = false;
     let mut auto_stake = false;
     let mut liquid_reserve = DEFAULT_LIQUID_RESERVE_ATOMS;
+    let mut hardware_vendor = None;
+    let mut hardware_model = None;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("name=")
             && !v.trim().is_empty()
@@ -333,9 +414,25 @@ fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> (String, bool, bool, boo
             && let Ok(parsed) = v.trim().parse::<i64>()
         {
             liquid_reserve = parsed.max(0);
+        } else if let Some(v) = line.strip_prefix("hardware_vendor=")
+            && !v.trim().is_empty()
+        {
+            hardware_vendor = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("hardware_model=")
+            && !v.trim().is_empty()
+        {
+            hardware_model = Some(v.trim().to_string());
         }
     }
-    (name, watch_only, auto_mix, auto_stake, liquid_reserve)
+    (
+        name,
+        watch_only,
+        auto_mix,
+        auto_stake,
+        liquid_reserve,
+        hardware_vendor,
+        hardware_model,
+    )
 }
 
 fn slugify(name: &str) -> String {

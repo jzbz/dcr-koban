@@ -238,3 +238,63 @@ fn backup_verification_and_restore_from_seed_roundtrip() {
     drop(restored);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hardware_wallet_pairing_address_verification_and_message_signing() {
+    let dir = unique_test_dir("hw-wallet");
+    let registry = WalletRegistry::new(dir.clone());
+    let hw = koban_hw::mock::MockHardwareSigner::new_test_device();
+
+    let sess = PurseSession::create_hardware_wallet(
+        &registry,
+        "Trezor Vault",
+        NetworkKind::Simnet,
+        &hw,
+        false,
+        None,
+    )
+    .expect("pair hardware wallet");
+
+    assert!(sess.is_hardware_wallet());
+    assert_eq!(sess.hardware_vendor(), Some("mock"));
+    assert_eq!(sess.hardware_model(), Some("Trezor Safe 3 (Virtual)"));
+
+    let snap = sess.snapshot();
+    assert!(snap.network.watch_only);
+    assert_eq!(
+        snap.network.hardware_device.as_deref(),
+        Some("Trezor Safe 3 (Virtual)")
+    );
+
+    // Hardware device must independently derive and confirm the exact same receive address.
+    let verified = sess
+        .verify_receive_address_on_device(&hw)
+        .expect("verify receive address on device");
+    assert!(verified.contains("Verified "));
+
+    // Sign a message on the hardware device and verify it through dcr-purse's verifier.
+    let addr = snap.receive_address.clone();
+    let sig_b64 = sess
+        .sign_message_hardware(&addr, "Decred Koban M8 hardware signing", &hw)
+        .expect("sign message on hardware device");
+    let valid = sess
+        .verify_message(&addr, "Decred Koban M8 hardware signing", &sig_b64)
+        .expect("verify hardware signature");
+    assert!(valid, "hardware wallet signature must verify cleanly");
+
+    // Reopening from registry preserves hardware wallet pairing metadata.
+    drop(sess);
+    let wallets = registry.list_wallets();
+    assert_eq!(wallets.len(), 1);
+    assert_eq!(wallets[0].hardware_vendor.as_deref(), Some("mock"));
+    assert_eq!(
+        wallets[0].hardware_model.as_deref(),
+        Some("Trezor Safe 3 (Virtual)")
+    );
+    let reopened = PurseSession::open_existing(wallets[0].clone(), false, None)
+        .expect("reopen paired hardware wallet");
+    assert!(reopened.is_hardware_wallet());
+    drop(reopened);
+
+    let _ = fs::remove_dir_all(&dir);
+}

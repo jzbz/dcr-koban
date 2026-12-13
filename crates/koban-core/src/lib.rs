@@ -15,6 +15,10 @@ pub mod settings;
 pub mod types;
 pub mod wallets;
 
+pub use koban_hw::{
+    DerivationPath, HardwareDeviceInfo, HardwareNetwork, HardwareSignTxRequest, HardwareSignedTx,
+    HardwareSigner, HardwareTransportKind, HardwareVendor, enumerate_devices, open_device,
+};
 pub use mock::MockWalletEngine;
 pub use session::PurseSession;
 pub use settings::AppSettings;

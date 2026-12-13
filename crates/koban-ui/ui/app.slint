@@ -10,7 +10,8 @@ import "../assets/fonts/JetBrainsMono-Medium.ttf";
 
 import { Theme } from "tokens.slint";
 import {
-    TxRow, TicketRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem
+    TxRow, TicketRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem,
+    HardwareDeviceItem
 } from "types.slint";
 import {
     KobanLogo, IconOverview, IconTransactions, IconStaking, IconPrivacy,
@@ -28,7 +29,7 @@ import { AccountsView } from "views/accounts.slint";
 import { ToolsView } from "views/tools.slint";
 import { SettingsView } from "views/settings.slint";
 
-export { Theme, TxRow, TicketRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem }
+export { Theme, TxRow, TicketRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem, HardwareDeviceItem }
 
 component NavRow inherits Rectangle {
     in property <string> label;
@@ -140,6 +141,8 @@ export component MainWindow inherits Window {
     in property <string> confirm-send-fee: "";
     in property <string> confirm-send-account: "";
     in property <[WalletListItem]> available-wallets;
+    in property <[HardwareDeviceItem]> hardware-devices;
+    in property <string> hardware-device-label: "";
     in property <string> generated-mnemonic: "";
     in property <int> verify-idx-1: 4;
     in property <int> verify-idx-2: 21;
@@ -225,6 +228,9 @@ export component MainWindow inherits Window {
     callback create-wallet(string, int, string, string, string, string);
     callback restore-wallet(string, int, string, string, string, string);
     callback create-watch-only(string, int, string);
+    callback scan-hardware();
+    callback pair-hardware-wallet(int, string, int);
+    callback verify-receive-on-device();
     callback submit-unlock(string);
 
     // Workspace callbacks
@@ -303,6 +309,7 @@ export component MainWindow inherits Window {
         width: parent.width;
         height: parent.height;
         wallets: root.available-wallets;
+        hardware-devices: root.hardware-devices;
         generated-mnemonic: root.generated-mnemonic;
         verify-idx-1: root.verify-idx-1;
         verify-idx-2: root.verify-idx-2;
@@ -314,6 +321,8 @@ export component MainWindow inherits Window {
         create-wallet(n, net, w1, w2, p1, p2) => { root.create-wallet(n, net, w1, w2, p1, p2); }
         restore-wallet(n, net, s, b, p1, p2) => { root.restore-wallet(n, net, s, b, p1, p2); }
         create-watch-only(n, net, x) => { root.create-watch-only(n, net, x); }
+        scan-hardware => { root.scan-hardware(); }
+        pair-hardware-wallet(idx, n, net) => { root.pair-hardware-wallet(idx, n, net); }
         set-light-mode(v) => { root.set-light-mode(v); }
         return-to-wallet => { root.show-launcher = false; }
     }
@@ -559,8 +568,29 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // Wallet Lock / Unlock toggle
-                        Rectangle {
+                        // Hardware Wallet badge (when paired) OR Software Lock / Unlock toggle
+                        if hardware-device-label != "" : Rectangle {
+                            height: 34px; y: 15px;
+                            border-radius: Theme.radius-md;
+                            background: Theme.accent-gold-soft;
+                            border-width: 1px;
+                            border-color: Theme.border-gold;
+
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 10px;
+                                spacing: 6px;
+                                IconLock { y: 8px; icon-color: Theme.accent-gold; }
+                                Text {
+                                    text: hardware-device-label;
+                                    color: Theme.accent-gold;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        if hardware-device-label == "" : Rectangle {
                             height: 34px; y: 15px;
                             border-radius: Theme.radius-md;
                             background: wallet-locked ? Theme.accent-danger-soft
@@ -667,10 +697,12 @@ export component MainWindow inherits Window {
                         hide-balances: root.hide-balances;
                         strict-privacy: root.strict-privacy;
                         explorer-label: root.explorer-label;
+                        hardware-device: root.hardware-device-label;
                         transactions: root.transactions;
                         preview-send(addr, amt) => { root.preview-send(addr, amt); }
                         new-receive-address => { root.new-receive-address(); }
                         copy-address => { root.copy-address(); }
+                        verify-receive-on-device => { root.verify-receive-on-device(); }
                         copy-text(t, m) => { root.copy-text(t, m); }
                         open-in-explorer(txid) => { root.open-in-explorer(txid); }
                         export-csv => { root.export-csv(); }
@@ -828,7 +860,14 @@ export component MainWindow inherits Window {
                 spacing: 14px;
                 alignment: space-between;
 
-                Text { text: "Confirm Transaction"; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
+                Text {
+                    text: hardware-device-label != ""
+                        ? ("Confirm on " + hardware-device-label)
+                        : "Confirm Transaction";
+                    color: Theme.text-primary;
+                    font-size: 18px;
+                    font-weight: 700;
+                }
 
                 Rectangle {
                     border-radius: Theme.radius-md;
@@ -872,7 +911,7 @@ export component MainWindow inherits Window {
                         clicked => { root.show-send-confirm = false; }
                     }
                     KobanButton {
-                        label: "Confirm & Broadcast";
+                        label: hardware-device-label != "" ? "Sign on Device & Broadcast" : "Confirm & Broadcast";
                         variant: 0;
                         compact: true;
                         clicked => {

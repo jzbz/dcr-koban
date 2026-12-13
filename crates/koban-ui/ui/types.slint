@@ -89,4 +89,14 @@ export struct WalletListItem {
     /// 0 = Mainnet, 1 = Testnet3, 2 = Simnet
     network-code: int,
     watch-only: bool,
+    hardware-label: string,
+}
+
+export struct HardwareDeviceItem {
+    id: string,
+    vendor: string,
+    model: string,
+    label: string,
+    transport: string,
+    firmware: string,
 }

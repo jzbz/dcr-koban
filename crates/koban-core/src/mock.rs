@@ -92,6 +92,7 @@ impl MockWalletEngine {
                 sync_pct: 100,
                 sync_stage: "Synced".to_string(),
                 watch_only: false,
+                hardware_device: None,
             },
             transactions: vec![
                 TxRecord {

@@ -18,6 +18,7 @@ dcroxide-chaincfg.workspace = true
 dcroxide-chainhash.workspace = true
 dcroxide-txscript.workspace = true
 dcroxide-wire.workspace = true
+koban-hw.workspace = true
 koban-node.workspace = true
 koban-services.workspace = true
 koban-tor.workspace = true

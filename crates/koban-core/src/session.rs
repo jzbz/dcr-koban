@@ -23,8 +23,15 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use crossbeam_channel::Sender;
 use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
-use dcroxide_txscript::stdaddr::decode_address;
+use dcroxide_txscript::stdaddr::{
+    Address, decode_address, hash160, new_address_pub_key_hash_ecdsa_secp256k1_v0,
+};
+use dcroxide_txscript::stdscript::extract_pub_key_hash_v0;
 use dcroxide_wire::{MsgTx, TxOut};
+use koban_hw::{
+    DerivationPath, HardwareSignTxRequest, HardwareSigner, HardwareTxInput, HardwareTxOutput,
+    PrevTxData,
+};
 use koban_node::{ManagedNodeConfig, ManagedNodeSupervisor};
 use koban_services::politeia::{
     PoliteiaCastVote, PoliteiaVoteStatus, cast_ballot, fetch_proposals, fetch_vote_details,
@@ -217,6 +224,8 @@ impl PurseSession {
             auto_mix: false,
             auto_stake: false,
             liquid_reserve_atoms: Atoms::from_dcr_cents(500, 0).0,
+            hardware_vendor: None,
+            hardware_model: None,
         };
         Ok(Self::finish_open(
             entry, params, loader, wallet, start_spv, on_update,
@@ -287,6 +296,8 @@ impl PurseSession {
             auto_mix: false,
             auto_stake: false,
             liquid_reserve_atoms: Atoms::from_dcr_cents(500, 0).0,
+            hardware_vendor: None,
+            hardware_model: None,
         };
         Ok(Self::finish_open(
             entry, params, loader, wallet, start_spv, on_update,
@@ -331,6 +342,63 @@ impl PurseSession {
             auto_mix: false,
             auto_stake: false,
             liquid_reserve_atoms: 0,
+            hardware_vendor: None,
+            hardware_model: None,
+        };
+        Ok(Self::finish_open(
+            entry, params, loader, wallet, start_spv, on_update,
+        ))
+    }
+
+    /// Pairs a Trezor or Ledger hardware wallet by exporting its BIP-44 account 0
+    /// extended public key (`dpub`/`tpub`/`spub`) and creating a watch-only
+    /// `dcr-purse` database backed by hardware signing.
+    ///
+    /// # Errors
+    /// Returns an error if the device rejects xpub export, the wallet name is
+    /// already taken, or wallet initialization fails.
+    pub fn create_hardware_wallet(
+        registry: &WalletRegistry,
+        name: &str,
+        network: NetworkKind,
+        device: &dyn HardwareSigner,
+        start_spv: bool,
+        on_update: Option<Sender<()>>,
+    ) -> Result<Self, String> {
+        let info = device.device_info();
+        let xpub = device.export_xpub(network.to_hw_network(), 0, true)?;
+        let (slug, dir_path) = registry.prepare_wallet_dir(name, network)?;
+        let params = network.chain_params();
+        let loader = Arc::new(Loader::new(
+            params.clone(),
+            dir_path.clone(),
+            default_wallet_config(),
+        ));
+        let wallet = loader
+            .create_watching_only_wallet(&xpub, INSECURE_PUB_PASSPHRASE.as_bytes())
+            .map_err(|err| format!("Failed to initialize hardware watch-only wallet: {err}"))?;
+
+        WalletRegistry::write_wallet_meta_full(
+            &dir_path,
+            name,
+            true,
+            false,
+            false,
+            0,
+            Some(info.vendor.as_str()),
+            Some(&info.model),
+        )?;
+        let entry = WalletEntry {
+            slug,
+            name: name.trim().to_string(),
+            network,
+            dir_path,
+            watch_only: true,
+            auto_mix: false,
+            auto_stake: false,
+            liquid_reserve_atoms: 0,
+            hardware_vendor: Some(info.vendor.as_str().to_string()),
+            hardware_model: Some(info.model),
         };
         Ok(Self::finish_open(
             entry, params, loader, wallet, start_spv, on_update,
@@ -444,6 +512,24 @@ impl PurseSession {
     #[must_use]
     pub fn entry(&self) -> &WalletEntry {
         &self.entry
+    }
+
+    /// Returns whether this wallet is paired with a hardware signer (Trezor / Ledger).
+    #[must_use]
+    pub fn is_hardware_wallet(&self) -> bool {
+        self.entry.hardware_vendor.is_some()
+    }
+
+    /// Returns the paired hardware wallet vendor slug (`"trezor"`, `"ledger"`, `"mock"`).
+    #[must_use]
+    pub fn hardware_vendor(&self) -> Option<&str> {
+        self.entry.hardware_vendor.as_deref()
+    }
+
+    /// Returns the paired hardware wallet model label, if any.
+    #[must_use]
+    pub fn hardware_model(&self) -> Option<&str> {
+        self.entry.hardware_model.as_deref()
     }
 
     /// Updates UI theme preference.
@@ -1805,10 +1891,10 @@ impl PurseSession {
         recipient_raw: &str,
         amount_str: &str,
     ) -> Result<SendPreview, String> {
-        if self.wallet.watching_only() {
+        if self.wallet.watching_only() && !self.is_hardware_wallet() {
             return Err("Watch-only wallets cannot sign or send transactions".to_string());
         }
-        if self.wallet.locked() {
+        if !self.is_hardware_wallet() && self.wallet.locked() {
             return Err("Unlock wallet before sending DCR".to_string());
         }
         let parsed = parse_decred_uri(recipient_raw);
@@ -1894,6 +1980,263 @@ impl PurseSession {
             "Broadcast {} DCR from {acct_name} ({short})",
             amount.format_short()
         ))
+    }
+
+    /// Displays the current receive address on a connected Trezor/Ledger screen
+    /// and verifies that the device-derived address matches the wallet byte-for-byte.
+    ///
+    /// # Errors
+    /// Returns an error if the address derivation path cannot be resolved,
+    /// the device rejects, or the displayed address does not match.
+    pub fn verify_receive_address_on_device(
+        &self,
+        device: &dyn HardwareSigner,
+    ) -> Result<String, String> {
+        let receive_acct = self.default_receive_account();
+        let addr = self
+            .wallet
+            .current_address(receive_acct)
+            .map_err(|e| format!("Failed to read active receive address: {e}"))?;
+        let addr_str = addr.to_string();
+        let path = self.resolve_address_derivation(&addr)?;
+        let displayed = device.display_address(self.entry.network.to_hw_network(), &path)?;
+        if displayed != addr_str {
+            return Err(format!(
+                "Hardware device mismatch! Device showed {displayed}, wallet expected {addr_str}"
+            ));
+        }
+        Ok(format!(
+            "Verified {displayed} on {} ({path})",
+            device.device_info().model
+        ))
+    }
+
+    fn resolve_address_derivation(&self, addr: &Address) -> Result<DerivationPath, String> {
+        let hw_net = self.entry.network.to_hw_network();
+        if let Ok(known) = self.wallet.known_address(addr)
+            && let Some(index) = known.managed().index()
+        {
+            return Ok(DerivationPath::bip44_address(
+                hw_net,
+                known.managed().account(),
+                u32::from(known.managed().internal()),
+                index,
+            ));
+        }
+
+        // Fallback for freshly derived addresses not yet persisted in addrmgr
+        // (such as index 0 returned by `current_address` on a new hardware wallet).
+        let accounts = self
+            .wallet
+            .accounts()
+            .map(|a| a.accounts)
+            .unwrap_or_default();
+        let acct_nums: Vec<u32> = if accounts.is_empty() {
+            vec![0]
+        } else {
+            accounts
+                .into_iter()
+                .map(|a| a.properties.account_number)
+                .collect()
+        };
+        for acct in acct_nums {
+            let Ok(acct_xpub) = self.wallet.account_xpub(acct) else {
+                continue;
+            };
+            for branch in 0u32..=1u32 {
+                let Ok(branch_key) = acct_xpub.child(branch) else {
+                    continue;
+                };
+                for index in 0u32..64u32 {
+                    let Ok(child) = branch_key.child(index) else {
+                        continue;
+                    };
+                    let pkh = hash160(child.serialized_pub_key());
+                    if let Ok(cand) =
+                        new_address_pub_key_hash_ecdsa_secp256k1_v0(&pkh, &self.params)
+                        && cand == *addr
+                    {
+                        return Ok(DerivationPath::bip44_address(hw_net, acct, branch, index));
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "Could not resolve BIP-44 derivation path for address {addr}"
+        ))
+    }
+
+    /// Builds an unsigned `MsgTx` and matching [`HardwareSignTxRequest`] with
+    /// exact BIP-44 input/change derivation paths and previous transaction data.
+    ///
+    /// # Errors
+    /// Returns an error if the address/amount is invalid, funds are insufficient,
+    /// or input derivation paths cannot be resolved.
+    pub fn build_hardware_sign_request(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+    ) -> Result<(MsgTx, HardwareSignTxRequest, String, Atoms), String> {
+        let parsed = parse_decred_uri(recipient_raw);
+        let addr = decode_address(&parsed.address, &self.params)
+            .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
+        let amount = Atoms::parse_dcr(amount_str).map_err(str::to_string)?;
+        if amount.0 <= 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        let (version, pk_script) = addr.payment_script();
+        let tx_out = TxOut {
+            value: amount.0,
+            version,
+            pk_script,
+        };
+        let (acct_idx, acct_name) = self.default_spend_account();
+        let relay_fee = self.wallet.relay_fee();
+        let mut rng = ProcessRandom;
+        let authored = self
+            .wallet
+            .new_unsigned_transaction(
+                &[tx_out],
+                relay_fee,
+                acct_idx,
+                1,
+                OutputSelectionAlgorithm::Default,
+                None,
+                None,
+                &mut rng,
+            )
+            .map_err(|err| format!("Cannot build unsigned transaction: {err}"))?;
+
+        let prev_hashes: Vec<Hash> = authored
+            .tx
+            .tx_in
+            .iter()
+            .map(|i| i.previous_out_point.hash)
+            .collect();
+        let (prev_txs, _, _) = self.wallet.get_transactions_by_hashes(&prev_hashes);
+        let hw_net = self.entry.network.to_hw_network();
+
+        let mut hw_inputs = Vec::with_capacity(authored.tx.tx_in.len());
+        for (idx, tx_in) in authored.tx.tx_in.iter().enumerate() {
+            let prev_script = authored.prev_scripts.get(idx).cloned().unwrap_or_default();
+            let pkh = extract_pub_key_hash_v0(&prev_script).ok_or_else(|| {
+                format!("Hardware signing only supports P2PKH inputs (input #{idx})")
+            })?;
+            let in_addr = new_address_pub_key_hash_ecdsa_secp256k1_v0(pkh, &self.params)
+                .map_err(|e| format!("Invalid input #{idx} address: {e}"))?;
+            let derivation = self.resolve_address_derivation(&in_addr)?;
+            let prev_tx = prev_txs
+                .iter()
+                .find(|ptx| ptx.tx_hash() == tx_in.previous_out_point.hash)
+                .cloned()
+                .map(|ptx| PrevTxData {
+                    hash: *tx_in.previous_out_point.hash.as_bytes(),
+                    version: ptx.version,
+                    lock_time: ptx.lock_time,
+                    expiry: ptx.expiry,
+                    tx: ptx,
+                });
+            hw_inputs.push(HardwareTxInput {
+                prev_hash: *tx_in.previous_out_point.hash.as_bytes(),
+                prev_index: tx_in.previous_out_point.index,
+                tree: tx_in.previous_out_point.tree,
+                sequence: tx_in.sequence,
+                amount: tx_in.value_in,
+                block_height: tx_in.block_height,
+                block_index: tx_in.block_index,
+                derivation,
+                prev_script_pk: prev_script,
+                prev_script_version: 0,
+                prev_tx,
+            });
+        }
+
+        let mut hw_outputs = Vec::with_capacity(authored.tx.tx_out.len());
+        for (idx, out) in authored.tx.tx_out.iter().enumerate() {
+            let out_addr = extract_pub_key_hash_v0(&out.pk_script).and_then(|pkh| {
+                new_address_pub_key_hash_ecdsa_secp256k1_v0(pkh, &self.params).ok()
+            });
+            let change_derivation = if i64::try_from(idx).ok() == Some(authored.change_index) {
+                out_addr
+                    .as_ref()
+                    .and_then(|a| self.resolve_address_derivation(a).ok())
+            } else {
+                None
+            };
+            hw_outputs.push(HardwareTxOutput {
+                amount: out.value,
+                script_pk: out.pk_script.clone(),
+                script_version: out.version,
+                address: out_addr.map(|a| a.to_string()),
+                change_derivation,
+            });
+        }
+
+        let req = HardwareSignTxRequest {
+            network: hw_net,
+            tx_version: authored.tx.version,
+            lock_time: authored.tx.lock_time,
+            expiry: authored.tx.expiry,
+            inputs: hw_inputs,
+            outputs: hw_outputs,
+        };
+        Ok((authored.tx, req, acct_name, amount))
+    }
+
+    /// Authors an unsigned transaction, signs every input on the connected
+    /// Trezor/Ledger hardware device, attaches the resulting Decred `scriptSig`s,
+    /// and broadcasts the signed transaction via `Wallet::publish_transaction`.
+    ///
+    /// # Errors
+    /// Returns an error if transaction authoring, on-device confirmation/signing,
+    /// or network broadcast fails.
+    pub fn send_dcr_hardware(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        device: &dyn HardwareSigner,
+    ) -> Result<String, String> {
+        let (mut tx, req, acct_name, amount) =
+            self.build_hardware_sign_request(recipient_raw, amount_str)?;
+        let signed = device.sign_transaction(&req)?;
+        if signed.script_sigs.len() != tx.tx_in.len() {
+            return Err("Hardware signer returned mismatched input signature count".to_string());
+        }
+        for (tx_in, script_sig) in tx.tx_in.iter_mut().zip(signed.script_sigs) {
+            tx_in.signature_script = script_sig;
+        }
+        let backend = self
+            .wallet
+            .network_backend()
+            .map_err(|err| format!("Network offline — cannot broadcast signed tx: {err}"))?;
+        let ctx = Ctx::background();
+        let hash = self
+            .wallet
+            .publish_transaction(&ctx, &tx, &*backend)
+            .map_err(|err| format!("Broadcast of hardware-signed transaction failed: {err}"))?;
+        let short = truncate_middle(&hash.to_string(), 8, 6);
+        Ok(format!(
+            "Signed on {} & broadcast {} DCR from {acct_name} ({short})",
+            device.device_info().model,
+            amount.format_short()
+        ))
+    }
+
+    /// Signs a message using the connected Trezor/Ledger hardware wallet.
+    ///
+    /// # Errors
+    /// Returns an error if the address is unknown or device signing fails.
+    pub fn sign_message_hardware(
+        &self,
+        address_str: &str,
+        message: &str,
+        device: &dyn HardwareSigner,
+    ) -> Result<String, String> {
+        let addr = decode_address(address_str.trim(), &self.params)
+            .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
+        let path = self.resolve_address_derivation(&addr)?;
+        let sig = device.sign_message(self.entry.network.to_hw_network(), &path, message)?;
+        Ok(BASE64_STD.encode(sig))
     }
 
     /// Abandons an unmined transaction via `Wallet::abandon_transaction`.
@@ -2338,6 +2681,7 @@ impl PurseSession {
                 sync_pct: effective_sync_pct,
                 sync_stage,
                 watch_only: self.wallet.watching_only(),
+                hardware_device: self.entry.hardware_model.clone(),
             },
             transactions,
             tickets,

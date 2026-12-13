@@ -15,11 +15,13 @@ export component TransactionsView inherits ScrollView {
     in property <bool> hide-balances: false;
     in property <bool> strict-privacy: false;
     in property <string> explorer-label: "data.dcr.pw";
+    in property <string> hardware-device: "";
     in property <[TxRow]> transactions;
 
     callback preview-send(string, string);
     callback new-receive-address();
     callback copy-address();
+    callback verify-receive-on-device();
     callback copy-text(string, string);
     callback open-in-explorer(string);
     callback export-csv();
@@ -230,6 +232,13 @@ export component TransactionsView inherits ScrollView {
                                 compact: true;
                                 clicked => { root.new-receive-address(); }
                             }
+                        }
+
+                        if hardware-device != "" : KobanButton {
+                            label: "Verify Address on " + hardware-device;
+                            variant: 2;
+                            compact: true;
+                            clicked => { root.verify-receive-on-device(); }
                         }
 
                         Text {

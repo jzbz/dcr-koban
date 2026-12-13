@@ -610,6 +610,8 @@ pub struct NetworkPrivacyConfig {
     pub sync_stage: String,
     /// Whether the active wallet is watching-only (`dpub...`).
     pub watch_only: bool,
+    /// Paired hardware wallet display label (e.g. `"Trezor Safe 3"`, `"Ledger Nano X"`), if any.
+    pub hardware_device: Option<String>,
 }
 
 /// Complete immutable snapshot of wallet state pushed to the UI layer.

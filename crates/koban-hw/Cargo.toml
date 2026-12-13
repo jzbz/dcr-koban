@@ -6,7 +6,20 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Hardware wallet signer abstraction for Decred Koban (Phase M8)"
+description = "Hardware wallet transports and signers (Trezor & Ledger) for Decred Koban"
 
 [lints]
 workspace = true
+
+[dependencies]
+dcroxide-base58.workspace = true
+dcroxide-chaincfg.workspace = true
+dcroxide-chainhash.workspace = true
+dcroxide-crypto.workspace = true
+dcroxide-dcrec.workspace = true
+dcroxide-txscript.workspace = true
+dcroxide-wire.workspace = true
+hidapi.workspace = true
+purse-hdkeychain.workspace = true
+serde.workspace = true
+serde_json.workspace = true

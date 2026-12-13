@@ -16,14 +16,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Sender, bounded};
 use koban_core::{
-    AccountRole, AppSettings, BlockExplorer, GeneratedSeed, MixEpochStage, MockWalletEngine,
-    NetworkKind, ProposalStatus, PurseSession, SendPreview, SyncBackendMode, ThemeMode,
-    TicketStatus, TorMode, TxKind, VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot,
-    format_transactions_csv, format_with_commas,
+    AccountRole, AppSettings, BlockExplorer, GeneratedSeed, HardwareDeviceInfo, HardwareSigner,
+    MixEpochStage, MockWalletEngine, NetworkKind, ProposalStatus, PurseSession, SendPreview,
+    SyncBackendMode, ThemeMode, TicketStatus, TorMode, TxKind, VoteChoice, WalletEntry,
+    WalletRegistry, WalletSnapshot, enumerate_devices, format_transactions_csv, format_with_commas,
+    open_device,
 };
 use koban_ui::{
-    AccountRow, AgendaRow, MainWindow, ProposalRow, TSpendRow, Theme, TicketRow, TxRow,
-    WalletListItem,
+    AccountRow, AgendaRow, HardwareDeviceItem, MainWindow, ProposalRow, TSpendRow, Theme,
+    TicketRow, TxRow, WalletListItem,
 };
 use qrcode::{Color as QrColor, QrCode};
 use slint::{
@@ -40,6 +41,7 @@ struct AppState {
     registry: WalletRegistry,
     settings: AppSettings,
     wallets: Vec<WalletEntry>,
+    hardware_devices: Vec<HardwareDeviceInfo>,
     pending_seed: Option<GeneratedSeed>,
     pending_send: Option<(SendPreview, String)>,
     tx_search_query: String,
@@ -61,6 +63,7 @@ impl AppState {
             registry,
             settings,
             wallets,
+            hardware_devices: Vec::new(),
             pending_seed,
             pending_send: None,
             tx_search_query: String::new(),
@@ -471,6 +474,124 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
+    // Scan connected Trezor & Ledger hardware wallets (Bridge + USB HID + Speculos)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_scan_hardware(move || {
+            let mut s = st.borrow_mut();
+            s.hardware_devices = enumerate_devices();
+            if let Some(w) = ui_weak.upgrade() {
+                sync_hardware_list(&w, &s);
+                w.set_launcher_error(SharedString::new());
+                if s.hardware_devices.is_empty() {
+                    show_toast(
+                        &w,
+                        "No Trezor or Ledger found — connect USB (or open Decred app on Ledger)",
+                        false,
+                    );
+                } else {
+                    show_toast(
+                        &w,
+                        &format!(
+                            "Detected {} hardware device(s)",
+                            format_with_commas(s.hardware_devices.len() as u64)
+                        ),
+                        false,
+                    );
+                }
+            }
+        });
+    }
+
+    // Pair selected Trezor / Ledger hardware wallet (exports BIP-44 xpub into watch-only wallet)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_pair_hardware_wallet(move |dev_idx, name, net_code| {
+            let mut s = st.borrow_mut();
+            let Some(info) = s.hardware_devices.get(dev_idx as usize).cloned() else {
+                if let Some(w) = ui_weak.upgrade() {
+                    w.set_launcher_error(
+                        "Connect a Trezor or Ledger device and click Scan USB first".into(),
+                    );
+                }
+                return;
+            };
+            let device = match open_device(&info) {
+                Ok(d) => d,
+                Err(err) => {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_launcher_error(err.into());
+                    }
+                    return;
+                }
+            };
+            let net = NetworkKind::from_ui_code(net_code);
+            let notify = Some(s.spv_notify_tx.clone());
+            s.backend = ActiveBackend::None;
+
+            match PurseSession::create_hardware_wallet(
+                &s.registry,
+                name.as_str(),
+                net,
+                device.as_ref(),
+                true,
+                notify,
+            ) {
+                Ok(mut session) => {
+                    session.apply_settings(&s.settings);
+                    let wallet_name = session.entry().name.clone();
+                    let hw_model = info.model.clone();
+                    s.backend = ActiveBackend::Live(Box::new(session));
+                    s.refresh_wallet_list();
+                    if let Some(w) = ui_weak.upgrade() {
+                        sync_launcher(&w, &s);
+                        if let Some(snap) = s.snapshot() {
+                            sync_ui(&w, &snap, &mut s);
+                        }
+                        w.set_has_active_wallet(true);
+                        w.set_launcher_error(SharedString::new());
+                        w.set_show_launcher(false);
+                        show_toast(
+                            &w,
+                            &format!("Paired {hw_model} as \"{wallet_name}\" — SPV sync started"),
+                            false,
+                        );
+                    }
+                }
+                Err(err) => {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_launcher_error(err.into());
+                    }
+                }
+            }
+        });
+    }
+
+    // Verify Receive Address on connected Trezor / Ledger screen
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_verify_receive_on_device(move || {
+            let s = st.borrow();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &s.backend {
+                ActiveBackend::Live(live) if live.is_hardware_wallet() => {
+                    connect_matching_hardware(live.hardware_vendor())
+                        .and_then(|dev| live.verify_receive_address_on_device(dev.as_ref()))
+                }
+                _ => Err("Active wallet is not paired with a hardware device".to_string()),
+            };
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+
     // Theme toggle
     {
         let ui_weak = ui.as_weak();
@@ -621,6 +742,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             let res = match &mut s.backend {
                 ActiveBackend::Demo(mock) => mock.send_dcr(&preview.recipient, &amt_str),
+                ActiveBackend::Live(live) if live.is_hardware_wallet() => {
+                    connect_matching_hardware(live.hardware_vendor()).and_then(|dev| {
+                        live.send_dcr_hardware(&preview.recipient, &amt_str, dev.as_ref())
+                    })
+                }
                 ActiveBackend::Live(live) => live.send_dcr(&preview.recipient, &amt_str),
                 ActiveBackend::None => return,
             };
@@ -1204,6 +1330,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             let res = match &s.backend {
+                ActiveBackend::Live(live) if live.is_hardware_wallet() => {
+                    connect_matching_hardware(live.hardware_vendor()).and_then(|dev| {
+                        live.sign_message_hardware(addr.as_str(), msg.as_str(), dev.as_ref())
+                    })
+                }
                 ActiveBackend::Live(live) => live.sign_message(addr.as_str(), msg.as_str()),
                 ActiveBackend::Demo(_) => {
                     if addr.trim().is_empty() || msg.trim().is_empty() {
@@ -1550,14 +1681,46 @@ fn sync_launcher(ui: &MainWindow, state: &AppState) {
             network_label: w.network.display_name().into(),
             network_code: w.network.ui_code(),
             watch_only: w.watch_only,
+            hardware_label: w.hardware_model.clone().unwrap_or_default().into(),
         })
         .collect();
     ui.set_available_wallets(ModelRc::new(VecModel::from(items)));
+    sync_hardware_list(ui, state);
     if let Some(ref seed) = state.pending_seed {
         ui.set_generated_mnemonic(seed.mnemonic.clone().into());
         ui.set_verify_idx_1(seed.verify_indices.0 as i32);
         ui.set_verify_idx_2(seed.verify_indices.1 as i32);
     }
+}
+
+fn sync_hardware_list(ui: &MainWindow, state: &AppState) {
+    let hw_items: Vec<HardwareDeviceItem> = state
+        .hardware_devices
+        .iter()
+        .map(|d| HardwareDeviceItem {
+            id: d.id.clone().into(),
+            vendor: d.vendor.display_name().into(),
+            model: d.model.clone().into(),
+            label: d.label.clone().into(),
+            transport: d.transport.label().into(),
+            firmware: d.firmware_version.clone().into(),
+        })
+        .collect();
+    ui.set_hardware_devices(ModelRc::new(VecModel::from(hw_items)));
+}
+
+fn connect_matching_hardware(
+    expected_vendor: Option<&str>,
+) -> Result<Box<dyn HardwareSigner>, String> {
+    let devices = enumerate_devices();
+    let target = expected_vendor
+        .and_then(|v| devices.iter().find(|d| d.vendor.as_str() == v))
+        .or_else(|| devices.first())
+        .ok_or_else(|| {
+            "No Trezor or Ledger connected — plug in your hardware wallet (and open the Decred app on Ledger) then retry"
+                .to_string()
+        })?;
+    open_device(target)
 }
 
 fn show_toast(ui: &MainWindow, message: &str, is_error: bool) {
@@ -1586,6 +1749,13 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_wallet_name(snap.wallet_name.clone().into());
     ui.set_wallet_locked(snap.locked);
     ui.set_hide_balances(snap.hide_balances);
+    ui.set_hardware_device_label(
+        snap.network
+            .hardware_device
+            .clone()
+            .unwrap_or_default()
+            .into(),
+    );
 
     let total = snap.balances.total();
     ui.set_total_balance(format!("{} DCR", total.format_short()).into());

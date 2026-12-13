@@ -13,14 +13,18 @@ repository = "https://github.com/jzbz/dcr-koban"
 
 [workspace.dependencies]
 koban-core = { path = "crates/koban-core" }
+koban-hw = { path = "crates/koban-hw" }
 koban-node = { path = "crates/koban-node" }
 koban-services = { path = "crates/koban-services" }
 koban-tor = { path = "crates/koban-tor" }
 koban-ui = { path = "crates/koban-ui" }
 
 # Decred primitives (exact rev pinned by dcr-purse to avoid duplicate crates)
+dcroxide-base58 = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-crypto = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-tlscrypto = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
@@ -29,6 +33,7 @@ dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c12
 purse-config = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-ctx = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-dcrutil = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-hdkeychain = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-loader = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-logging = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-p2p = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
@@ -48,6 +53,7 @@ crossbeam-channel = "0.5"
 flate2 = "1"
 futures = "0.3"
 getrandom = "0.4"
+hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev", "windows-native", "macos-shared-device"] }
 qrcode = "0.15.0"
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "custom-provider"] }
 serde = { version = "1", features = ["derive"] }
