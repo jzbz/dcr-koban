@@ -195,18 +195,13 @@ impl ManagedNodeSupervisor {
         })
     }
 
-    /// Returns a snapshot of the node's parsed telemetry and recent logs without
-    /// requiring mutable access to the child process handle.
+    /// Returns a snapshot of the node's parsed telemetry without locking or
+    /// cloning `recent_logs` (for high-frequency UI polling).
     #[must_use]
-    pub fn status_snapshot(&self) -> ManagedNodeStatus {
-        let recent_logs: Vec<String> = self
-            .logs
-            .lock()
-            .map(|g| g.iter().cloned().collect())
-            .unwrap_or_default();
+    pub fn telemetry_snapshot(&self) -> ManagedNodeStatus {
         if let Ok(g) = self.status.lock() {
             let mut snap = g.clone();
-            snap.recent_logs = recent_logs;
+            snap.recent_logs = Vec::new();
             snap
         } else {
             ManagedNodeStatus {
@@ -221,9 +216,23 @@ impl ManagedNodeSupervisor {
                 sync_height: None,
                 sync_progress_tenths: None,
                 sync_summary: None,
-                recent_logs,
+                recent_logs: Vec::new(),
             }
         }
+    }
+
+    /// Returns a snapshot of the node's parsed telemetry and recent logs without
+    /// requiring mutable access to the child process handle.
+    #[must_use]
+    pub fn status_snapshot(&self) -> ManagedNodeStatus {
+        let recent_logs: Vec<String> = self
+            .logs
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut snap = self.telemetry_snapshot();
+        snap.recent_logs = recent_logs;
+        snap
     }
 
     /// Returns a live status snapshot including captured log lines and process liveness.
@@ -1077,6 +1086,43 @@ mod tests {
             "2026-12-12 22:30:00.000 [INF] SYNC: Processed 1 block in the last 2.00s (1 transaction, 0 tickets, 0 votes, 0 revocations, height 2066658, progress 100.00%)",
         );
         assert_eq!(st.sync_summary.as_deref(), Some("Synced · #2,066,658"));
+    }
+
+    #[test]
+    fn telemetry_snapshot_omits_log_clones_while_status_snapshot_includes_them() {
+        let mut logs = VecDeque::new();
+        logs.push_back("line 1".to_string());
+        logs.push_back("line 2".to_string());
+        let sup = ManagedNodeSupervisor {
+            child: None,
+            status: Arc::new(Mutex::new(ManagedNodeStatus {
+                running: true,
+                binary_name: "dcroxide".to_string(),
+                rpc_addr: "127.0.0.1:19109".to_string(),
+                rpc_user: String::new(),
+                rpc_pass: String::new(),
+                cert_path: PathBuf::new(),
+                stage: "Syncing".to_string(),
+                peer_count: 4,
+                sync_height: Some(1234),
+                sync_progress_tenths: Some(500),
+                sync_summary: Some("Blocks 50.0% · #1,234".to_string()),
+                recent_logs: Vec::new(),
+            })),
+            logs: Arc::new(Mutex::new(logs)),
+            stdout_thread: None,
+            stderr_thread: None,
+        };
+
+        let telem = sup.telemetry_snapshot();
+        assert!(telem.recent_logs.is_empty());
+        assert_eq!(telem.peer_count, 4);
+        assert_eq!(telem.sync_height, Some(1234));
+        assert_eq!(telem.sync_progress_tenths, Some(500));
+
+        let full = sup.status_snapshot();
+        assert_eq!(full.recent_logs.len(), 2);
+        assert_eq!(full.peer_count, 4);
     }
 
     #[test]

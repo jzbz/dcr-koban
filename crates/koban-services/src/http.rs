@@ -8,7 +8,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -132,15 +132,21 @@ fn http_request(
 }
 
 fn build_tls_config() -> Result<Arc<ClientConfig>, String> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = Arc::new(dcroxide_tlscrypto::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .map_err(|err| format!("TLS config failed: {err}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(cfg))
+    static TLS_CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    TLS_CONFIG
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(dcroxide_tlscrypto::default_provider());
+            let mut cfg = ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+                .map_err(|err| format!("TLS config failed: {err}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cfg.resumption = rustls::client::Resumption::disabled();
+            Ok(Arc::new(cfg))
+        })
+        .clone()
 }
 
 fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
@@ -434,5 +440,15 @@ mod tests {
         assert_eq!(host3, "example.com");
         assert_eq!(port3, 443);
         assert_eq!(path3, "/?c=vsp");
+    }
+
+    #[test]
+    fn build_tls_config_reuses_cached_arc() {
+        let first = build_tls_config().expect("first TLS config");
+        let second = build_tls_config().expect("second TLS config");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "build_tls_config must reuse the cached Arc<ClientConfig>"
+        );
     }
 }

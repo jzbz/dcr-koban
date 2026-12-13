@@ -58,10 +58,10 @@ use purse_ticketbuyer::{Config as TicketBuyerConfig, TB};
 use purse_udb::addrmgr::INTERNAL_BRANCH;
 use purse_udb::txstore::verify_backup as verify_udb_backup;
 use purse_wallet::{
-    BlockIdentifier, Config as PurseWalletConfig, GapPolicy, OutputSelectionAlgorithm,
-    ProcessRandom, PurchaseTicketsRequest, TicketStatus as PurseTicketStatus, TransactionType,
-    VspClient, VspClientConfig, VspPolicy, Wallet, possible_coinjoin,
-    verify_message as purse_verify_message,
+    AccountsResult, BlockIdentifier, Config as PurseWalletConfig, GapPolicy,
+    OutputSelectionAlgorithm, ProcessRandom, PurchaseTicketsRequest,
+    TicketStatus as PurseTicketStatus, TransactionType, VspClient, VspClientConfig, VspPolicy,
+    Wallet, possible_coinjoin, verify_message as purse_verify_message,
 };
 use purse_wsrpc::DialFn;
 use zeroize::Zeroizing;
@@ -2530,6 +2530,11 @@ impl PurseSession {
             }
         }
 
+        let receive_acct = accounts_res
+            .as_ref()
+            .and_then(find_unmixed_account)
+            .unwrap_or(0);
+
         let accounts: Vec<AccountSummary> = accounts_res
             .map(|ar| {
                 ar.accounts
@@ -2580,7 +2585,6 @@ impl PurseSession {
             })
             .unwrap_or_default();
 
-        let receive_acct = self.default_receive_account();
         let receive_address = self
             .wallet
             .current_address(receive_acct)
@@ -2655,7 +2659,7 @@ impl PurseSession {
         let node_status = if self.sync_mode == SyncBackendMode::ManagedDcroxide {
             self.managed_node
                 .as_ref()
-                .map(ManagedNodeSupervisor::status_snapshot)
+                .map(ManagedNodeSupervisor::telemetry_snapshot)
         } else {
             None
         };
@@ -2820,15 +2824,12 @@ impl PurseSession {
     }
 
     fn default_receive_account(&self) -> u32 {
-        if let Ok(ar) = self.wallet.accounts()
-            && let Some(unmixed) = ar
-                .accounts
-                .iter()
-                .find(|a| a.properties.account_name.eq_ignore_ascii_case(b"unmixed"))
-        {
-            return unmixed.properties.account_number;
-        }
-        0
+        self.wallet
+            .accounts()
+            .ok()
+            .as_ref()
+            .and_then(find_unmixed_account)
+            .unwrap_or(0)
     }
 
     fn default_spend_account(&self) -> (u32, String) {
@@ -2844,15 +2845,12 @@ impl PurseSession {
     }
 
     fn default_change_account(&self, spend_acct: u32) -> u32 {
-        if let Ok(ar) = self.wallet.accounts()
-            && let Some(unmixed) = ar
-                .accounts
-                .iter()
-                .find(|a| a.properties.account_name.eq_ignore_ascii_case(b"unmixed"))
-        {
-            return unmixed.properties.account_number;
-        }
-        spend_acct
+        self.wallet
+            .accounts()
+            .ok()
+            .as_ref()
+            .and_then(find_unmixed_account)
+            .unwrap_or(spend_acct)
     }
 
     fn read_recent_transactions(
@@ -3439,6 +3437,13 @@ fn resolve_external_rpc_tls(rpc_addr: &str, cert_path: &str) -> Result<(Vec<u8>,
         return Err(format!("External RPC certificate file is empty: {trimmed}"));
     }
     Ok((ca, false))
+}
+
+fn find_unmixed_account(ar: &AccountsResult) -> Option<u32> {
+    ar.accounts
+        .iter()
+        .find(|a| a.properties.account_name.eq_ignore_ascii_case(b"unmixed"))
+        .map(|a| a.properties.account_number)
 }
 
 #[cfg(test)]

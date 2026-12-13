@@ -35,7 +35,11 @@ source=(
   "$pkgname-$pkgver.tar.gz::https://github.com/jzbz/dcr-koban/archive/refs/tags/v$pkgver.tar.gz"
   "dcroxide-${_dcroxide_rev}.tar.gz::https://github.com/jzbz/dcroxide/archive/${_dcroxide_rev}.tar.gz"
 )
-sha256sums=('SKIP' 'SKIP')
+# Pre-release template: replace the first 'SKIP' with the v0.1.0 tag tarball hash (`updpkgsums`) once tagged.
+sha256sums=(
+  'SKIP'
+  'bc31231e4febe0233e48e5abf3ef619dd89de58952a8897b2bdcfdbdcd4a2ccf'
+)
 
 prepare() {
   export RUSTUP_TOOLCHAIN=stable
