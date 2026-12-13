@@ -618,6 +618,42 @@ pub enum AccountRole {
     Standard,
 }
 
+/// Privacy-aware UTXO consolidation strategy for the UTXO Optimizer.
+///
+/// The `"mixed"` StakeShuffle account (and `"voting"`) is never touched by any
+/// consolidation mode so standard CoinJoin denominations and independent round
+/// anonymity sets are strictly preserved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UtxoConsolidationMode {
+    /// Merge only confirmed UTXOs in a non-mixed account that already share the
+    /// exact same `(script_version, pk_script)` / receive address (zero new
+    /// Common-Input-Ownership address linkage on-chain).
+    #[default]
+    SameAddress,
+    /// Merge only confirmed sub-denomination dust outputs (`< smallest_mix_change`)
+    /// in a non-mixed account (`"unmixed"` / `"default"`) that are too small to
+    /// enter StakeShuffle on their own, paying to a fresh internal address of
+    /// that account so StakeShuffle can mix the combined output.
+    UnmixableDust,
+    /// Consolidate confirmed UTXOs across distinct addresses within a single
+    /// non-mixed account (`"unmixed"` / `"default"` / custom non-mixed account)
+    /// via `Wallet::consolidate`. Links those non-mixed addresses under
+    /// Common-Input-Ownership; `"mixed"` remains excluded.
+    FullNonMixed,
+}
+
+impl UtxoConsolidationMode {
+    /// Converts a Slint UI mode code (`0`, `1`, `2`) into a [`UtxoConsolidationMode`].
+    #[must_use]
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::UnmixableDust,
+            2 => Self::FullNonMixed,
+            _ => Self::SameAddress,
+        }
+    }
+}
+
 /// Wallet account card summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSummary {
@@ -1448,5 +1484,29 @@ mod tests {
         assert!(resolve_send_amount(Some("25.5"), "1.0").is_err());
         assert!(resolve_send_amount(Some("not-a-number"), "1.0").is_err());
         assert!(resolve_send_amount(None, "").is_err());
+    }
+
+    #[test]
+    fn utxo_consolidation_mode_defaults_to_same_address_and_maps_codes() {
+        assert_eq!(
+            UtxoConsolidationMode::default(),
+            UtxoConsolidationMode::SameAddress
+        );
+        assert_eq!(
+            UtxoConsolidationMode::from_code(0),
+            UtxoConsolidationMode::SameAddress
+        );
+        assert_eq!(
+            UtxoConsolidationMode::from_code(1),
+            UtxoConsolidationMode::UnmixableDust
+        );
+        assert_eq!(
+            UtxoConsolidationMode::from_code(2),
+            UtxoConsolidationMode::FullNonMixed
+        );
+        assert_eq!(
+            UtxoConsolidationMode::from_code(99),
+            UtxoConsolidationMode::SameAddress
+        );
     }
 }

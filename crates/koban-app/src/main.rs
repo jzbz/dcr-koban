@@ -21,9 +21,10 @@ use koban_core::{
     AccountRole, AppSettings, BlockExplorer, GeneratedSeed, HardwareDeviceInfo, HardwareSigner,
     MixEpochStage, MockWalletEngine, NetworkKind, ProposalStatus, PurseSession, SeedFormat,
     SendPreview, SyncBackendMode, ThemeMode, TicketStatus, TimestampRecord, TimestampStatus,
-    TorMode, TxKind, VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot, enumerate_devices,
-    format_byte_size, format_transactions_csv, format_with_commas, normalize_sha256_hex,
-    open_device, parse_birthday_input, parse_decred_uri, resolve_target_digest, short_hex_id,
+    TorMode, TxKind, UtxoConsolidationMode, VoteChoice, WalletEntry, WalletRegistry,
+    WalletSnapshot, enumerate_devices, format_byte_size, format_transactions_csv,
+    format_with_commas, normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
+    resolve_target_digest, short_hex_id,
 };
 use koban_ui::{
     AccountRow, AgendaRow, HardwareDeviceItem, MainWindow, ProposalRow, RewardChartSeries,
@@ -1971,16 +1972,36 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
-        ui.on_optimize_utxos(move || {
+        ui.on_optimize_utxos(move |mode_code| {
             let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            if mode_code < 0 {
+                show_toast(
+                    &w,
+                    "Enable the address-linkage confirmation toggle before sweeping across distinct non-mixed addresses",
+                    true,
+                );
+                return;
+            }
+            let mode = UtxoConsolidationMode::from_code(mode_code);
             let res = match &s.backend {
-                ActiveBackend::Live(live) => live.consolidate_utxos(50),
-                ActiveBackend::Demo(_) => {
-                    Ok("Demo UTXO set is already compact — no consolidation needed".to_string())
-                }
+                ActiveBackend::Live(live) => live.consolidate_utxos_with_mode(mode, 50),
+                ActiveBackend::Demo(_) => Ok(match mode {
+                    UtxoConsolidationMode::SameAddress => {
+                        "Demo: no reused-address UTXOs need consolidation (mixed StakeShuffle outputs protected)"
+                            .to_string()
+                    }
+                    UtxoConsolidationMode::UnmixableDust => {
+                        "Demo: no unmixable dust (< 0.00265 DCR) in unmixed account (mixed outputs protected)"
+                            .to_string()
+                    }
+                    UtxoConsolidationMode::FullNonMixed => {
+                        "Demo: non-mixed UTXO set is already compact (mixed StakeShuffle outputs excluded)"
+                            .to_string()
+                    }
+                }),
                 ActiveBackend::None => return,
             };
             if let Some(snap) = s.snapshot() {
@@ -3221,6 +3242,24 @@ mod tests {
                 && txs.contains("in-out property <string> op-return-input")
                 && txs.contains("OP_RETURN Data"),
             "TransactionsView must expose the 3-arg preview-send callback and OP_RETURN field"
+        );
+    }
+
+    #[test]
+    fn utxo_optimizer_privacy_modes_are_wired() {
+        let tools = include_str!("../../koban-ui/ui/views/tools.slint");
+        assert!(
+            tools.contains("Mixed Protected")
+                && tools.contains("consolidation-mode")
+                && tools.contains("confirm-link-addresses")
+                && tools.contains("callback optimize-utxos(int)"),
+            "ToolsView must expose privacy-safe UTXO consolidation modes and CIOH toggle"
+        );
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        assert!(
+            app.contains("callback optimize-utxos(int)")
+                && app.contains("optimize-utxos(mode) => { root.optimize-utxos(mode); }"),
+            "MainWindow must forward optimize-utxos(int) from ToolsView"
         );
     }
 }

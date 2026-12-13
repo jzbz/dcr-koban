@@ -347,7 +347,7 @@ export component MainWindow inherits Window {
     callback sign-message(string, string);
     callback verify-message(string, string, string);
     callback change-passphrase(string, string, string);
-    callback optimize-utxos();
+    callback optimize-utxos(int);
     callback set-sync-mode(int);
     callback set-tor-mode(int);
     callback apply-socks5-addr(string);
@@ -1064,7 +1064,7 @@ export component MainWindow inherits Window {
                         verify-message(a, m, s) => { root.verify-message(a, m, s); }
                         copy-text(t, m) => { root.copy-text(t, m); }
                         change-passphrase(o, n1, n2) => { root.change-passphrase(o, n1, n2); }
-                        optimize-utxos => { root.optimize-utxos(); }
+                        optimize-utxos(mode) => { root.optimize-utxos(mode); }
                         refresh-logs => { root.refresh-logs(); }
                     }
                 }

@@ -10,7 +10,7 @@
 //! and incoming transactions back to the GUI over a lock-free
 //! `crossbeam-channel`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -23,11 +23,12 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use crossbeam_channel::Sender;
 use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
+use dcroxide_txscript::SIG_HASH_ALL;
 use dcroxide_txscript::stdaddr::{
     Address, decode_address, hash160, new_address_pub_key_hash_ecdsa_secp256k1_v0,
 };
 use dcroxide_txscript::stdscript::{extract_addrs_v0, extract_pub_key_hash_v0};
-use dcroxide_wire::{MsgTx, TxOut};
+use dcroxide_wire::{CurrencyNet, MsgTx, TxIn, TxOut, var_int_serialize_size};
 use koban_hw::{
     DerivationPath, HardwareSignTxRequest, HardwareSigner, HardwareTxInput, HardwareTxOutput,
     PrevTxData,
@@ -60,13 +61,14 @@ use purse_spv::{
 };
 use purse_store::{BackupInfo, BirthState, Hash32};
 use purse_ticketbuyer::{Config as TicketBuyerConfig, TB};
-use purse_udb::addrmgr::INTERNAL_BRANCH;
+use purse_udb::addrmgr::{IMPORTED_ADDR_ACCOUNT, INTERNAL_BRANCH};
 use purse_udb::txstore::verify_backup as verify_udb_backup;
 use purse_wallet::{
-    AccountsResult, BlockIdentifier, Config as PurseWalletConfig, GapPolicy,
-    OutputSelectionAlgorithm, ProcessRandom, PurchaseTicketsRequest,
-    TicketStatus as PurseTicketStatus, TransactionType, VspClient, VspClientConfig, VspPolicy,
-    Wallet, possible_coinjoin, verify_message as purse_verify_message,
+    AccountsResult, BlockIdentifier, CONSOLIDATION_MIN_CONF, Config as PurseWalletConfig,
+    GapPolicy, Input as PurseInput, MAINNET_CONSOLIDATION_MAX_TX_SIZE, OutputSelectionAlgorithm,
+    PrevScripts, ProcessRandom, PurchaseTicketsRequest, TicketStatus as PurseTicketStatus,
+    TransactionType, VspClient, VspClientConfig, VspPolicy, Wallet, outpoint_key,
+    possible_coinjoin, smallest_mix_change, verify_message as purse_verify_message,
 };
 use purse_wsrpc::DialFn;
 use zeroize::Zeroizing;
@@ -78,9 +80,9 @@ use crate::types::{
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
     SendPreview, StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode, TicketRecord,
     TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord,
-    VoteChoice, VspOption, WalletSnapshot, build_op_return_script, encode_hex_lower,
-    extract_op_return_payload, format_transactions_csv, format_with_commas, parse_decred_uri,
-    resolve_op_return_payload, resolve_send_amount,
+    UtxoConsolidationMode, VoteChoice, VspOption, WalletSnapshot, build_op_return_script,
+    encode_hex_lower, extract_op_return_payload, format_transactions_csv, format_with_commas,
+    parse_decred_uri, resolve_op_return_payload, resolve_send_amount,
 };
 use crate::wallets::{
     BIRTHDAY_HEIGHT_SAFETY_BLOCKS, NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday,
@@ -2657,24 +2659,299 @@ impl PurseSession {
         Ok("Private passphrase updated")
     }
 
-    /// Consolidates fragmented confirmed UTXOs via `Wallet::consolidate`.
+    /// Consolidates fragmented confirmed UTXOs using the default privacy-safe
+    /// [`UtxoConsolidationMode::SameAddress`] strategy (never touching `"mixed"`
+    /// StakeShuffle denominations or linking distinct addresses).
     ///
     /// # Errors
-    /// Returns an error if locked, offline, or fewer than two UTXOs exist.
+    /// Returns an error if watch-only, locked, offline, or no qualifying
+    /// non-mixed UTXOs exist.
     pub fn consolidate_utxos(&self, max_inputs: i64) -> Result<String, String> {
+        self.consolidate_utxos_with_mode(UtxoConsolidationMode::SameAddress, max_inputs)
+    }
+
+    /// Consolidates confirmed non-mixed UTXOs according to `mode`.
+    ///
+    /// The `"mixed"` StakeShuffle account (and `"voting"`) is strictly excluded
+    /// across all modes so CoinJoin denominations and independent round
+    /// anonymity sets are never collapsed.
+    ///
+    /// # Errors
+    /// Returns an error if watch-only, locked, offline, or fewer than two
+    /// qualifying UTXOs exist in non-mixed accounts.
+    pub fn consolidate_utxos_with_mode(
+        &self,
+        mode: UtxoConsolidationMode,
+        max_inputs: i64,
+    ) -> Result<String, String> {
+        if self.wallet.watching_only() {
+            return Err(
+                "Automated UTXO consolidation requires a software wallet with local signing keys"
+                    .to_string(),
+            );
+        }
         if self.wallet.locked() {
             return Err("Unlock wallet before consolidating UTXOs".to_string());
         }
-        let (acct_idx, acct_name) = self.default_spend_account();
+        let (non_mixed_accounts, has_mixed) = self.non_mixed_consolidatable_accounts();
+        if non_mixed_accounts.is_empty() {
+            return Err(
+                "Mixed outputs stay in StakeShuffle denominations to preserve CoinJoin privacy — no non-mixed account available to consolidate"
+                    .to_string(),
+            );
+        }
+        let cap = usize::try_from(max_inputs.max(2)).unwrap_or(50);
+
+        match mode {
+            UtxoConsolidationMode::SameAddress => {
+                let mut best: Option<(u32, String, Vec<PurseInput>)> = None;
+                for (acct_idx, acct_name) in &non_mixed_accounts {
+                    let inputs = self.eligible_account_inputs(*acct_idx)?;
+                    let mut by_script: BTreeMap<(u16, Vec<u8>), Vec<PurseInput>> = BTreeMap::new();
+                    for inp in inputs {
+                        by_script
+                            .entry((inp.prev_out.version, inp.prev_out.pk_script.clone()))
+                            .or_default()
+                            .push(inp);
+                    }
+                    for group in by_script.into_values() {
+                        if group.len() >= 2 && best.as_ref().is_none_or(|b| group.len() > b.2.len())
+                        {
+                            best = Some((*acct_idx, acct_name.clone(), group));
+                        }
+                    }
+                }
+                let Some((acct_idx, acct_name, group)) = best else {
+                    return Err(if has_mixed {
+                        "No reused-address UTXOs found in non-mixed accounts (mixed coins are kept untouched in StakeShuffle denominations)"
+                            .to_string()
+                    } else {
+                        "No address has 2 or more confirmed UTXOs to consolidate without linking separate addresses"
+                            .to_string()
+                    });
+                };
+                let (hash, spent_count, out_atoms) =
+                    self.consolidate_input_subset(acct_idx, &group, cap)?;
+                Ok(format!(
+                    "Consolidated {spent_count} same-address UTXOs ({} DCR) in {acct_name} ({})",
+                    out_atoms.format_short(),
+                    truncate_middle(&hash.to_string(), 8, 6)
+                ))
+            }
+            UtxoConsolidationMode::UnmixableDust => {
+                let threshold = smallest_mix_change(self.wallet.relay_fee());
+                let mut best: Option<(u32, String, Vec<PurseInput>)> = None;
+                for (acct_idx, acct_name) in &non_mixed_accounts {
+                    let dust: Vec<PurseInput> = self
+                        .eligible_account_inputs(*acct_idx)?
+                        .into_iter()
+                        .filter(|inp| inp.prev_out.value > 0 && inp.prev_out.value < threshold.0)
+                        .collect();
+                    if dust.len() >= 2 && best.as_ref().is_none_or(|b| dust.len() > b.2.len()) {
+                        best = Some((*acct_idx, acct_name.clone(), dust));
+                    }
+                }
+                let Some((acct_idx, acct_name, dust)) = best else {
+                    return Err(format!(
+                        "Fewer than 2 unmixable dust UTXOs (< {} DCR) found in non-mixed accounts",
+                        Atoms(threshold.0).format_short()
+                    ));
+                };
+                let (hash, spent_count, out_atoms) =
+                    self.consolidate_input_subset(acct_idx, &dust, cap)?;
+                Ok(format!(
+                    "Rescued {spent_count} unmixable dust UTXOs into {} DCR in {acct_name} ({})",
+                    out_atoms.format_short(),
+                    truncate_middle(&hash.to_string(), 8, 6)
+                ))
+            }
+            UtxoConsolidationMode::FullNonMixed => {
+                let mut best: Option<(u32, String, usize)> = None;
+                for (acct_idx, acct_name) in &non_mixed_accounts {
+                    let count = self.eligible_account_inputs(*acct_idx)?.len();
+                    if count >= 2 && best.as_ref().is_none_or(|b| count > b.2) {
+                        best = Some((*acct_idx, acct_name.clone(), count));
+                    }
+                }
+                let Some((acct_idx, acct_name, _)) = best else {
+                    return Err(if has_mixed {
+                        "Mixed outputs are protected from consolidation to preserve StakeShuffle CoinJoin privacy (fewer than 2 UTXOs in non-mixed accounts)"
+                            .to_string()
+                    } else {
+                        "Consolidation skipped: fewer than 2 confirmed UTXOs available".to_string()
+                    });
+                };
+                let ctx = Ctx::background();
+                let hash = self
+                    .wallet
+                    .consolidate(&ctx, max_inputs.max(2), acct_idx, None)
+                    .map_err(|err| format!("Consolidation skipped: {err}"))?;
+                Ok(format!(
+                    "Consolidated non-mixed UTXOs in {acct_name} ({})",
+                    truncate_middle(&hash.to_string(), 8, 6)
+                ))
+            }
+        }
+    }
+
+    fn non_mixed_consolidatable_accounts(&self) -> (Vec<(u32, String)>, bool) {
+        let Ok(ar) = self.wallet.accounts() else {
+            return (vec![(0, "default".to_string())], false);
+        };
+        if ar.accounts.is_empty() {
+            return (vec![(0, "default".to_string())], false);
+        }
+        let mut has_mixed = false;
+        let mut eligible: Vec<(u8, u32, String)> = Vec::new();
+        for acct in ar.accounts {
+            let num = acct.properties.account_number;
+            if num == IMPORTED_ADDR_ACCOUNT {
+                continue;
+            }
+            let name_bytes = &acct.properties.account_name;
+            if name_bytes.eq_ignore_ascii_case(b"mixed") {
+                has_mixed = true;
+                continue;
+            }
+            if name_bytes.eq_ignore_ascii_case(b"voting") {
+                continue;
+            }
+            let name = String::from_utf8_lossy(name_bytes).to_string();
+            let priority = if name_bytes.eq_ignore_ascii_case(b"unmixed") {
+                0
+            } else if num == 0 || name_bytes.eq_ignore_ascii_case(b"default") {
+                1
+            } else {
+                2
+            };
+            eligible.push((priority, num, name));
+        }
+        eligible.sort_by_key(|(prio, num, _)| (*prio, *num));
+        let ordered = eligible
+            .into_iter()
+            .map(|(_, num, name)| (num, name))
+            .collect();
+        (ordered, has_mixed)
+    }
+
+    fn eligible_account_inputs(&self, account: u32) -> Result<Vec<PurseInput>, String> {
+        let held = self.wallet.hold_outpoints();
+        let res = self.wallet.store().view(|rtx| {
+            let mut r = rtx;
+            let (_, tip) = self.wallet.tx_store().main_chain_tip(&mut r)?;
+            self.wallet
+                .find_eligible_outputs(&mut r, &held, account, CONSOLIDATION_MIN_CONF, tip)
+        });
+        drop(held);
+        res.map_err(|err| format!("Failed to read eligible UTXOs: {err}"))
+    }
+
+    fn consolidate_input_subset(
+        &self,
+        account: u32,
+        candidates: &[PurseInput],
+        max_inputs: usize,
+    ) -> Result<(Hash, usize, Atoms), String> {
+        const REDEEM_P2PKH_SIG_SCRIPT_SIZE: i64 = 1 + 73 + 1 + 33;
+
+        if candidates.len() < 2 || max_inputs < 2 {
+            return Err("Consolidation skipped: fewer than 2 qualifying UTXOs".to_string());
+        }
+        let backend = self
+            .wallet
+            .network_backend()
+            .map_err(|err| format!("Network offline — cannot broadcast consolidation: {err}"))?;
         let ctx = Ctx::background();
+        let change_addr = self
+            .wallet
+            .new_change_address(&ctx, account)
+            .map_err(|err| format!("Failed to derive internal consolidation address: {err}"))?;
+        let (vers, pk_script) = change_addr.payment_script();
+        let pk_script_len = pk_script.len();
+
+        let mut msgtx = MsgTx::default();
+        msgtx.tx_out.push(TxOut {
+            value: 0,
+            version: vers,
+            pk_script,
+        });
+
+        let maximum_tx_size = if self.params.net == CurrencyNet::MAIN_NET {
+            MAINNET_CONSOLIDATION_MAX_TX_SIZE
+        } else {
+            i64::try_from(self.params.max_tx_size).unwrap_or(i64::MAX)
+        };
+
+        let mut total_added: i64 = 0;
+        let mut sz_est: i64 = 0;
+        let mut prev_scripts: PrevScripts = HashMap::new();
+        for inp in candidates.iter().take(max_inputs) {
+            msgtx.tx_in.push(TxIn {
+                previous_out_point: inp.outpoint,
+                sequence: u32::MAX,
+                value_in: inp.prev_out.value,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            });
+            // Each unsigned P2PKH TxIn carries a 1-byte varint(0) empty script;
+            // the signed worst-case script is 108 bytes with a 1-byte varint(108).
+            let candidate_sz = (msgtx.serialize_size() as i64).saturating_add(
+                (msgtx.tx_in.len() as i64).saturating_mul(REDEEM_P2PKH_SIG_SCRIPT_SIZE),
+            );
+            if candidate_sz > maximum_tx_size {
+                msgtx.tx_in.pop();
+                break;
+            }
+            sz_est = candidate_sz;
+            total_added = total_added.saturating_add(inp.prev_out.value);
+            prev_scripts.insert(outpoint_key(&inp.outpoint), inp.prev_out.pk_script.clone());
+        }
+
+        if msgtx.tx_in.len() < 2 {
+            return Err(
+                "Consolidation skipped: transaction size limit reached before 2 inputs".to_string(),
+            );
+        }
+
+        let fee_rate = self.wallet.relay_fee();
+        let fee_est = fee_for_serialize_size(fee_rate, sz_est);
+        let out_val = total_added.saturating_sub(fee_est);
+        if out_val <= 0 || is_dust_p2pkh_like(out_val, pk_script_len, fee_rate) {
+            return Err(
+                "Selected UTXOs are too small to cover the consolidation fee without producing dust"
+                    .to_string(),
+            );
+        }
+        msgtx.tx_out[0].value = out_val;
+
+        let empty_keys = BTreeMap::new();
+        let empty_scripts = HashMap::new();
+        let (sig_errs, sign_res) = self.wallet.sign_transaction(
+            &mut msgtx,
+            SIG_HASH_ALL,
+            &prev_scripts,
+            &empty_keys,
+            &empty_scripts,
+        );
+        sign_res.map_err(|err| format!("Failed to sign consolidation transaction: {err}"))?;
+        if let Some(first) = sig_errs.first() {
+            return Err(format!(
+                "Failed to sign consolidation input #{}: {}",
+                first.input_index, first.error
+            ));
+        }
+
+        self.wallet
+            .check_high_fees(Amount(total_added), &msgtx)
+            .map_err(|err| format!("Consolidation aborted (high fee safety check): {err}"))?;
+
         let hash = self
             .wallet
-            .consolidate(&ctx, max_inputs.max(2), acct_idx, None)
-            .map_err(|err| format!("Consolidation skipped: {err}"))?;
-        Ok(format!(
-            "Consolidated UTXOs in {acct_name} ({})",
-            truncate_middle(&hash.to_string(), 8, 6)
-        ))
+            .publish_transaction(&ctx, &msgtx, &*backend)
+            .map_err(|err| format!("Consolidation broadcast failed: {err}"))?;
+
+        Ok((hash, msgtx.tx_in.len(), Atoms(out_val)))
     }
 
     /// Exports wallet transaction history to an RFC-4180 CSV file under
@@ -4020,6 +4297,35 @@ fn truncate_middle(s: &str, head: usize, tail: usize) -> String {
     format!("{}...{}", &s[..head], &s[s.len() - tail..])
 }
 
+/// Computes Decred's relay fee for a serialized transaction size (`dcrwallet` `FeeForSerializeSize`).
+fn fee_for_serialize_size(relay_fee_per_kb: Amount, tx_serialize_size: i64) -> i64 {
+    let mut fee = relay_fee_per_kb
+        .0
+        .saturating_mul(tx_serialize_size)
+        .checked_div(1000)
+        .unwrap_or(0);
+    if fee == 0 && relay_fee_per_kb.0 > 0 {
+        fee = relay_fee_per_kb.0;
+    }
+    fee
+}
+
+/// Matches Decred's `IsDustAmount` policy check for standard spendable outputs.
+fn is_dust_p2pkh_like(amount: i64, script_len: usize, relay_fee_per_kb: Amount) -> bool {
+    if amount <= 0 {
+        return true;
+    }
+    let total_size = 10i64
+        .saturating_add(var_int_serialize_size(script_len as u64) as i64)
+        .saturating_add(script_len as i64)
+        .saturating_add(165);
+    let divisor = total_size.saturating_mul(3);
+    if divisor <= 0 {
+        return true;
+    }
+    amount.saturating_mul(1000) / divisor < relay_fee_per_kb.0
+}
+
 fn format_unix_approx(unix_secs: i64) -> String {
     if unix_secs <= 0 {
         return "Unconfirmed".to_string();
@@ -4458,6 +4764,300 @@ mod tests {
         let birth = session.wallet.birth_state().unwrap().expect("birth state");
         assert!(birth.set_from_time);
         assert_eq!(birth.time, 1_700_000_000);
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn setup_consolidation_test_wallet(
+        tag: &str,
+    ) -> (
+        PathBuf,
+        PurseSession,
+        Arc<purse_wallet::ScriptedBackend>,
+        u32,
+        u32,
+    ) {
+        let dir =
+            std::env::temp_dir().join(format!("koban-consolidate-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Consolidate Privacy Test",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"pass1234",
+            false,
+            None,
+        )
+        .unwrap();
+        session.unlock("pass1234").unwrap();
+        let backend = Arc::new(purse_wallet::ScriptedBackend::new());
+        session.wallet.set_network_backend(Some(backend.clone()));
+        let ctx = Ctx::background();
+        let mixed_acct = session.wallet.next_account(&ctx, b"mixed").unwrap();
+        let unmixed_acct = session.wallet.next_account(&ctx, b"unmixed").unwrap();
+        (dir, session, backend, mixed_acct, unmixed_acct)
+    }
+
+    fn mine_test_credits(
+        session: &PurseSession,
+        outputs: &[(u32, u32, i64)],
+    ) -> Vec<dcroxide_wire::OutPoint> {
+        use dcroxide_wire::{BlockHeader, OutPoint};
+        use purse_store::HeaderBytes;
+        use purse_udb::txstore::{BlockMeta, TxRecord as UdbTxRecord};
+
+        let (prev_hash, prev_height) = session.wallet.main_chain_tip();
+        let height = u32::try_from(prev_height.max(0)).unwrap_or(0) + 1;
+        let mut tx_out = Vec::with_capacity(outputs.len());
+        let mut touched_accounts = BTreeSet::new();
+        for &(acct, addr_idx, value) in outputs {
+            touched_accounts.insert(acct);
+            let (version, pk_script) = session
+                .wallet
+                .address_at_idx(acct, 0, addr_idx)
+                .expect("derive test address")
+                .payment_script();
+            tx_out.push(TxOut {
+                value,
+                version,
+                pk_script,
+            });
+        }
+        let msg = MsgTx {
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::from([height as u8; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 0,
+                block_height: 0,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out,
+            ..MsgTx::default()
+        };
+        let tx_hash = msg.tx_hash();
+        let rec = UdbTxRecord::from_msg_tx(msg, 1_700_000_000 + i64::from(height) * 60).unwrap();
+        let hdr = BlockHeader {
+            version: 1,
+            prev_block: prev_hash,
+            merkle_root: Hash::from([0u8; 32]),
+            stake_root: Hash::from([0u8; 32]),
+            vote_bits: 1,
+            final_state: [0u8; 6],
+            voters: 0,
+            fresh_stake: 0,
+            revocations: 0,
+            pool_size: 0,
+            bits: 0x207f_ffff,
+            sbits: 0,
+            height,
+            size: 180,
+            timestamp: 1_700_000_000 + height * 60,
+            nonce: height,
+            extra_data: [0u8; 32],
+            stake_version: 0,
+        };
+        let bh = Hash32(hdr.block_hash().0);
+        let raw = HeaderBytes(hdr.serialize());
+        let meta = BlockMeta::from_header(&bh, &raw);
+
+        session
+            .wallet
+            .store()
+            .update(|wtx| {
+                for acct in touched_accounts {
+                    session
+                        .wallet
+                        .manager()
+                        .sync_account_to_addr_index(wtx, acct, 4, 0)
+                        .unwrap();
+                }
+                let ts = session.wallet.tx_store();
+                ts.extend_main_chain(wtx, &raw, &bh, Some(&[])).unwrap();
+                ts.insert_mined_tx(wtx, &rec, &bh).unwrap();
+                for (idx, &(acct, _, _)) in outputs.iter().enumerate() {
+                    ts.add_credit(wtx, &rec, Some(&meta), idx as u32, false, acct)
+                        .unwrap();
+                }
+                Ok::<(), purse_store::Error>(())
+            })
+            .unwrap();
+
+        (0..outputs.len())
+            .map(|idx| OutPoint {
+                hash: tx_hash,
+                index: idx as u32,
+                tree: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn consolidate_never_touches_mixed_account_in_any_mode() {
+        let (dir, session, backend, mixed_acct, _unmixed_acct) =
+            setup_consolidation_test_wallet("mixed-guard");
+        // Mine 3 UTXOs exclusively into "mixed" (including same-address dust and normal amounts).
+        let _mixed_ops = mine_test_credits(
+            &session,
+            &[
+                (mixed_acct, 0, 100_000),
+                (mixed_acct, 0, 120_000),
+                (mixed_acct, 1, 50_000_000),
+            ],
+        );
+
+        assert!(session.consolidate_utxos(50).is_err());
+        assert!(
+            session
+                .consolidate_utxos_with_mode(UtxoConsolidationMode::SameAddress, 50)
+                .is_err()
+        );
+        assert!(
+            session
+                .consolidate_utxos_with_mode(UtxoConsolidationMode::UnmixableDust, 50)
+                .is_err()
+        );
+        let full_err = session
+            .consolidate_utxos_with_mode(UtxoConsolidationMode::FullNonMixed, 50)
+            .unwrap_err();
+        assert!(
+            full_err.contains("Mixed outputs are protected"),
+            "unexpected error: {full_err}"
+        );
+        assert!(
+            backend.published().is_empty(),
+            "no transaction may ever be published spending mixed outputs"
+        );
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_address_consolidation_merges_only_reused_address_utxos() {
+        let (dir, session, backend, mixed_acct, unmixed_acct) =
+            setup_consolidation_test_wallet("same-addr");
+        let ops = mine_test_credits(
+            &session,
+            &[
+                (unmixed_acct, 0, 50_000_000),
+                (unmixed_acct, 0, 40_000_000),
+                (unmixed_acct, 1, 80_000_000),
+                (mixed_acct, 0, 67_108_864),
+                (mixed_acct, 0, 67_108_864),
+            ],
+        );
+
+        let msg = session
+            .consolidate_utxos_with_mode(UtxoConsolidationMode::SameAddress, 50)
+            .expect("same-address consolidation should succeed");
+        assert!(msg.contains("Consolidated 2 same-address UTXOs"));
+        assert!(msg.contains("in unmixed"));
+
+        let published = backend.published();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].len(), 1);
+        let spent: std::collections::HashSet<_> = published[0][0]
+            .tx_in
+            .iter()
+            .map(|i| outpoint_key(&i.previous_out_point))
+            .collect();
+        let expected: std::collections::HashSet<_> = [outpoint_key(&ops[0]), outpoint_key(&ops[1])]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            spent, expected,
+            "SameAddress mode must spend only the 2 UTXOs sharing unmixed addr 0"
+        );
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unmixable_dust_consolidation_sweeps_only_below_stakeshuffle_threshold() {
+        let (dir, session, backend, mixed_acct, unmixed_acct) =
+            setup_consolidation_test_wallet("unmixable-dust");
+        let ops = mine_test_credits(
+            &session,
+            &[
+                (unmixed_acct, 0, 100_000),
+                (unmixed_acct, 1, 120_000),
+                (unmixed_acct, 2, 50_000_000),
+                (mixed_acct, 0, 100_000),
+                (mixed_acct, 1, 120_000),
+            ],
+        );
+
+        let msg = session
+            .consolidate_utxos_with_mode(UtxoConsolidationMode::UnmixableDust, 50)
+            .expect("unmixable dust consolidation should succeed");
+        assert!(msg.contains("Rescued 2 unmixable dust UTXOs"));
+        assert!(msg.contains("in unmixed"));
+
+        let published = backend.published();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].len(), 1);
+        let spent: std::collections::HashSet<_> = published[0][0]
+            .tx_in
+            .iter()
+            .map(|i| outpoint_key(&i.previous_out_point))
+            .collect();
+        let expected: std::collections::HashSet<_> = [outpoint_key(&ops[0]), outpoint_key(&ops[1])]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            spent, expected,
+            "UnmixableDust mode must spend only sub-threshold unmixed dust, never mixable or mixed outputs"
+        );
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_non_mixed_consolidation_consolidates_unmixed_while_excluding_mixed() {
+        let (dir, session, backend, mixed_acct, unmixed_acct) =
+            setup_consolidation_test_wallet("full-non-mixed");
+        let ops = mine_test_credits(
+            &session,
+            &[
+                (unmixed_acct, 0, 50_000_000),
+                (unmixed_acct, 1, 60_000_000),
+                (mixed_acct, 0, 67_108_864),
+                (mixed_acct, 1, 67_108_864),
+                (mixed_acct, 2, 67_108_864),
+            ],
+        );
+
+        let msg = session
+            .consolidate_utxos_with_mode(UtxoConsolidationMode::FullNonMixed, 50)
+            .expect("full non-mixed consolidation should succeed");
+        assert!(msg.contains("Consolidated non-mixed UTXOs in unmixed"));
+
+        let published = backend.published();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].len(), 1);
+        let spent: std::collections::HashSet<_> = published[0][0]
+            .tx_in
+            .iter()
+            .map(|i| outpoint_key(&i.previous_out_point))
+            .collect();
+        let expected: std::collections::HashSet<_> = [outpoint_key(&ops[0]), outpoint_key(&ops[1])]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            spent, expected,
+            "FullNonMixed mode must sweep unmixed outputs only while leaving mixed outputs untouched"
+        );
 
         drop(session);
         let _ = fs::remove_dir_all(&dir);

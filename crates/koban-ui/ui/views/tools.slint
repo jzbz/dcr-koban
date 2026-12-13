@@ -4,7 +4,7 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
-import { KobanCard, KobanButton, KobanPill, KobanInput } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip, KobanToggle } from "../components.slint";
 
 export component ToolsView inherits ScrollView {
     in property <string> last-backup-label: "Verified today · BLAKE-256 OK";
@@ -17,8 +17,11 @@ export component ToolsView inherits ScrollView {
     callback verify-message(string, string, string);
     callback copy-text(string, string);
     callback change-passphrase(string, string, string);
-    callback optimize-utxos();
+    callback optimize-utxos(int);
     callback refresh-logs();
+
+    in-out property <int> consolidation-mode: 0;
+    in-out property <bool> confirm-link-addresses: false;
 
     in-out property <string> validate-input: "";
     in-out property <string> sign-addr-input: "";
@@ -104,17 +107,90 @@ export component ToolsView inherits ScrollView {
                 VerticalLayout {
                     padding: 20px;
                     spacing: 12px;
-                    Text { text: "UTXO Optimizer"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: space-between;
+                        Text {
+                            text: "UTXO Optimizer";
+                            color: Theme.text-primary;
+                            font-size: 15px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        KobanPill {
+                            label: "Mixed Protected";
+                            tone: 2;
+                            show-dot: true;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        FilterChip {
+                            label: "Same-Address";
+                            active: root.consolidation-mode == 0;
+                            clicked => {
+                                root.consolidation-mode = 0;
+                                root.confirm-link-addresses = false;
+                            }
+                        }
+                        FilterChip {
+                            label: "Unmixable Dust";
+                            active: root.consolidation-mode == 1;
+                            clicked => {
+                                root.consolidation-mode = 1;
+                                root.confirm-link-addresses = false;
+                            }
+                        }
+                        FilterChip {
+                            label: "All Non-Mixed";
+                            active: root.consolidation-mode == 2;
+                            clicked => {
+                                root.consolidation-mode = 2;
+                                root.confirm-link-addresses = false;
+                            }
+                        }
+                    }
                     Text {
-                        text: "Consolidate fragmented small outputs cleanly using Wallet::consolidate to reduce future transaction fees.";
-                        color: Theme.text-secondary;
+                        text: root.consolidation-mode == 0
+                            ? "Merges only confirmed UTXOs sharing the exact same receive address in non-mixed accounts — zero new on-chain address linkage. Mixed StakeShuffle denominations are never touched."
+                            : (root.consolidation-mode == 1
+                                ? "Sweeps only sub-denomination dust (< 0.00265 DCR) in unmixed/default accounts so stranded dust can enter StakeShuffle CoinJoin. Mixed outputs are never touched."
+                                : "Warning: Sweeps up to 50 UTXOs across distinct addresses in an unmixed/default account, publicly linking those deposit addresses via Common-Input-Ownership. Mixed coins remain excluded.");
+                        color: root.consolidation-mode == 2 ? Theme.accent-gold : Theme.text-secondary;
                         font-size: 12px;
                         wrap: word-wrap;
                     }
+                    if root.consolidation-mode == 2 : HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        KobanToggle {
+                            checked <=> root.confirm-link-addresses;
+                            accent: 0;
+                        }
+                        Text {
+                            text: "Allow linking non-mixed addresses on-chain";
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
                     KobanButton {
-                        label: "Consolidate Small UTXOs";
-                        variant: 1;
-                        clicked => { root.optimize-utxos(); }
+                        label: root.consolidation-mode == 0
+                            ? "Consolidate Same-Address UTXOs"
+                            : (root.consolidation-mode == 1
+                                ? "Sweep Unmixable Dust"
+                                : "Consolidate All Non-Mixed");
+                        variant: root.consolidation-mode == 2 && root.confirm-link-addresses ? 3 : 1;
+                        clicked => {
+                            if (root.consolidation-mode == 2 && !root.confirm-link-addresses) {
+                                root.optimize-utxos(-1);
+                            } else {
+                                root.optimize-utxos(root.consolidation-mode);
+                                root.confirm-link-addresses = false;
+                            }
+                        }
                     }
                 }
             }

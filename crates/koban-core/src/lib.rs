@@ -33,10 +33,10 @@ pub use types::{
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ParsedPaymentUri,
     ProposalStatus, SendPreview, StakingConfig, StakingRangeChart, StakingRewardSeries,
     SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TimestampRecord, TimestampStatus,
-    TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, VspOption, WalletSnapshot,
-    build_op_return_script, encode_hex_lower, extract_op_return_payload, format_byte_size,
-    format_transactions_csv, format_utc_timestamp, format_with_commas, parse_decred_uri,
-    parse_op_return_hex, resolve_op_return_payload, resolve_send_amount,
+    TorMode, TreasurySpend, TxKind, TxRecord, UtxoConsolidationMode, VoteChoice, VspOption,
+    WalletSnapshot, build_op_return_script, encode_hex_lower, extract_op_return_payload,
+    format_byte_size, format_transactions_csv, format_utc_timestamp, format_with_commas,
+    parse_decred_uri, parse_op_return_hex, resolve_op_return_payload, resolve_send_amount,
 };
 pub use wallets::{
     BIRTHDAY_DATE_SAFETY_SECS, BIRTHDAY_HEIGHT_SAFETY_BLOCKS, GeneratedSeed,
