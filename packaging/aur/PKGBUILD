@@ -19,8 +19,11 @@ depends=(
   'libxi'
   'libxkbcommon'
   'libxrandr'
+  'sqlite'
   'vulkan-icd-loader'
   'wayland'
+  'xz'
+  'zstd'
 )
 makedepends=(
   'cargo'

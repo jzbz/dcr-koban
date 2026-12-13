@@ -32,15 +32,19 @@
         let
           inherit (pkgs) lib;
           runtimeLibs = runtimeLibsFor pkgs;
+          rustPlatform = pkgs.rustPackages_1_100.rustPlatform;
         in
-        pkgs.rustPlatform.buildRustPackage {
+        rustPlatform.buildRustPackage {
           pname = "dcr-koban";
           version = cargoToml.workspace.package.version;
 
           src = self;
           cargoLock = {
             lockFile = ./Cargo.lock;
-            allowBuiltinFetchGit = true;
+            outputHashes = {
+              "dcroxide-base58-0.1.0" = "sha256-jFqNVDnNoYGyGi3JG7ufaj9yYu93EVl9PldFsi8rj7c=";
+              "purse-chain-0.1.0" = "sha256-EOAMMlYMsKQkr9T0doHaEXpcBljQHomlS80tfgPxyJk=";
+            };
           };
 
           cargoBuildFlags = [
@@ -53,7 +57,13 @@
             pkg-config
           ];
 
-          buildInputs = [ pkgs.freetype ] ++ runtimeLibs;
+          buildInputs = [
+            pkgs.freetype
+            pkgs.sqlite
+            pkgs.xz
+            pkgs.zstd
+          ]
+          ++ runtimeLibs;
 
           postInstall = ''
             install -Dm644 packaging/linux/pw.dcr.Koban.desktop \
