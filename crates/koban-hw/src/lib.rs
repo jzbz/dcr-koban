@@ -447,14 +447,43 @@ pub fn decred_pubkey_fingerprint(compressed_pubkey: &[u8; 33]) -> [u8; 4] {
     [digest[0], digest[1], digest[2], digest[3]]
 }
 
+/// Ensures a DER-encoded ECDSA signature carries a trailing `SigHashAll` (`0x01`) byte.
+///
+/// Inspects the ASN.1 DER `SEQUENCE` length header rather than checking the last
+/// byte alone so a raw DER signature whose `s` integer ends in `0x01` still receives
+/// its trailing `SigHashAll` byte.
+#[must_use]
+pub fn ensure_sighash_all(der_sig_or_with_sighash: &[u8]) -> Vec<u8> {
+    let mut sig = der_sig_or_with_sighash.to_vec();
+    if sig.len() >= 2 && sig[0] == 0x30 {
+        let der_total = if sig[1] < 0x80 {
+            Some(2 + usize::from(sig[1]))
+        } else if sig[1] == 0x81 && sig.len() >= 3 {
+            Some(3 + usize::from(sig[2]))
+        } else {
+            None
+        };
+        if let Some(total) = der_total {
+            if sig.len() == total {
+                sig.push(SIGHASH_ALL_BYTE);
+                return sig;
+            }
+            if sig.len() == total + 1 && sig.last().copied() == Some(SIGHASH_ALL_BYTE) {
+                return sig;
+            }
+        }
+    }
+    if sig.last().copied() != Some(SIGHASH_ALL_BYTE) {
+        sig.push(SIGHASH_ALL_BYTE);
+    }
+    sig
+}
+
 /// Builds a canonical Decred P2PKH `scriptSig` pushing `(DER signature || SigHashAll)`
 /// followed by the 33-byte compressed public key.
 #[must_use]
 pub fn build_p2pkh_script_sig(der_sig_or_with_sighash: &[u8], pubkey: &[u8]) -> Vec<u8> {
-    let mut sig = der_sig_or_with_sighash.to_vec();
-    if sig.last().copied() != Some(SIGHASH_ALL_BYTE) {
-        sig.push(SIGHASH_ALL_BYTE);
-    }
+    let sig = ensure_sighash_all(der_sig_or_with_sighash);
     let mut script = Vec::with_capacity(sig.len() + pubkey.len() + 2);
     script.push(sig.len() as u8);
     script.extend_from_slice(&sig);
@@ -549,5 +578,30 @@ mod tests {
         assert_eq!(encoded, *acct_str);
         let parsed = ExtendedKey::new_key_from_string(&encoded, &HdVersions::MAINNET).unwrap();
         assert_eq!(parsed.serialized_pub_key(), acct_pub.serialized_pub_key());
+    }
+
+    #[test]
+    fn build_p2pkh_script_sig_appends_sighash_all_when_der_ends_in_0x01() {
+        // Canonical 70-byte raw DER signature whose `s` integer ends in 0x01 (no sighash byte).
+        let mut raw_der = vec![0x30, 0x44, 0x02, 0x20];
+        raw_der.extend_from_slice(&[0x11u8; 32]);
+        raw_der.extend_from_slice(&[0x02, 0x20]);
+        raw_der.extend_from_slice(&[0x22u8; 31]);
+        raw_der.push(0x01);
+        assert_eq!(raw_der.len(), 70);
+
+        let pubkey = [0x02u8; 33];
+        let script = build_p2pkh_script_sig(&raw_der, &pubkey);
+        assert_eq!(
+            script[0] as usize, 71,
+            "raw DER signature ending in 0x01 must still receive trailing SIGHASH_ALL (0x01)"
+        );
+        assert_eq!(&script[1..72][69..], &[0x01, SIGHASH_ALL_BYTE]);
+
+        // Idempotent when SIGHASH_ALL is already appended.
+        let mut with_sighash = raw_der.clone();
+        with_sighash.push(SIGHASH_ALL_BYTE);
+        let script2 = build_p2pkh_script_sig(&with_sighash, &pubkey);
+        assert_eq!(script, script2);
     }
 }

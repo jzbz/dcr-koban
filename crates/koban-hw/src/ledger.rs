@@ -26,7 +26,7 @@ use crate::{
     DerivationPath, HARDENED, HardwareDeviceInfo, HardwareNetwork, HardwareSignTxRequest,
     HardwareSignedTx, HardwareSigner, HardwareTransportKind, HardwareVendor, SIGHASH_ALL_BYTE,
     build_p2pkh_script_sig, build_unsigned_msg_tx, compress_secp256k1_pubkey,
-    decred_pubkey_fingerprint, encode_decred_xpub,
+    decred_pubkey_fingerprint, encode_decred_xpub, ensure_sighash_all,
 };
 
 /// Environment variable pointing to a Ledger Speculos APDU TCP endpoint
@@ -258,10 +258,7 @@ impl HardwareSigner for LedgerSigner {
                     "Ledger returned truncated signature for input #{idx}"
                 ));
             }
-            let mut sig = resp;
-            if sig.last().copied() != Some(SIGHASH_ALL_BYTE) {
-                sig.push(SIGHASH_ALL_BYTE);
-            }
+            let sig = ensure_sighash_all(&resp);
             let script_sig = build_p2pkh_script_sig(&sig, &pk_reply.compressed_pubkey);
             signatures.push(sig);
             pubkeys.push(pk_reply.compressed_pubkey.to_vec());

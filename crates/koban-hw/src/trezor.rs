@@ -23,7 +23,7 @@ use serde::Deserialize;
 use crate::{
     DerivationPath, HardwareDeviceInfo, HardwareNetwork, HardwareSignTxRequest, HardwareSignedTx,
     HardwareSigner, HardwareTransportKind, HardwareVendor, build_p2pkh_script_sig,
-    compress_secp256k1_pubkey, encode_decred_xpub,
+    compress_secp256k1_pubkey, encode_decred_xpub, ensure_sighash_all,
 };
 
 /// Default Trezor Bridge loopback host & port.
@@ -319,9 +319,10 @@ impl HardwareSigner for TrezorSigner {
         let mut pubkeys = Vec::with_capacity(req.inputs.len());
         let mut script_sigs = Vec::with_capacity(req.inputs.len());
         for (i, inp) in req.inputs.iter().enumerate() {
-            let sig = signatures[i]
+            let raw_sig = signatures[i]
                 .clone()
                 .ok_or_else(|| format!("Trezor did not return signature for input #{i}"))?;
+            let sig = ensure_sighash_all(&raw_sig);
             // Query compressed pubkey for input derivation to assemble Decred P2PKH scriptSig
             let pk = query_compressed_pubkey(&mut t, req.network, &inp.derivation)?;
             let script_sig = build_p2pkh_script_sig(&sig, &pk);
