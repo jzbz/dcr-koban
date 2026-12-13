@@ -712,7 +712,7 @@ impl PurseSession {
     /// Updates external `dcroxide`/`dcrd` RPC connection parameters.
     ///
     /// # Errors
-    /// Returns an error if `addr` is empty.
+    /// Returns an error if `addr` is empty or a configured `rpc.cert` path cannot be read.
     pub fn set_external_rpc(
         &mut self,
         addr: &str,
@@ -724,10 +724,12 @@ impl PurseSession {
         if trimmed.is_empty() {
             return Err("External RPC host:port cannot be empty".to_string());
         }
+        let cert_trimmed = cert_path.trim();
+        let _ = resolve_external_rpc_tls(trimmed, cert_trimmed)?;
         self.external_rpc_addr = trimmed.to_string();
         self.external_rpc_user = user.trim().to_string();
         self.external_rpc_pass = Zeroizing::new(pass.to_string());
-        self.external_rpc_cert_path = cert_path.trim().to_string();
+        self.external_rpc_cert_path = cert_trimmed.to_string();
         if self.sync_mode == SyncBackendMode::ExternalRpc {
             self.restart_sync_backend()?;
         }
@@ -932,6 +934,7 @@ impl PurseSession {
                 let rpc_user = self.external_rpc_user.clone();
                 let rpc_pass = (*self.external_rpc_pass).clone();
                 let cert_path = self.external_rpc_cert_path.clone();
+                let (ca, insecure) = resolve_external_rpc_tls(&rpc_addr, &cert_path)?;
 
                 if let Ok(mut g) = self.sync_state.lock() {
                     g.synced = false;
@@ -944,25 +947,17 @@ impl PurseSession {
                     Arc::clone(&self.wallet),
                     Arc::clone(&self.sync_state),
                     self.on_update.clone(),
-                    move || {
-                        let ca = if cert_path.is_empty() {
-                            Vec::new()
-                        } else {
-                            fs::read(&cert_path).unwrap_or_default()
-                        };
-                        let insecure = ca.is_empty();
-                        RpcOptions {
-                            address: rpc_addr.clone(),
-                            default_port: default_port.clone(),
-                            user: rpc_user.clone(),
-                            pass: rpc_pass.clone(),
-                            dial: dial.clone(),
-                            ca,
-                            client_cert: Vec::new(),
-                            client_key: Vec::new(),
-                            insecure,
-                            ..RpcOptions::default()
-                        }
+                    move || RpcOptions {
+                        address: rpc_addr.clone(),
+                        default_port: default_port.clone(),
+                        user: rpc_user.clone(),
+                        pass: rpc_pass.clone(),
+                        dial: dial.clone(),
+                        ca: ca.clone(),
+                        client_cert: Vec::new(),
+                        client_key: Vec::new(),
+                        insecure,
+                        ..RpcOptions::default()
                     },
                 );
                 self.cancel = Some(cancel);
@@ -3328,6 +3323,34 @@ fn format_unix_approx(unix_secs: i64) -> String {
     }
 }
 
+fn is_loopback_rpc_addr(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if let Some((h, _port)) = trimmed.rsplit_once(':') {
+        if h.contains(':') { trimmed } else { h }
+    } else {
+        trimmed
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn resolve_external_rpc_tls(rpc_addr: &str, cert_path: &str) -> Result<(Vec<u8>, bool), String> {
+    let trimmed = cert_path.trim();
+    if trimmed.is_empty() {
+        return Ok((Vec::new(), is_loopback_rpc_addr(rpc_addr)));
+    }
+    let ca = fs::read(trimmed)
+        .map_err(|err| format!("Failed to read External RPC certificate ({trimmed}): {err}"))?;
+    if ca.is_empty() {
+        return Err(format!("External RPC certificate file is empty: {trimmed}"));
+    }
+    Ok((ca, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3468,6 +3491,68 @@ mod tests {
             assert_eq!(reopened_snap.agendas[0].choice, VoteChoice::Yes);
         }
         drop(reopened);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_rpc_rejects_missing_cert_and_refuses_remote_insecure_tls() {
+        let dir = std::env::temp_dir().join(format!("koban-rv012-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "RPC TLS Test",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"pass1234",
+            false,
+            None,
+        )
+        .unwrap();
+
+        let missing = dir.join("nonexistent-rpc.cert");
+        let missing_str = missing.to_string_lossy().into_owned();
+        assert!(
+            session
+                .set_external_rpc("203.0.113.10:9109", "u", "p", &missing_str)
+                .is_err(),
+            "missing rpc.cert path must fail closed instead of falling back to insecure TLS"
+        );
+
+        let empty_cert = dir.join("empty-rpc.cert");
+        fs::write(&empty_cert, b"").unwrap();
+        assert!(
+            resolve_external_rpc_tls("203.0.113.10:9109", &empty_cert.to_string_lossy()).is_err(),
+            "empty rpc.cert must fail closed"
+        );
+
+        let (remote_ca, remote_insecure) =
+            resolve_external_rpc_tls("203.0.113.10:9109", "").unwrap();
+        assert!(remote_ca.is_empty());
+        assert!(
+            !remote_insecure,
+            "remote external RPC with empty cert path must not enable insecure TLS"
+        );
+
+        let (_, lo_v4_insecure) = resolve_external_rpc_tls("127.0.0.1:9109", "").unwrap();
+        assert!(lo_v4_insecure);
+        let (_, lo_v6_insecure) = resolve_external_rpc_tls("[::1]:9109", "").unwrap();
+        assert!(lo_v6_insecure);
+        let (_, lo_name_insecure) = resolve_external_rpc_tls("localhost:9109", "").unwrap();
+        assert!(lo_name_insecure);
+
+        let valid_cert = dir.join("valid-rpc.cert");
+        fs::write(
+            &valid_cert,
+            b"-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let (ca, insecure) =
+            resolve_external_rpc_tls("203.0.113.10:9109", &valid_cert.to_string_lossy()).unwrap();
+        assert!(!ca.is_empty());
+        assert!(!insecure);
 
         let _ = fs::remove_dir_all(&dir);
     }
