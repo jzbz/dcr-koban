@@ -2286,12 +2286,13 @@ impl PurseSession {
     }
 
     /// Changes the wallet's private encryption passphrase via
-    /// `Wallet::change_private_passphrase`, wiping both secrets on drop.
+    /// `Wallet::change_private_passphrase`, wiping both secrets on drop and
+    /// refreshing any active Auto-Staking passphrase cache.
     ///
     /// # Errors
     /// Returns an error if the old passphrase is wrong or the new one is too short.
     pub fn change_private_passphrase(
-        &self,
+        &mut self,
         old_pass: &str,
         new_pass: &str,
     ) -> Result<&'static str, String> {
@@ -2306,6 +2307,13 @@ impl PurseSession {
         self.wallet
             .change_private_passphrase(&old_secret, &new_secret)
             .map_err(|err| format!("Passphrase change failed: {err}"))?;
+        if self.cached_passphrase.is_some() || !self.wallet.locked() {
+            self.cached_passphrase = Some(new_secret);
+            if self.tb_cancel.is_some() || self.auto_staking_enabled {
+                self.stop_ticket_buyer();
+                let _ = self.start_ticket_buyer();
+            }
+        }
         Ok("Private passphrase updated")
     }
 
@@ -3708,6 +3716,47 @@ mod tests {
         );
         assert_eq!(txs[0].block_height, Some(105));
         assert_eq!(txs[99].block_height, Some(6));
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn change_private_passphrase_refreshes_cached_passphrase_and_ticket_buyer() {
+        let dir = std::env::temp_dir().join(format!("koban-rv015-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Pass Cache Test",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"old-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+
+        session.unlock("old-pass-123").unwrap();
+        session.toggle_auto_staking().unwrap();
+        assert_eq!(
+            session.cached_passphrase.as_deref().map(Vec::as_slice),
+            Some(b"old-pass-123".as_slice())
+        );
+
+        session
+            .change_private_passphrase("old-pass-123", "new-pass-456")
+            .unwrap();
+        assert_eq!(
+            session.cached_passphrase.as_deref().map(Vec::as_slice),
+            Some(b"new-pass-456".as_slice()),
+            "cached_passphrase must update to the new passphrase after change_private_passphrase"
+        );
+        assert!(
+            session.tb_cancel.is_some(),
+            "active ticket buyer must be restarted with the new passphrase"
+        );
 
         drop(session);
         let _ = fs::remove_dir_all(&dir);

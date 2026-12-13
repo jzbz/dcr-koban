@@ -1431,7 +1431,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_change_passphrase(move |old_p, new1, new2| {
-            let s = st.borrow();
+            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
@@ -1439,7 +1439,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 show_toast(&w, "New passphrases do not match", true);
                 return;
             }
-            match &s.backend {
+            match &mut s.backend {
                 ActiveBackend::Live(live) => {
                     match live.change_private_passphrase(old_p.as_str(), new1.as_str()) {
                         Ok(msg) => show_toast(&w, msg, false),
