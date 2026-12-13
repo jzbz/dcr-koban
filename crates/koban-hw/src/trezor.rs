@@ -292,6 +292,7 @@ impl HardwareSigner for TrezorSigner {
         let (mut msg_type, mut resp) = call_handling_prompts(&mut t, MSG_SIGN_TX, &sign_tx)?;
 
         // 2. Drive TxRequest <-> TxAck loop until TXFINISHED
+        let mut finished = false;
         for _ in 0..4096 {
             if msg_type != MSG_TX_REQUEST {
                 return Err(format!(
@@ -316,6 +317,7 @@ impl HardwareSigner for TrezorSigner {
                 serialized_tx.extend_from_slice(&tx_req.serialized_tx);
             }
             if tx_req.request_type == REQ_TXFINISHED {
+                finished = true;
                 break;
             }
 
@@ -323,6 +325,11 @@ impl HardwareSigner for TrezorSigner {
             let next = call_handling_prompts(&mut t, MSG_TX_ACK, &ack_payload)?;
             msg_type = next.0;
             resp = next.1;
+        }
+        if !finished {
+            return Err(
+                "Trezor SignTx exceeded 4096 TxRequest rounds without finishing".to_string(),
+            );
         }
 
         let mut final_sigs = Vec::with_capacity(req.inputs.len());

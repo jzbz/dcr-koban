@@ -149,14 +149,29 @@ impl HardwareSigner for MockHardwareSigner {
 
         let mut buf = Vec::new();
         let header = b"Decred Signed Message:\n";
-        buf.push(header.len() as u8);
+        write_compact_size(&mut buf, header.len());
         buf.extend_from_slice(header);
         let msg = message.as_bytes();
-        buf.push(msg.len().min(252) as u8);
+        write_compact_size(&mut buf, msg.len());
         buf.extend_from_slice(msg);
         let digest = sum256(&buf);
         let sig = ecdsa::sign_compact(&sk, &digest, true);
         Ok(sig.to_vec())
+    }
+}
+
+fn write_compact_size(buf: &mut Vec<u8>, len: usize) {
+    if len < 0xfd {
+        buf.push(len as u8);
+    } else if let Ok(v) = u16::try_from(len) {
+        buf.push(0xfd);
+        buf.extend_from_slice(&v.to_le_bytes());
+    } else if let Ok(v) = u32::try_from(len) {
+        buf.push(0xfe);
+        buf.extend_from_slice(&v.to_le_bytes());
+    } else {
+        buf.push(0xff);
+        buf.extend_from_slice(&(len as u64).to_le_bytes());
     }
 }
 

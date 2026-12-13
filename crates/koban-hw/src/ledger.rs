@@ -247,8 +247,14 @@ impl HardwareSigner for LedgerSigner {
 
             let mut data = Vec::new();
             data.extend_from_slice(&(idx as u32).to_le_bytes());
-            data.extend_from_slice(&encode_bip32_path(&inp.derivation));
-            data.push(inp.prev_script_pk.len() as u8);
+            data.extend_from_slice(&encode_bip32_path(&inp.derivation)?);
+            let script_len = u8::try_from(inp.prev_script_pk.len()).map_err(|_| {
+                format!(
+                    "Previous scriptPubKey too large for Ledger APDU ({} bytes)",
+                    inp.prev_script_pk.len()
+                )
+            })?;
+            data.push(script_len);
             data.extend_from_slice(&inp.prev_script_pk);
             data.push(SIGHASH_ALL_BYTE);
 
@@ -284,8 +290,14 @@ impl HardwareSigner for LedgerSigner {
             .lock()
             .map_err(|_| "Ledger transport lock poisoned".to_string())?;
         let msg_bytes = message.as_bytes();
-        let mut data = encode_bip32_path(path);
-        data.extend_from_slice(&(msg_bytes.len() as u16).to_be_bytes());
+        let msg_len = u16::try_from(msg_bytes.len()).map_err(|_| {
+            format!(
+                "Message too large for Ledger signing ({} bytes)",
+                msg_bytes.len()
+            )
+        })?;
+        let mut data = encode_bip32_path(path)?;
+        data.extend_from_slice(&msg_len.to_be_bytes());
         data.extend_from_slice(msg_bytes);
         t.exchange_apdu(CLA_DECRED, INS_SIGN_MESSAGE, 0x00, 0x00, &data)
     }
@@ -314,7 +326,7 @@ fn get_wallet_pubkey(
     show_on_device: bool,
 ) -> Result<WalletPubKeyReply, String> {
     let p1 = u8::from(show_on_device);
-    let data = encode_bip32_path(path);
+    let data = encode_bip32_path(path)?;
     let resp = t.exchange_apdu(CLA_DECRED, INS_GET_WALLET_PUBLIC_KEY, p1, 0x00, &data)?;
     parse_wallet_pubkey_reply(&resp)
 }
@@ -353,14 +365,20 @@ fn parse_wallet_pubkey_reply(resp: &[u8]) -> Result<WalletPubKeyReply, String> {
     })
 }
 
-fn encode_bip32_path(path: &DerivationPath) -> Vec<u8> {
+fn encode_bip32_path(path: &DerivationPath) -> Result<Vec<u8>, String> {
     let parts = path.as_slice();
+    let count = u8::try_from(parts.len()).map_err(|_| {
+        format!(
+            "BIP-32 derivation path too deep ({} components)",
+            parts.len()
+        )
+    })?;
     let mut buf = Vec::with_capacity(1 + parts.len() * 4);
-    buf.push(parts.len() as u8);
+    buf.push(count);
     for &p in parts {
         buf.extend_from_slice(&p.to_be_bytes());
     }
-    buf
+    Ok(buf)
 }
 
 // ---------------------------------------------------------------------------

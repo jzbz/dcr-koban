@@ -339,3 +339,35 @@ fn activate_with_settings_installs_socks5_dialer_before_starting_sync() {
     drop(sess);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mock_hardware_signer_signs_and_verifies_300_byte_message() {
+    let dir = unique_test_dir("hw-long-msg");
+    let registry = WalletRegistry::new(dir.clone());
+    let hw = koban_hw::mock::MockHardwareSigner::new_test_device();
+    let sess = PurseSession::create_hardware_wallet(
+        &registry,
+        "Long Msg Vault",
+        NetworkKind::Simnet,
+        &hw,
+        false,
+        None,
+    )
+    .expect("pair hardware wallet");
+
+    let addr = sess.snapshot().receive_address;
+    let long_msg = "D".repeat(300);
+    let sig_b64 = sess
+        .sign_message_hardware(&addr, &long_msg, &hw)
+        .expect("sign 300-byte message");
+    let valid = sess
+        .verify_message(&addr, &long_msg, &sig_b64)
+        .expect("verify 300-byte signature");
+    assert!(
+        valid,
+        "300-byte message signed by MockHardwareSigner must verify with CompactSize encoding"
+    );
+
+    drop(sess);
+    let _ = fs::remove_dir_all(&dir);
+}
