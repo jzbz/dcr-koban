@@ -163,12 +163,44 @@ fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
     Ok((is_https, host, port, path))
 }
 
+const MAX_HTTP_LINE_BYTES: usize = 16 * 1024;
+const MAX_HTTP_HEADERS: usize = 128;
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    context: &str,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader
+            .fill_buf()
+            .map_err(|err| format!("failed to read {context}: {err}"))?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(format!("{context} exceeds {max_bytes}-byte safety limit"));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = avail.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(format!("{context} exceeds {max_bytes}-byte safety limit"));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+    String::from_utf8(buf).map_err(|_| format!("non-UTF8 {context}"))
+}
+
 fn read_http_response<R: Read>(reader: R) -> Result<Vec<u8>, String> {
     let mut buf_reader = BufReader::new(reader);
-    let mut status_line = String::new();
-    buf_reader
-        .read_line(&mut status_line)
-        .map_err(|err| format!("failed to read HTTP status: {err}"))?;
+    let status_line = read_bounded_line(&mut buf_reader, MAX_HTTP_LINE_BYTES, "HTTP status")?;
     let status_code = status_line
         .split_whitespace()
         .nth(1)
@@ -178,14 +210,18 @@ fn read_http_response<R: Read>(reader: R) -> Result<Vec<u8>, String> {
     let mut chunked = false;
     let mut is_gzip = false;
     let mut content_len: Option<usize> = None;
+    let mut header_count: usize = 0;
 
     loop {
-        let mut line = String::new();
-        buf_reader
-            .read_line(&mut line)
-            .map_err(|err| format!("failed to read HTTP header: {err}"))?;
+        let line = read_bounded_line(&mut buf_reader, MAX_HTTP_LINE_BYTES, "HTTP header")?;
         if line == "\r\n" || line == "\n" || line.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return Err(format!(
+                "HTTP response exceeds {MAX_HTTP_HEADERS}-header safety limit"
+            ));
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -231,6 +267,9 @@ fn read_http_response<R: Read>(reader: R) -> Result<Vec<u8>, String> {
         gz.take((MAX_BODY_BYTES + 1) as u64)
             .read_to_end(&mut out)
             .map_err(|err| format!("failed to decompress gzip body: {err}"))?;
+        if out.len() > MAX_BODY_BYTES {
+            return Err("HTTP gzip response exceeds maximum allowed size".to_string());
+        }
         out
     } else {
         raw_body
@@ -249,10 +288,7 @@ fn read_http_response<R: Read>(reader: R) -> Result<Vec<u8>, String> {
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        reader
-            .read_line(&mut size_line)
-            .map_err(|err| format!("chunk size read failed: {err}"))?;
+        let size_line = read_bounded_line(reader, MAX_HTTP_LINE_BYTES, "HTTP chunk size")?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| format!("invalid chunk length: {hex_part}"))?;
@@ -268,7 +304,12 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
             .read_exact(&mut out[start..])
             .map_err(|err| format!("chunk data read failed: {err}"))?;
         let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf);
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|err| format!("chunk CRLF read failed: {err}"))?;
+        if crlf != *b"\r\n" {
+            return Err("malformed HTTP chunk terminator (expected CRLF)".to_string());
+        }
     }
     Ok(out)
 }
@@ -298,5 +339,41 @@ mod tests {
         let mut cursor = std::io::Cursor::new(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
         let body = read_chunked_body(&mut cursor).unwrap();
         assert_eq!(body, b"hello world");
+    }
+
+    #[test]
+    fn rejects_oversized_gzip_unbounded_headers_and_bad_chunk_crlf() {
+        use flate2::{Compression, write::GzEncoder};
+
+        // 1. Oversized gzip payload (> MAX_BODY_BYTES) must error instead of silently truncating.
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&vec![b'A'; MAX_BODY_BYTES + 1024]).unwrap();
+        let gz_bytes = enc.finish().unwrap();
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz_bytes.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&gz_bytes);
+        assert!(
+            read_http_response(std::io::Cursor::new(resp)).is_err(),
+            "gzip response expanding past MAX_BODY_BYTES must return Err"
+        );
+
+        // 2. Oversized header line without newline must be rejected.
+        let mut huge_hdr = b"HTTP/1.1 200 OK\r\nX-Junk: ".to_vec();
+        huge_hdr.extend_from_slice(&vec![b'x'; 32 * 1024]);
+        huge_hdr.extend_from_slice(b"\r\n\r\n");
+        assert!(
+            read_http_response(std::io::Cursor::new(huge_hdr)).is_err(),
+            "oversized HTTP header line must return Err"
+        );
+
+        // 3. Chunk missing trailing CRLF must be rejected.
+        let mut bad_chunk = std::io::Cursor::new(b"5\r\nhelloXX0\r\n\r\n");
+        assert!(
+            read_chunked_body(&mut bad_chunk).is_err(),
+            "chunk without trailing CRLF must return Err"
+        );
     }
 }
