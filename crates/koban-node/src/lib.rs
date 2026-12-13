@@ -164,14 +164,7 @@ impl ManagedNodeSupervisor {
             thread::Builder::new()
                 .name("koban-node-stdout".to_string())
                 .spawn(move || {
-                    let reader = BufReader::new(out);
-                    for line in reader.lines().map_while(Result::ok) {
-                        push_log_line(&logs_bg, &line);
-                        observe_node_log_line(&status_bg, &line);
-                        if let Some(ref tx) = upd {
-                            let _ = tx.try_send(());
-                        }
-                    }
+                    ingest_node_log_stream(BufReader::new(out), &logs_bg, &status_bg, upd.as_ref());
                 })
                 .ok()
         });
@@ -183,14 +176,12 @@ impl ManagedNodeSupervisor {
             thread::Builder::new()
                 .name("koban-node-stderr".to_string())
                 .spawn(move || {
-                    let reader = BufReader::new(err_pipe);
-                    for line in reader.lines().map_while(Result::ok) {
-                        push_log_line(&logs_bg, &line);
-                        observe_node_log_line(&status_bg, &line);
-                        if let Some(ref tx) = upd {
-                            let _ = tx.try_send(());
-                        }
-                    }
+                    ingest_node_log_stream(
+                        BufReader::new(err_pipe),
+                        &logs_bg,
+                        &status_bg,
+                        upd.as_ref(),
+                    );
                 })
                 .ok()
         });
@@ -680,6 +671,61 @@ fn generate_rpc_secret() -> Result<String, String> {
     Ok(out)
 }
 
+const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
+
+fn read_bounded_log_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut kept = Vec::new();
+    let mut saw_any = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        saw_any = true;
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let rem = max_bytes.saturating_sub(kept.len());
+            if rem > 0 {
+                let take = nl.min(rem);
+                kept.extend_from_slice(&avail[..take]);
+            }
+            reader.consume(nl + 1);
+            break;
+        }
+        let len = avail.len();
+        let rem = max_bytes.saturating_sub(kept.len());
+        if rem > 0 {
+            let take = len.min(rem);
+            kept.extend_from_slice(&avail[..take]);
+        }
+        reader.consume(len);
+    }
+    if !saw_any {
+        return Ok(None);
+    }
+    if kept.last().copied() == Some(b'\r') {
+        kept.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&kept).into_owned()))
+}
+
+fn ingest_node_log_stream<R: BufRead>(
+    mut reader: R,
+    logs: &Arc<Mutex<VecDeque<String>>>,
+    status: &Arc<Mutex<ManagedNodeStatus>>,
+    on_update: Option<&Sender<()>>,
+) {
+    while let Ok(Some(line)) = read_bounded_log_line(&mut reader, MAX_LOG_LINE_BYTES) {
+        push_log_line(logs, &line);
+        observe_node_log_line(status, &line);
+        if let Some(tx) = on_update {
+            let _ = tx.try_send(());
+        }
+    }
+}
+
 fn push_log_line(logs: &Arc<Mutex<VecDeque<String>>>, line: &str) {
     if let Ok(mut g) = logs.lock() {
         if g.len() >= MAX_LOG_LINES {
@@ -851,6 +897,42 @@ mod tests {
             "credentials must be passed via owner-only --configfile: {args:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_log_reader_bounds_oversized_lines() {
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !code.contains("reader.lines()"),
+            "managed node log threads must use a bounded line reader instead of unbounded BufRead::lines()"
+        );
+
+        let mut raw = vec![b'X'; 128 * 1024];
+        raw.push(b'\n');
+        raw.extend_from_slice(b"2026-12-12 [INF] New valid peer 1.2.3.4:19108\n");
+
+        let logs = Arc::new(Mutex::new(VecDeque::new()));
+        let status = Arc::new(Mutex::new(ManagedNodeStatus {
+            running: true,
+            binary_name: "dcroxide".to_string(),
+            rpc_addr: String::new(),
+            rpc_user: String::new(),
+            rpc_pass: String::new(),
+            cert_path: PathBuf::new(),
+            stage: String::new(),
+            peer_count: 0,
+            sync_height: None,
+            sync_progress_tenths: None,
+            sync_summary: None,
+            recent_logs: Vec::new(),
+        }));
+        ingest_node_log_stream(std::io::Cursor::new(raw), &logs, &status, None);
+        let captured = logs.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].len(), MAX_LOG_LINE_BYTES);
+        assert!(captured[1].contains("New valid peer"));
+        assert_eq!(status.lock().unwrap().peer_count, 1);
     }
 
     #[test]
