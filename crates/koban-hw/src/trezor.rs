@@ -1102,7 +1102,8 @@ mod tests {
     #[test]
     fn trezor_tx_ack_encodes_pay_to_op_return_and_rejects_nonzero_amount() {
         let payload = vec![0x01, 0x02, 0xde, 0xad, 0xbe, 0xef];
-        let op_script = dcroxide_txscript::stdscript::provably_pruneable_script_v0(&payload).unwrap();
+        let op_script =
+            dcroxide_txscript::stdscript::provably_pruneable_script_v0(&payload).unwrap();
         let req = HardwareSignTxRequest {
             network: HardwareNetwork::Mainnet,
             tx_version: 1,

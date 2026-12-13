@@ -1364,11 +1364,20 @@ mod tests {
 
         // Single-byte small-int canonical encodings (OP_0, OP_1..OP_16, OP_1NEGATE, OP_DATA_1)
         assert_eq!(build_op_return_script(&[0x00]).unwrap(), vec![0x6a, 0x00]);
-        assert_eq!(extract_op_return_payload(0, &[0x6a, 0x00]), Some(Vec::new()));
+        assert_eq!(
+            extract_op_return_payload(0, &[0x6a, 0x00]),
+            Some(Vec::new())
+        );
         assert_eq!(build_op_return_script(&[0x05]).unwrap(), vec![0x6a, 0x55]);
-        assert_eq!(extract_op_return_payload(0, &[0x6a, 0x55]), Some(vec![0x05]));
+        assert_eq!(
+            extract_op_return_payload(0, &[0x6a, 0x55]),
+            Some(vec![0x05])
+        );
         assert_eq!(build_op_return_script(&[0x81]).unwrap(), vec![0x6a, 0x4f]);
-        assert_eq!(extract_op_return_payload(0, &[0x6a, 0x4f]), Some(vec![0x81]));
+        assert_eq!(
+            extract_op_return_payload(0, &[0x6a, 0x4f]),
+            Some(vec![0x81])
+        );
         assert_eq!(extract_op_return_payload(0, &[0x6a, 0x50]), None);
 
         // Validation boundaries: 38B, 75B (direct push), 76B (OP_PUSHDATA1), 256B (OP_PUSHDATA2)

@@ -3202,7 +3202,9 @@ mod tests {
             Some("Decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x")
         );
         assert_eq!(
-            super::startup_payment_uri_from_args(["dcr-koban", "--demo"].into_iter().map(str::to_string)),
+            super::startup_payment_uri_from_args(
+                ["dcr-koban", "--demo"].into_iter().map(str::to_string)
+            ),
             None
         );
 
