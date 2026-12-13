@@ -5,6 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { ProposalRow, AgendaRow, TSpendRow } from "../types.slint";
+import { SmoothCircle, IconCheck } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, KobanProgressBar, FilterChip } from "../components.slint";
 
 export component GovernanceView inherits ScrollView {
@@ -21,27 +22,32 @@ export component GovernanceView inherits ScrollView {
     property <int> sub-tab: 0; // 0=Politeia, 1=Consensus Agendas, 2=Treasury Spends
     in-out property <int> selected-proposal: 0;
 
-    content-width: self.width;
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
 
     VerticalLayout {
         padding: 28px;
         spacing: 20px;
         alignment: start;
 
-        // Segmented sub-tabs
-        HorizontalLayout {
-            alignment: space-between;
+        // Subtitle + clean segmented sub-tabs toolbar on the next line
+        VerticalLayout {
+            spacing: 12px;
             Text {
                 text: "Participate in Politeia proposals, consensus upgrades, and treasury spends with one click.";
                 color: Theme.text-secondary;
                 font-size: 13px;
-                vertical-alignment: center;
+                wrap: word-wrap;
             }
             HorizontalLayout {
-                spacing: 6px;
-                FilterChip { label: "Politeia Proposals"; active: sub-tab == 0; clicked => { sub-tab = 0; } }
-                FilterChip { label: "Consensus Agendas"; active: sub-tab == 1; clicked => { sub-tab = 1; } }
-                FilterChip { label: "Treasury Spends"; active: sub-tab == 2; clicked => { sub-tab = 2; } }
+                alignment: space-between;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    FilterChip { label: "Politeia Proposals"; active: sub-tab == 0; clicked => { sub-tab = 0; } }
+                    FilterChip { label: "Consensus Agendas"; active: sub-tab == 1; clicked => { sub-tab = 1; } }
+                    FilterChip { label: "Treasury Spends"; active: sub-tab == 2; clicked => { sub-tab = 2; } }
+                }
                 KobanButton {
                     label: "Sync Politeia";
                     variant: 1;
@@ -76,9 +82,10 @@ export component GovernanceView inherits ScrollView {
             spacing: 16px;
             alignment: stretch;
 
-            // Master List (36%)
+            // Master List (40%, min 304px so status and time pill always have breathing room)
             VerticalLayout {
-                horizontal-stretch: 36;
+                horizontal-stretch: 40;
+                min-width: 304px;
                 spacing: 12px;
 
                 for p[idx] in proposals : KobanCard {
@@ -97,18 +104,37 @@ export component GovernanceView inherits ScrollView {
 
                         HorizontalLayout {
                             alignment: space-between;
-                            Text {
-                                text: p.status-code == 0 && p.user-vote == 0
-                                    ? "● Action Needed"
-                                    : (p.user-vote == 1 ? "✓ Voted Yes"
-                                        : (p.user-vote == 2 ? "✓ Voted No" : "Pre-Vote"));
-                                color: p.status-code == 0 && p.user-vote == 0
-                                    ? Theme.accent-gold
-                                    : (p.user-vote > 0 ? Theme.accent-mint : Theme.text-muted);
-                                font-size: 11px;
-                                font-weight: 600;
-                                vertical-alignment: center;
+                            spacing: 12px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                if p.status-code == 0 && p.user-vote == 0 : SmoothCircle {
+                                    width: 7px;
+                                    height: 7px;
+                                    y: (parent.height - self.height) / 2;
+                                    fill-color: Theme.accent-gold;
+                                }
+                                if p.user-vote > 0 : IconCheck {
+                                    width: 12px;
+                                    height: 12px;
+                                    y: (parent.height - self.height) / 2;
+                                    icon-color: Theme.accent-mint;
+                                }
+                                Text {
+                                    text: p.status-code == 0 && p.user-vote == 0
+                                        ? "Action Needed"
+                                        : (p.user-vote == 1 ? "Voted Yes"
+                                            : (p.user-vote == 2 ? "Voted No" : "Pre-Vote"));
+                                    color: p.status-code == 0 && p.user-vote == 0
+                                        ? Theme.accent-gold
+                                        : (p.user-vote > 0 ? Theme.accent-mint : Theme.text-muted);
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
                             }
+
                             KobanPill {
                                 label: p.time-label;
                                 tone: p.status-code == 0 ? 1 : (p.status-code == 1 ? 2 : 0);
@@ -144,121 +170,124 @@ export component GovernanceView inherits ScrollView {
                 }
             }
 
-            // Detail Reader (64%)
+            // Detail Reader (60%)
             VerticalLayout {
-                horizontal-stretch: 64;
+                horizontal-stretch: 60;
+                property <int> sel-idx: clamp(root.selected-proposal, 0, proposals.length - 1);
+                property <ProposalRow> p: proposals[self.sel-idx];
 
-                for p[idx] in proposals : Rectangle {
-                    if idx == root.selected-proposal : KobanCard {
-                        VerticalLayout {
-                            padding: 24px;
-                            spacing: 18px;
+                KobanCard {
+                    VerticalLayout {
+                        padding: 24px;
+                        spacing: 18px;
 
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: start;
-                                KobanPill {
-                                    label: p.time-label;
-                                    tone: p.status-code == 0 ? 2 : 0;
-                                }
-                                KobanPill { label: "Budget: " + p.budget; tone: 0; }
-                                KobanPill { label: "Token: " + p.token; tone: 0; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            KobanPill {
+                                label: p.time-label;
+                                tone: p.status-code == 0 ? 2 : 0;
                             }
+                            KobanPill { label: "Budget: " + p.budget; tone: 0; }
+                            KobanPill { label: "Token: " + p.token; tone: 0; }
+                        }
 
-                            Text {
-                                text: p.title;
-                                color: Theme.text-primary;
-                                font-size: 22px;
-                                font-weight: 700;
-                                wrap: word-wrap;
-                            }
+                        Text {
+                            text: p.title;
+                            color: Theme.text-primary;
+                            font-size: 22px;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
 
-                            Text {
-                                text: "Submitted by " + p.author;
-                                color: Theme.text-muted;
-                                font-size: 12px;
-                            }
+                        Text {
+                            text: "Submitted by " + p.author;
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                        }
 
-                            Text {
-                                text: p.summary;
-                                color: Theme.text-secondary;
-                                font-size: 13px;
-                                wrap: word-wrap;
-                            }
+                        Text {
+                            text: p.summary;
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
 
-                            // Voting Telemetry Card
-                            Rectangle {
-                                border-radius: Theme.radius-md;
-                                background: Theme.bg-elevated;
-                                border-width: 1px;
-                                border-color: Theme.border-subtle;
+                        // Voting Telemetry Card
+                        Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: Theme.bg-elevated;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 14px;
 
                                 VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 14px;
-
-                                    VerticalLayout {
-                                        spacing: 6px;
-                                        HorizontalLayout {
-                                            alignment: space-between;
-                                            Text { text: "Approval Threshold"; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
-                                            Text { text: p.yes-label + " · " + p.no-label; color: Theme.text-secondary; font-size: 12px; }
-                                        }
-                                        KobanProgressBar {
-                                            bar-height: 9px;
-                                            progress: p.yes-pct;
-                                            tone: 3;
-                                            split-empty: p.quorum-pct <= 0.0 && p.yes-pct <= 0.0;
-                                        }
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text { text: "Approval Threshold"; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
+                                        Text { text: p.yes-label + " · " + p.no-label; color: Theme.text-secondary; font-size: 12px; }
                                     }
+                                    KobanProgressBar {
+                                        bar-height: 9px;
+                                        progress: p.yes-pct;
+                                        tone: 3;
+                                        split-empty: p.quorum-pct <= 0.0 && p.yes-pct <= 0.0;
+                                    }
+                                }
 
-                                    VerticalLayout {
-                                        spacing: 6px;
-                                        HorizontalLayout {
-                                            alignment: space-between;
-                                            Text { text: "Voter Participation"; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
-                                            Text { text: p.quorum-label; color: Theme.text-secondary; font-size: 12px; }
-                                        }
-                                        KobanProgressBar {
-                                            bar-height: 9px;
-                                            progress: p.quorum-pct;
-                                            tone: 2;
-                                        }
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text { text: "Voter Participation"; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
+                                        Text { text: p.quorum-label; color: Theme.text-secondary; font-size: 12px; }
+                                    }
+                                    KobanProgressBar {
+                                        bar-height: 9px;
+                                        progress: p.quorum-pct;
+                                        tone: 2;
                                     }
                                 }
                             }
+                        }
 
-                            Rectangle { height: 1px; background: Theme.border-subtle; }
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                            // Sticky Cast Vote Footer
-                            HorizontalLayout {
-                                alignment: space-between;
-                                Text {
-                                    text: p.status-code != 0
-                                        ? ("Status: " + p.status-label)
-                                        : (p.user-vote == 1
-                                            ? ("✓ Voted Yes with " + (hide-balances ? "••" : p.eligible-tickets-label) + " tickets")
-                                            : (p.user-vote == 2
-                                                ? ("✓ Voted No with " + (hide-balances ? "••" : p.eligible-tickets-label) + " tickets")
-                                                : ((hide-balances ? "••" : p.eligible-tickets-label) + " eligible tickets ready to vote (0 voted)")));
-                                    color: p.user-vote > 0 ? Theme.accent-mint : Theme.text-secondary;
-                                    font-size: 13px;
-                                    font-weight: 500;
-                                    vertical-alignment: center;
+                        // Sticky Cast Vote Footer
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 12px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: p.status-code != 0
+                                    ? ("Status: " + p.status-label)
+                                    : (p.user-vote == 1
+                                        ? ("✓ Voted Yes with " + (hide-balances ? "••" : p.eligible-tickets-label) + " tickets")
+                                        : (p.user-vote == 2
+                                            ? ("✓ Voted No with " + (hide-balances ? "••" : p.eligible-tickets-label) + " tickets")
+                                            : ((hide-balances ? "••" : p.eligible-tickets-label) + " eligible tickets ready to vote (0 voted)")));
+                                color: p.user-vote > 0 ? Theme.accent-mint : Theme.text-secondary;
+                                font-size: 13px;
+                                font-weight: 500;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+
+                            if p.status-code == 0 : HorizontalLayout {
+                                spacing: 10px;
+                                KobanButton {
+                                    label: "Vote No";
+                                    variant: 3;
+                                    clicked => { root.vote-proposal(sel-idx, 2); }
                                 }
-
-                                if p.status-code == 0 : HorizontalLayout {
-                                    spacing: 10px;
-                                    KobanButton {
-                                        label: "Vote No";
-                                        variant: 3;
-                                        clicked => { root.vote-proposal(idx, 2); }
-                                    }
-                                    KobanButton {
-                                        label: "Vote Yes (" + (hide-balances ? "••" : p.eligible-tickets-label) + " Tickets)";
-                                        variant: 0;
-                                        clicked => { root.vote-proposal(idx, 1); }
-                                    }
+                                KobanButton {
+                                    label: "Vote Yes (" + (hide-balances ? "••" : p.eligible-tickets-label) + " Tickets)";
+                                    variant: 0;
+                                    clicked => { root.vote-proposal(sel-idx, 1); }
                                 }
                             }
                         }

@@ -5,6 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TxRow } from "../types.slint";
+import { SmoothCircle, SmoothRing, IconCheck } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanRingGauge, PulsingDot } from "../components.slint";
 
 export component PrivacyView inherits ScrollView {
@@ -13,6 +14,7 @@ export component PrivacyView inherits ScrollView {
     /// 0 = Queue, 1 = Pairings, 2 = MixRound, 3 = Broadcast
     in property <int> mix-stage: 2;
     in property <int> privacy-pct: 94;
+    in property <image> privacy-gauge-image;
     in property <string> mixed-balance: "4,028.20 DCR";
     in property <string> unmixed-balance: "257.20 DCR";
     in property <bool> hide-balances: false;
@@ -26,7 +28,8 @@ export component PrivacyView inherits ScrollView {
 
     property <bool> show-mapping: false;
 
-    content-width: self.width;
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
 
     VerticalLayout {
         padding: 28px;
@@ -36,10 +39,13 @@ export component PrivacyView inherits ScrollView {
         // Top master control bar
         HorizontalLayout {
             alignment: space-between;
+            spacing: 16px;
             Text {
+                horizontal-stretch: 1;
                 text: "One-click CoinJoin privacy powered by pure-Rust StakeShuffle (sntrup4591761 + purse-mixsolver).";
                 color: Theme.text-secondary;
                 font-size: 13px;
+                wrap: word-wrap;
                 vertical-alignment: center;
             }
             HorizontalLayout {
@@ -70,6 +76,7 @@ export component PrivacyView inherits ScrollView {
                 alignment: space-between;
 
                 VerticalLayout {
+                    horizontal-stretch: 1;
                     spacing: 4px;
                     Text { text: "One-Click Automatic Privacy"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
                     Text {
@@ -102,6 +109,7 @@ export component PrivacyView inherits ScrollView {
 
                     KobanRingGauge {
                         percent: root.privacy-pct;
+                        gauge-image: root.privacy-gauge-image;
                         ring-size: 136px;
                         ring-stroke: 9.5px;
 
@@ -129,14 +137,14 @@ export component PrivacyView inherits ScrollView {
 
                         HorizontalLayout {
                             spacing: 10px;
-                            Rectangle { width: 10px; height: 10px; border-radius: 5px; y: 6px; background: Theme.accent-mint; }
+                            SmoothCircle { width: 10px; height: 10px; y: 6px; fill-color: Theme.accent-mint; }
                             Text { text: hide-balances ? "•••• DCR" : mixed-balance; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
                             Text { text: "Mixed"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
                         }
 
                         HorizontalLayout {
                             spacing: 10px;
-                            Rectangle { width: 10px; height: 10px; border-radius: 5px; y: 6px; background: Theme.accent-gold; }
+                            SmoothCircle { width: 10px; height: 10px; y: 6px; fill-color: Theme.accent-gold; }
                             Text { text: hide-balances ? "•••• DCR" : unmixed-balance; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
                             Text { text: "Unmixed"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
                         }
@@ -210,14 +218,21 @@ export component PrivacyView inherits ScrollView {
                         HorizontalLayout {
                             alignment: center;
                             Rectangle {
-                                width: 30px; height: 30px; border-radius: 15px;
-                                background: (!mix-paused && mix-stage > 0)
-                                    ? Theme.bar-mint
-                                    : (!mix-paused && mix-stage == 0 ? Theme.accent-mint-soft : Theme.glass-track);
-                                border-width: (!mix-paused && mix-stage == 0) ? 2px : 1px;
-                                border-color: !mix-paused ? Theme.border-mint : Theme.glass-track-border;
-                                animate background, border-color { duration: 220ms; easing: ease-out; }
-                                if !mix-paused && mix-stage > 0 : Text { text: "✓"; color: Theme.text-on-gold; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                width: 30px; height: 30px; background: transparent;
+                                SmoothCircle {
+                                    width: parent.width; height: parent.height;
+                                    fill-color: (!mix-paused && mix-stage > 0)
+                                        ? Theme.bar-mint
+                                        : (!mix-paused && mix-stage == 0 ? Theme.accent-mint-soft : Theme.glass-track);
+                                }
+                                if mix-paused || mix-stage == 0 : SmoothRing {
+                                    width: parent.width; height: parent.height;
+                                    ring-color: (!mix-paused && mix-stage == 0) ? Theme.accent-mint : Theme.glass-track-border;
+                                }
+                                if !mix-paused && mix-stage > 0 : IconCheck {
+                                    x: 7px; y: 7px; width: 16px; height: 16px;
+                                    icon-color: Theme.text-on-gold;
+                                }
                                 if !mix-paused && mix-stage == 0 : PulsingDot {
                                     x: 10px; y: 10px; dot-size: 10px;
                                     dot-color: Theme.bar-mint-hi;
@@ -247,14 +262,21 @@ export component PrivacyView inherits ScrollView {
                         HorizontalLayout {
                             alignment: center;
                             Rectangle {
-                                width: 30px; height: 30px; border-radius: 15px;
-                                background: (!mix-paused && mix-stage > 1)
-                                    ? Theme.bar-mint
-                                    : (!mix-paused && mix-stage == 1 ? Theme.accent-mint-soft : Theme.glass-track);
-                                border-width: (!mix-paused && mix-stage == 1) ? 2px : 1px;
-                                border-color: (!mix-paused && mix-stage >= 1) ? Theme.border-mint : Theme.glass-track-border;
-                                animate background, border-color { duration: 220ms; easing: ease-out; }
-                                if !mix-paused && mix-stage > 1 : Text { text: "✓"; color: Theme.text-on-gold; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                width: 30px; height: 30px; background: transparent;
+                                SmoothCircle {
+                                    width: parent.width; height: parent.height;
+                                    fill-color: (!mix-paused && mix-stage > 1)
+                                        ? Theme.bar-mint
+                                        : (!mix-paused && mix-stage == 1 ? Theme.accent-mint-soft : Theme.glass-track);
+                                }
+                                if mix-paused || mix-stage <= 1 : SmoothRing {
+                                    width: parent.width; height: parent.height;
+                                    ring-color: (!mix-paused && mix-stage == 1) ? Theme.accent-mint : Theme.glass-track-border;
+                                }
+                                if !mix-paused && mix-stage > 1 : IconCheck {
+                                    x: 7px; y: 7px; width: 16px; height: 16px;
+                                    icon-color: Theme.text-on-gold;
+                                }
                                 if !mix-paused && mix-stage == 1 : PulsingDot {
                                     x: 10px; y: 10px; dot-size: 10px;
                                     dot-color: Theme.bar-mint-hi;
@@ -284,14 +306,21 @@ export component PrivacyView inherits ScrollView {
                         HorizontalLayout {
                             alignment: center;
                             Rectangle {
-                                width: 30px; height: 30px; border-radius: 15px;
-                                background: (!mix-paused && mix-stage > 2)
-                                    ? Theme.bar-mint
-                                    : (!mix-paused && mix-stage == 2 ? Theme.accent-mint-soft : Theme.glass-track);
-                                border-width: (!mix-paused && mix-stage == 2) ? 2px : 1px;
-                                border-color: (!mix-paused && mix-stage >= 2) ? Theme.border-mint : Theme.glass-track-border;
-                                animate background, border-color { duration: 220ms; easing: ease-out; }
-                                if !mix-paused && mix-stage > 2 : Text { text: "✓"; color: Theme.text-on-gold; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                width: 30px; height: 30px; background: transparent;
+                                SmoothCircle {
+                                    width: parent.width; height: parent.height;
+                                    fill-color: (!mix-paused && mix-stage > 2)
+                                        ? Theme.bar-mint
+                                        : (!mix-paused && mix-stage == 2 ? Theme.accent-mint-soft : Theme.glass-track);
+                                }
+                                if mix-paused || mix-stage <= 2 : SmoothRing {
+                                    width: parent.width; height: parent.height;
+                                    ring-color: (!mix-paused && mix-stage == 2) ? Theme.accent-mint : Theme.glass-track-border;
+                                }
+                                if !mix-paused && mix-stage > 2 : IconCheck {
+                                    x: 7px; y: 7px; width: 16px; height: 16px;
+                                    icon-color: Theme.text-on-gold;
+                                }
                                 if !mix-paused && mix-stage == 2 : PulsingDot {
                                     x: 10px; y: 10px; dot-size: 10px;
                                     dot-color: Theme.bar-mint-hi;
@@ -321,12 +350,19 @@ export component PrivacyView inherits ScrollView {
                         HorizontalLayout {
                             alignment: center;
                             Rectangle {
-                                width: 30px; height: 30px; border-radius: 15px;
-                                background: (!mix-paused && mix-stage >= 3) ? Theme.bar-mint : Theme.glass-track;
-                                border-width: 1px;
-                                border-color: (!mix-paused && mix-stage >= 3) ? Theme.border-mint : Theme.glass-track-border;
-                                animate background, border-color { duration: 220ms; easing: ease-out; }
-                                if !mix-paused && mix-stage >= 3 : Text { text: "✓"; color: Theme.text-on-gold; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                width: 30px; height: 30px; background: transparent;
+                                SmoothCircle {
+                                    width: parent.width; height: parent.height;
+                                    fill-color: (!mix-paused && mix-stage >= 3) ? Theme.bar-mint : Theme.glass-track;
+                                }
+                                if mix-paused || mix-stage < 3 : SmoothRing {
+                                    width: parent.width; height: parent.height;
+                                    ring-color: Theme.glass-track-border;
+                                }
+                                if !mix-paused && mix-stage >= 3 : IconCheck {
+                                    x: 7px; y: 7px; width: 16px; height: 16px;
+                                    icon-color: Theme.text-on-gold;
+                                }
                             }
                         }
                         Text { text: "4. Broadcast"; color: Theme.text-secondary; font-size: 13px; font-weight: 500; horizontal-alignment: center; }
@@ -396,26 +432,98 @@ export component PrivacyView inherits ScrollView {
                     }
                 }
 
-                for tx in transactions : Rectangle {
-                    if tx.kind-code == 4 : Rectangle {
-                        height: 46px;
-                        border-radius: Theme.radius-sm;
-                        background: mix-row-ta.has-hover ? Theme.bg-hover : transparent;
-                        animate background { duration: 150ms; easing: ease-out; }
-                        mix-row-ta := TouchArea { }
+                if mix-tx-count > 0 : Rectangle {
+                    height: 20px;
+                    property <length> w: self.width - 24px;
+                    Text { x: 12px; width: parent.w * 0.20; height: parent.height; text: "Timestamp"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.20; width: parent.w * 0.18; height: parent.height; text: "Type"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.38; width: parent.w * 0.24; height: parent.height; text: "Mix Details"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.62; width: parent.w * 0.20; height: parent.height; text: "Mixed Volume"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.82; width: parent.w * 0.18; height: parent.height; text: "TxID"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                }
 
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            Text { horizontal-stretch: 2; text: tx.timestamp; color: Theme.text-secondary; font-size: 13px; vertical-alignment: center; }
-                            HorizontalLayout {
-                                horizontal-stretch: 2;
-                                alignment: start;
-                                KobanPill { y: 11px; label: "CoinJoin Mix"; tone: 2; }
+                if mix-tx-count > 0 : Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                VerticalLayout {
+                    spacing: 0px;
+
+                    for tx in transactions : Rectangle {
+                        height: tx.kind-code == 4 ? 48px : 0px;
+                        visible: tx.kind-code == 4;
+                        clip: true;
+
+                        if tx.kind-code == 4 : Rectangle {
+                            x: 0px;
+                            y: 2px;
+                            width: parent.width;
+                            height: 44px;
+                            property <length> w: self.width - 24px;
+                            border-radius: Theme.radius-sm;
+                            background: mix-row-ta.has-hover ? Theme.bg-hover : transparent;
+                            animate background { duration: 150ms; easing: ease-out; }
+                            mix-row-ta := TouchArea { }
+
+                            Text {
+                                x: 12px;
+                                y: 0px;
+                                width: parent.w * 0.20 - 8px;
+                                height: parent.height;
+                                text: tx.timestamp;
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                overflow: elide;
+                                vertical-alignment: center;
                             }
-                            Text { horizontal-stretch: 2; text: tx.counterparty; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
-                            Text { horizontal-stretch: 2; text: hide-balances ? "••••" : tx.amount-label; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
-                            Text { horizontal-stretch: 2; text: tx.short-txid; color: Theme.text-muted; font-family: Theme.font-mono; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
+                            Rectangle {
+                                x: 12px + parent.w * 0.20;
+                                y: 0px;
+                                width: parent.w * 0.18 - 8px;
+                                height: parent.height;
+                                clip: true;
+
+                                KobanPill {
+                                    x: 0px;
+                                    y: (parent.height - self.height) / 2;
+                                    label: "CoinJoin Mix";
+                                    tone: 2;
+                                }
+                            }
+                            Text {
+                                x: 12px + parent.w * 0.38;
+                                y: 0px;
+                                width: parent.w * 0.24 - 8px;
+                                height: parent.height;
+                                text: tx.counterparty;
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: 12px + parent.w * 0.62;
+                                y: 0px;
+                                width: parent.w * 0.20 - 8px;
+                                height: parent.height;
+                                text: hide-balances ? "••••" : tx.amount-label;
+                                color: Theme.text-primary;
+                                font-size: 13px;
+                                font-weight: 600;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: 12px + parent.w * 0.82;
+                                y: 0px;
+                                width: parent.w * 0.18;
+                                height: parent.height;
+                                text: tx.short-txid;
+                                color: Theme.text-muted;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                overflow: elide;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }

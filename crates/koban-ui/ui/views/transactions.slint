@@ -35,7 +35,8 @@ export component TransactionsView inherits ScrollView {
     in-out property <int> selected-tx-index: -1;
     property <bool> show-advanced: false;
 
-    content-width: self.width;
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
 
     VerticalLayout {
         padding: 28px;
@@ -114,12 +115,15 @@ export component TransactionsView inherits ScrollView {
 
                             HorizontalLayout {
                                 alignment: space-between;
+                                spacing: 12px;
                                 Text {
+                                    horizontal-stretch: 1;
                                     text: auto-mix-active
                                         ? "Spending from Mixed (Private) · Live fee preview before broadcast"
                                         : "Spending from Default · Live fee preview before broadcast";
                                     color: Theme.text-secondary;
                                     font-size: 12px;
+                                    wrap: word-wrap;
                                     vertical-alignment: center;
                                 }
                                 TouchArea {
@@ -266,84 +270,92 @@ export component TransactionsView inherits ScrollView {
             }
         }
 
-        // Slide-over / expandable Transaction Detail Drawer when a row is selected
-        for tx[idx] in transactions : Rectangle {
-            if idx == root.selected-tx-index : KobanCard {
-                gold-accent: true;
+        // Expandable Transaction Detail Drawer when a row is selected
+        if root.selected-tx-index >= 0 && root.selected-tx-index < root.transactions.length : KobanCard {
+            property <TxRow> tx: root.transactions[root.selected-tx-index];
+            gold-accent: true;
 
-                VerticalLayout {
-                    padding: 20px;
-                    spacing: 12px;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
 
-                    HorizontalLayout {
-                        alignment: space-between;
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text { text: tx.kind-label + " · Transaction Details"; color: Theme.text-primary; font-size: 15px; font-weight: 600; vertical-alignment: center; }
-                            KobanPill {
-                                label: tx.status-label;
-                                tone: tx.confirmed ? 2 : 1;
-                                show-dot: true;
-                            }
-                        }
-                        KobanButton {
-                            label: "Close";
-                            variant: 2;
-                            compact: true;
-                            clicked => { root.selected-tx-index = -1; }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: 24px;
-                        VerticalLayout {
-                            horizontal-stretch: 2;
-                            spacing: 4px;
-                            Text { text: "Transaction Hash (TxID)"; color: Theme.text-muted; font-size: 11px; }
-                            Text { text: tx.txid; color: Theme.text-primary; font-family: Theme.font-mono; font-size: 11px; overflow: elide; }
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "Amount / Fee"; color: Theme.text-muted; font-size: 11px; }
-                            Text {
-                                text: hide-balances ? "••••  (fee ••••)" : tx.amount-label + "  (fee " + tx.fee-label + ")";
-                                color: Theme.text-primary;
-                                font-size: 12px;
-                                font-weight: 600;
-                            }
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "Block / Account"; color: Theme.text-muted; font-size: 11px; }
-                            Text { text: tx.block-label + " · " + tx.account; color: Theme.text-secondary; font-size: 12px; }
-                        }
-                    }
-
+                HorizontalLayout {
+                    alignment: space-between;
                     HorizontalLayout {
                         spacing: 10px;
-                        alignment: end;
-                        if !root.strict-privacy : KobanButton {
-                            label: "View on " + root.explorer-label + " ↗";
-                            variant: 1;
-                            compact: true;
-                            clicked => { root.open-in-explorer(tx.txid); }
+                        Text { text: tx.kind-label + " · Transaction Details"; color: Theme.text-primary; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                        KobanPill {
+                            label: tx.status-label;
+                            tone: tx.confirmed ? 2 : 1;
+                            show-dot: true;
                         }
-                        KobanButton {
-                            label: "Copy TxID";
-                            variant: 1;
-                            compact: true;
-                            clicked => { root.copy-text(tx.txid, "Transaction hash copied to clipboard"); }
+                    }
+                    KobanButton {
+                        label: "Close";
+                        variant: 2;
+                        compact: true;
+                        clicked => { root.selected-tx-index = -1; }
+                    }
+                }
+
+                Rectangle {
+                    height: 38px;
+                    property <length> w: self.width;
+
+                    VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.w * 0.46;
+                        spacing: 4px;
+                        Text { text: "Transaction Hash (TxID)"; color: Theme.text-muted; font-size: 11px; }
+                        Text { text: tx.txid; color: Theme.text-primary; font-family: Theme.font-mono; font-size: 11px; overflow: elide; }
+                    }
+                    VerticalLayout {
+                        x: parent.w * 0.48;
+                        y: 0px;
+                        width: parent.w * 0.27;
+                        spacing: 4px;
+                        Text { text: "Amount / Fee"; color: Theme.text-muted; font-size: 11px; }
+                        Text {
+                            text: hide-balances ? "••••  (fee ••••)" : tx.amount-label + "  (fee " + tx.fee-label + ")";
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            overflow: elide;
                         }
-                        if !tx.confirmed : KobanButton {
-                            label: "Abandon Unconfirmed Tx";
-                            variant: 3;
-                            compact: true;
-                            clicked => {
-                                root.abandon-tx(tx.txid);
-                                root.selected-tx-index = -1;
-                            }
+                    }
+                    VerticalLayout {
+                        x: parent.w * 0.77;
+                        y: 0px;
+                        width: parent.w * 0.23;
+                        spacing: 4px;
+                        Text { text: "Block / Account"; color: Theme.text-muted; font-size: 11px; }
+                        Text { text: tx.block-label + " · " + tx.account; color: Theme.text-secondary; font-size: 12px; overflow: elide; }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    if !root.strict-privacy : KobanButton {
+                        label: "View on " + root.explorer-label + " ↗";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.open-in-explorer(tx.txid); }
+                    }
+                    KobanButton {
+                        label: "Copy TxID";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.copy-text(tx.txid, "Transaction hash copied to clipboard"); }
+                    }
+                    if !tx.confirmed : KobanButton {
+                        label: "Abandon Unconfirmed Tx";
+                        variant: 3;
+                        compact: true;
+                        clicked => {
+                            root.abandon-tx(tx.txid);
+                            root.selected-tx-index = -1;
                         }
                     }
                 }
@@ -377,7 +389,7 @@ export component TransactionsView inherits ScrollView {
                     HorizontalLayout {
                         spacing: 8px;
                         KobanInput {
-                            width: 220px;
+                            width: 196px;
                             height: 32px;
                             text <=> root.search-query;
                             placeholder: "Search txid or account...";
@@ -392,15 +404,15 @@ export component TransactionsView inherits ScrollView {
                     }
                 }
 
-                // Header row
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    Text { text: "Type"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 2; }
-                    Text { text: "Timestamp"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 2; }
-                    Text { text: "Account"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 1; }
-                    Text { text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 2; }
-                    Text { text: "Amount"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; horizontal-stretch: 2; }
+                // Header row (exact proportional column grid matching every data row)
+                Rectangle {
+                    height: 20px;
+                    property <length> w: self.width - 24px;
+                    Text { x: 12px; width: parent.w * 0.23; height: parent.height; text: "Type"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.23; width: parent.w * 0.19; height: parent.height; text: "Timestamp"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.42; width: parent.w * 0.15; height: parent.height; text: "Account"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.57; width: parent.w * 0.21; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.78; width: parent.w * 0.22; height: parent.height; text: "Amount"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
                 }
 
                 Rectangle { height: 1px; background: Theme.border-subtle; }
@@ -416,54 +428,73 @@ export component TransactionsView inherits ScrollView {
                     }
                 }
 
-                for tx[idx] in transactions : Rectangle {
-                    property <bool> matches-filter:
-                        active-filter == 0
-                        || (active-filter == 1 && tx.kind-code == 1)
-                        || (active-filter == 2 && tx.kind-code == 0)
-                        || (active-filter == 3 && (tx.kind-code == 2 || tx.kind-code == 3))
-                        || (active-filter == 4 && tx.kind-code == 4);
+                VerticalLayout {
+                    spacing: 0px;
 
-                    if matches-filter : Rectangle {
-                        height: 50px;
-                        border-radius: Theme.radius-sm;
-                        background: idx == root.selected-tx-index
-                            ? Theme.accent-gold-soft
-                            : (tx-ta.has-hover ? Theme.bg-hover : transparent);
-                        border-width: 1px;
-                        border-color: idx == root.selected-tx-index ? Theme.border-gold : transparent;
-                        animate background, border-color { duration: 150ms; easing: ease-out; }
+                    for tx[idx] in transactions : Rectangle {
+                        property <bool> matches-filter:
+                            active-filter == 0
+                            || (active-filter == 1 && tx.kind-code == 1)
+                            || (active-filter == 2 && tx.kind-code == 0)
+                            || (active-filter == 3 && (tx.kind-code == 2 || tx.kind-code == 3))
+                            || (active-filter == 4 && tx.kind-code == 4);
 
-                        tx-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.selected-tx-index = (root.selected-tx-index == idx) ? -1 : idx;
+                        height: self.matches-filter ? 54px : 0px;
+                        visible: self.matches-filter;
+                        clip: true;
+
+                        if self.matches-filter : Rectangle {
+                            x: 0px;
+                            y: 2px;
+                            width: parent.width;
+                            height: 50px;
+                            property <length> w: self.width - 24px;
+                            border-radius: Theme.radius-sm;
+                            background: idx == root.selected-tx-index
+                                ? Theme.accent-gold-soft
+                                : (tx-ta.has-hover ? Theme.bg-hover : transparent);
+                            border-width: 1px;
+                            border-color: idx == root.selected-tx-index ? Theme.border-gold : transparent;
+                            animate background, border-color { duration: 150ms; easing: ease-out; }
+
+                            tx-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.selected-tx-index = (root.selected-tx-index == idx) ? -1 : idx;
+                                }
                             }
-                        }
-
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
 
                             VerticalLayout {
-                                horizontal-stretch: 2;
+                                x: 12px;
+                                y: 0px;
+                                width: parent.w * 0.23 - 8px;
+                                height: parent.height;
                                 alignment: center;
-                                Text { text: tx.kind-label; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
-                                Text { text: tx.short-txid; color: Theme.text-muted; font-family: Theme.font-mono; font-size: 11px; }
+                                Text { text: tx.kind-label; color: Theme.text-primary; font-size: 13px; font-weight: 600; overflow: elide; }
+                                Text { text: tx.short-txid; color: Theme.text-muted; font-family: Theme.font-mono; font-size: 11px; overflow: elide; }
                             }
 
                             Text {
-                                horizontal-stretch: 2;
+                                x: 12px + parent.w * 0.23;
+                                y: 0px;
+                                width: parent.w * 0.19 - 8px;
+                                height: parent.height;
                                 text: tx.timestamp;
                                 color: Theme.text-secondary;
                                 font-size: 12px;
+                                overflow: elide;
                                 vertical-alignment: center;
                             }
 
-                            HorizontalLayout {
-                                horizontal-stretch: 1;
-                                alignment: start;
+                            Rectangle {
+                                x: 12px + parent.w * 0.42;
+                                y: 0px;
+                                width: parent.w * 0.15 - 8px;
+                                height: parent.height;
+                                clip: true;
+
                                 KobanPill {
+                                    x: 0px;
                                     y: (parent.height - self.height) / 2;
                                     label: tx.account;
                                     tone: tx.account == "Mixed" ? 2 : tx.account == "Staking" ? 1 : 0;
@@ -471,21 +502,29 @@ export component TransactionsView inherits ScrollView {
                             }
 
                             Text {
-                                horizontal-stretch: 2;
+                                x: 12px + parent.w * 0.57;
+                                y: 0px;
+                                width: parent.w * 0.21 - 8px;
+                                height: parent.height;
                                 text: tx.status-label;
                                 color: tx.confirmed ? Theme.accent-mint : Theme.accent-gold;
                                 font-size: 12px;
+                                overflow: elide;
                                 vertical-alignment: center;
                             }
 
                             Text {
-                                horizontal-stretch: 2;
+                                x: 12px + parent.w * 0.78;
+                                y: 0px;
+                                width: parent.w * 0.22;
+                                height: parent.height;
                                 text: hide-balances ? "••••" : tx.amount-label;
                                 color: tx.kind-code == 0 || tx.kind-code == 4 ? Theme.accent-mint
                                     : tx.kind-code == 3 ? Theme.accent-gold
                                     : Theme.text-primary;
                                 font-size: 13px;
                                 font-weight: 600;
+                                overflow: elide;
                                 horizontal-alignment: right;
                                 vertical-alignment: center;
                             }

@@ -30,7 +30,8 @@ export component ToolsView inherits ScrollView {
     in-out property <string> new-pass-input: "";
     in-out property <string> confirm-pass-input: "";
 
-    content-width: self.width;
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
 
     VerticalLayout {
         padding: 28px;
@@ -47,6 +48,7 @@ export component ToolsView inherits ScrollView {
                 alignment: space-between;
 
                 VerticalLayout {
+                    horizontal-stretch: 1;
                     spacing: 6px;
                     HorizontalLayout {
                         spacing: 10px;
@@ -232,10 +234,12 @@ export component ToolsView inherits ScrollView {
 
                 HorizontalLayout {
                     alignment: space-between;
+                    spacing: 16px;
                     VerticalLayout {
+                        horizontal-stretch: 1;
                         spacing: 2px;
                         Text { text: "Network & Node Diagnostics"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
-                        Text { text: "Live status and recent log lines from SPV, embedded Arti Tor, and managed dcroxide."; color: Theme.text-secondary; font-size: 12px; }
+                        Text { text: "Live status and recent log lines from SPV, embedded Arti Tor, and managed dcroxide."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                     }
                     KobanButton {
                         label: "Refresh Logs";

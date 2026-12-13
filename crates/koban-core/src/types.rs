@@ -471,6 +471,27 @@ impl StakingRewardSeries {
     }
 }
 
+/// Voting Service Provider entry displayed in the Staking VSP selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VspOption {
+    /// Base HTTPS URL (e.g. `"https://dcrvsp.com"`).
+    pub url: String,
+    /// Clean hostname (e.g. `"dcrvsp.com"`).
+    pub host: String,
+    /// Formatted fee percentage (e.g. `"1.5%"`).
+    pub fee_label: String,
+    /// Formatted voting uptime percentage (e.g. `"99.98%"`).
+    pub uptime_label: String,
+    /// Formatted live pool count and network share (e.g. `"1,420 voting · 4.2% share"`).
+    pub stats_label: String,
+    /// Whether this VSP is currently open and accepting new tickets.
+    pub accepting_tickets: bool,
+    /// Whether this VSP is the wallet's currently active provider.
+    pub active: bool,
+    /// Whether this VSP is Koban's recommended Auto-VSP pick.
+    pub recommended: bool,
+}
+
 /// Automated staking configuration and live metrics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StakingConfig {
@@ -494,6 +515,8 @@ pub struct StakingConfig {
     pub active_vsp_uptime: String,
     /// Whether Koban automatically chooses the healthiest low-fee VSP.
     pub auto_vsp: bool,
+    /// Discovered public Decred VSPs (and any custom VSP) selectable by the user.
+    pub available_vsps: Vec<VspOption>,
     /// Real historical staking reward curves for `30D`, `90D`, `1Y`, and `ALL`.
     pub reward_series: StakingRewardSeries,
 }

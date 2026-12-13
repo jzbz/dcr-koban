@@ -19,6 +19,37 @@ use purse_seed::{SecretBytes, SeedErrorExt};
 use purse_store::STORE_FILE_NAME;
 use zeroize::Zeroize;
 
+use crate::bip39::{SeedFormat, entropy_to_bip39_words, validate_and_derive_bip39_seed};
+
+/// Safety lookback subtracted from user-entered birthday block heights (~24h at
+/// Decred's 5-minute block interval) so slightly earlier transactions are never
+/// missed.
+pub const BIRTHDAY_HEIGHT_SAFETY_BLOCKS: u32 = 288;
+
+/// Safety lookback subtracted from user-entered `YYYY-MM-DD` birthday dates
+/// (48 hours before `00:00:00 UTC`), covering all UTC-12..UTC+14 timezones,
+/// header timestamp drift, and off-by-one-day recollection.
+pub const BIRTHDAY_DATE_SAFETY_SECS: i64 = 2 * 86_400;
+
+/// Safety lookback subtracted from current UTC time when stamping a brand-new
+/// wallet's birthday (24 hours, matching `purse-loader`), preventing local
+/// clock skew from skipping fresh blocks.
+pub const NEW_WALLET_SAFETY_SECS: i64 = 86_400;
+
+/// Earliest plausible Decred wallet birthday timestamp (`2016-02-07 00:00:00 UTC`,
+/// one day before Mainnet genesis).
+const EARLIEST_DECRED_BIRTHDAY_UNIX: i64 = 1_454_803_200;
+
+/// Parsed wallet rescan birthday (already adjusted backward by Koban's safety
+/// lookback margin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalletBirthday {
+    /// Scan from this block height (inclusive).
+    Height(u32),
+    /// Scan from the first block at or before this UTC Unix timestamp.
+    Time(i64),
+}
+
 /// Supported Decred networks for Koban wallets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NetworkKind {
@@ -115,48 +146,99 @@ pub struct WalletEntry {
     pub hardware_vendor: Option<String>,
     /// Paired hardware wallet model label (e.g. `"Trezor Safe 3"`, `"Ledger Nano X"`).
     pub hardware_model: Option<String>,
+    /// User-pinned Voting Service Provider URL (`None` = Auto-VSP).
+    pub preferred_vsp_url: Option<String>,
 }
 
-/// Freshly generated 256-bit seed + 33-word PGP mnemonic for wallet creation.
+/// Freshly generated 256-bit seed mnemonic (24-word BIP-39 default, or 33-word
+/// Decred PGP under Advanced) for wallet creation.
 ///
-/// Underlying seed bytes are wiped on drop via [`SecretBytes`].
+/// Underlying seed bytes and word strings are wiped on drop.
 pub struct GeneratedSeed {
-    /// Raw 32-byte CSPRNG seed (zeroized on drop).
+    /// Selected mnemonic format (`Bip39Words24` default or `PgpWords33`).
+    pub format: SeedFormat,
+    /// Raw 32-byte CSPRNG entropy (zeroized on drop).
     pub bytes: SecretBytes,
-    /// Space-separated 33-word PGP mnemonic string.
+    /// Space-separated recovery mnemonic string (zeroized on drop).
     pub mnemonic: String,
-    /// Individual 33 words for numbered grid display and verification quiz.
+    /// Individual 24 or 33 words for numbered column display and verification quiz.
     pub words: Vec<String>,
     /// Two 1-based word indices selected for quick backup verification.
     pub verify_indices: (usize, usize),
 }
 
 impl GeneratedSeed {
-    /// Generates a new cryptographically secure 32-byte (33-word) Decred seed
-    /// using the OS CSPRNG via `purse-seed`.
+    /// Generates a new cryptographically secure 24-word BIP-39 seed (256-bit
+    /// OS-CSPRNG entropy), the default Decred Koban format.
     ///
     /// # Errors
     /// Returns an error string if the OS random source fails.
     pub fn generate() -> Result<Self, String> {
+        Self::generate_with_format(SeedFormat::Bip39Words24)
+    }
+
+    /// Generates a new cryptographically secure 256-bit seed in the requested
+    /// [`SeedFormat`] (`Bip39Words24` or `PgpWords33`).
+    ///
+    /// # Errors
+    /// Returns an error string if the OS random source fails.
+    pub fn generate_with_format(format: SeedFormat) -> Result<Self, String> {
         let bytes = generate_random_seed(RECOMMENDED_SEED_LEN)
             .map_err(|err| format!("failed to generate OS random seed: {err}"))?;
-        let mnemonic = encode_mnemonic(bytes.as_bytes()).as_str().to_string();
-        let words: Vec<String> = encode_mnemonic_slice(bytes.as_bytes())
-            .iter()
-            .map(str::to_string)
-            .collect();
-        // Pick two well-separated word positions (e.g. from first byte entropy)
-        // within 1..=33 for quick confirmation without exposing secret bytes.
         let b0 = usize::from(bytes.as_bytes()[0]);
         let b1 = usize::from(bytes.as_bytes()[1]);
-        let idx1 = (b0 % 16) + 1;
-        let idx2 = (b1 % 16) + 17;
+        let (mnemonic, words, verify_indices) = match format {
+            SeedFormat::Bip39Words24 => {
+                let words = entropy_to_bip39_words(bytes.as_bytes())?;
+                let mnemonic = words.join(" ");
+                let idx1 = (b0 % 12) + 1;
+                let idx2 = (b1 % 12) + 13;
+                (mnemonic, words, (idx1, idx2))
+            }
+            SeedFormat::PgpWords33 => {
+                let mnemonic = encode_mnemonic(bytes.as_bytes()).as_str().to_string();
+                let words: Vec<String> = encode_mnemonic_slice(bytes.as_bytes())
+                    .iter()
+                    .map(str::to_string)
+                    .collect();
+                let idx1 = (b0 % 16) + 1;
+                let idx2 = (b1 % 17) + 17;
+                (mnemonic, words, (idx1, idx2))
+            }
+        };
         Ok(Self {
+            format,
             bytes,
             mnemonic,
             words,
-            verify_indices: (idx1, idx2),
+            verify_indices,
         })
+    }
+
+    /// Derives the final master seed bytes passed to `dcr-purse` for wallet
+    /// initialization:
+    /// - For [`SeedFormat::Bip39Words24`], computes the 64-byte PBKDF2-HMAC-SHA512
+    ///   BIP-39 master seed using `bip39_passphrase` (empty string when unset).
+    /// - For [`SeedFormat::PgpWords33`], returns the 32-byte raw seed directly
+    ///   (and rejects any non-empty BIP-39 passphrase).
+    ///
+    /// # Errors
+    /// Returns an error if a BIP-39 passphrase is supplied for a 33-word PGP seed
+    /// or if BIP-39 derivation fails.
+    pub fn derive_wallet_seed(&self, bip39_passphrase: &str) -> Result<SecretBytes, String> {
+        match self.format {
+            SeedFormat::Bip39Words24 => {
+                validate_and_derive_bip39_seed(&self.mnemonic, bip39_passphrase)
+            }
+            SeedFormat::PgpWords33 => {
+                if !bip39_passphrase.is_empty() {
+                    return Err(
+                        "33-word Decred PGP seeds do not use a BIP-39 seed passphrase".to_string(),
+                    );
+                }
+                Ok(SecretBytes::from_slice(self.bytes.as_bytes()))
+            }
+        }
     }
 }
 
@@ -185,11 +267,165 @@ pub fn decode_seed_input(input: &str) -> Result<SecretBytes, String> {
         if msg.contains("checksum mismatch") {
             "Seed checksum mismatch — double-check every word".to_string()
         } else if msg.contains("invalid seed length") {
-            "Invalid seed length — enter a 33-word Decred mnemonic or 64-char hex seed".to_string()
+            "Invalid seed length — enter a 24-word BIP-39 phrase, 33-word Decred PGP phrase, or 64-char hex seed".to_string()
         } else {
             "Invalid seed phrase or hex format — check spelling and word count".to_string()
         }
     })
+}
+
+/// Auto-detects and decodes a restore seed entered as a `12..=24`-word BIP-39
+/// English mnemonic (with optional `bip39_passphrase`), a 33-word Decred PGP
+/// mnemonic, or a raw hex seed.
+///
+/// Returns `(master_seed_bytes, is_bip39)` where `is_bip39 == true` indicates
+/// the wallet should immediately derive SLIP-0044 (`m/44'/42'/0'`).
+///
+/// # Errors
+/// Returns a redacted error message if validation or checksum fails, or if a
+/// BIP-39 passphrase is provided alongside a 33-word PGP or hex seed.
+pub fn decode_restore_seed_input(
+    input: &str,
+    bip39_passphrase: &str,
+) -> Result<(SecretBytes, bool), String> {
+    let word_count = input.split_whitespace().count();
+    if word_count == 0 {
+        return Err("Enter a recovery seed phrase or hex seed".to_string());
+    }
+    if matches!(word_count, 12 | 15 | 18 | 21 | 24) {
+        match validate_and_derive_bip39_seed(input, bip39_passphrase) {
+            Ok(seed) => return Ok((seed, true)),
+            Err(bip39_err) => {
+                if bip39_passphrase.is_empty()
+                    && let Ok(pgp_seed) = decode_seed_input(input)
+                {
+                    return Ok((pgp_seed, false));
+                }
+                return Err(bip39_err);
+            }
+        }
+    }
+    if !bip39_passphrase.is_empty() {
+        return Err(
+            "BIP-39 seed passphrases only apply to 12–24 word BIP-39 seeds (33-word PGP and hex seeds do not use a BIP-39 passphrase)".to_string(),
+        );
+    }
+    decode_seed_input(input).map(|s| (s, false))
+}
+
+/// Parses an optional wallet birthday entered as either a block height (e.g.
+/// `950000`, `950,000`, `#950000`) or a calendar date (`YYYY-MM-DD` /
+/// `YYYY/MM/DD`), automatically stepping backward by a safety margin
+/// ([`BIRTHDAY_HEIGHT_SAFETY_BLOCKS`] for heights, [`BIRTHDAY_DATE_SAFETY_SECS`]
+/// for dates) so no early transactions are ever missed.
+///
+/// # Errors
+/// Returns a clear user-facing error if the format is unrecognized, the date is
+/// invalid, or the date lies in the future.
+pub fn parse_birthday_input(input: &str, now_unix: i64) -> Result<Option<WalletBirthday>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    // 1. Block height (digits with optional leading '#' and ',' / '_' separators).
+    let height_clean: String = trimmed
+        .strip_prefix('#')
+        .unwrap_or(trimmed)
+        .chars()
+        .filter(|&c| c != ',' && c != '_')
+        .collect();
+    if !height_clean.is_empty() && height_clean.bytes().all(|b| b.is_ascii_digit()) {
+        let raw_height = height_clean
+            .parse::<u32>()
+            .map_err(|_| "Birthday block height is out of range".to_string())?;
+        return Ok(Some(WalletBirthday::Height(
+            raw_height.saturating_sub(BIRTHDAY_HEIGHT_SAFETY_BLOCKS),
+        )));
+    }
+
+    // 2. Calendar date (`YYYY-MM-DD` or `YYYY/MM/DD`).
+    let sep = if trimmed.contains('-') {
+        '-'
+    } else if trimmed.contains('/') {
+        '/'
+    } else {
+        return Err(
+            "Enter a block height (e.g. 950,000) or a date as YYYY-MM-DD (e.g. 2025-04-15)"
+                .to_string(),
+        );
+    };
+    let parts: Vec<&str> = trimmed.split(sep).collect();
+    if parts.len() != 3 || parts[0].len() != 4 {
+        return Err(
+            "Enter birthday date as YYYY-MM-DD (e.g. 2025-04-15) or a block height".to_string(),
+        );
+    }
+    let year = parts[0]
+        .parse::<i32>()
+        .map_err(|_| "Invalid birthday year — use YYYY-MM-DD".to_string())?;
+    let month = parts[1]
+        .parse::<u32>()
+        .map_err(|_| "Invalid birthday month — use YYYY-MM-DD".to_string())?;
+    let day = parts[2]
+        .parse::<u32>()
+        .map_err(|_| "Invalid birthday day — use YYYY-MM-DD".to_string())?;
+
+    if year < 2016 {
+        return Err(
+            "Birthday year must be 2016 or later (Decred launched in Feb 2016)".to_string(),
+        );
+    }
+    if !(1..=12).contains(&month) {
+        return Err("Birthday month must be between 01 and 12".to_string());
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        return Err(format!(
+            "Invalid calendar day {year:04}-{month:02}-{day:02}"
+        ));
+    }
+
+    let unix_ts = civil_to_unix_secs(year, month, day);
+    if unix_ts > now_unix.saturating_add(86_400) {
+        return Err("Birthday date cannot be in the future".to_string());
+    }
+    let safe_ts = unix_ts
+        .saturating_sub(BIRTHDAY_DATE_SAFETY_SECS)
+        .max(EARLIEST_DECRED_BIRTHDAY_UNIX);
+    Ok(Some(WalletBirthday::Time(safe_ts)))
+}
+
+const fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+const fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Converts a Gregorian UTC date (`YYYY-MM-DD 00:00:00 UTC`) to Unix seconds
+/// using Howard Hinnant's `days_from_civil` integer formula.
+const fn civil_to_unix_secs(year: i32, month: u32, day: u32) -> i64 {
+    let y = (year as i64) - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let mp = (month as i64) + if month > 2 { -3 } else { 9 }; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + (day as i64) - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400
 }
 
 /// Manages the Decred Koban data directory and wallet discovery.
@@ -264,6 +500,7 @@ impl WalletRegistry {
                     liquid_reserve_atoms,
                     hardware_vendor,
                     hardware_model,
+                    preferred_vsp_url,
                 ) = read_wallet_meta(&path, &slug);
                 entries.push(WalletEntry {
                     slug,
@@ -276,6 +513,7 @@ impl WalletRegistry {
                     liquid_reserve_atoms,
                     hardware_vendor,
                     hardware_model,
+                    preferred_vsp_url,
                 });
             }
         }
@@ -354,6 +592,36 @@ impl WalletRegistry {
         hardware_vendor: Option<&str>,
         hardware_model: Option<&str>,
     ) -> Result<(), String> {
+        Self::write_wallet_meta_with_vsp(
+            dir,
+            name,
+            watch_only,
+            auto_mix,
+            auto_stake,
+            liquid_reserve_atoms,
+            hardware_vendor,
+            hardware_model,
+            None,
+        )
+    }
+
+    /// Writes `wallet.meta` including optional hardware wallet pairing metadata
+    /// and an optional user-pinned VSP URL (`None` keeps Auto-VSP enabled).
+    ///
+    /// # Errors
+    /// Returns an I/O error message if writing fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_wallet_meta_with_vsp(
+        dir: &Path,
+        name: &str,
+        watch_only: bool,
+        auto_mix: bool,
+        auto_stake: bool,
+        liquid_reserve_atoms: i64,
+        hardware_vendor: Option<&str>,
+        hardware_model: Option<&str>,
+        preferred_vsp_url: Option<&str>,
+    ) -> Result<(), String> {
         let mut content = format!(
             "name={}\nwatch_only={}\nauto_mix={}\nauto_stake={}\nliquid_reserve={}\n",
             name.trim().replace(['\n', '\r'], " "),
@@ -378,6 +646,14 @@ impl WalletRegistry {
                 m.trim().replace(['\n', '\r'], " ")
             ));
         }
+        if let Some(vsp) = preferred_vsp_url
+            && !vsp.trim().is_empty()
+        {
+            content.push_str(&format!(
+                "preferred_vsp={}\n",
+                vsp.trim().replace(['\n', '\r'], " ")
+            ));
+        }
         fs::write(dir.join("wallet.meta"), content)
             .map_err(|err| format!("failed to save wallet metadata: {err}"))
     }
@@ -393,6 +669,7 @@ type ParsedWalletMeta = (
     i64,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> ParsedWalletMeta {
@@ -405,6 +682,7 @@ fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> ParsedWalletMeta {
             DEFAULT_LIQUID_RESERVE_ATOMS,
             None,
             None,
+            None,
         );
     };
     let mut name = fallback_slug.to_string();
@@ -414,6 +692,7 @@ fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> ParsedWalletMeta {
     let mut liquid_reserve = DEFAULT_LIQUID_RESERVE_ATOMS;
     let mut hardware_vendor = None;
     let mut hardware_model = None;
+    let mut preferred_vsp_url = None;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("name=")
             && !v.trim().is_empty()
@@ -437,6 +716,10 @@ fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> ParsedWalletMeta {
             && !v.trim().is_empty()
         {
             hardware_model = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("preferred_vsp=")
+            && !v.trim().is_empty()
+        {
+            preferred_vsp_url = Some(v.trim().to_string());
         }
     }
     (
@@ -447,6 +730,7 @@ fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> ParsedWalletMeta {
         liquid_reserve,
         hardware_vendor,
         hardware_model,
+        preferred_vsp_url,
     )
 }
 
@@ -474,20 +758,71 @@ mod tests {
 
     #[test]
     fn generated_seed_roundtrips_through_decoder() {
-        let seed = GeneratedSeed::generate().unwrap();
-        assert_eq!(seed.words.len(), 33);
-        let decoded = decode_seed_input(&seed.mnemonic).unwrap();
-        assert_eq!(decoded.as_bytes(), seed.bytes.as_bytes());
+        // Default is 24-word BIP-39 (with optional passphrase).
+        let bip39 = GeneratedSeed::generate().unwrap();
+        assert_eq!(bip39.format, SeedFormat::Bip39Words24);
+        assert_eq!(bip39.words.len(), 24);
+        assert!((1..=12).contains(&bip39.verify_indices.0));
+        assert!((13..=24).contains(&bip39.verify_indices.1));
+        let (decoded_bip39, is_bip39) = decode_restore_seed_input(&bip39.mnemonic, "vault-25th")
+            .expect("24-word BIP-39 restore");
+        assert!(is_bip39);
+        assert_eq!(
+            decoded_bip39.as_bytes(),
+            bip39.derive_wallet_seed("vault-25th").unwrap().as_bytes()
+        );
+
+        // Advanced 33-word Decred PGP format still round-trips cleanly.
+        let pgp = GeneratedSeed::generate_with_format(SeedFormat::PgpWords33).unwrap();
+        assert_eq!(pgp.format, SeedFormat::PgpWords33);
+        assert_eq!(pgp.words.len(), 33);
+        let (decoded_pgp, is_bip39_pgp) =
+            decode_restore_seed_input(&pgp.mnemonic, "").expect("33-word PGP restore");
+        assert!(!is_bip39_pgp);
+        assert_eq!(decoded_pgp.as_bytes(), pgp.bytes.as_bytes());
+        assert!(
+            decode_restore_seed_input(&pgp.mnemonic, "unexpected-pass").is_err(),
+            "PGP seed must reject a BIP-39 passphrase"
+        );
     }
 
     #[test]
     fn wipe_generated_seed_strings_zeroes_mnemonic_and_words() {
         let mut seed = GeneratedSeed::generate().unwrap();
         assert!(!seed.mnemonic.is_empty());
-        assert_eq!(seed.words.len(), 33);
+        assert_eq!(seed.words.len(), 24);
         wipe_generated_seed_strings(&mut seed.mnemonic, &mut seed.words);
         assert!(seed.mnemonic.is_empty());
         assert!(seed.words.is_empty());
+    }
+
+    #[test]
+    fn parse_birthday_supports_heights_and_dates_with_safety_lookback() {
+        let now = civil_to_unix_secs(2026, 12, 13);
+        assert_eq!(parse_birthday_input("", now).unwrap(), None);
+        assert_eq!(
+            parse_birthday_input("950,000", now).unwrap(),
+            Some(WalletBirthday::Height(
+                950_000 - BIRTHDAY_HEIGHT_SAFETY_BLOCKS
+            ))
+        );
+        assert_eq!(
+            parse_birthday_input("#100", now).unwrap(),
+            Some(WalletBirthday::Height(0))
+        );
+        assert_eq!(
+            parse_birthday_input("2025-04-15", now).unwrap(),
+            Some(WalletBirthday::Time(
+                civil_to_unix_secs(2025, 4, 15) - BIRTHDAY_DATE_SAFETY_SECS
+            ))
+        );
+        // Leap day 2024-02-29 is valid; 2025-02-29 is rejected.
+        assert!(parse_birthday_input("2024-02-29", now).is_ok());
+        assert!(parse_birthday_input("2025-02-29", now).is_err());
+        // Future date is rejected.
+        assert!(parse_birthday_input("2029-01-01", now).is_err());
+        // Pre-Decred date is rejected.
+        assert!(parse_birthday_input("2015-05-01", now).is_err());
     }
 
     #[test]
@@ -495,5 +830,29 @@ mod tests {
         assert_eq!(slugify("Main Wallet"), "main-wallet");
         assert_eq!(slugify("  Testnet #3 !! "), "testnet-3");
         assert_eq!(slugify("///"), "");
+    }
+
+    #[test]
+    fn wallet_meta_roundtrips_preferred_vsp() {
+        let dir =
+            std::env::temp_dir().join(format!("koban-wallet-meta-vsp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        WalletRegistry::write_wallet_meta_with_vsp(
+            &dir,
+            "Vault",
+            false,
+            true,
+            true,
+            50_000_000_000,
+            None,
+            None,
+            Some("https://stakey.net"),
+        )
+        .unwrap();
+        let meta = read_wallet_meta(&dir, "vault");
+        assert_eq!(meta.0, "Vault");
+        assert_eq!(meta.7.as_deref(), Some("https://stakey.net"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

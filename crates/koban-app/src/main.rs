@@ -17,19 +17,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crossbeam_channel::{Sender, bounded};
 use koban_core::{
     AccountRole, AppSettings, BlockExplorer, GeneratedSeed, HardwareDeviceInfo, HardwareSigner,
-    MixEpochStage, MockWalletEngine, NetworkKind, ProposalStatus, PurseSession, SendPreview,
-    SyncBackendMode, ThemeMode, TicketStatus, TorMode, TxKind, VoteChoice, WalletEntry,
-    WalletRegistry, WalletSnapshot, enumerate_devices, format_transactions_csv, format_with_commas,
-    open_device,
+    MixEpochStage, MockWalletEngine, NetworkKind, ProposalStatus, PurseSession, SeedFormat,
+    SendPreview, SyncBackendMode, ThemeMode, TicketStatus, TorMode, TxKind, VoteChoice,
+    WalletEntry, WalletRegistry, WalletSnapshot, enumerate_devices, format_transactions_csv,
+    format_with_commas, open_device, parse_birthday_input,
 };
 use koban_ui::{
     AccountRow, AgendaRow, HardwareDeviceItem, MainWindow, ProposalRow, RewardChartSeries,
-    TSpendRow, Theme, TicketRow, TxRow, WalletListItem,
+    SeedWordItem, TSpendRow, Theme, TicketRow, TxRow, VspRow, WalletListItem,
 };
 use qrcode::{Color as QrColor, QrCode};
 use slint::{
     ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel,
 };
+
+const TOAST_DURATION: Duration = Duration::from_millis(4000);
 
 enum ActiveBackend {
     None,
@@ -42,12 +44,12 @@ struct AppState {
     settings: AppSettings,
     wallets: Vec<WalletEntry>,
     hardware_devices: Vec<HardwareDeviceInfo>,
+    seed_format: SeedFormat,
     pending_seed: Option<GeneratedSeed>,
     pending_send: Option<(SendPreview, String)>,
     tx_search_query: String,
     last_qr_text: String,
-    last_toast_text: String,
-    toast_deadline: Option<Instant>,
+    last_gauge_key: Option<(u8, bool)>,
     backend: ActiveBackend,
     spv_notify_tx: Sender<()>,
 }
@@ -58,18 +60,19 @@ impl AppState {
         let settings = AppSettings::load(&data_dir);
         let registry = WalletRegistry::new(data_dir);
         let wallets = registry.list_wallets();
-        let pending_seed = GeneratedSeed::generate().ok();
+        let seed_format = SeedFormat::Bip39Words24;
+        let pending_seed = GeneratedSeed::generate_with_format(seed_format).ok();
         Self {
             registry,
             settings,
             wallets,
             hardware_devices: Vec::new(),
+            seed_format,
             pending_seed,
             pending_send: None,
             tx_search_query: String::new(),
             last_qr_text: String::new(),
-            last_toast_text: String::new(),
-            toast_deadline: None,
+            last_gauge_key: None,
             backend: ActiveBackend::None,
             spv_notify_tx,
         }
@@ -108,6 +111,72 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     wire_callbacks(&ui, &state);
 
+    // Dedicated 60fps toast countdown timer (runs only while a toast is visible,
+    // pauses and resets to 100% while hovered, and stops cleanly when dismissed).
+    let toast_timer = Rc::new(slint::Timer::default());
+    let toast_deadline: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
+    {
+        let ui_weak = ui.as_weak();
+        let timer = Rc::clone(&toast_timer);
+        let deadline = Rc::clone(&toast_deadline);
+        ui.on_notify_toast_shown(move || {
+            *deadline.borrow_mut() = Some(Instant::now() + TOAST_DURATION);
+            if let Some(win) = ui_weak.upgrade() {
+                win.set_toast_progress(1.0);
+            }
+            if !timer.running() {
+                let ui_tick = ui_weak.clone();
+                let dl_tick = Rc::clone(&deadline);
+                let timer_tick = Rc::downgrade(&timer);
+                timer.start(
+                    slint::TimerMode::Repeated,
+                    Duration::from_millis(16),
+                    move || {
+                        let Some(win) = ui_tick.upgrade() else {
+                            if let Some(t) = timer_tick.upgrade() {
+                                t.stop();
+                            }
+                            return;
+                        };
+                        if !win.get_toast_visible() {
+                            *dl_tick.borrow_mut() = None;
+                            if let Some(t) = timer_tick.upgrade() {
+                                t.stop();
+                            }
+                            return;
+                        }
+                        if win.get_toast_hovered() {
+                            *dl_tick.borrow_mut() = Some(Instant::now() + TOAST_DURATION);
+                            if (win.get_toast_progress() - 1.0).abs() > f32::EPSILON {
+                                win.set_toast_progress(1.0);
+                            }
+                            return;
+                        }
+                        let remaining = {
+                            let dl = *dl_tick.borrow();
+                            dl.map(|d| d.saturating_duration_since(Instant::now()))
+                        };
+                        match remaining {
+                            Some(rem) if !rem.is_zero() => {
+                                let frac = (rem.as_secs_f32() / TOAST_DURATION.as_secs_f32())
+                                    .clamp(0.0, 1.0);
+                                win.set_toast_progress(frac);
+                            }
+                            _ => {
+                                *dl_tick.borrow_mut() = None;
+                                win.set_toast_progress(0.0);
+                                win.set_toast_visible(false);
+                                if let Some(t) = timer_tick.upgrade() {
+                                    t.stop();
+                                }
+                            }
+                        }
+                    },
+                );
+            }
+        });
+    }
+
     let ui_weak = ui.as_weak();
     let state_weak = Rc::downgrade(&state);
     let (refresh_tx, refresh_rx) = bounded::<()>(4);
@@ -134,24 +203,9 @@ fn main() -> Result<(), slint::PlatformError> {
             while refresh_rx.try_recv().is_ok() {
                 dirty = true;
             }
-            if let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade()) {
+            if dirty && let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade()) {
                 let mut s = st.borrow_mut();
-                let toast_visible = win.get_toast_visible();
-                let current_toast = win.get_toast_message().to_string();
-                if !toast_visible || current_toast.is_empty() {
-                    s.last_toast_text.clear();
-                    s.toast_deadline = None;
-                } else if current_toast != s.last_toast_text {
-                    s.last_toast_text = current_toast;
-                    s.toast_deadline = Some(Instant::now() + Duration::from_secs(4));
-                } else if let Some(deadline) = s.toast_deadline
-                    && Instant::now() >= deadline
-                {
-                    s.last_toast_text.clear();
-                    s.toast_deadline = None;
-                    win.set_toast_visible(false);
-                }
-                if dirty && let Some(snap) = s.snapshot() {
+                if let Some(snap) = s.snapshot() {
                     sync_ui(&win, &snap, &mut s);
                 }
             }
@@ -196,6 +250,46 @@ fn render_qr_image(payload: &str) -> Image {
         }
     }
     Image::from_rgb8(buf)
+}
+
+/// Generates a scalable vector radial ring gauge rasterized by Slint's built-in
+/// `resvg`/`tiny-skia` engine at exact physical DPI with analytic anti-aliasing
+/// and smooth round line caps.
+fn render_ring_gauge_image(percent: u8, light_mode: bool, stroke_units: f32) -> Image {
+    let pct = percent.min(100);
+    let (disc_fill, disc_alpha, track_hex, track_alpha, grad_start, grad_end, grad_alpha) =
+        if light_mode {
+            (
+                "#FFFFFF", "0.38", "#141A29", "0.10", "#15A073", "#24C792", "0.90",
+            )
+        } else {
+            (
+                "#FFFFFF", "0.03", "#FFFFFF", "0.09", "#2ED6A1", "#68F0C5", "0.92",
+            )
+        };
+    let r = 65.0_f64;
+    let cx = 80.0_f64;
+    let cy = 80.0_f64;
+    let progress_el = if pct == 0 {
+        String::new()
+    } else if pct >= 100 {
+        format!(
+            r#"<circle cx="{cx:.1}" cy="{cy:.1}" r="{r:.1}" fill="none" stroke="url(#g)" stroke-width="{stroke_units:.1}"/>"#
+        )
+    } else {
+        let angle = (f64::from(pct) / 100.0) * std::f64::consts::TAU;
+        let end_x = cx + r * angle.sin();
+        let end_y = cy - r * angle.cos();
+        let large_arc = if pct > 50 { 1 } else { 0 };
+        format!(
+            r#"<path d="M {cx:.3} {:.3} A {r:.1} {r:.1} 0 {large_arc} 1 {end_x:.3} {end_y:.3}" fill="none" stroke="url(#g)" stroke-width="{stroke_units:.1}" stroke-linecap="round"/>"#,
+            cy - r
+        )
+    };
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="{grad_start}" stop-opacity="{grad_alpha}"/><stop offset="100%" stop-color="{grad_end}" stop-opacity="{grad_alpha}"/></linearGradient></defs><circle cx="80" cy="80" r="76" fill="{disc_fill}" fill-opacity="{disc_alpha}"/><circle cx="80" cy="80" r="65" fill="none" stroke="{track_hex}" stroke-opacity="{track_alpha}" stroke-width="{stroke_units:.1}"/>{progress_el}</svg>"##
+    );
+    Image::load_from_svg_data(svg.as_bytes()).unwrap_or_default()
 }
 
 fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
@@ -268,14 +362,32 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Regenerate 33-word Seed
+    // Regenerate Recovery Seed in Active Format (24-word BIP-39 default or 33-word PGP)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_regenerate_seed(move || {
             let mut s = st.borrow_mut();
-            s.pending_seed = GeneratedSeed::generate().ok();
+            s.pending_seed = GeneratedSeed::generate_with_format(s.seed_format).ok();
             if let Some(w) = ui_weak.upgrade() {
+                sync_launcher(&w, &s);
+            }
+        });
+    }
+
+    // Switch Seed Mnemonic Format under Advanced (0 = 24-Word BIP-39, 1 = 33-Word PGP)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_set_seed_format(move |code| {
+            let mut s = st.borrow_mut();
+            let fmt = SeedFormat::from_ui_code(code);
+            if s.seed_format != fmt || s.pending_seed.is_none() {
+                s.seed_format = fmt;
+                s.pending_seed = GeneratedSeed::generate_with_format(fmt).ok();
+            }
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_launcher_error(SharedString::new());
                 sync_launcher(&w, &s);
             }
         });
@@ -285,120 +397,141 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
-        ui.on_create_wallet(move |name, net_code, word1, word2, pass1, pass2| {
-            let mut s = st.borrow_mut();
-            let Some(seed) = s.pending_seed.take() else {
-                if let Some(w) = ui_weak.upgrade() {
-                    w.set_launcher_error("Seed generator unavailable".into());
-                }
-                return;
-            };
-
-            let (i1, i2) = seed.verify_indices;
-            let expected1 = seed.words.get(i1 - 1).map(String::as_str).unwrap_or("");
-            let expected2 = seed.words.get(i2 - 1).map(String::as_str).unwrap_or("");
-            if !word1.trim().eq_ignore_ascii_case(expected1)
-                || !word2.trim().eq_ignore_ascii_case(expected2)
-            {
-                s.pending_seed = Some(seed);
-                if let Some(w) = ui_weak.upgrade() {
-                    w.set_launcher_error(
-                        format!(
-                            "Seed confirmation mismatch — double-check word #{i1} and word #{i2}"
-                        )
-                        .into(),
-                    );
-                }
-                return;
-            }
-            if pass1 != pass2 {
-                s.pending_seed = Some(seed);
-                if let Some(w) = ui_weak.upgrade() {
-                    w.set_launcher_error("Private passphrases do not match".into());
-                }
-                return;
-            }
-
-            let net = NetworkKind::from_ui_code(net_code);
-            let notify = Some(s.spv_notify_tx.clone());
-            s.backend = ActiveBackend::None;
-
-            match PurseSession::create_new(
-                &s.registry,
-                name.as_str(),
-                net,
-                seed.bytes.as_bytes(),
-                pass1.as_bytes(),
-                false,
-                notify,
-            ) {
-                Ok(mut session) => {
-                    drop(seed);
-                    let start_err = activate_live_session(&mut session, &s.settings);
-                    let wallet_name = session.entry().name.clone();
-                    s.backend = ActiveBackend::Live(Box::new(session));
-                    s.refresh_wallet_list();
+        ui.on_create_wallet(
+            move |name, net_code, word1, word2, bip39_pass1, bip39_pass2, pass1, pass2| {
+                let mut s = st.borrow_mut();
+                let Some(seed) = s.pending_seed.take() else {
                     if let Some(w) = ui_weak.upgrade() {
-                        sync_launcher(&w, &s);
-                        if let Some(snap) = s.snapshot() {
-                            sync_ui(&w, &snap, &mut s);
-                        }
-                        w.set_has_active_wallet(true);
-                        w.set_launcher_error(SharedString::new());
-                        w.set_show_launcher(false);
-                        if let Some(err) = start_err {
-                            show_toast(
-                                &w,
-                                &format!("Created \"{wallet_name}\" (sync paused: {err})"),
-                                true,
-                            );
-                        } else {
-                            show_toast(
-                                &w,
-                                &format!(
-                                    "Created \"{wallet_name}\" on {} — sync active",
-                                    net.display_name()
-                                ),
-                                false,
-                            );
-                        }
+                        w.set_launcher_error("Seed generator unavailable".into());
                     }
-                }
-                Err(err) => {
+                    return;
+                };
+
+                let (i1, i2) = seed.verify_indices;
+                let expected1 = seed.words.get(i1 - 1).map(String::as_str).unwrap_or("");
+                let expected2 = seed.words.get(i2 - 1).map(String::as_str).unwrap_or("");
+                if !word1.trim().eq_ignore_ascii_case(expected1)
+                    || !word2.trim().eq_ignore_ascii_case(expected2)
+                {
                     s.pending_seed = Some(seed);
                     if let Some(w) = ui_weak.upgrade() {
-                        w.set_launcher_error(err.into());
+                        w.set_launcher_error(
+                            format!(
+                                "Seed confirmation mismatch — double-check word #{i1} and word #{i2}"
+                            )
+                            .into(),
+                        );
+                    }
+                    return;
+                }
+                if bip39_pass1 != bip39_pass2 {
+                    s.pending_seed = Some(seed);
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_launcher_error("BIP-39 seed passphrases do not match".into());
+                    }
+                    return;
+                }
+                if pass1 != pass2 {
+                    s.pending_seed = Some(seed);
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_launcher_error("Private passphrases do not match".into());
+                    }
+                    return;
+                }
+
+                let derived_seed = match seed.derive_wallet_seed(bip39_pass1.as_str()) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        s.pending_seed = Some(seed);
+                        if let Some(w) = ui_weak.upgrade() {
+                            w.set_launcher_error(err.into());
+                        }
+                        return;
+                    }
+                };
+
+                let net = NetworkKind::from_ui_code(net_code);
+                let notify = Some(s.spv_notify_tx.clone());
+                s.backend = ActiveBackend::None;
+
+                match PurseSession::create_new(
+                    &s.registry,
+                    name.as_str(),
+                    net,
+                    derived_seed.as_bytes(),
+                    pass1.as_bytes(),
+                    false,
+                    notify,
+                ) {
+                    Ok(mut session) => {
+                        drop(derived_seed);
+                        drop(seed);
+                        let start_err = activate_live_session(&mut session, &s.settings);
+                        let wallet_name = session.entry().name.clone();
+                        s.backend = ActiveBackend::Live(Box::new(session));
+                        s.refresh_wallet_list();
+                        if let Some(w) = ui_weak.upgrade() {
+                            sync_launcher(&w, &s);
+                            if let Some(snap) = s.snapshot() {
+                                sync_ui(&w, &snap, &mut s);
+                            }
+                            w.set_has_active_wallet(true);
+                            w.set_launcher_error(SharedString::new());
+                            w.set_show_launcher(false);
+                            if let Some(err) = start_err {
+                                show_toast(
+                                    &w,
+                                    &format!("Created \"{wallet_name}\" (sync paused: {err})"),
+                                    true,
+                                );
+                            } else {
+                                show_toast(
+                                    &w,
+                                    &format!(
+                                        "Created \"{wallet_name}\" on {} — sync active",
+                                        net.display_name()
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        drop(derived_seed);
+                        s.pending_seed = Some(seed);
+                        if let Some(w) = ui_weak.upgrade() {
+                            w.set_launcher_error(err.into());
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
     }
 
-    // Restore Wallet from Seed
+    // Restore Wallet from Seed (auto-detects 12–24 word BIP-39, 33-word PGP, or hex;
+    // accepts either a YYYY-MM-DD date or a block height for wallet birthday).
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_restore_wallet(
-            move |name, net_code, seed_input, birthday_str, pass1, pass2| {
+            move |name, net_code, seed_input, bip39_pass, birthday_str, pass1, pass2| {
                 if pass1 != pass2 {
                     if let Some(w) = ui_weak.upgrade() {
                         w.set_launcher_error("Private passphrases do not match".into());
                     }
                     return;
                 }
-                let birthday_height = if birthday_str.trim().is_empty() {
-                    None
-                } else {
-                    match birthday_str.trim().parse::<u32>() {
-                        Ok(h) => Some(h),
-                        Err(_) => {
-                            if let Some(w) = ui_weak.upgrade() {
-                                w.set_launcher_error(
-                                    "Birthday height must be a positive block number".into(),
-                                );
-                            }
-                            return;
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let birthday = match parse_birthday_input(birthday_str.as_str(), now_secs) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        if let Some(w) = ui_weak.upgrade() {
+                            w.set_launcher_error(err.into());
                         }
+                        return;
                     }
                 };
 
@@ -407,13 +540,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 let notify = Some(s.spv_notify_tx.clone());
                 s.backend = ActiveBackend::None;
 
-                match PurseSession::restore_from_seed(
+                match PurseSession::restore_from_seed_with_options(
                     &s.registry,
                     name.as_str(),
                     net,
                     seed_input.as_str(),
+                    bip39_pass.as_str(),
+                    birthday,
                     pass1.as_bytes(),
-                    birthday_height,
                     false,
                     notify,
                 ) {
@@ -1064,10 +1198,55 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             let res = match &mut s.backend {
-                ActiveBackend::Demo(_) => {
-                    Ok("Auto-VSP synced: dcrvsp.com (1.5% fee · 99.98% uptime)".to_string())
-                }
+                ActiveBackend::Demo(mock) => Ok(mock.sync_vsps()),
                 ActiveBackend::Live(live) => live.sync_vsps(),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_select_vsp(move |idx| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let Ok(index) = usize::try_from(idx) else {
+                return;
+            };
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => mock.select_vsp(index),
+                ActiveBackend::Live(live) => live.select_vsp(index),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_enable_auto_vsp(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => Ok(mock.enable_auto_vsp()),
+                ActiveBackend::Live(live) => live.enable_auto_vsp(),
                 ActiveBackend::None => return,
             };
             if let Some(snap) = s.snapshot() {
@@ -1088,7 +1267,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             let res = match &mut s.backend {
-                ActiveBackend::Demo(_) => Ok(format!("Configured custom VSP {url}")),
+                ActiveBackend::Demo(mock) => mock.set_custom_vsp(url.as_str()),
                 ActiveBackend::Live(live) => live.set_custom_vsp(url.as_str()),
                 ActiveBackend::None => return,
             };
@@ -1120,12 +1299,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 sync_ui(&w, &snap, &mut s);
             }
             match res {
-                Ok(msg) => show_toast_timed(&w, &mut s, &msg, false),
+                Ok(msg) => show_toast(&w, &msg, false),
                 Err(err) => {
                     if err.contains("Unlock wallet") {
                         w.set_show_unlock_modal(true);
                     }
-                    show_toast_timed(&w, &mut s, &err, true);
+                    show_toast(&w, &err, true);
                 }
             }
         });
@@ -1147,8 +1326,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 sync_ui(&w, &snap, &mut s);
             }
             match res {
-                Ok(msg) => show_toast_timed(&w, &mut s, msg, false),
-                Err(err) => show_toast_timed(&w, &mut s, &err, true),
+                Ok(msg) => show_toast(&w, msg, false),
+                Err(err) => show_toast(&w, &err, true),
             }
         });
     }
@@ -1739,11 +1918,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     }
     {
         let ui_weak = ui.as_weak();
-        let st = Rc::clone(state);
         ui.on_dismiss_toast(move || {
-            let mut s = st.borrow_mut();
-            s.toast_deadline = None;
-            s.last_toast_text.clear();
             if let Some(w) = ui_weak.upgrade() {
                 w.set_toast_visible(false);
             }
@@ -1766,12 +1941,29 @@ fn sync_launcher(ui: &MainWindow, state: &AppState) {
         .collect();
     ui.set_available_wallets(ModelRc::new(VecModel::from(items)));
     sync_hardware_list(ui, state);
+    ui.set_seed_format(state.seed_format.ui_code());
     if let Some(ref seed) = state.pending_seed {
         ui.set_generated_mnemonic(seed.mnemonic.clone().into());
         ui.set_verify_idx_1(seed.verify_indices.0 as i32);
         ui.set_verify_idx_2(seed.verify_indices.1 as i32);
+        let per_col = seed.words.len().div_ceil(3);
+        let mut cols: [Vec<SeedWordItem>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (idx, word) in seed.words.iter().enumerate() {
+            let col = (idx / per_col).min(2);
+            cols[col].push(SeedWordItem {
+                num: format!("{:02}.", idx + 1).into(),
+                word: word.clone().into(),
+            });
+        }
+        let [c1, c2, c3] = cols;
+        ui.set_seed_col_1(ModelRc::new(VecModel::from(c1)));
+        ui.set_seed_col_2(ModelRc::new(VecModel::from(c2)));
+        ui.set_seed_col_3(ModelRc::new(VecModel::from(c3)));
     } else {
         ui.set_generated_mnemonic(SharedString::new());
+        ui.set_seed_col_1(ModelRc::new(VecModel::<SeedWordItem>::default()));
+        ui.set_seed_col_2(ModelRc::new(VecModel::<SeedWordItem>::default()));
+        ui.set_seed_col_3(ModelRc::new(VecModel::<SeedWordItem>::default()));
     }
 }
 
@@ -1808,12 +2000,9 @@ fn connect_matching_hardware(
 fn show_toast(ui: &MainWindow, message: &str, is_error: bool) {
     ui.set_toast_is_error(is_error);
     ui.set_toast_message(message.into());
+    ui.set_toast_progress(1.0);
     ui.set_toast_visible(true);
-}
-
-fn show_toast_timed(ui: &MainWindow, state: &mut AppState, message: &str, is_error: bool) {
-    state.toast_deadline = Some(Instant::now() + Duration::from_secs(4));
-    show_toast(ui, message, is_error);
+    ui.invoke_notify_toast_shown();
 }
 
 fn decode_vote_choice(code: i32) -> VoteChoice {
@@ -1901,7 +2090,15 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         MixEpochStage::MixRound => 2,
         MixEpochStage::Broadcast => 3,
     });
-    ui.set_privacy_pct(i32::from(snap.balances.privacy_percent()));
+    let privacy_pct = snap.balances.privacy_percent();
+    ui.set_privacy_pct(i32::from(privacy_pct));
+    let light_mode = snap.theme == ThemeMode::WashiInk;
+    let gauge_key = (privacy_pct, light_mode);
+    if state.last_gauge_key != Some(gauge_key) {
+        state.last_gauge_key = Some(gauge_key);
+        ui.set_privacy_gauge_image(render_ring_gauge_image(privacy_pct, light_mode, 11.5));
+        ui.set_mini_privacy_gauge_image(render_ring_gauge_image(privacy_pct, light_mode, 15.5));
+    }
     ui.set_mixed_balance(format!("{} DCR", snap.balances.mixed.format_short()).into());
     ui.set_unmixed_balance(format!("{} DCR", snap.balances.unmixed.format_short()).into());
     ui.set_epoch_label(format!("Epoch #{}", format_with_commas(snap.mix.epoch_number)).into());
@@ -1925,15 +2122,35 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_liquid_reserve_label(
         format!("{} DCR", snap.staking.liquid_reserve.format_short()).into(),
     );
+    ui.set_auto_vsp(snap.staking.auto_vsp);
+    let vsp_prefix = if snap.staking.auto_vsp {
+        format!("Auto-VSP ({})", snap.staking.active_vsp_host)
+    } else {
+        format!("VSP: {}", snap.staking.active_vsp_host)
+    };
     ui.set_vsp_badge_label(
         format!(
-            "Auto-VSP ({}) · {} fee · {} uptime",
-            snap.staking.active_vsp_host,
-            snap.staking.active_vsp_fee,
-            snap.staking.active_vsp_uptime
+            "{vsp_prefix} · {} fee · {} uptime",
+            snap.staking.active_vsp_fee, snap.staking.active_vsp_uptime
         )
         .into(),
     );
+    let vsp_rows: Vec<VspRow> = snap
+        .staking
+        .available_vsps
+        .iter()
+        .map(|v| VspRow {
+            url: v.url.clone().into(),
+            host: v.host.clone().into(),
+            fee_label: v.fee_label.clone().into(),
+            uptime_label: v.uptime_label.clone().into(),
+            stats_label: v.stats_label.clone().into(),
+            accepting: v.accepting_tickets,
+            active: v.active,
+            recommended: v.recommended,
+        })
+        .collect();
+    ui.set_vsps(ModelRc::new(VecModel::from(vsp_rows)));
     let live_count_label = format_with_commas(live_count as u64);
     ui.set_live_tickets_label(live_count_label.clone().into());
     ui.set_staked_locked_label(
@@ -2217,7 +2434,7 @@ mod tests {
         let constructors = [
             "PurseSession::open_existing(",
             "PurseSession::create_new(",
-            "PurseSession::restore_from_seed(",
+            "PurseSession::restore_from_seed_with_options(",
             "PurseSession::create_watch_only(",
             "PurseSession::create_hardware_wallet(",
         ];
@@ -2328,6 +2545,137 @@ mod tests {
         assert!(
             overview_slint.contains("in property <RewardChartSeries> reward-chart"),
             "OverviewView must bind live RewardChartSeries"
+        );
+    }
+
+    #[test]
+    fn no_slint_for_loop_uses_unsized_rectangle_wrapper() {
+        let views = [
+            (
+                "accounts.slint",
+                include_str!("../../koban-ui/ui/views/accounts.slint"),
+            ),
+            (
+                "governance.slint",
+                include_str!("../../koban-ui/ui/views/governance.slint"),
+            ),
+            (
+                "launcher.slint",
+                include_str!("../../koban-ui/ui/views/launcher.slint"),
+            ),
+            (
+                "overview.slint",
+                include_str!("../../koban-ui/ui/views/overview.slint"),
+            ),
+            (
+                "privacy.slint",
+                include_str!("../../koban-ui/ui/views/privacy.slint"),
+            ),
+            (
+                "settings.slint",
+                include_str!("../../koban-ui/ui/views/settings.slint"),
+            ),
+            (
+                "staking.slint",
+                include_str!("../../koban-ui/ui/views/staking.slint"),
+            ),
+            (
+                "tools.slint",
+                include_str!("../../koban-ui/ui/views/tools.slint"),
+            ),
+            (
+                "transactions.slint",
+                include_str!("../../koban-ui/ui/views/transactions.slint"),
+            ),
+        ];
+
+        for (name, src) in views {
+            let lines: Vec<&str> = src.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("for ") && trimmed.ends_with(": Rectangle {") {
+                    let mut found_height = false;
+                    for next in &lines[idx + 1..] {
+                        let nt = next.trim();
+                        if nt.starts_with("height:") {
+                            found_height = true;
+                            break;
+                        }
+                        if nt.ends_with('{') || nt == "}" {
+                            break;
+                        }
+                    }
+                    assert!(
+                        found_height,
+                        "{name}:{} has a `for ... : Rectangle` without an explicit `height:`, which collapses rows in VerticalLayout",
+                        idx + 1
+                    );
+                }
+            }
+        }
+
+        let gov = include_str!("../../koban-ui/ui/views/governance.slint");
+        let sub_idx = gov
+            .find("Participate in Politeia proposals")
+            .expect("governance subtitle");
+        let tabs_idx = gov.find("Politeia Proposals").expect("governance sub-tabs");
+        let between = &gov[sub_idx..tabs_idx];
+        assert!(
+            between.contains("HorizontalLayout {"),
+            "GovernanceView sub-tab bar must live in its own HorizontalLayout row below the subtitle"
+        );
+    }
+
+    #[test]
+    fn ring_gauge_svg_renders_for_all_percentages_and_themes() {
+        for light in [false, true] {
+            for pct in [0u8, 1, 50, 94, 100] {
+                let img = super::render_ring_gauge_image(pct, light, 11.5);
+                assert!(
+                    img.size().width > 0 && img.size().height > 0,
+                    "ring gauge SVG must decode cleanly for pct={pct}, light={light}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn toast_hover_countdown_governance_spacing_and_vsp_selector_are_wired() {
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        assert!(
+            app.contains("out property <bool> toast-hovered")
+                && app.contains("in-out property <float> toast-progress")
+                && app.contains("callback notify-toast-shown()"),
+            "MainWindow must wire toast hover-pause, countdown progress bar, and reset callback"
+        );
+
+        let gov = include_str!("../../koban-ui/ui/views/governance.slint");
+        let action_idx = gov
+            .find("\"Action Needed\"")
+            .expect("Action Needed label in GovernanceView");
+        let header_window = &gov[action_idx.saturating_sub(1400)..action_idx];
+        assert!(
+            header_window.contains("spacing: 12px;"),
+            "GovernanceView proposal card header row must enforce spacing between Action Needed and the time pill"
+        );
+
+        let staking = include_str!("../../koban-ui/ui/views/staking.slint");
+        assert!(
+            staking.contains("in property <[VspRow]> vsps")
+                && staking.contains("callback select-vsp(int)")
+                && staking.contains("callback enable-auto-vsp()"),
+            "StakingView must expose the Decred VSP directory picker and callbacks"
+        );
+
+        let launcher = include_str!("../../koban-ui/ui/views/launcher.slint");
+        assert!(
+            launcher.contains("seed-col-1")
+                && launcher.contains("seed-col-2")
+                && launcher.contains("seed-col-3")
+                && launcher.contains("create-bip39-pass")
+                && launcher.contains("restore-bip39-pass")
+                && launcher.contains("YYYY-MM-DD"),
+            "LauncherView must render 3 numbered seed columns, BIP-39 passphrase fields, and flexible date/height birthday input"
         );
     }
 }

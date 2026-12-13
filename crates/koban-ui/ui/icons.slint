@@ -99,3 +99,27 @@ export component IconShuffle inherits SvgIcon {
 export component IconTicket inherits SvgIcon {
     source: @image-url("../assets/icons/ticket.svg");
 }
+
+export component IconCheck inherits SvgIcon {
+    source: @image-url("../assets/icons/check.svg");
+}
+
+export component IconClose inherits SvgIcon {
+    source: @image-url("../assets/icons/close.svg");
+}
+
+/// Crisp HiDPI filled circle rasterized via Slint's resvg/tiny-skia engine.
+export component SmoothCircle inherits Image {
+    in property <color> fill-color: Theme.accent-mint;
+    source: @image-url("../assets/icons/circle.svg");
+    image-fit: contain;
+    colorize: fill-color;
+}
+
+/// Crisp HiDPI stroked ring rasterized via Slint's resvg/tiny-skia engine.
+export component SmoothRing inherits Image {
+    in property <color> ring-color: Theme.accent-mint;
+    source: @image-url("../assets/icons/circle-ring.svg");
+    image-fit: contain;
+    colorize: ring-color;
+}

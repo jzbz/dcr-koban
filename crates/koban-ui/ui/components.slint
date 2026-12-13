@@ -3,6 +3,7 @@
 // the LICENSE file.
 
 import { Theme } from "tokens.slint";
+import { SmoothCircle } from "icons.slint";
 
 /// Frosted glass card container with soft ambient elevation, specular top sheen,
 /// subtle inner bottom rim, and optional interactive hover or burnished gold highlight.
@@ -155,23 +156,20 @@ export component PulsingDot inherits Rectangle {
     background: transparent;
 
     if pulsing : Rectangle {
-        property <length> halo-d: root.dot-size + 7px * root.breath;
+        property <length> halo-d: root.dot-size + 10px * (0.45 + 0.55 * root.breath);
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         width: self.halo-d;
         height: self.halo-d;
-        border-radius: self.halo-d / 2;
-        background: root.dot-color;
-        opacity: 0.38 * (1.0 - root.breath * 0.75);
+        background: @radial-gradient(circle, root.dot-color 0%, transparent 70%);
+        opacity: 0.52 * (1.0 - root.breath * 0.72);
     }
 
-    Rectangle {
+    SmoothCircle {
         width: parent.width;
         height: parent.height;
-        border-radius: parent.width / 2;
-        background: root.dot-color;
-        opacity: root.pulsing ? (0.72 + 0.28 * root.breath) : 1.0;
-        animate background { duration: 200ms; easing: ease-out; }
+        fill-color: root.dot-color;
+        opacity: root.pulsing ? (0.76 + 0.24 * root.breath) : 1.0;
     }
 }
 
@@ -259,16 +257,24 @@ export component KobanToggle inherits Rectangle {
         y: 3px;
         width: 18px;
         height: 18px;
-        border-radius: 9px;
-        background: checked
-            ? #FAFBFD
-            : (Theme.light-mode ? #FFFFFF : #BCC7DC);
-        border-width: 1px;
-        border-color: #FFFFFF88;
-        drop-shadow-blur: 5px;
-        drop-shadow-color: #00000044;
+        background: transparent;
         animate x { duration: 200ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-        animate background { duration: 180ms; easing: ease-out; }
+
+        Rectangle {
+            x: -2px;
+            y: -1px;
+            width: 22px;
+            height: 22px;
+            background: @radial-gradient(circle, #00000044 0%, transparent 72%);
+        }
+
+        SmoothCircle {
+            width: parent.width;
+            height: parent.height;
+            fill-color: root.checked
+                ? #FAFBFD
+                : (Theme.light-mode ? #FFFFFF : #C4CEE2);
+        }
     }
 
     TouchArea {
@@ -445,17 +451,22 @@ export component KobanRingGauge inherits Rectangle {
     in property <int> percent: 0;
     in property <length> ring-size: 132px;
     in property <length> ring-stroke: 9px;
+    in property <image> gauge-image;
 
     property <float> clamped-p: clamp(percent / 100.0, 0.0, 0.9995);
 
     width: ring-size;
     height: ring-size;
-    border-radius: ring-size / 2;
-    background: Theme.glass-sheen-end;
-    border-width: 1px;
-    border-color: Theme.glass-track-border;
+    background: transparent;
 
-    Path {
+    if root.gauge-image.width > 0 : Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.gauge-image;
+        image-fit: contain;
+    }
+
+    if root.gauge-image.width == 0 : Path {
         width: parent.width;
         height: parent.height;
         viewbox-x: 0;
@@ -464,11 +475,13 @@ export component KobanRingGauge inherits Rectangle {
         viewbox-height: 100;
         stroke: Theme.glass-track;
         stroke-width: root.ring-stroke;
+        stroke-line-cap: round;
+        anti-alias: true;
         fill: transparent;
         commands: "M 50 8 A 42 42 0 1 1 49.99 8";
     }
 
-    if percent > 0 : Path {
+    if root.gauge-image.width == 0 && percent > 0 : Path {
         width: parent.width;
         height: parent.height;
         viewbox-x: 0;
@@ -477,6 +490,8 @@ export component KobanRingGauge inherits Rectangle {
         viewbox-height: 100;
         stroke: Theme.bar-mint-hi;
         stroke-width: root.ring-stroke;
+        stroke-line-cap: round;
+        anti-alias: true;
         fill: transparent;
 
         MoveTo {

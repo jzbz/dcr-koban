@@ -4,7 +4,8 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
-import { TicketRow } from "../types.slint";
+import { TicketRow, VspRow } from "../types.slint";
+import { SmoothCircle } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, KpiCard, FilterChip } from "../components.slint";
 
 export component StakingView inherits ScrollView {
@@ -19,19 +20,24 @@ export component StakingView inherits ScrollView {
     in property <string> est-apy-label: "Est. 6.4% APY";
     in property <string> vsp-fee-summary: "14 / 14 Paid";
     in property <bool> hide-balances: false;
+    in property <bool> auto-vsp: true;
+    in property <[VspRow]> vsps;
     in property <[TicketRow]> tickets;
 
     callback toggle-auto-staking();
     callback apply-liquid-reserve(string);
     callback buy-ticket-now();
     callback sync-vsps();
+    callback select-vsp(int);
+    callback enable-auto-vsp();
     callback set-custom-vsp(string);
 
     property <int> ticket-filter: 0; // 0=All, 1=Live, 2=Immature, 3=Voted, 4=Revoked
-    property <bool> show-custom-vsp: false;
+    property <bool> show-vsp-picker: false;
     in-out property <string> custom-vsp-input: "";
 
-    content-width: self.width;
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
 
     VerticalLayout {
         padding: 28px;
@@ -41,58 +47,230 @@ export component StakingView inherits ScrollView {
         // Top action row
         HorizontalLayout {
             alignment: space-between;
+            spacing: 16px;
             Text {
+                horizontal-stretch: 1;
                 text: "Automate your Decred PoS staking with zero VSP configuration.";
                 color: Theme.text-secondary;
                 font-size: 13px;
+                wrap: word-wrap;
                 vertical-alignment: center;
             }
             HorizontalLayout {
-                spacing: 10px;
+                spacing: 8px;
                 KobanButton {
-                    label: show-custom-vsp ? "Hide Custom VSP" : "Custom VSP";
-                    variant: 2;
-                    clicked => { root.show-custom-vsp = !root.show-custom-vsp; }
+                    label: show-vsp-picker ? "Hide VSP Directory" : "Choose VSP";
+                    variant: 1;
+                    compact: true;
+                    clicked => {
+                        root.show-vsp-picker = !root.show-vsp-picker;
+                        if root.show-vsp-picker && root.vsps.length == 0 {
+                            root.sync-vsps();
+                        }
+                    }
                 }
                 KobanButton {
-                    label: "Auto-VSP Sync";
-                    variant: 1;
+                    label: "Sync VSPs";
+                    variant: 2;
+                    compact: true;
                     clicked => { root.sync-vsps(); }
                 }
                 KobanButton {
                     label: "Buy Ticket Now";
                     variant: 0;
+                    compact: true;
                     clicked => { root.buy-ticket-now(); }
                 }
             }
         }
 
-        if show-custom-vsp : KobanCard {
-            HorizontalLayout {
-                padding: 16px;
-                spacing: 12px;
-                alignment: space-between;
+        if show-vsp-picker : KobanCard {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
 
-                KobanInput {
-                    horizontal-stretch: 1;
-                    height: 36px;
-                    monospace: true;
-                    text <=> root.custom-vsp-input;
-                    placeholder: "https://your-vsp.example.org (queries /api/v3/vspinfo automatically)";
-                    accepted(u) => {
-                        root.set-custom-vsp(u);
-                        root.custom-vsp-input = "";
-                        root.show-custom-vsp = false;
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        Text { text: "Voting Service Provider (VSP)"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                        Text {
+                            text: "Pick any public Decred VSP from the live directory, stay on Auto-VSP for automatic low-fee decentralized selection, or connect a custom vspd URL.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        FilterChip {
+                            label: "Auto-VSP (Recommended)";
+                            active: root.auto-vsp;
+                            clicked => { root.enable-auto-vsp(); }
+                        }
+                        KobanButton {
+                            label: "Refresh Directory";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.sync-vsps(); }
+                        }
                     }
                 }
-                KobanButton {
-                    label: "Connect VSP";
-                    variant: 0;
-                    compact: true;
-                    clicked => {
-                        root.set-custom-vsp(root.custom-vsp-input);
-                        root.custom-vsp-input = "";
-                        root.show-custom-vsp = false;
+
+                if root.vsps.length == 0 : Rectangle {
+                    height: 76px;
+                    border-radius: Theme.radius-md;
+                    background: Theme.glass-track;
+                    border-width: 1px;
+                    border-color: Theme.glass-track-border;
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        Text {
+                            text: "No Decred VSPs loaded yet";
+                            color: Theme.text-primary;
+                            font-size: 13px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "Click Refresh Directory above to fetch public Decred VSPs from api.decred.org, or enter a custom VSP URL below.";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                if root.vsps.length > 0 : VerticalLayout {
+                    spacing: 6px;
+
+                    for vsp[idx] in root.vsps : Rectangle {
+                        height: 54px;
+                        border-radius: Theme.radius-md;
+                        background: vsp.active
+                            ? Theme.accent-gold-soft
+                            : (vsp-row-ta.has-hover ? Theme.bg-hover : Theme.bg-elevated);
+                        border-width: 1px;
+                        border-color: vsp.active
+                            ? Theme.border-gold
+                            : (vsp-row-ta.has-hover ? Theme.border-strong : Theme.border-subtle);
+                        animate background, border-color { duration: 150ms; easing: ease-out; }
+
+                        vsp-row-ta := TouchArea {
+                            mouse-cursor: vsp.accepting ? pointer : default;
+                            clicked => {
+                                if vsp.accepting {
+                                    root.select-vsp(idx);
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 12px;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                horizontal-stretch: 1;
+
+                                SmoothCircle {
+                                    width: 8px;
+                                    height: 8px;
+                                    y: (parent.height - self.height) / 2;
+                                    fill-color: !vsp.accepting
+                                        ? Theme.accent-danger
+                                        : (vsp.active ? Theme.accent-gold : Theme.accent-mint);
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: vsp.host;
+                                            color: Theme.text-primary;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        if vsp.recommended : KobanPill {
+                                            label: "Recommended";
+                                            tone: 2;
+                                        }
+                                        if !vsp.accepting : KobanPill {
+                                            label: "Closed";
+                                            tone: 4;
+                                        }
+                                    }
+                                    Text {
+                                        text: vsp.stats-label;
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 16px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 1px;
+                                    Text { text: "Fee"; color: Theme.text-muted; font-size: 10px; horizontal-alignment: right; }
+                                    Text { text: vsp.fee-label; color: Theme.text-primary; font-size: 12px; font-weight: 600; horizontal-alignment: right; }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 1px;
+                                    Text { text: "Uptime"; color: Theme.text-muted; font-size: 10px; horizontal-alignment: right; }
+                                    Text { text: vsp.uptime-label; color: Theme.accent-mint; font-size: 12px; font-weight: 600; horizontal-alignment: right; }
+                                }
+                                if vsp.active : KobanPill {
+                                    y: (parent.height - self.height) / 2;
+                                    label: root.auto-vsp ? "Active · Auto" : "Active";
+                                    tone: 1;
+                                }
+                                if !vsp.active && vsp.accepting : KobanButton {
+                                    y: (parent.height - self.height) / 2;
+                                    label: "Use VSP";
+                                    variant: 1;
+                                    compact: true;
+                                    clicked => { root.select-vsp(idx); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    KobanInput {
+                        horizontal-stretch: 1;
+                        height: 36px;
+                        monospace: true;
+                        text <=> root.custom-vsp-input;
+                        placeholder: "Or enter a custom VSP URL: https://your-vsp.example.org";
+                        accepted(u) => {
+                            root.set-custom-vsp(u);
+                            root.custom-vsp-input = "";
+                        }
+                    }
+                    KobanButton {
+                        label: "Connect Custom VSP";
+                        variant: 1;
+                        compact: true;
+                        clicked => {
+                            root.set-custom-vsp(root.custom-vsp-input);
+                            root.custom-vsp-input = "";
+                        }
                     }
                 }
             }
@@ -106,35 +284,54 @@ export component StakingView inherits ScrollView {
                 padding: 22px;
                 spacing: 16px;
 
-                Text { text: "Auto-Staking"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+                    Text { text: "Auto-Staking"; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                    KobanPill {
+                        label: root.vsp-badge-label;
+                        tone: 2;
+                        show-dot: true;
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.show-vsp-picker = !root.show-vsp-picker;
+                                if root.show-vsp-picker && root.vsps.length == 0 {
+                                    root.sync-vsps();
+                                }
+                            }
+                        }
+                    }
+                }
 
                 HorizontalLayout {
                     spacing: 24px;
                     alignment: space-between;
 
                     // Left: Master Switch
-                    HorizontalLayout {
-                        spacing: 14px;
-                        VerticalLayout {
-                            spacing: 4px;
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text { text: "Automatic Staking"; color: Theme.text-primary; font-size: 14px; font-weight: 600; vertical-alignment: center; }
-                                KobanToggle {
-                                    checked <=> root.auto-staking-enabled;
-                                    accent: 0;
-                                    toggled => { root.toggle-auto-staking(); }
-                                }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: "Automatic Staking"; color: Theme.text-primary; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                            KobanToggle {
+                                checked <=> root.auto-staking-enabled;
+                                accent: 0;
+                                toggled => { root.toggle-auto-staking(); }
                             }
-                            Text {
-                                text: "Automatically buys tickets with mixed funds and pays VSP fees.";
-                                color: Theme.text-secondary;
-                                font-size: 12px;
-                            }
+                        }
+                        Text {
+                            text: "Automatically buys tickets with mixed funds and pays VSP fees.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
                         }
                     }
 
-                    // Center: Single Liquid Reserve input
+                    // Right: Single Liquid Reserve input
                     VerticalLayout {
                         spacing: 4px;
                         Text { text: "Liquid Reserve (DCR)"; color: Theme.text-secondary; font-size: 11px; font-weight: 600; }
@@ -155,16 +352,6 @@ export component StakingView inherits ScrollView {
                             }
                         }
                         Text { text: "Keep this amount spendable; stake the rest"; color: Theme.text-muted; font-size: 11px; }
-                    }
-
-                    // Right: Auto-VSP health pill
-                    VerticalLayout {
-                        alignment: center;
-                        KobanPill {
-                            label: root.vsp-badge-label;
-                            tone: 2;
-                            show-dot: true;
-                        }
                     }
                 }
             }
@@ -221,15 +408,16 @@ export component StakingView inherits ScrollView {
                     }
                 }
 
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                    Text { text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 1; }
-                    Text { text: "Ticket Hash"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 2; }
-                    Text { text: "Purchase Price"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 2; }
-                    Text { text: "VSP"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 2; }
-                    Text { text: "Fee Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 1; }
-                    Text { text: "Age"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; horizontal-stretch: 1; }
+                // Header row (exact 6-column grid matching ticket rows)
+                Rectangle {
+                    height: 20px;
+                    property <length> w: self.width - 24px;
+                    Text { x: 12px; width: parent.w * 0.14; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.14; width: parent.w * 0.21; height: parent.height; text: "Ticket Hash"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.35; width: parent.w * 0.19; height: parent.height; text: "Purchase Price"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.54; width: parent.w * 0.20; height: parent.height; text: "VSP"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.74; width: parent.w * 0.14; height: parent.height; text: "Fee Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.88; width: parent.w * 0.12; height: parent.height; text: "Age"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
                 }
 
                 Rectangle { height: 1px; background: Theme.border-subtle; }
@@ -271,30 +459,42 @@ export component StakingView inherits ScrollView {
                     }
                 }
 
-                for t in tickets : Rectangle {
-                    property <bool> visible-row:
-                        !hide-balances
-                        && (ticket-filter == 0
-                            || (ticket-filter == 1 && t.status-code == 0)
-                            || (ticket-filter == 2 && t.status-code == 1)
-                            || (ticket-filter == 3 && t.status-code == 2)
-                            || (ticket-filter == 4 && t.status-code == 3));
+                VerticalLayout {
+                    spacing: 0px;
 
-                    if visible-row : Rectangle {
-                        height: 48px;
-                        border-radius: Theme.radius-sm;
-                        background: row-ta.has-hover ? Theme.bg-hover : transparent;
-                        animate background { duration: 150ms; easing: ease-out; }
-                        row-ta := TouchArea { }
+                    for t in tickets : Rectangle {
+                        property <bool> visible-row:
+                            !hide-balances
+                            && (ticket-filter == 0
+                                || (ticket-filter == 1 && t.status-code == 0)
+                                || (ticket-filter == 2 && t.status-code == 1)
+                                || (ticket-filter == 3 && t.status-code == 2)
+                                || (ticket-filter == 4 && t.status-code == 3));
 
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
+                        height: self.visible-row ? 50px : 0px;
+                        visible: self.visible-row;
+                        clip: true;
 
-                            HorizontalLayout {
-                                horizontal-stretch: 1;
-                                alignment: start;
+                        if self.visible-row : Rectangle {
+                            x: 0px;
+                            y: 2px;
+                            width: parent.width;
+                            height: 46px;
+                            property <length> w: self.width - 24px;
+                            border-radius: Theme.radius-sm;
+                            background: row-ta.has-hover ? Theme.bg-hover : transparent;
+                            animate background { duration: 150ms; easing: ease-out; }
+                            row-ta := TouchArea { }
+
+                            Rectangle {
+                                x: 12px;
+                                y: 0px;
+                                width: parent.w * 0.14 - 6px;
+                                height: parent.height;
+                                clip: true;
+
                                 KobanPill {
+                                    x: 0px;
                                     y: (parent.height - self.height) / 2;
                                     label: t.status-label;
                                     tone: t.status-code == 0 ? 1
@@ -303,18 +503,64 @@ export component StakingView inherits ScrollView {
                                         : 4;
                                 }
                             }
-                            Text { horizontal-stretch: 2; text: t.short-hash; color: Theme.text-primary; font-family: Theme.font-mono; font-size: 12px; vertical-alignment: center; }
-                            Text { horizontal-stretch: 2; text: t.price-label; color: Theme.text-primary; font-size: 13px; vertical-alignment: center; }
-                            Text { horizontal-stretch: 2; text: t.vsp-host; color: Theme.text-secondary; font-size: 13px; vertical-alignment: center; }
                             Text {
-                                horizontal-stretch: 1;
+                                x: 12px + parent.w * 0.14;
+                                y: 0px;
+                                width: parent.w * 0.21 - 8px;
+                                height: parent.height;
+                                text: t.short-hash;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: 12px + parent.w * 0.35;
+                                y: 0px;
+                                width: parent.w * 0.19 - 8px;
+                                height: parent.height;
+                                text: t.price-label;
+                                color: Theme.text-primary;
+                                font-size: 13px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: 12px + parent.w * 0.54;
+                                y: 0px;
+                                width: parent.w * 0.20 - 8px;
+                                height: parent.height;
+                                text: t.vsp-host;
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: 12px + parent.w * 0.74;
+                                y: 0px;
+                                width: parent.w * 0.14 - 8px;
+                                height: parent.height;
                                 text: t.fee-paid ? "Paid ✓" : "Retry";
                                 color: t.fee-paid ? Theme.accent-mint : Theme.accent-danger;
                                 font-size: 12px;
                                 font-weight: 600;
+                                overflow: elide;
                                 vertical-alignment: center;
                             }
-                            Text { horizontal-stretch: 1; text: t.age; color: Theme.text-muted; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
+                            Text {
+                                x: 12px + parent.w * 0.88;
+                                y: 0px;
+                                width: parent.w * 0.12;
+                                height: parent.height;
+                                text: t.age;
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                overflow: elide;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }

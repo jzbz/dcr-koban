@@ -13,7 +13,7 @@ use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
     StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode, TicketRecord, TicketStatus,
-    TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, WalletSnapshot,
+    TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, VspOption, WalletSnapshot,
 };
 
 const RECEIVE_ADDR_POOL: &[&str] = &[
@@ -77,6 +77,68 @@ impl MockWalletEngine {
                 active_vsp_fee: "1.5%".to_string(),
                 active_vsp_uptime: "99.98%".to_string(),
                 auto_vsp: true,
+                available_vsps: vec![
+                    VspOption {
+                        url: "https://dcrvsp.com".to_string(),
+                        host: "dcrvsp.com".to_string(),
+                        fee_label: "1.5%".to_string(),
+                        uptime_label: "99.98%".to_string(),
+                        stats_label: "1,840 voting · 4.5% share".to_string(),
+                        accepting_tickets: true,
+                        active: true,
+                        recommended: true,
+                    },
+                    VspOption {
+                        url: "https://stakey.net".to_string(),
+                        host: "stakey.net".to_string(),
+                        fee_label: "1.0%".to_string(),
+                        uptime_label: "99.95%".to_string(),
+                        stats_label: "2,410 voting · 5.9% share".to_string(),
+                        accepting_tickets: true,
+                        active: false,
+                        recommended: false,
+                    },
+                    VspOption {
+                        url: "https://dcrpool.io".to_string(),
+                        host: "dcrpool.io".to_string(),
+                        fee_label: "1.2%".to_string(),
+                        uptime_label: "99.94%".to_string(),
+                        stats_label: "1,620 voting · 4.0% share".to_string(),
+                        accepting_tickets: true,
+                        active: false,
+                        recommended: false,
+                    },
+                    VspOption {
+                        url: "https://decredvoting.com".to_string(),
+                        host: "decredvoting.com".to_string(),
+                        fee_label: "2.0%".to_string(),
+                        uptime_label: "99.99%".to_string(),
+                        stats_label: "3,120 voting · 7.6% share".to_string(),
+                        accepting_tickets: true,
+                        active: false,
+                        recommended: false,
+                    },
+                    VspOption {
+                        url: "https://ultrapool.eu".to_string(),
+                        host: "ultrapool.eu".to_string(),
+                        fee_label: "1.8%".to_string(),
+                        uptime_label: "99.91%".to_string(),
+                        stats_label: "1,190 voting · 2.9% share".to_string(),
+                        accepting_tickets: true,
+                        active: false,
+                        recommended: false,
+                    },
+                    VspOption {
+                        url: "https://vsp.stakedcr.org".to_string(),
+                        host: "vsp.stakedcr.org".to_string(),
+                        fee_label: "2.5%".to_string(),
+                        uptime_label: "99.88%".to_string(),
+                        stats_label: "840 voting · 2.1% share".to_string(),
+                        accepting_tickets: true,
+                        active: false,
+                        recommended: false,
+                    },
+                ],
                 reward_series: {
                     let now = 1_800_000_000i64;
                     let day = 86_400i64;
@@ -534,6 +596,121 @@ impl MockWalletEngine {
         ))
     }
 
+    /// Selects a specific Voting Service Provider from the directory in Demo Mode.
+    ///
+    /// # Errors
+    /// Returns an error if the index is out of range or the VSP is closed.
+    pub fn select_vsp(&mut self, index: usize) -> Result<String, String> {
+        let Some(chosen) = self.snapshot.staking.available_vsps.get(index).cloned() else {
+            return Err("Selected VSP not found".to_string());
+        };
+        if !chosen.accepting_tickets {
+            return Err(format!(
+                "VSP {} is currently closed to new tickets",
+                chosen.host
+            ));
+        }
+        for v in &mut self.snapshot.staking.available_vsps {
+            v.active = v.url == chosen.url;
+        }
+        self.snapshot.staking.auto_vsp = false;
+        self.snapshot.staking.active_vsp_host = chosen.host.clone();
+        self.snapshot.staking.active_vsp_fee = chosen.fee_label.clone();
+        self.snapshot.staking.active_vsp_uptime = chosen.uptime_label.clone();
+        Ok(format!(
+            "Selected VSP {} ({} fee · {} uptime)",
+            chosen.host, chosen.fee_label, chosen.uptime_label
+        ))
+    }
+
+    /// Re-enables Koban's automatic recommended VSP selection in Demo Mode.
+    pub fn enable_auto_vsp(&mut self) -> String {
+        let best_idx = self
+            .snapshot
+            .staking
+            .available_vsps
+            .iter()
+            .position(|v| v.recommended)
+            .unwrap_or(0);
+        if let Some(best) = self.snapshot.staking.available_vsps.get(best_idx).cloned() {
+            for v in &mut self.snapshot.staking.available_vsps {
+                v.active = v.url == best.url;
+            }
+            self.snapshot.staking.auto_vsp = true;
+            self.snapshot.staking.active_vsp_host = best.host.clone();
+            self.snapshot.staking.active_vsp_fee = best.fee_label.clone();
+            self.snapshot.staking.active_vsp_uptime = best.uptime_label.clone();
+            return format!(
+                "Auto-VSP enabled: {} ({} fee · {} uptime)",
+                best.host, best.fee_label, best.uptime_label
+            );
+        }
+        self.snapshot.staking.auto_vsp = true;
+        "Auto-VSP enabled".to_string()
+    }
+
+    /// Refreshes the Demo Mode VSP directory summary.
+    pub fn sync_vsps(&self) -> String {
+        let count = self.snapshot.staking.available_vsps.len();
+        format!(
+            "Loaded {count} Decred VSPs · Active: {} ({} fee · {} uptime)",
+            self.snapshot.staking.active_vsp_host,
+            self.snapshot.staking.active_vsp_fee,
+            self.snapshot.staking.active_vsp_uptime
+        )
+    }
+
+    /// Connects a custom VSP URL in Demo Mode and adds it to the directory list.
+    ///
+    /// # Errors
+    /// Returns an error if the URL is empty.
+    pub fn set_custom_vsp(&mut self, raw_url: &str) -> Result<String, String> {
+        let trimmed = raw_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err("Enter a VSP URL (e.g. https://dcrvsp.com)".to_string());
+        }
+        let full_url = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+        let host = full_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .to_string();
+        for v in &mut self.snapshot.staking.available_vsps {
+            v.active = false;
+        }
+        if let Some(existing) = self
+            .snapshot
+            .staking
+            .available_vsps
+            .iter_mut()
+            .find(|v| v.host.eq_ignore_ascii_case(&host))
+        {
+            existing.active = true;
+            self.snapshot.staking.active_vsp_host = existing.host.clone();
+            self.snapshot.staking.active_vsp_fee = existing.fee_label.clone();
+            self.snapshot.staking.active_vsp_uptime = existing.uptime_label.clone();
+        } else {
+            self.snapshot.staking.available_vsps.push(VspOption {
+                url: full_url,
+                host: host.clone(),
+                fee_label: "1.5%".to_string(),
+                uptime_label: "100.00%".to_string(),
+                stats_label: "Custom VSP".to_string(),
+                accepting_tickets: true,
+                active: true,
+                recommended: false,
+            });
+            self.snapshot.staking.active_vsp_host = host.clone();
+            self.snapshot.staking.active_vsp_fee = "1.5%".to_string();
+            self.snapshot.staking.active_vsp_uptime = "100.00%".to_string();
+        }
+        self.snapshot.staking.auto_vsp = false;
+        Ok(format!("Configured custom VSP {host} (1.5% fee)"))
+    }
+
     /// Simulates purchasing one staking ticket immediately.
     ///
     /// # Errors
@@ -893,5 +1070,30 @@ mod tests {
             )
             .expect("send_dcr must parse decred: URI and adopt URI amount");
         assert!(sent.contains("1.25 DCR"));
+    }
+
+    #[test]
+    fn mock_vsp_selector_switches_between_directory_custom_and_auto() {
+        let mut engine = MockWalletEngine::new();
+        assert!(engine.snapshot().staking.available_vsps.len() >= 5);
+        assert!(engine.snapshot().staking.auto_vsp);
+
+        let sel_msg = engine.select_vsp(1).expect("select stakey.net");
+        assert!(sel_msg.contains("stakey.net"));
+        assert!(!engine.snapshot().staking.auto_vsp);
+        assert_eq!(engine.snapshot().staking.active_vsp_host, "stakey.net");
+        assert!(engine.snapshot().staking.available_vsps[1].active);
+        assert!(!engine.snapshot().staking.available_vsps[0].active);
+
+        let custom_msg = engine
+            .set_custom_vsp("vsp.example.org")
+            .expect("custom vsp");
+        assert!(custom_msg.contains("vsp.example.org"));
+        assert_eq!(engine.snapshot().staking.active_vsp_host, "vsp.example.org");
+
+        let auto_msg = engine.enable_auto_vsp();
+        assert!(auto_msg.contains("dcrvsp.com"));
+        assert!(engine.snapshot().staking.auto_vsp);
+        assert_eq!(engine.snapshot().staking.active_vsp_host, "dcrvsp.com");
     }
 }

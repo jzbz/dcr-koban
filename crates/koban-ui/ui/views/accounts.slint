@@ -19,7 +19,8 @@ export component AccountsView inherits ScrollView {
     property <int> renaming-index: -1;
     in-out property <string> rename-input: "";
 
-    content-width: self.width;
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
 
     VerticalLayout {
         padding: 28px;
@@ -34,12 +35,14 @@ export component AccountsView inherits ScrollView {
                 alignment: space-between;
 
                 VerticalLayout {
+                    horizontal-stretch: 1;
                     spacing: 2px;
                     Text { text: "BIP0044 Wallet Accounts"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
                     Text {
                         text: "Koban manages mixed and unmixed accounts automatically; add, rename, or export extended public keys anytime.";
                         color: Theme.text-secondary;
                         font-size: 12px;
+                        wrap: word-wrap;
                     }
                 }
 

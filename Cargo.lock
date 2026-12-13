@@ -4228,10 +4228,12 @@ dependencies = [
  "dcroxide-chainhash",
  "dcroxide-txscript",
  "dcroxide-wire",
+ "icu_normalizer",
  "koban-hw",
  "koban-node",
  "koban-services",
  "koban-tor",
+ "pbkdf2",
  "purse-config",
  "purse-ctx",
  "purse-dcrutil",
@@ -4246,6 +4248,7 @@ dependencies = [
  "purse-udb",
  "purse-wallet",
  "purse-wsrpc",
+ "sha2 0.11.3",
  "zeroize",
 ]
 

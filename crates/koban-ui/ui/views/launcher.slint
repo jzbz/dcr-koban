@@ -4,26 +4,31 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
-import { WalletListItem, HardwareDeviceItem } from "../types.slint";
-import { KobanLogo, IconSun, IconMoon } from "../icons.slint";
+import { WalletListItem, HardwareDeviceItem, SeedWordItem } from "../types.slint";
+import { KobanLogo, IconSun, IconMoon, SmoothCircle } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip } from "../components.slint";
 
 export component LauncherView inherits ScrollView {
     in property <[WalletListItem]> wallets;
     in property <[HardwareDeviceItem]> hardware-devices;
     in property <string> generated-mnemonic;
+    in-out property <int> seed-format: 0; // 0 = 24-Word BIP-39 (default), 1 = 33-Word Decred PGP
+    in property <[SeedWordItem]> seed-col-1;
+    in property <[SeedWordItem]> seed-col-2;
+    in property <[SeedWordItem]> seed-col-3;
     in property <int> verify-idx-1: 4;
-    in property <int> verify-idx-2: 21;
+    in property <int> verify-idx-2: 19;
     in property <string> status-error: "";
     in property <bool> has-active-wallet: false;
 
     callback open-wallet(int);
     callback open-demo();
     callback regenerate-seed();
-    /// (name, network_code, word1, word2, pass, confirm_pass)
-    callback create-wallet(string, int, string, string, string, string);
-    /// (name, network_code, seed_input, birthday_height_str, pass, confirm_pass)
-    callback restore-wallet(string, int, string, string, string, string);
+    callback set-seed-format(int);
+    /// (name, network_code, word1, word2, bip39_pass, bip39_pass_confirm, pass, confirm_pass)
+    callback create-wallet(string, int, string, string, string, string, string, string);
+    /// (name, network_code, seed_input, bip39_pass, birthday_str, pass, confirm_pass)
+    callback restore-wallet(string, int, string, string, string, string, string);
     /// (name, network_code, xpub)
     callback create-watch-only(string, int, string);
     callback scan-hardware();
@@ -40,16 +45,21 @@ export component LauncherView inherits ScrollView {
     in-out property <int> create-net: 1; // Default Testnet3 for safe first try; Mainnet is one click away
     in-out property <string> verify-word-1: "";
     in-out property <string> verify-word-2: "";
+    in-out property <string> create-bip39-pass: "";
+    in-out property <string> create-bip39-pass-confirm: "";
     in-out property <string> create-pass: "";
     in-out property <string> create-pass-confirm: "";
+    property <bool> show-create-advanced: false;
 
     // Restore form
     in-out property <string> restore-name: "Restored Wallet";
     in-out property <int> restore-net: 1;
     in-out property <string> restore-seed: "";
+    in-out property <string> restore-bip39-pass: "";
     in-out property <string> restore-birthday: "";
     in-out property <string> restore-pass: "";
     in-out property <string> restore-pass-confirm: "";
+    property <bool> show-restore-advanced: false;
 
     // Watch-only form
     in-out property <string> watch-name: "Watch Wallet";
@@ -61,7 +71,8 @@ export component LauncherView inherits ScrollView {
     in-out property <int> hw-net: 1;
     in-out property <int> hw-selected: 0;
 
-    content-width: self.width;
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
 
     VerticalLayout {
         padding: 36px;
@@ -238,10 +249,10 @@ export component LauncherView inherits ScrollView {
 
                                 HorizontalLayout {
                                     spacing: 12px;
-                                    Rectangle {
-                                        width: 10px; height: 10px; border-radius: 5px;
+                                    SmoothCircle {
+                                        width: 10px; height: 10px;
                                         y: (parent.height - self.height) / 2;
-                                        background: w.network-code == 0 ? Theme.accent-gold : Theme.accent-mint;
+                                        fill-color: w.network-code == 0 ? Theme.accent-gold : Theme.accent-mint;
                                     }
                                     VerticalLayout {
                                         alignment: center;
@@ -297,7 +308,7 @@ export component LauncherView inherits ScrollView {
                             }
                         }
 
-                        // 33-Word Recovery Seed Card
+                        // Numbered 3-Column Recovery Seed Card
                         Rectangle {
                             border-radius: Theme.radius-md;
                             background: Theme.bg-input;
@@ -306,22 +317,220 @@ export component LauncherView inherits ScrollView {
 
                             VerticalLayout {
                                 padding: 16px;
-                                spacing: 10px;
+                                spacing: 12px;
                                 HorizontalLayout {
                                     alignment: space-between;
-                                    Text { text: "33-Word Recovery Seed (write down offline)"; color: Theme.accent-gold; font-size: 12px; font-weight: 600; vertical-alignment: center; }
-                                    KobanButton {
-                                        label: "Regenerate";
-                                        variant: 1;
-                                        compact: true;
-                                        clicked => { root.regenerate-seed(); }
+                                    spacing: 10px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: root.seed-format == 0
+                                            ? "24-Word Recovery Seed (BIP-39 · write down in order)"
+                                            : "33-Word Recovery Seed (Decred PGP · write down in order)";
+                                        color: Theme.accent-gold;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                        vertical-alignment: center;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        KobanButton {
+                                            label: root.show-create-advanced ? "Advanced ▴" : "Advanced ▾";
+                                            variant: 2;
+                                            compact: true;
+                                            clicked => { root.show-create-advanced = !root.show-create-advanced; }
+                                        }
+                                        KobanButton {
+                                            label: "Regenerate";
+                                            variant: 1;
+                                            compact: true;
+                                            clicked => { root.regenerate-seed(); }
+                                        }
                                     }
                                 }
-                                Text {
-                                    text: root.generated-mnemonic;
-                                    color: Theme.text-primary;
-                                    font-family: Theme.font-mono;
-                                    font-size: 12px;
+
+                                // 3 numbered columns reading down (01..08 | 09..16 | 17..24, or 01..11 | 12..22 | 23..33)
+                                HorizontalLayout {
+                                    spacing: 10px;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 5px;
+                                        for item in root.seed-col-1 : Rectangle {
+                                            height: 26px;
+                                            border-radius: 6px;
+                                            background: Theme.bg-elevated;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                spacing: 6px;
+                                                Text {
+                                                    width: 26px;
+                                                    text: item.num;
+                                                    color: Theme.accent-gold;
+                                                    font-family: Theme.font-mono;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: item.word;
+                                                    color: Theme.text-primary;
+                                                    font-family: Theme.font-mono;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 5px;
+                                        for item in root.seed-col-2 : Rectangle {
+                                            height: 26px;
+                                            border-radius: 6px;
+                                            background: Theme.bg-elevated;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                spacing: 6px;
+                                                Text {
+                                                    width: 26px;
+                                                    text: item.num;
+                                                    color: Theme.accent-gold;
+                                                    font-family: Theme.font-mono;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: item.word;
+                                                    color: Theme.text-primary;
+                                                    font-family: Theme.font-mono;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 5px;
+                                        for item in root.seed-col-3 : Rectangle {
+                                            height: 26px;
+                                            border-radius: 6px;
+                                            background: Theme.bg-elevated;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                spacing: 6px;
+                                                Text {
+                                                    width: 26px;
+                                                    text: item.num;
+                                                    color: Theme.accent-gold;
+                                                    font-family: Theme.font-mono;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: item.word;
+                                                    color: Theme.text-primary;
+                                                    font-family: Theme.font-mono;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Collapsible Advanced Seed Options (BIP-39 Passphrase + 33-Word PGP Format)
+                        if root.show-create-advanced : Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: Theme.bg-elevated;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    Text { text: "Seed Mnemonic Format"; color: Theme.text-secondary; font-size: 12px; font-weight: 600; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        FilterChip {
+                                            label: "24-Word BIP-39 (Default · Hardware Compatible)";
+                                            active: root.seed-format == 0;
+                                            clicked => { root.set-seed-format(0); }
+                                        }
+                                        FilterChip {
+                                            label: "33-Word Decred PGP (Decrediton / dcrwallet)";
+                                            active: root.seed-format == 1;
+                                            clicked => {
+                                                root.create-bip39-pass = "";
+                                                root.create-bip39-pass-confirm = "";
+                                                root.set-seed-format(1);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.seed-format == 0 : VerticalLayout {
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 5px;
+                                            Text { text: "BIP-39 Seed Passphrase (Optional 25th Word)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                            KobanInput {
+                                                text <=> root.create-bip39-pass;
+                                                placeholder: "Optional — leave blank for standard 24-word seed";
+                                                password: true;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 5px;
+                                            Text { text: "Confirm BIP-39 Passphrase"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                            KobanInput {
+                                                text <=> root.create-bip39-pass-confirm;
+                                                placeholder: "Re-enter BIP-39 passphrase if set";
+                                                password: true;
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: "Mixed cryptographically into your BIP-39 seed (compatible with Trezor & Ledger). Unlike your local wallet encryption passphrase below, a forgotten BIP-39 passphrase cannot be recovered — back it up safely alongside your 24 words.";
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                if root.seed-format == 1 : Text {
+                                    text: "Classic 33-word Decred PGP wordlist encoding 256-bit entropy directly (compatible with dcrwallet and Decrediton; does not use a BIP-39 seed passphrase).";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
                                     wrap: word-wrap;
                                 }
                             }
@@ -370,6 +579,8 @@ export component LauncherView inherits ScrollView {
                                     root.create-net,
                                     root.verify-word-1,
                                     root.verify-word-2,
+                                    root.create-bip39-pass,
+                                    root.create-bip39-pass-confirm,
                                     root.create-pass,
                                     root.create-pass-confirm
                                 );
@@ -404,14 +615,49 @@ export component LauncherView inherits ScrollView {
 
                         VerticalLayout {
                             spacing: 6px;
-                            Text { text: "33-Word PGP Mnemonic or 64-Character Hex Seed"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
-                            KobanInput { text <=> root.restore-seed; placeholder: "Paste 33 words separated by spaces or hex seed..."; }
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 10px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "Recovery Seed (24-Word BIP-39, 33-Word Decred PGP, or Hex)";
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea {
+                                    width: 174px;
+                                    height: 20px;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.show-restore-advanced = !root.show-restore-advanced; }
+                                    Text {
+                                        text: root.show-restore-advanced ? "Hide BIP-39 Passphrase ▴" : "BIP-39 Passphrase ▾";
+                                        color: Theme.accent-gold;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            KobanInput { text <=> root.restore-seed; placeholder: "Paste 24-word BIP-39 phrase, 33-word Decred PGP phrase, or 64-char hex seed..."; }
+                        }
+
+                        if root.show-restore-advanced : VerticalLayout {
+                            spacing: 6px;
+                            Text { text: "BIP-39 Seed Passphrase (Optional 25th Word — BIP-39 seeds only)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                            KobanInput {
+                                text <=> root.restore-bip39-pass;
+                                placeholder: "Leave blank unless this BIP-39 seed was created with a passphrase";
+                                password: true;
+                            }
                         }
 
                         VerticalLayout {
                             spacing: 6px;
-                            Text { text: "Birthday Block Height (Optional — speeds up initial SPV rescan)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
-                            KobanInput { text <=> root.restore-birthday; placeholder: "Leave blank to scan from genesis (e.g. 950000)"; }
+                            Text { text: "Wallet Birthday — Date or Block Height (Optional — speeds up initial SPV rescan)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                            KobanInput { text <=> root.restore-birthday; placeholder: "YYYY-MM-DD (e.g. 2025-04-15) or block height (e.g. 950,000) — steps back safely"; }
                         }
 
                         HorizontalLayout {
@@ -438,6 +684,7 @@ export component LauncherView inherits ScrollView {
                                     root.restore-name,
                                     root.restore-net,
                                     root.restore-seed,
+                                    root.restore-bip39-pass,
                                     root.restore-birthday,
                                     root.restore-pass,
                                     root.restore-pass-confirm
@@ -492,7 +739,9 @@ export component LauncherView inherits ScrollView {
 
                         HorizontalLayout {
                             alignment: space-between;
+                            spacing: 16px;
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 spacing: 2px;
                                 Text { text: "Trezor & Ledger Hardware Wallets"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
                                 Text { text: "Connect via USB (Trezor Bridge / USB HID, or open the Decred app on Ledger). Keys never leave your device."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }

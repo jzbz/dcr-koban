@@ -33,7 +33,8 @@ export component SettingsView inherits ScrollView {
     callback toggle-strict-privacy();
     callback refresh-rate();
 
-    content-width: self.width;
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
 
     VerticalLayout {
         padding: 28px;
@@ -44,12 +45,14 @@ export component SettingsView inherits ScrollView {
         KobanCard {
             HorizontalLayout {
                 padding: 20px;
+                spacing: 16px;
                 alignment: space-between;
 
                 VerticalLayout {
+                    horizontal-stretch: 1;
                     spacing: 4px;
                     Text { text: "Appearance"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
-                    Text { text: "Switch between Obsidian & Koban Gold dark mode and Washi & Ink light mode."; color: Theme.text-secondary; font-size: 12px; }
+                    Text { text: "Switch between Obsidian & Koban Gold dark mode and Washi & Ink light mode."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                 }
 
                 HorizontalLayout {
@@ -76,13 +79,16 @@ export component SettingsView inherits ScrollView {
 
                 HorizontalLayout {
                     alignment: space-between;
+                    spacing: 16px;
                     VerticalLayout {
+                        horizontal-stretch: 1;
                         spacing: 4px;
                         Text { text: "Chain Synchronization"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
                         Text {
                             text: "SPV is recommended for instant startup and minimal disk usage; opt into a managed dcroxide full node anytime.";
                             color: Theme.text-secondary;
                             font-size: 12px;
+                            wrap: word-wrap;
                         }
                     }
                     KobanPill {
@@ -148,7 +154,9 @@ export component SettingsView inherits ScrollView {
 
                 HorizontalLayout {
                     alignment: space-between;
+                    spacing: 16px;
                     VerticalLayout {
+                        horizontal-stretch: 1;
                         spacing: 4px;
                         Text { text: "Network Privacy & Tor"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
                         Text {
@@ -233,13 +241,16 @@ export component SettingsView inherits ScrollView {
 
                 if tor-mode != 0 : HorizontalLayout {
                     alignment: space-between;
+                    spacing: 16px;
                     VerticalLayout {
+                        horizontal-stretch: 1;
                         spacing: 2px;
                         Text { text: "Tor Stream Isolation"; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
                         Text {
                             text: "Assign distinct circuits across SPV peers, VSPs, Politeia, and managed dcroxide streams.";
                             color: Theme.text-secondary;
                             font-size: 12px;
+                            wrap: word-wrap;
                         }
                     }
                     KobanToggle {
@@ -254,10 +265,12 @@ export component SettingsView inherits ScrollView {
 
                 HorizontalLayout {
                     alignment: space-between;
+                    spacing: 16px;
                     VerticalLayout {
+                        horizontal-stretch: 1;
                         spacing: 2px;
                         Text { text: "External Block Explorer"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
-                        Text { text: "Used for transaction links in the detail drawer (disabled automatically in Strict Privacy Mode)."; color: Theme.text-secondary; font-size: 12px; }
+                        Text { text: "Used for transaction links in the detail drawer (disabled automatically in Strict Privacy Mode)."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                     }
                     HorizontalLayout {
                         spacing: 8px;
@@ -270,10 +283,12 @@ export component SettingsView inherits ScrollView {
 
                 HorizontalLayout {
                     alignment: space-between;
+                    spacing: 16px;
                     VerticalLayout {
+                        horizontal-stretch: 1;
                         spacing: 2px;
                         Text { text: "Strict Privacy Mode"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
-                        Text { text: "Disable optional fiat exchange rates, Politeia sync, and external block explorer links."; color: Theme.text-secondary; font-size: 12px; }
+                        Text { text: "Disable optional fiat exchange rates, Politeia sync, and external block explorer links."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                     }
                     HorizontalLayout {
                         spacing: 10px;

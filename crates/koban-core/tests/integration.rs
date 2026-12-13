@@ -202,13 +202,14 @@ fn backup_verification_and_restore_from_seed_roundtrip() {
     let dir = unique_test_dir("backup-restore");
     let registry = WalletRegistry::new(dir.clone());
     let seed = GeneratedSeed::generate().expect("generate seed");
+    let master_seed = seed.derive_wallet_seed("").expect("derive master seed");
     let mnemonic = seed.mnemonic.clone();
 
     let orig = PurseSession::create_new(
         &registry,
         "Original Wallet",
         NetworkKind::Simnet,
-        seed.bytes.as_bytes(),
+        master_seed.as_bytes(),
         b"backup-pass-123",
         false,
         None,
@@ -220,7 +221,7 @@ fn backup_verification_and_restore_from_seed_roundtrip() {
     assert!(backup_msg.contains("BLAKE-256"));
     drop(orig);
 
-    // Restore from the 33-word PGP mnemonic into a second wallet and verify identical deterministic address.
+    // Restore from the 24-word BIP-39 mnemonic into a second wallet and verify identical deterministic address.
     let restored = PurseSession::restore_from_seed(
         &registry,
         "Restored Wallet",

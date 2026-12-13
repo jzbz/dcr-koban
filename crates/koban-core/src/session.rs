@@ -72,10 +72,13 @@ use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
     SendPreview, StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode, TicketRecord,
-    TicketStatus, TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, WalletSnapshot,
+    TicketStatus, TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, VspOption, WalletSnapshot,
     format_transactions_csv, format_with_commas, parse_decred_uri,
 };
-use crate::wallets::{NetworkKind, WalletEntry, WalletRegistry, decode_seed_input};
+use crate::wallets::{
+    BIRTHDAY_HEIGHT_SAFETY_BLOCKS, NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday,
+    WalletEntry, WalletRegistry, decode_restore_seed_input,
+};
 
 /// Live mutable sync telemetry updated by `purse-spv::Notifications`.
 #[derive(Debug, Clone)]
@@ -137,6 +140,8 @@ pub struct PurseSession {
     tb_thread: Option<JoinHandle<()>>,
     active_vsp: Option<VspListing>,
     active_vsp_client: Option<Arc<VspClient>>,
+    discovered_vsps: Vec<VspListing>,
+    auto_vsp: bool,
     proposals: Vec<GovernanceProposal>,
     proposal_vote_bits: BTreeMap<String, (u64, u64)>,
     cached_passphrase: Option<Zeroizing<Vec<u8>>>,
@@ -195,7 +200,12 @@ impl PurseSession {
             )
             .map_err(|err| format!("Failed to create wallet: {err}"))?;
 
-        // Stamp current UTC time as wallet birthday so new wallets skip genesis cfilters.
+        // Upgrade newly created wallets to SLIP-0044 coin type (`m/44'/42'/0'`
+        // on Mainnet, matching Trezor, Ledger, paper.dcr.pw, and modern dcrwallet).
+        let _ = wallet.upgrade_to_slip0044_coin_type();
+
+        // Stamp 24h prior to current UTC time as wallet birthday so new wallets
+        // skip historical cfilters while tolerating peer/local clock skew.
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -205,7 +215,7 @@ impl PurseSession {
             set_from_time: true,
             hash: Hash32::default(),
             height: 0,
-            time: now_secs,
+            time: now_secs.saturating_sub(NEW_WALLET_SAFETY_SECS),
         };
         let _ = wallet.set_birth_state(&birth);
 
@@ -228,14 +238,15 @@ impl PurseSession {
             liquid_reserve_atoms: Atoms::from_dcr_cents(500, 0).0,
             hardware_vendor: None,
             hardware_model: None,
+            preferred_vsp_url: None,
         };
         Ok(Self::finish_open(
             entry, params, loader, wallet, start_spv, on_update,
         ))
     }
 
-    /// Restores a wallet from a 33-word PGP mnemonic or hex seed string, with
-    /// an optional birthday block height to skip scanning earlier history.
+    /// Restores a wallet from a 24-word BIP-39 mnemonic, 33-word Decred PGP
+    /// mnemonic, or hex seed, with an optional birthday block height.
     ///
     /// # Errors
     /// Returns a user-facing error if the seed, birthday, or passphrase is invalid.
@@ -250,10 +261,37 @@ impl PurseSession {
         start_spv: bool,
         on_update: Option<Sender<()>>,
     ) -> Result<Self, String> {
+        let birthday = birthday_height
+            .map(|h| WalletBirthday::Height(h.saturating_sub(BIRTHDAY_HEIGHT_SAFETY_BLOCKS)));
+        Self::restore_from_seed_with_options(
+            registry, name, network, seed_input, "", birthday, priv_pass, start_spv, on_update,
+        )
+    }
+
+    /// Restores a wallet from a 12–24 word BIP-39 mnemonic (with optional
+    /// `bip39_passphrase`), 33-word Decred PGP mnemonic, or raw hex seed, with
+    /// an optional [`WalletBirthday`] (block height or UTC timestamp, already
+    /// stepped back by Koban's safety lookback margin).
+    ///
+    /// # Errors
+    /// Returns a user-facing error if the seed, BIP-39 passphrase, or private
+    /// encryption passphrase is invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_from_seed_with_options(
+        registry: &WalletRegistry,
+        name: &str,
+        network: NetworkKind,
+        seed_input: &str,
+        bip39_passphrase: &str,
+        birthday: Option<WalletBirthday>,
+        priv_pass: &[u8],
+        start_spv: bool,
+        on_update: Option<Sender<()>>,
+    ) -> Result<Self, String> {
         if priv_pass.len() < 4 {
             return Err("Private passphrase must be at least 4 characters".to_string());
         }
-        let seed_bytes = decode_seed_input(seed_input)?;
+        let (seed_bytes, is_bip39) = decode_restore_seed_input(seed_input, bip39_passphrase)?;
         let (slug, dir_path) = registry.prepare_wallet_dir(name, network)?;
         let params = network.chain_params();
         let loader = Arc::new(Loader::new(
@@ -270,13 +308,28 @@ impl PurseSession {
             )
             .map_err(|err| format!("Failed to restore wallet: {err}"))?;
 
-        if let Some(height) = birthday_height {
-            let birth = BirthState {
-                set_from_height: true,
-                set_from_time: false,
-                hash: Hash32::default(),
-                height,
-                time: 0,
+        // BIP-39 wallets (Koban, Trezor, Ledger, paper.dcr.pw) always derive
+        // SLIP-0044 (`m/44'/42'/0'` on Mainnet / `m/44'/1'/0'` on Testnet3).
+        if is_bip39 {
+            let _ = wallet.upgrade_to_slip0044_coin_type();
+        }
+
+        if let Some(bday) = birthday {
+            let birth = match bday {
+                WalletBirthday::Height(height) => BirthState {
+                    set_from_height: true,
+                    set_from_time: false,
+                    hash: Hash32::default(),
+                    height,
+                    time: 0,
+                },
+                WalletBirthday::Time(time) => BirthState {
+                    set_from_height: false,
+                    set_from_time: true,
+                    hash: Hash32::default(),
+                    height: 0,
+                    time,
+                },
             };
             let _ = wallet.set_birth_state(&birth);
         }
@@ -300,6 +353,7 @@ impl PurseSession {
             liquid_reserve_atoms: Atoms::from_dcr_cents(500, 0).0,
             hardware_vendor: None,
             hardware_model: None,
+            preferred_vsp_url: None,
         };
         Ok(Self::finish_open(
             entry, params, loader, wallet, start_spv, on_update,
@@ -346,6 +400,7 @@ impl PurseSession {
             liquid_reserve_atoms: 0,
             hardware_vendor: None,
             hardware_model: None,
+            preferred_vsp_url: None,
         };
         Ok(Self::finish_open(
             entry, params, loader, wallet, start_spv, on_update,
@@ -401,6 +456,7 @@ impl PurseSession {
             liquid_reserve_atoms: 0,
             hardware_vendor: Some(info.vendor.as_str().to_string()),
             hardware_model: Some(info.model),
+            preferred_vsp_url: None,
         };
         Ok(Self::finish_open(
             entry, params, loader, wallet, start_spv, on_update,
@@ -467,6 +523,7 @@ impl PurseSession {
         let auto_mix_enabled = entry.auto_mix && !entry.watch_only;
         let auto_staking_enabled = entry.auto_stake && !entry.watch_only;
         let liquid_reserve = Atoms(entry.liquid_reserve_atoms.max(0));
+        let auto_vsp = entry.preferred_vsp_url.is_none();
         Self {
             entry,
             params,
@@ -487,6 +544,8 @@ impl PurseSession {
             tb_thread: None,
             active_vsp: None,
             active_vsp_client: None,
+            discovered_vsps: Vec::new(),
+            auto_vsp,
             proposals: Vec::new(),
             proposal_vote_bits: BTreeMap::new(),
             cached_passphrase: None,
@@ -1078,7 +1137,7 @@ impl PurseSession {
     }
 
     fn persist_meta(&self) -> Result<(), String> {
-        WalletRegistry::write_wallet_meta_full(
+        WalletRegistry::write_wallet_meta_with_vsp(
             &self.entry.dir_path,
             &self.entry.name,
             self.entry.watch_only,
@@ -1087,30 +1146,21 @@ impl PurseSession {
             self.liquid_reserve.0,
             self.entry.hardware_vendor.as_deref(),
             self.entry.hardware_model.as_deref(),
+            self.entry.preferred_vsp_url.as_deref(),
         )
     }
 
-    /// Discovers healthy low-fee VSPs from `https://api.decred.org/?c=vsp`,
-    /// auto-selects the healthiest decentralized provider, syncs managed
-    /// tickets, and revokes any expired/missed tickets when unlocked.
-    ///
-    /// # Errors
-    /// Returns an error on Simnet (no public VSP registry) or network failure.
-    pub fn sync_vsps(&mut self) -> Result<String, String> {
-        if self.entry.network == NetworkKind::Simnet {
-            return Err(
-                "Simnet has no public VSP directory — add a local vspd URL in Manage VSPs"
-                    .to_string(),
-            );
-        }
-        let dial = self.active_dial_fn()?;
-        let listings = fetch_vsp_registry(self.entry.network.dir_name(), dial.as_ref())?;
-        let best = select_best_vsp(&listings)
-            .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
-            .clone();
-        self.activate_vsp_listing(best.clone())?;
+    fn sort_vsp_listings(listings: &mut [VspListing]) {
+        listings.sort_by(|a, b| {
+            b.accepting_tickets
+                .cmp(&a.accepting_tickets)
+                .then_with(|| a.fee_percent.total_cmp(&b.fee_percent))
+                .then_with(|| b.uptime.total_cmp(&a.uptime))
+                .then_with(|| a.host.cmp(&b.host))
+        });
+    }
 
-        // Sync managed & unprocessed tickets with the selected VSP.
+    fn sync_vsp_tickets(&self) -> usize {
         let ctx = Ctx::background();
         let mut synced_tickets = 0usize;
         if let Some(ref client) = self.active_vsp_client {
@@ -1129,6 +1179,56 @@ impl PurseSession {
                 }
             }
         }
+        synced_tickets
+    }
+
+    /// Discovers public Decred VSPs from `https://api.decred.org/?c=vsp`,
+    /// preserves any user-pinned VSP or auto-selects the healthiest low-fee
+    /// provider when Auto-VSP is active, and syncs managed tickets.
+    ///
+    /// # Errors
+    /// Returns an error on Simnet (no public VSP registry) or network failure.
+    pub fn sync_vsps(&mut self) -> Result<String, String> {
+        if self.entry.network == NetworkKind::Simnet {
+            return Err(
+                "Simnet has no public VSP directory — enter a local vspd URL in Choose VSP"
+                    .to_string(),
+            );
+        }
+        let dial = self.active_dial_fn()?;
+        let mut listings = fetch_vsp_registry(self.entry.network.dir_name(), dial.as_ref())?;
+        Self::sort_vsp_listings(&mut listings);
+        self.discovered_vsps = listings;
+
+        let chosen = if !self.auto_vsp
+            && let Some(ref pinned) = self.entry.preferred_vsp_url
+        {
+            let pinned_clean = pinned
+                .trim()
+                .trim_end_matches('/')
+                .trim_start_matches("https://")
+                .trim_start_matches("http://");
+            if let Some(found) = self.discovered_vsps.iter().find(|v| {
+                v.url.eq_ignore_ascii_case(pinned.trim_end_matches('/'))
+                    || v.host.eq_ignore_ascii_case(pinned_clean)
+            }) {
+                found.clone()
+            } else if let Ok(custom) = fetch_vsp_info(pinned, dial.as_ref()) {
+                self.discovered_vsps.push(custom.clone());
+                custom
+            } else {
+                select_best_vsp(&self.discovered_vsps)
+                    .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
+                    .clone()
+            }
+        } else {
+            select_best_vsp(&self.discovered_vsps)
+                .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
+                .clone()
+        };
+
+        self.activate_vsp_listing(chosen.clone())?;
+        let synced_tickets = self.sync_vsp_tickets();
         let ticket_note = if synced_tickets > 0 {
             format!(
                 " · synced {} ticket(s)",
@@ -1138,7 +1238,60 @@ impl PurseSession {
             String::new()
         };
         Ok(format!(
-            "Auto-VSP ready: {} ({:.1}% fee · {:.2}% uptime){ticket_note}",
+            "Loaded {} Decred VSPs · Active: {} ({:.1}% fee · {:.2}% uptime){ticket_note}",
+            self.discovered_vsps.len(),
+            chosen.host,
+            chosen.fee_percent,
+            chosen.uptime * 100.0
+        ))
+    }
+
+    /// Selects a specific VSP from the discovered Decred VSP directory.
+    ///
+    /// # Errors
+    /// Returns an error if the index is out of range, the VSP is closed, or
+    /// client registration fails.
+    pub fn select_vsp(&mut self, index: usize) -> Result<String, String> {
+        let Some(listing) = self.discovered_vsps.get(index).cloned() else {
+            return Err("Selected VSP not found — refresh the VSP directory".to_string());
+        };
+        if !listing.accepting_tickets {
+            return Err(format!(
+                "VSP {} is currently closed to new tickets",
+                listing.host
+            ));
+        }
+        let host = listing.host.clone();
+        let fee = listing.fee_percent;
+        let uptime = listing.uptime * 100.0;
+        self.activate_vsp_listing(listing.clone())?;
+        self.auto_vsp = false;
+        self.entry.preferred_vsp_url = Some(listing.url);
+        let _ = self.persist_meta();
+        let _ = self.sync_vsp_tickets();
+        Ok(format!(
+            "Selected VSP {host} ({fee:.1}% fee · {uptime:.2}% uptime)"
+        ))
+    }
+
+    /// Re-enables automatic selection of the healthiest low-fee Decred VSP.
+    ///
+    /// # Errors
+    /// Returns an error if the VSP registry cannot be reached or no open VSP exists.
+    pub fn enable_auto_vsp(&mut self) -> Result<String, String> {
+        self.auto_vsp = true;
+        self.entry.preferred_vsp_url = None;
+        let _ = self.persist_meta();
+        if self.discovered_vsps.is_empty() {
+            return self.sync_vsps();
+        }
+        let best = select_best_vsp(&self.discovered_vsps)
+            .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
+            .clone();
+        self.activate_vsp_listing(best.clone())?;
+        let _ = self.sync_vsp_tickets();
+        Ok(format!(
+            "Auto-VSP enabled: {} ({:.1}% fee · {:.2}% uptime)",
             best.host,
             best.fee_percent,
             best.uptime * 100.0
@@ -1154,7 +1307,19 @@ impl PurseSession {
         let listing = fetch_vsp_info(vsp_url, dial.as_ref())?;
         let host = listing.host.clone();
         let fee = listing.fee_percent;
-        self.activate_vsp_listing(listing)?;
+        self.activate_vsp_listing(listing.clone())?;
+        self.auto_vsp = false;
+        self.entry.preferred_vsp_url = Some(listing.url.clone());
+        if let Some(existing) = self
+            .discovered_vsps
+            .iter_mut()
+            .find(|v| v.host.eq_ignore_ascii_case(&host))
+        {
+            *existing = listing;
+        } else {
+            self.discovered_vsps.push(listing);
+        }
+        let _ = self.persist_meta();
         Ok(format!("Configured VSP {host} ({fee:.1}% fee)"))
     }
 
@@ -2653,11 +2818,40 @@ impl PurseSession {
                 format!("{:.2}%", v.uptime * 100.0),
             ),
             None => (
-                "Auto-VSP (click Sync VSPs)".to_string(),
+                self.entry
+                    .preferred_vsp_url
+                    .as_deref()
+                    .map(|u| {
+                        u.trim_start_matches("https://")
+                            .trim_start_matches("http://")
+                            .trim_end_matches('/')
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "Auto-VSP (click Choose VSP)".to_string()),
                 "—".to_string(),
                 "—".to_string(),
             ),
         };
+        let recommended_host = select_best_vsp(&self.discovered_vsps).map(|v| v.host.as_str());
+        let active_host_opt = self.active_vsp.as_ref().map(|v| v.host.as_str());
+        let available_vsps: Vec<VspOption> = self
+            .discovered_vsps
+            .iter()
+            .map(|v| VspOption {
+                url: v.url.clone(),
+                host: v.host.clone(),
+                fee_label: format!("{:.1}%", v.fee_percent),
+                uptime_label: format!("{:.2}%", v.uptime * 100.0),
+                stats_label: format!(
+                    "{} voting · {:.1}% share",
+                    format_with_commas(v.voting_tickets),
+                    v.network_share * 100.0
+                ),
+                accepting_tickets: v.accepting_tickets,
+                active: active_host_opt.is_some_and(|h| h.eq_ignore_ascii_case(&v.host)),
+                recommended: recommended_host.is_some_and(|h| h.eq_ignore_ascii_case(&v.host)),
+            })
+            .collect();
 
         let arti_status = self.arti_bridge.as_ref().map(ArtiBridge::status);
         let arti_bootstrap_pct = arti_status.as_ref().map(|s| s.bootstrap_pct).unwrap_or(
@@ -2753,7 +2947,8 @@ impl PurseSession {
                 active_vsp_host: vsp_host,
                 active_vsp_fee: vsp_fee,
                 active_vsp_uptime: vsp_uptime,
-                auto_vsp: true,
+                auto_vsp: self.auto_vsp,
+                available_vsps,
                 reward_series,
             },
             network: NetworkPrivacyConfig {
@@ -3830,6 +4025,38 @@ mod tests {
             session.tb_cancel.is_some(),
             "active ticket buyer must be restarted with the new passphrase"
         );
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bip39_restore_matches_paper_dcr_pw_and_hardware_slip0044_address() {
+        let dir = std::env::temp_dir().join(format!("koban-bip39-oracle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let session = PurseSession::restore_from_seed_with_options(
+            &registry,
+            "BIP39 Oracle",
+            NetworkKind::Mainnet,
+            mnemonic,
+            "TREZOR",
+            Some(WalletBirthday::Time(1_700_000_000)),
+            b"local-pass-1234",
+            false,
+            None,
+        )
+        .expect("restore BIP-39 wallet with passphrase");
+
+        assert_eq!(
+            session.snapshot().receive_address,
+            "Dsn1KktBp4eWd7JSPt1HYkLdPbgtEvqZLsj",
+            "first SLIP-0044 Mainnet receive address must match Trezor / Ledger / paper.dcr.pw"
+        );
+        let birth = session.wallet.birth_state().unwrap().expect("birth state");
+        assert!(birth.set_from_time);
+        assert_eq!(birth.time, 1_700_000_000);
 
         drop(session);
         let _ = fs::remove_dir_all(&dir);

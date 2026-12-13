@@ -30,6 +30,17 @@ export struct TicketRow {
     age: string,
 }
 
+export struct VspRow {
+    url: string,
+    host: string,
+    fee-label: string,
+    uptime-label: string,
+    stats-label: string,
+    accepting: bool,
+    active: bool,
+    recommended: bool,
+}
+
 export struct ProposalRow {
     token: string,
     title: string,
@@ -99,6 +110,11 @@ export struct HardwareDeviceItem {
     label: string,
     transport: string,
     firmware: string,
+}
+
+export struct SeedWordItem {
+    num: string,
+    word: string,
 }
 
 export struct RewardChartSeries {

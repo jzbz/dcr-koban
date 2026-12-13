@@ -9,12 +9,15 @@
 //! dependencies so the wallet logic remains cleanly testable, deterministic,
 //! and strictly aligned with `dcr-purse`'s synchronous OS-thread architecture.
 
+pub mod bip39;
+mod bip39_english;
 pub mod mock;
 pub mod session;
 pub mod settings;
 pub mod types;
 pub mod wallets;
 
+pub use bip39::{SeedFormat, entropy_to_bip39_words, validate_and_derive_bip39_seed};
 pub use koban_hw::{
     DerivationPath, HardwareDeviceInfo, HardwareNetwork, HardwareSignTxRequest, HardwareSignedTx,
     HardwareSigner, HardwareTransportKind, HardwareVendor, enumerate_devices, open_device,
@@ -27,7 +30,11 @@ pub use types::{
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ParsedPaymentUri,
     ProposalStatus, SendPreview, StakingConfig, StakingRangeChart, StakingRewardSeries,
     SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TorMode, TreasurySpend, TxKind,
-    TxRecord, VoteChoice, WalletSnapshot, format_transactions_csv, format_with_commas,
+    TxRecord, VoteChoice, VspOption, WalletSnapshot, format_transactions_csv, format_with_commas,
     parse_decred_uri,
 };
-pub use wallets::{GeneratedSeed, NetworkKind, WalletEntry, WalletRegistry, decode_seed_input};
+pub use wallets::{
+    BIRTHDAY_DATE_SAFETY_SECS, BIRTHDAY_HEIGHT_SAFETY_BLOCKS, GeneratedSeed,
+    NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday, WalletEntry, WalletRegistry,
+    decode_restore_seed_input, decode_seed_input, parse_birthday_input,
+};
