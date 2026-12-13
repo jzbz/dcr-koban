@@ -22,6 +22,9 @@ pub use koban_hw::{
     DerivationPath, HardwareDeviceInfo, HardwareNetwork, HardwareSignTxRequest, HardwareSignedTx,
     HardwareSigner, HardwareTransportKind, HardwareVendor, enumerate_devices, open_device,
 };
+pub use koban_services::dcrtime::{
+    HashedTarget, normalize_sha256_hex, resolve_target_digest, short_hex_id,
+};
 pub use mock::MockWalletEngine;
 pub use session::PurseSession;
 pub use settings::AppSettings;
@@ -29,8 +32,9 @@ pub use types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ParsedPaymentUri,
     ProposalStatus, SendPreview, StakingConfig, StakingRangeChart, StakingRewardSeries,
-    SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TorMode, TreasurySpend, TxKind,
-    TxRecord, VoteChoice, VspOption, WalletSnapshot, format_transactions_csv, format_with_commas,
+    SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TimestampRecord, TimestampStatus,
+    TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, VspOption, WalletSnapshot,
+    format_byte_size, format_transactions_csv, format_utc_timestamp, format_with_commas,
     parse_decred_uri,
 };
 pub use wallets::{

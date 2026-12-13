@@ -33,6 +33,11 @@ use koban_hw::{
     PrevTxData,
 };
 use koban_node::{ManagedNodeConfig, ManagedNodeSupervisor};
+use koban_services::dcrtime::{
+    DCRTIME_MAINNET_HOST, DCRTIME_MAINNET_URL, DCRTIME_TESTNET_HOST, DCRTIME_TESTNET_URL,
+    DcrtimeAnchorState, DcrtimeDigestReport, parse_and_verify_proof_json, resolve_target_digest,
+    short_hex_id, timestamp_digests, verify_digests,
+};
 use koban_services::politeia::{
     PoliteiaCastVote, PoliteiaVoteStatus, cast_ballot, fetch_proposals, fetch_vote_details,
 };
@@ -72,8 +77,9 @@ use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
     SendPreview, StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode, TicketRecord,
-    TicketStatus, TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, VspOption, WalletSnapshot,
-    format_transactions_csv, format_with_commas, parse_decred_uri,
+    TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord,
+    VoteChoice, VspOption, WalletSnapshot, format_transactions_csv, format_with_commas,
+    parse_decred_uri,
 };
 use crate::wallets::{
     BIRTHDAY_HEIGHT_SAFETY_BLOCKS, NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday,
@@ -162,6 +168,7 @@ pub struct PurseSession {
     external_rpc_pass: Zeroizing<String>,
     external_rpc_cert_path: String,
     usd_cents_per_dcr: u64,
+    timestamps: Vec<TimestampRecord>,
     last_backup_label: String,
 }
 
@@ -524,6 +531,7 @@ impl PurseSession {
         let auto_staking_enabled = entry.auto_stake && !entry.watch_only;
         let liquid_reserve = Atoms(entry.liquid_reserve_atoms.max(0));
         let auto_vsp = entry.preferred_vsp_url.is_none();
+        let timestamps = Self::load_timestamps(&entry.dir_path);
         Self {
             entry,
             params,
@@ -566,6 +574,7 @@ impl PurseSession {
             external_rpc_pass: Zeroizing::new(String::new()),
             external_rpc_cert_path: String::new(),
             usd_cents_per_dcr: 0,
+            timestamps,
             last_backup_label: "Not yet backed up".to_string(),
         }
     }
@@ -2654,6 +2663,265 @@ impl PurseSession {
         ))
     }
 
+    fn load_timestamps(wallet_dir: &std::path::Path) -> Vec<TimestampRecord> {
+        let path = wallet_dir.join("timestamps.json");
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    fn save_timestamps(&self) -> Result<(), String> {
+        let path = self.entry.dir_path.join("timestamps.json");
+        let tmp = self.entry.dir_path.join("timestamps.json.tmp");
+        let json = serde_json::to_string_pretty(&self.timestamps)
+            .map_err(|err| format!("Failed to serialize timestamps ledger: {err}"))?;
+        fs::write(&tmp, json).map_err(|err| format!("Failed to write timestamps ledger: {err}"))?;
+        fs::rename(&tmp, &path).map_err(|err| format!("Failed to commit timestamps ledger: {err}"))
+    }
+
+    fn dcrtime_server_host(&self) -> &'static str {
+        match self.entry.network {
+            NetworkKind::Mainnet => DCRTIME_MAINNET_HOST,
+            NetworkKind::Testnet3 => DCRTIME_TESTNET_HOST,
+            NetworkKind::Simnet => "Unavailable on Simnet",
+        }
+    }
+
+    fn dcrtime_server_url(&self) -> Result<&'static str, String> {
+        match self.entry.network {
+            NetworkKind::Mainnet => Ok(DCRTIME_MAINNET_URL),
+            NetworkKind::Testnet3 => Ok(DCRTIME_TESTNET_URL),
+            NetworkKind::Simnet => {
+                Err("dcrtime is only available on Mainnet and Testnet3".to_string())
+            }
+        }
+    }
+
+    fn upsert_timestamp(&mut self, mut record: TimestampRecord) {
+        if let Some(pos) = self
+            .timestamps
+            .iter()
+            .position(|existing| existing.digest == record.digest)
+        {
+            let existing = self.timestamps.remove(pos);
+            if record.label.starts_with("SHA-256 ·") && !existing.label.starts_with("SHA-256 ·") {
+                record.label = existing.label;
+            }
+            if record.file_size_label == "Pre-hashed SHA-256"
+                && existing.file_size_label != "Pre-hashed SHA-256"
+            {
+                record.file_size_label = existing.file_size_label;
+            }
+        }
+        self.timestamps.insert(0, record);
+    }
+
+    /// Computes a local file's SHA-256 (or validates a 64-char hex digest) and
+    /// submits it to `dcrtime` over the active [`DialFn`] (Direct, Arti Tor, or SOCKS5).
+    ///
+    /// # Errors
+    /// Returns an error in Strict Privacy Mode, on Simnet, on invalid file/digest
+    /// input, or on network/protocol failure.
+    pub fn timestamp_target(&mut self, input: &str) -> Result<TimestampRecord, String> {
+        if self.strict_privacy {
+            return Err("dcrtime requests are disabled in Strict Privacy Mode".to_string());
+        }
+        let server_url = self.dcrtime_server_url()?;
+        let server_host = self.dcrtime_server_host().to_string();
+        let target = resolve_target_digest(input)?;
+        let dial = self.active_dial_fn()?;
+
+        let results = timestamp_digests(
+            server_url,
+            std::slice::from_ref(&target.digest),
+            dial.as_ref(),
+        )?;
+        let (_, server_ts, _already_existed) = results
+            .into_iter()
+            .next()
+            .ok_or_else(|| "dcrtime returned an empty timestamp reply".to_string())?;
+
+        let record = if let Ok(reports) = verify_digests(
+            server_url,
+            std::slice::from_ref(&target.digest),
+            dial.as_ref(),
+        ) && let Some(report) = reports.first()
+            && report.state != DcrtimeAnchorState::NotFound
+        {
+            TimestampRecord::from_report(target.label, target.file_size, server_host, report)
+        } else {
+            let synthetic = DcrtimeDigestReport {
+                digest: target.digest,
+                state: DcrtimeAnchorState::PendingServerFlush,
+                server_timestamp: server_ts,
+                flush_timestamp: 0,
+                chain_timestamp: 0,
+                transaction: String::new(),
+                merkle_root: String::new(),
+                merkle_verified: false,
+                num_leaves: 0,
+                proof_json: String::new(),
+            };
+            TimestampRecord::from_report(target.label, target.file_size, server_host, &synthetic)
+        };
+
+        self.upsert_timestamp(record.clone());
+        let _ = self.save_timestamps();
+        Ok(record)
+    }
+
+    /// Verifies a local file, a raw 64-char SHA-256 digest, or an offline
+    /// `dcrtime` JSON proof (`{...}`), running local cryptographic Merkle branch
+    /// verification on any anchor proof.
+    ///
+    /// Offline JSON proofs (`{...}`) verify completely locally even in Strict
+    /// Privacy Mode or on Simnet.
+    ///
+    /// # Errors
+    /// Returns an error if input is invalid, or if a network lookup is needed
+    /// while Strict Privacy Mode is enabled or on Simnet.
+    pub fn verify_target(&mut self, input: &str) -> Result<TimestampRecord, String> {
+        let trimmed = input.trim();
+        if trimmed.starts_with('{') {
+            let report = parse_and_verify_proof_json(trimmed)?;
+            let label = format!("Proof JSON · {}", short_hex_id(&report.digest));
+            let record = TimestampRecord::from_report(
+                label,
+                None,
+                "Offline Proof Verification".to_string(),
+                &report,
+            );
+            return Ok(record);
+        }
+
+        if self.strict_privacy {
+            return Err("dcrtime requests are disabled in Strict Privacy Mode".to_string());
+        }
+        let server_url = self.dcrtime_server_url()?;
+        let server_host = self.dcrtime_server_host().to_string();
+        let target = resolve_target_digest(trimmed)?;
+        let dial = self.active_dial_fn()?;
+
+        let reports = verify_digests(
+            server_url,
+            std::slice::from_ref(&target.digest),
+            dial.as_ref(),
+        )?;
+        let report = reports
+            .first()
+            .ok_or_else(|| "dcrtime server returned no verification record".to_string())?;
+        let record =
+            TimestampRecord::from_report(target.label, target.file_size, server_host, report);
+
+        if self
+            .timestamps
+            .iter()
+            .any(|existing| existing.digest == record.digest)
+        {
+            self.upsert_timestamp(record.clone());
+            let _ = self.save_timestamps();
+        }
+        Ok(record)
+    }
+
+    /// Batch-queries `dcrtime` `/v2/verify/batch` for all tracked timestamps in
+    /// this wallet, promoting queued or confirming entries to `Anchored` once
+    /// confirmed on-chain and locally Merkle-verified.
+    ///
+    /// # Errors
+    /// Returns an error in Strict Privacy Mode, on Simnet, or on network failure.
+    pub fn refresh_timestamps(&mut self) -> Result<String, String> {
+        if self.strict_privacy {
+            return Err("dcrtime requests are disabled in Strict Privacy Mode".to_string());
+        }
+        let server_url = self.dcrtime_server_url()?;
+        let server_host = self.dcrtime_server_host().to_string();
+        if self.timestamps.is_empty() {
+            return Ok("No tracked timestamps to refresh".to_string());
+        }
+
+        let digests: Vec<String> = self
+            .timestamps
+            .iter()
+            .take(64)
+            .map(|r| r.digest.clone())
+            .collect();
+        let dial = self.active_dial_fn()?;
+        let reports = verify_digests(server_url, &digests, dial.as_ref())?;
+
+        let mut anchored = 0usize;
+        let mut pending = 0usize;
+        for report in &reports {
+            if let Some(existing) = self
+                .timestamps
+                .iter_mut()
+                .find(|r| r.digest == report.digest)
+            {
+                let updated = TimestampRecord::from_report(
+                    existing.label.clone(),
+                    None,
+                    server_host.clone(),
+                    report,
+                );
+                let preserved_size = existing.file_size_label.clone();
+                *existing = updated;
+                existing.file_size_label = preserved_size;
+                match existing.status {
+                    TimestampStatus::Anchored => anchored += 1,
+                    TimestampStatus::PendingAnchor => pending += 1,
+                    TimestampStatus::NotFound | TimestampStatus::InvalidProof => {}
+                }
+            }
+        }
+        let _ = self.save_timestamps();
+        Ok(format!(
+            "Checked {} timestamp(s) · {anchored} anchored · {pending} pending",
+            reports.len()
+        ))
+    }
+
+    /// Exports a `dcrtime` JSON proof file to `<wallet-dir>/proofs/<short>.dcrtime.json`.
+    ///
+    /// # Errors
+    /// Returns an error if no proof JSON is available yet or the file cannot be written.
+    pub fn export_timestamp_proof(
+        &self,
+        digest: &str,
+        fallback_json: &str,
+    ) -> Result<PathBuf, String> {
+        let proof = self
+            .timestamps
+            .iter()
+            .find(|r| r.digest.eq_ignore_ascii_case(digest.trim()))
+            .map(|r| r.proof_json.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| fallback_json.trim());
+        if proof.is_empty() {
+            return Err(
+                "No proof JSON is available yet — refresh after dcrtime flushes the hourly batch"
+                    .to_string(),
+            );
+        }
+        let proofs_dir = self.entry.dir_path.join("proofs");
+        fs::create_dir_all(&proofs_dir)
+            .map_err(|err| format!("Failed to create proofs directory: {err}"))?;
+        let prefix: String = digest
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .take(16)
+            .collect();
+        let stem = if prefix.is_empty() {
+            "proof".to_string()
+        } else {
+            prefix.to_ascii_lowercase()
+        };
+        let dest = proofs_dir.join(format!("{stem}.dcrtime.json"));
+        fs::write(&dest, proof).map_err(|err| format!("Failed to write proof file: {err}"))?;
+        Ok(dest)
+    }
+
     /// Reads a fresh, consistent [`WalletSnapshot`] directly from `wallet.redb`
     /// and live SPV sync telemetry.
     #[must_use]
@@ -2973,6 +3241,8 @@ impl PurseSession {
             agendas,
             tspends,
             accounts,
+            timestamps: self.timestamps.clone(),
+            dcrtime_server: self.dcrtime_server_host().to_string(),
             last_backup_label: self.last_backup_label.clone(),
         }
     }

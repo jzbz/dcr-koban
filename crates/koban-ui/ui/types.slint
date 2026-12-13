@@ -134,3 +134,22 @@ export struct RewardChartSeries {
     end-y-1y: float,
     end-y-all: float,
 }
+
+export struct TimestampRow {
+    label: string,
+    digest: string,
+    short-digest: string,
+    size-label: string,
+    status-label: string,
+    status-detail: string,
+    /// 0 = Anchored, 1 = PendingAnchor, 2 = NotFound, 3 = InvalidProof
+    status-code: int,
+    server-time: string,
+    chain-time: string,
+    txid: string,
+    short-txid: string,
+    merkle-root: string,
+    merkle-verified: bool,
+    leaves-label: string,
+    proof-json: string,
+}

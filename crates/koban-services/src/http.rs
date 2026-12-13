@@ -65,22 +65,6 @@ fn http_request(
         host.clone()
     };
 
-    let stream = if let Some(dial_fn) = dial {
-        let ctx = Ctx::background();
-        dial_fn(&ctx, &addr).map_err(|err| format!("proxy dial {addr} failed: {err}"))?
-    } else {
-        let sock = addr
-            .to_socket_addrs()
-            .map_err(|err| format!("DNS resolution for {host} failed: {err}"))?
-            .next()
-            .ok_or_else(|| format!("no IP addresses resolved for {host}"))?;
-        TcpStream::connect_timeout(&sock, DEFAULT_TIMEOUT)
-            .map_err(|err| format!("connect {addr} failed: {err}"))?
-    };
-
-    let _ = stream.set_read_timeout(Some(DEFAULT_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(DEFAULT_TIMEOUT));
-
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
@@ -96,12 +80,7 @@ fn http_request(
     req.push_str("\r\n");
 
     if is_https {
-        let tls_cfg = build_tls_config()?;
-        let server_name = ServerName::try_from(host.clone())
-            .map_err(|_| format!("invalid TLS server name: {host}"))?;
-        let conn = ClientConnection::new(tls_cfg, server_name)
-            .map_err(|err| format!("TLS handshake init failed: {err}"))?;
-        let mut tls_stream = StreamOwned::new(conn, stream);
+        let mut tls_stream = establish_tls_stream(&host, &addr, dial)?;
         tls_stream
             .write_all(req.as_bytes())
             .map_err(|err| format!("write request failed: {err}"))?;
@@ -115,7 +94,7 @@ fn http_request(
             .map_err(|err| format!("flush failed: {err}"))?;
         read_http_response(tls_stream)
     } else {
-        let mut plain = stream;
+        let mut plain = dial_stream(&host, &addr, dial)?;
         plain
             .write_all(req.as_bytes())
             .map_err(|err| format!("write request failed: {err}"))?;
@@ -131,6 +110,61 @@ fn http_request(
     }
 }
 
+fn dial_stream(host: &str, addr: &str, dial: Option<&DialFn>) -> Result<TcpStream, String> {
+    let stream = if let Some(dial_fn) = dial {
+        let ctx = Ctx::background();
+        dial_fn(&ctx, addr).map_err(|err| format!("proxy dial {addr} failed: {err}"))?
+    } else {
+        let sock = addr
+            .to_socket_addrs()
+            .map_err(|err| format!("DNS resolution for {host} failed: {err}"))?
+            .next()
+            .ok_or_else(|| format!("no IP addresses resolved for {host}"))?;
+        TcpStream::connect_timeout(&sock, DEFAULT_TIMEOUT)
+            .map_err(|err| format!("connect {addr} failed: {err}"))?
+    };
+
+    let _ = stream.set_read_timeout(Some(DEFAULT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DEFAULT_TIMEOUT));
+    Ok(stream)
+}
+
+fn complete_tls_handshake(
+    tls_cfg: Arc<ClientConfig>,
+    host: &str,
+    mut stream: TcpStream,
+) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|_| format!("invalid TLS server name: {host}"))?;
+    let mut conn = ClientConnection::new(tls_cfg, server_name)
+        .map_err(|err| format!("TLS handshake init failed: {err}"))?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut stream)
+            .map_err(|err| format!("TLS handshake failed: {err}"))?;
+    }
+    Ok(StreamOwned::new(conn, stream))
+}
+
+fn establish_tls_stream(
+    host: &str,
+    addr: &str,
+    dial: Option<&DialFn>,
+) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
+    let first_stream = dial_stream(host, addr, dial)?;
+    match complete_tls_handshake(build_tls_config()?, host, first_stream) {
+        Ok(tls_stream) => Ok(tls_stream),
+        Err(first_err) => {
+            // Some legacy TLS 1.2-only Decred endpoints (such as time.decred.org:49152)
+            // abort with a decode_error alert when ClientHello advertises TLS 1.3.
+            // Because complete_tls_handshake runs before any HTTP request bytes are sent,
+            // retrying once on a fresh socket with TLS 1.2 is safe even for POST requests.
+            let retry_stream = dial_stream(host, addr, dial)?;
+            complete_tls_handshake(build_tls12_config()?, host, retry_stream)
+                .map_err(|retry_err| format!("{first_err} (TLS 1.2 fallback: {retry_err})"))
+        }
+    }
+}
+
 fn build_tls_config() -> Result<Arc<ClientConfig>, String> {
     static TLS_CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
     TLS_CONFIG
@@ -141,6 +175,24 @@ fn build_tls_config() -> Result<Arc<ClientConfig>, String> {
             let mut cfg = ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
                 .map_err(|err| format!("TLS config failed: {err}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cfg.resumption = rustls::client::Resumption::disabled();
+            Ok(Arc::new(cfg))
+        })
+        .clone()
+}
+
+fn build_tls12_config() -> Result<Arc<ClientConfig>, String> {
+    static TLS12_CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    TLS12_CONFIG
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(dcroxide_tlscrypto::default_provider());
+            let mut cfg = ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .map_err(|err| format!("TLS 1.2 config failed: {err}"))?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             cfg.resumption = rustls::client::Resumption::disabled();
@@ -449,6 +501,71 @@ mod tests {
         assert!(
             Arc::ptr_eq(&first, &second),
             "build_tls_config must reuse the cached Arc<ClientConfig>"
+        );
+
+        let first12 = build_tls12_config().expect("first TLS 1.2 config");
+        let second12 = build_tls12_config().expect("second TLS 1.2 config");
+        assert!(
+            Arc::ptr_eq(&first12, &second12),
+            "build_tls12_config must reuse the cached Arc<ClientConfig>"
+        );
+    }
+
+    #[test]
+    fn tls_handshake_retries_with_tls12_only_on_decode_error_alert() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock TLS listener");
+        let addr = listener.local_addr().expect("local addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let server = std::thread::spawn(move || {
+            let mut client_hellos: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                client_hellos.push(buf[..n].to_vec());
+                // Send fatal TLS decode_error alert (level=2, desc=50) just like
+                // a TLS 1.3-intolerant terminator.
+                let _ = sock.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x32]);
+                let _ = sock.flush();
+            }
+            client_hellos
+        });
+
+        let err = establish_tls_stream("time.decred.org", &addr.to_string(), None)
+            .expect_err("mock alert listener should fail after both attempts");
+        assert!(
+            err.contains("TLS 1.2 fallback"),
+            "expected TLS 1.2 fallback error annotation, got: {err}"
+        );
+        let hellos = server.join().expect("server thread");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(hellos.len(), 2);
+        // The first ClientHello includes the TLS 1.3+1.2 supported_versions extension
+        // (0x002b, len=5, list_len=4, TLS1.3=0x0304, TLS1.2=0x0303); the TLS 1.2-only
+        // fallback omits TLS 1.3 and key_share extensions.
+        let tls13_supported_versions = [0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03];
+        assert!(
+            hellos[0]
+                .windows(tls13_supported_versions.len())
+                .any(|w| w == tls13_supported_versions),
+            "initial ClientHello should offer TLS 1.3 + TLS 1.2 in supported_versions"
+        );
+        assert!(
+            !hellos[1]
+                .windows(tls13_supported_versions.len())
+                .any(|w| w == tls13_supported_versions),
+            "fallback ClientHello must not offer TLS 1.3 in supported_versions"
+        );
+        assert!(
+            hellos[1].len() < hellos[0].len(),
+            "TLS 1.2 fallback ClientHello should be smaller without TLS 1.3 key_share"
         );
     }
 }

@@ -10,6 +10,8 @@
 
 use std::cell::RefCell;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,13 +20,14 @@ use crossbeam_channel::{Sender, bounded};
 use koban_core::{
     AccountRole, AppSettings, BlockExplorer, GeneratedSeed, HardwareDeviceInfo, HardwareSigner,
     MixEpochStage, MockWalletEngine, NetworkKind, ProposalStatus, PurseSession, SeedFormat,
-    SendPreview, SyncBackendMode, ThemeMode, TicketStatus, TorMode, TxKind, VoteChoice,
-    WalletEntry, WalletRegistry, WalletSnapshot, enumerate_devices, format_transactions_csv,
-    format_with_commas, open_device, parse_birthday_input,
+    SendPreview, SyncBackendMode, ThemeMode, TicketStatus, TimestampRecord, TimestampStatus,
+    TorMode, TxKind, VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot, enumerate_devices,
+    format_byte_size, format_transactions_csv, format_with_commas, normalize_sha256_hex,
+    open_device, parse_birthday_input, resolve_target_digest, short_hex_id,
 };
 use koban_ui::{
     AccountRow, AgendaRow, HardwareDeviceItem, MainWindow, ProposalRow, RewardChartSeries,
-    SeedWordItem, TSpendRow, Theme, TicketRow, TxRow, VspRow, WalletListItem,
+    SeedWordItem, TSpendRow, Theme, TicketRow, TimestampRow, TxRow, VspRow, WalletListItem,
 };
 use qrcode::{Color as QrColor, QrCode};
 use slint::{
@@ -1505,6 +1508,265 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
+    // dcrtime File Timestamping & Cryptographic Verification callbacks
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_pick_timestamp_file(move || {
+            let ui_cb = ui_weak.clone();
+            thread::spawn(move || {
+                let res = pick_file_dialog("Choose file to timestamp on Decred (dcrtime)");
+                match res {
+                    Ok(Some(path)) => {
+                        let path_str = path.display().to_string();
+                        let hashed = resolve_target_digest(&path_str);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let Some(w) = ui_cb.upgrade() else {
+                                return;
+                            };
+                            w.set_timestamp_input(path_str.into());
+                            match hashed {
+                                Ok(t) => {
+                                    w.set_timestamp_preview_label(t.label.into());
+                                    w.set_timestamp_preview_size(
+                                        t.file_size
+                                            .map(format_byte_size)
+                                            .unwrap_or_default()
+                                            .into(),
+                                    );
+                                    w.set_timestamp_preview_digest(t.digest.into());
+                                }
+                                Err(err) => {
+                                    w.set_timestamp_preview_label(SharedString::default());
+                                    w.set_timestamp_preview_size(SharedString::default());
+                                    w.set_timestamp_preview_digest(SharedString::default());
+                                    show_toast(&w, &err, true);
+                                }
+                            }
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_cb.upgrade() {
+                                show_toast(&w, &err, true);
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_pick_verify_file(move || {
+            let ui_cb = ui_weak.clone();
+            thread::spawn(move || {
+                let res = pick_file_dialog("Choose file to verify on Decred (dcrtime)");
+                match res {
+                    Ok(Some(path)) => {
+                        let path_str = path.display().to_string();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_cb.upgrade() {
+                                w.set_verify_input(path_str.into());
+                            }
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_cb.upgrade() {
+                                show_toast(&w, &err, true);
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_timestamp_input_changed(move |raw| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let trimmed = raw.trim().trim_matches('"');
+            if trimmed.is_empty() {
+                w.set_timestamp_preview_label(SharedString::default());
+                w.set_timestamp_preview_size(SharedString::default());
+                w.set_timestamp_preview_digest(SharedString::default());
+                return;
+            }
+            if let Some(hex_digest) = normalize_sha256_hex(trimmed) {
+                w.set_timestamp_preview_label(
+                    format!("SHA-256 · {}", short_hex_id(&hex_digest)).into(),
+                );
+                w.set_timestamp_preview_size("Pre-hashed SHA-256".into());
+                w.set_timestamp_preview_digest(hex_digest.into());
+                return;
+            }
+            let cleaned = trimmed
+                .strip_prefix("file://localhost")
+                .or_else(|| trimmed.strip_prefix("file://"))
+                .unwrap_or(trimmed);
+            let p = Path::new(cleaned);
+            if let Ok(meta) = fs::metadata(p)
+                && meta.is_file()
+            {
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Selected file")
+                    .to_string();
+                let size_str = format_byte_size(meta.len());
+                if meta.len() <= 64 * 1024 * 1024
+                    && let Ok(t) = resolve_target_digest(cleaned)
+                {
+                    w.set_timestamp_preview_label(t.label.into());
+                    w.set_timestamp_preview_size(size_str.into());
+                    w.set_timestamp_preview_digest(t.digest.into());
+                } else {
+                    w.set_timestamp_preview_label(name.into());
+                    w.set_timestamp_preview_size(format!("{size_str} · hashed on submit").into());
+                    w.set_timestamp_preview_digest(SharedString::default());
+                }
+            } else {
+                w.set_timestamp_preview_label(SharedString::default());
+                w.set_timestamp_preview_size(SharedString::default());
+                w.set_timestamp_preview_digest(SharedString::default());
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_submit_timestamp(move |input| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => mock.timestamp_target(input.as_str()),
+                ActiveBackend::Live(live) => live.timestamp_target(input.as_str()),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(rec) => {
+                    w.set_timestamp_preview_label(rec.label.clone().into());
+                    w.set_timestamp_preview_size(rec.file_size_label.clone().into());
+                    w.set_timestamp_preview_digest(rec.digest.clone().into());
+                    w.set_selected_timestamp_index(0);
+                    let msg = match rec.status {
+                        TimestampStatus::Anchored => format!(
+                            "Already anchored on Decred ({}) · Merkle proof verified",
+                            rec.short_txid
+                        ),
+                        TimestampStatus::PendingAnchor => format!(
+                            "Timestamped {} · queued for next hourly Decred anchor",
+                            rec.label
+                        ),
+                        _ => format!("Recorded {}", rec.label),
+                    };
+                    show_toast(&w, &msg, false);
+                }
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_submit_verify(move |input| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => mock.verify_target(input.as_str()),
+                ActiveBackend::Live(live) => live.verify_target(input.as_str()),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(rec) => {
+                    let is_err = rec.status == TimestampStatus::InvalidProof;
+                    let toast_msg = match rec.status {
+                        TimestampStatus::Anchored => {
+                            format!("Verified on Decred · {}", rec.chain_timestamp_label)
+                        }
+                        TimestampStatus::PendingAnchor => {
+                            format!("Found on dcrtime · {}", rec.chain_timestamp_label)
+                        }
+                        TimestampStatus::NotFound => "Digest not found on dcrtime yet".to_string(),
+                        TimestampStatus::InvalidProof => rec.status_detail.clone(),
+                    };
+                    w.set_verify_result(timestamp_record_to_row(&rec));
+                    w.set_has_verify_result(true);
+                    show_toast(&w, &toast_msg, is_err);
+                }
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_refresh_timestamps(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => mock.refresh_timestamps(),
+                ActiveBackend::Live(live) => live.refresh_timestamps(),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_export_timestamp_proof(move |digest, fallback_json| {
+            let s = st.borrow();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &s.backend {
+                ActiveBackend::Demo(mock) => {
+                    mock.export_timestamp_proof(digest.as_str(), fallback_json.as_str())
+                }
+                ActiveBackend::Live(live) => {
+                    live.export_timestamp_proof(digest.as_str(), fallback_json.as_str())
+                }
+                ActiveBackend::None => return,
+            };
+            match res {
+                Ok(path) => show_toast(
+                    &w,
+                    &format!(
+                        "Exported dcrtime proof to {}",
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("proof.dcrtime.json")
+                    ),
+                    false,
+                ),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+
     // Security & Tools: Live Verified Backup, Validate, Sign, Verify, Passphrase, Consolidate
     {
         let ui_weak = ui.as_weak();
@@ -2419,6 +2681,145 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         })
         .collect();
     ui.set_accounts(ModelRc::new(VecModel::from(acct_rows)));
+
+    // dcrtime Timestamps model
+    ui.set_dcrtime_server(snap.dcrtime_server.clone().into());
+    let ts_rows: Vec<TimestampRow> = snap
+        .timestamps
+        .iter()
+        .map(timestamp_record_to_row)
+        .collect();
+    ui.set_timestamps(ModelRc::new(VecModel::from(ts_rows)));
+}
+
+fn timestamp_record_to_row(rec: &TimestampRecord) -> TimestampRow {
+    let (status_label, status_code) = match rec.status {
+        TimestampStatus::Anchored => ("Anchored", 0),
+        TimestampStatus::PendingAnchor => ("Pending", 1),
+        TimestampStatus::NotFound => ("Not Found", 2),
+        TimestampStatus::InvalidProof => ("Invalid Proof", 3),
+    };
+    let leaves_label = if rec.num_leaves == 0 {
+        "—".to_string()
+    } else if rec.num_leaves == 1 {
+        "1 leaf".to_string()
+    } else {
+        format!("{} leaves", format_with_commas(u64::from(rec.num_leaves)))
+    };
+    TimestampRow {
+        label: rec.label.clone().into(),
+        digest: rec.digest.clone().into(),
+        short_digest: rec.short_digest.clone().into(),
+        size_label: rec.file_size_label.clone().into(),
+        status_label: status_label.into(),
+        status_detail: rec.status_detail.clone().into(),
+        status_code,
+        server_time: rec.server_timestamp_label.clone().into(),
+        chain_time: rec.chain_timestamp_label.clone().into(),
+        txid: rec.txid.clone().into(),
+        short_txid: rec.short_txid.clone().into(),
+        merkle_root: rec.merkle_root.clone().into(),
+        merkle_verified: rec.merkle_verified,
+        leaves_label: leaves_label.into(),
+        proof_json: rec.proof_json.clone().into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pick_file_dialog(title: &str) -> Result<Option<PathBuf>, String> {
+    let prefer_kde = std::env::var("KDE_FULL_SESSION").is_ok()
+        || std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|d| d.to_ascii_uppercase().contains("KDE"))
+            .unwrap_or(false);
+
+    let candidates: &[(&str, &[&str])] = if prefer_kde {
+        &[
+            ("kdialog", &["--title", title, "--getopenfilename", "."]),
+            ("zenity", &["--file-selection", "--title", title]),
+            ("qarma", &["--file-selection", "--title", title]),
+            ("yad", &["--file", "--title", title]),
+        ]
+    } else {
+        &[
+            ("zenity", &["--file-selection", "--title", title]),
+            ("kdialog", &["--title", title, "--getopenfilename", "."]),
+            ("qarma", &["--file-selection", "--title", title]),
+            ("yad", &["--file", "--title", title]),
+        ]
+    };
+
+    for (bin, args) in candidates {
+        match Command::new(bin).args(*args).output() {
+            Ok(output) => {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if chosen.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(PathBuf::from(chosen)));
+                }
+                return Ok(None);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("Failed to launch {bin}: {err}")),
+        }
+    }
+    Err("No desktop file picker found — paste a file path or SHA-256 digest directly".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn pick_file_dialog(title: &str) -> Result<Option<PathBuf>, String> {
+    let escaped = title.replace('"', "\\\"");
+    let script = format!("POSIX path of (choose file with prompt \"{escaped}\")");
+    let output = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|err| format!("Failed to open macOS file chooser: {err}"))?;
+    if output.status.success() {
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if chosen.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(PathBuf::from(chosen)))
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn pick_file_dialog(title: &str) -> Result<Option<PathBuf>, String> {
+    let escaped = title.replace('\'', "''");
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $d = New-Object System.Windows.Forms.OpenFileDialog; \
+         $d.Title = '{escaped}'; \
+         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+             [Console]::Out.Write($d.FileName) \
+         }}"
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-Sta", "-Command", &script])
+        .output()
+        .map_err(|err| format!("Failed to open Windows file chooser: {err}"))?;
+    if output.status.success() {
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if chosen.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(PathBuf::from(chosen)))
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn pick_file_dialog(_title: &str) -> Result<Option<PathBuf>, String> {
+    Err(
+        "Native file picker unavailable on this platform — paste a file path or SHA-256 digest"
+            .to_string(),
+    )
 }
 
 fn activate_live_session(session: &mut PurseSession, settings: &AppSettings) -> Option<String> {
@@ -2556,6 +2957,10 @@ mod tests {
                 include_str!("../../koban-ui/ui/views/accounts.slint"),
             ),
             (
+                "dcrtime.slint",
+                include_str!("../../koban-ui/ui/views/dcrtime.slint"),
+            ),
+            (
                 "governance.slint",
                 include_str!("../../koban-ui/ui/views/governance.slint"),
             ),
@@ -2676,6 +3081,39 @@ mod tests {
                 && launcher.contains("restore-bip39-pass")
                 && launcher.contains("YYYY-MM-DD"),
             "LauncherView must render 3 numbered seed columns, BIP-39 passphrase fields, and flexible date/height birthday input"
+        );
+    }
+
+    #[test]
+    fn dcrtime_timestamps_route_appears_directly_below_accounts_and_is_wired() {
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        let accounts_pos = app.find("label: \"Accounts\";").expect("Accounts nav row");
+        let timestamps_pos = app
+            .find("label: \"Timestamps\";")
+            .expect("Timestamps nav row");
+        let tools_pos = app.find("label: \"Tools\";").expect("Tools nav row");
+        let settings_pos = app.find("label: \"Settings\";").expect("Settings nav row");
+
+        assert!(
+            accounts_pos < timestamps_pos && timestamps_pos < tools_pos && tools_pos < settings_pos,
+            "Timestamps must appear directly below Accounts and above Tools/Settings in the sidebar"
+        );
+        assert!(
+            app.contains("if event.text == \"9\" { root.active-route = 8; return accept; }")
+                && app.contains("active-route == 6 ? \"Timestamps · dcrtime\"")
+                && app.contains("DcrtimeView {"),
+            "MainWindow must wire Ctrl/Cmd+9, header title, and DcrtimeView at route 6"
+        );
+
+        let dcrtime_view = include_str!("../../koban-ui/ui/views/dcrtime.slint");
+        assert!(
+            dcrtime_view.contains("callback submit-timestamp(string)")
+                && dcrtime_view.contains("callback submit-verify(string)")
+                && dcrtime_view.contains("callback pick-timestamp-file()")
+                && dcrtime_view.contains("callback pick-verify-file()")
+                && dcrtime_view.contains("callback refresh-timestamps()")
+                && dcrtime_view.contains("callback export-timestamp-proof(string, string)"),
+            "DcrtimeView must expose file picker, timestamp, verify, refresh, and proof export callbacks"
         );
     }
 }

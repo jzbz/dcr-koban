@@ -132,6 +132,45 @@ fn strict_privacy_mode_blocks_all_optional_external_services() {
     let vote_err = sess.vote_proposal(0, VoteChoice::Yes).unwrap_err();
     assert!(vote_err.contains("Strict Privacy"));
 
+    // dcrtime network lookups must also refuse immediately in Strict Privacy Mode.
+    let ts_err = sess.timestamp_target(&"a".repeat(64)).unwrap_err();
+    assert!(ts_err.contains("Strict Privacy"));
+    let verify_err = sess.verify_target(&"a".repeat(64)).unwrap_err();
+    assert!(verify_err.contains("Strict Privacy"));
+
+    // Offline cryptographic Merkle proof JSON verification still works without network.
+    let valid_proof = r#"{
+        "digest":"d7ceb688ac8dcc8e130f038fe6c8968540454b8c933037343fb91a3b39acba46",
+        "servertimestamp":1797141600,
+        "flushtimestamp":1797145210,
+        "result":1,
+        "chaininformation":{
+            "chaintimestamp":1797145490,
+            "transaction":"2a8cc24e74e865532be0a2a1e7398b297cfb4ea9c895d8faf0dd5d4c9fdda790",
+            "merkleroot":"d7ceb688ac8dcc8e130f038fe6c8968540454b8c933037343fb91a3b39acba46",
+            "merklepath":{
+                "NumLeaves":1,
+                "Hashes":[[215,206,182,136,172,141,204,142,19,15,3,143,230,200,150,133,64,69,75,140,147,48,55,52,63,185,26,59,57,172,186,70]],
+                "Flags":"AQ=="
+            }
+        }
+    }"#;
+    let offline = sess
+        .verify_target(valid_proof)
+        .expect("offline JSON proof must verify even in Strict Privacy Mode");
+    assert_eq!(offline.status, koban_core::TimestampStatus::Anchored);
+    assert!(offline.merkle_verified);
+
+    let tampered = valid_proof.replace(
+        "d7ceb688ac8dcc8e130f038fe6c8968540454b8c933037343fb91a3b39acba46",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    );
+    let invalid = sess
+        .verify_target(&tampered)
+        .expect("tampered proof returns InvalidProof verdict");
+    assert_eq!(invalid.status, koban_core::TimestampStatus::InvalidProof);
+    assert!(!invalid.merkle_verified);
+
     drop(sess);
     let _ = fs::remove_dir_all(&dir);
 }

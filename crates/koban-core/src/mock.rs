@@ -9,11 +9,20 @@
 //! `dcr-purse` (`purse-wallet`, `purse-spv`, `purse-rpcsync`, `purse-mixclient`,
 //! `purse-vsp`, `purse-ticketbuyer`).
 
+use std::path::PathBuf;
+
+use koban_services::dcrtime::{
+    DCRTIME_MAINNET_HOST, DcrtimeAnchorState, DcrtimeChainInfo, DcrtimeDigestReport,
+    DcrtimeVerifyDigest, RESULT_OK, build_single_leaf_branch, decode_sha256_hex,
+    evaluate_verify_digest, parse_and_verify_proof_json, resolve_target_digest, short_hex_id,
+};
+
 use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
     GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
     StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode, TicketRecord, TicketStatus,
-    TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, VspOption, WalletSnapshot,
+    TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice,
+    VspOption, WalletSnapshot,
 };
 
 const RECEIVE_ADDR_POOL: &[&str] = &[
@@ -408,6 +417,8 @@ impl MockWalletEngine {
                     hidden: false,
                 },
             ],
+            timestamps: Self::seed_demo_timestamps(),
+            dcrtime_server: DCRTIME_MAINNET_HOST.to_string(),
             last_backup_label: "Verified today · BLAKE-256 OK".to_string(),
         };
 
@@ -1013,6 +1024,268 @@ impl MockWalletEngine {
         self.snapshot.last_backup_label = "Verified just now · BLAKE-256 digest OK".to_string();
         "Atomic wallet.redb backup created and verified (BLAKE-256 OK)".to_string()
     }
+
+    fn seed_demo_timestamps() -> Vec<TimestampRecord> {
+        // Real verified Mainnet dcrtime proofs for Demo Mode so offline JSON proof
+        // export/verification works cryptographically end-to-end.
+        let proof_one_json = r#"{
+            "digest":"895add4eda41133087d7e302cbd1ccaaa4904e575193f1c0d70e20bb6a5dae0f",
+            "servertimestamp":1797138000,
+            "flushtimestamp":1797141610,
+            "result":1,
+            "chaininformation":{
+                "chaintimestamp":1797141783,
+                "transaction":"5e1d062156c7220e0f6021cbcc32cb82b5ef21a7fab58c69015cad9c0960d160",
+                "merkleroot":"9261ddc89de8da1ff920ce3759def02d4f3833729ec069aab1265fc55f5f3a5c",
+                "merklepath":{
+                    "NumLeaves":3,
+                    "Hashes":[
+                        [137,90,221,78,218,65,19,48,135,215,227,2,203,209,204,170,164,144,78,87,81,147,241,192,215,14,32,187,106,93,174,15],
+                        [211,69,58,196,73,200,160,198,231,125,249,107,158,143,0,136,160,205,95,171,1,142,234,253,160,221,172,26,211,65,22,155],
+                        [151,22,25,120,201,217,205,20,123,145,137,98,11,1,134,121,6,23,130,255,127,22,39,198,154,20,143,136,103,203,221,83]
+                    ],
+                    "Flags":"Bw=="
+                }
+            }
+        }"#;
+        let proof_two_digest = "8b6bc22e1b7a861a02a56900d216c2d5e2985401ab1d0f09de53f814b8917c3b";
+        let proof_two_bytes = decode_sha256_hex(proof_two_digest).unwrap_or([0u8; 32]);
+        let proof_two_vd = DcrtimeVerifyDigest {
+            digest: proof_two_digest.to_string(),
+            server_timestamp: 1_797_134_400,
+            flush_timestamp: 1_797_138_010,
+            result: RESULT_OK,
+            chain_information: DcrtimeChainInfo {
+                chain_timestamp: 1_797_138_778,
+                confirmations: None,
+                min_confirmations: 0,
+                transaction: "9d4054de2fb5ca92d42b547f830b948fb7f09bb18ecaaa315b0fe5471a19d092"
+                    .to_string(),
+                merkle_root: proof_two_digest.to_string(),
+                merkle_path: build_single_leaf_branch(proof_two_bytes),
+            },
+        };
+
+        let mut list = Vec::new();
+        if let Ok(r1) = parse_and_verify_proof_json(proof_one_json) {
+            list.push(TimestampRecord::from_report(
+                "decred-research-audit-2026.pdf".to_string(),
+                Some(1_887_436),
+                DCRTIME_MAINNET_HOST.to_string(),
+                &r1,
+            ));
+        }
+        if let Ok(r2) = evaluate_verify_digest(&proof_two_vd) {
+            list.push(TimestampRecord::from_report(
+                "release-SHA256SUMS.asc".to_string(),
+                Some(4_312),
+                DCRTIME_MAINNET_HOST.to_string(),
+                &r2,
+            ));
+        }
+        let pending_report = DcrtimeDigestReport {
+            digest: "d7ceb688ac8dcc8e130f038fe6c8968540454b8c933037343fb91a3b39acba46".to_string(),
+            state: DcrtimeAnchorState::PendingServerFlush,
+            server_timestamp: 1_797_141_600,
+            flush_timestamp: 0,
+            chain_timestamp: 0,
+            transaction: String::new(),
+            merkle_root: String::new(),
+            merkle_verified: false,
+            num_leaves: 0,
+            proof_json: String::new(),
+        };
+        list.push(TimestampRecord::from_report(
+            "treasury-proposal-draft.md".to_string(),
+            Some(19_046),
+            DCRTIME_MAINNET_HOST.to_string(),
+            &pending_report,
+        ));
+        list
+    }
+
+    /// Hashes a real local file or validates a 64-char SHA-256 digest and queues
+    /// a simulated `dcrtime` timestamp entry in Demo Mode.
+    ///
+    /// # Errors
+    /// Returns an error in Strict Privacy Mode or if the input is not a valid file or digest.
+    pub fn timestamp_target(&mut self, input: &str) -> Result<TimestampRecord, String> {
+        if self.snapshot.network.strict_privacy {
+            return Err("dcrtime requests are disabled in Strict Privacy Mode".to_string());
+        }
+        let target = resolve_target_digest(input)?;
+        if let Some(existing) = self
+            .snapshot
+            .timestamps
+            .iter()
+            .find(|r| r.digest == target.digest)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let report = DcrtimeDigestReport {
+            digest: target.digest,
+            state: DcrtimeAnchorState::PendingServerFlush,
+            server_timestamp: 1_797_145_200,
+            flush_timestamp: 0,
+            chain_timestamp: 0,
+            transaction: String::new(),
+            merkle_root: String::new(),
+            merkle_verified: false,
+            num_leaves: 0,
+            proof_json: String::new(),
+        };
+        let record = TimestampRecord::from_report(
+            target.label,
+            target.file_size,
+            DCRTIME_MAINNET_HOST.to_string(),
+            &report,
+        );
+        self.snapshot.timestamps.insert(0, record.clone());
+        Ok(record)
+    }
+
+    /// Verifies a local file, raw SHA-256 digest, or offline `dcrtime` JSON proof
+    /// in Demo Mode (using real SHA-256 hashing and real cryptographic Merkle verification).
+    ///
+    /// # Errors
+    /// Returns an error in Strict Privacy Mode (for non-JSON lookups) or on invalid input.
+    pub fn verify_target(&mut self, input: &str) -> Result<TimestampRecord, String> {
+        let trimmed = input.trim();
+        if trimmed.starts_with('{') {
+            let report = parse_and_verify_proof_json(trimmed)?;
+            let label = format!("Proof JSON · {}", short_hex_id(&report.digest));
+            return Ok(TimestampRecord::from_report(
+                label,
+                None,
+                "Offline Proof Verification".to_string(),
+                &report,
+            ));
+        }
+        if self.snapshot.network.strict_privacy {
+            return Err("dcrtime requests are disabled in Strict Privacy Mode".to_string());
+        }
+        let target = resolve_target_digest(trimmed)?;
+        if let Some(existing) = self
+            .snapshot
+            .timestamps
+            .iter()
+            .find(|r| r.digest == target.digest)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+        let not_found = DcrtimeDigestReport {
+            digest: target.digest,
+            state: DcrtimeAnchorState::NotFound,
+            server_timestamp: 0,
+            flush_timestamp: 0,
+            chain_timestamp: 0,
+            transaction: String::new(),
+            merkle_root: String::new(),
+            merkle_verified: false,
+            num_leaves: 0,
+            proof_json: String::new(),
+        };
+        Ok(TimestampRecord::from_report(
+            target.label,
+            target.file_size,
+            DCRTIME_MAINNET_HOST.to_string(),
+            &not_found,
+        ))
+    }
+
+    /// Promotes pending Demo Mode timestamps to `Anchored` with valid single-leaf
+    /// SHA-256 Merkle proofs so users can preview the full post-anchor workflow.
+    ///
+    /// # Errors
+    /// Returns an error in Strict Privacy Mode.
+    pub fn refresh_timestamps(&mut self) -> Result<String, String> {
+        if self.snapshot.network.strict_privacy {
+            return Err("dcrtime requests are disabled in Strict Privacy Mode".to_string());
+        }
+        let mut promoted = 0usize;
+        for rec in &mut self.snapshot.timestamps {
+            if rec.status == TimestampStatus::PendingAnchor {
+                let bytes = decode_sha256_hex(&rec.digest).unwrap_or([0u8; 32]);
+                let vd = DcrtimeVerifyDigest {
+                    digest: rec.digest.clone(),
+                    server_timestamp: 1_797_141_600,
+                    flush_timestamp: 1_797_145_210,
+                    result: RESULT_OK,
+                    chain_information: DcrtimeChainInfo {
+                        chain_timestamp: 1_797_145_490,
+                        confirmations: None,
+                        min_confirmations: 0,
+                        transaction:
+                            "2a8cc24e74e865532be0a2a1e7398b297cfb4ea9c895d8faf0dd5d4c9fdda790"
+                                .to_string(),
+                        merkle_root: rec.digest.clone(),
+                        merkle_path: build_single_leaf_branch(bytes),
+                    },
+                };
+                if let Ok(report) = evaluate_verify_digest(&vd) {
+                    let label = rec.label.clone();
+                    let size_label = rec.file_size_label.clone();
+                    let mut updated = TimestampRecord::from_report(
+                        label,
+                        None,
+                        DCRTIME_MAINNET_HOST.to_string(),
+                        &report,
+                    );
+                    updated.file_size_label = size_label;
+                    *rec = updated;
+                    promoted += 1;
+                }
+            }
+        }
+        if promoted > 0 {
+            Ok(format!(
+                "Verified Demo timestamps · {promoted} pending item(s) anchored with verified Merkle proofs"
+            ))
+        } else {
+            Ok(format!(
+                "All {} Demo timestamp(s) are anchored and Merkle-verified",
+                self.snapshot.timestamps.len()
+            ))
+        }
+    }
+
+    /// Exports a `dcrtime` JSON proof file to the system temp directory in Demo Mode.
+    ///
+    /// # Errors
+    /// Returns an error if no proof JSON is available or the file cannot be written.
+    pub fn export_timestamp_proof(
+        &self,
+        digest: &str,
+        fallback_json: &str,
+    ) -> Result<PathBuf, String> {
+        let proof = self
+            .snapshot
+            .timestamps
+            .iter()
+            .find(|r| r.digest.eq_ignore_ascii_case(digest.trim()))
+            .map(|r| r.proof_json.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| fallback_json.trim());
+        if proof.is_empty() {
+            return Err("No proof JSON is available yet for this pending entry".to_string());
+        }
+        let prefix: String = digest
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .take(16)
+            .collect();
+        let stem = if prefix.is_empty() {
+            "demo-proof".to_string()
+        } else {
+            prefix.to_ascii_lowercase()
+        };
+        let dest = std::env::temp_dir().join(format!("{stem}.dcrtime.json"));
+        std::fs::write(&dest, proof).map_err(|err| format!("Failed to write proof file: {err}"))?;
+        Ok(dest)
+    }
 }
 
 #[cfg(test)]
@@ -1095,5 +1368,36 @@ mod tests {
         assert!(auto_msg.contains("dcrvsp.com"));
         assert!(engine.snapshot().staking.auto_vsp);
         assert_eq!(engine.snapshot().staking.active_vsp_host, "dcrvsp.com");
+    }
+
+    #[test]
+    fn mock_dcrtime_timestamps_verifies_and_promotes_pending() {
+        let mut engine = MockWalletEngine::new();
+        assert_eq!(engine.snapshot().timestamps.len(), 3);
+        assert!(engine.snapshot().timestamps[0].merkle_verified);
+
+        let digest = "1".repeat(64);
+        let not_found = engine.verify_target(&digest).expect("verify missing");
+        assert_eq!(not_found.status, TimestampStatus::NotFound);
+
+        let queued = engine.timestamp_target(&digest).expect("queue timestamp");
+        assert_eq!(queued.status, TimestampStatus::PendingAnchor);
+        assert_eq!(engine.snapshot().timestamps.len(), 4);
+
+        let refresh = engine.refresh_timestamps().expect("refresh demo");
+        assert!(refresh.contains("anchored"));
+        let verified = engine.verify_target(&digest).expect("verify anchored");
+        assert_eq!(verified.status, TimestampStatus::Anchored);
+        assert!(verified.merkle_verified);
+        assert!(!verified.proof_json.is_empty());
+
+        // Offline JSON proof verification works even in Strict Privacy Mode.
+        engine.toggle_strict_privacy();
+        assert!(engine.timestamp_target(&"2".repeat(64)).is_err());
+        let offline = engine
+            .verify_target(&verified.proof_json)
+            .expect("offline json verify");
+        assert_eq!(offline.status, TimestampStatus::Anchored);
+        assert!(offline.merkle_verified);
     }
 }

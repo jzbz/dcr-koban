@@ -1,0 +1,1052 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+//! Pure-Rust `dcrtime` v2 API client, streaming SHA-256 file hasher, and local
+//! cryptographic Merkle inclusion proof verifier.
+//!
+//! Matches upstream `github.com/decred/dcrtime` (`/v2/timestamp/batch`,
+//! `/v2/verify/batch`, and `merkle.VerifyAuthPath`) while adding strict bounds
+//! checks and explicit leaf-membership verification so untrusted server
+//! responses or tampered `.dcrtime.json` proofs can never forge inclusion.
+
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use base64::Engine as _;
+use purse_wsrpc::DialFn;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::http::http_post_json;
+
+/// Default public `dcrtime` v2 server URL for Decred Mainnet.
+pub const DCRTIME_MAINNET_URL: &str = "https://time.decred.org:49152";
+
+/// Default public `dcrtime` v2 server host:port label for Decred Mainnet.
+pub const DCRTIME_MAINNET_HOST: &str = "time.decred.org:49152";
+
+/// Default public `dcrtime` v2 server URL for Decred Testnet3.
+pub const DCRTIME_TESTNET_URL: &str = "https://time-testnet.decred.org:59152";
+
+/// Default public `dcrtime` v2 server host:port label for Decred Testnet3.
+pub const DCRTIME_TESTNET_HOST: &str = "time-testnet.decred.org:59152";
+
+/// Client identifier echoed in `dcrtime` v2 request payloads.
+pub const DCRTIME_CLIENT_ID: &str = "dcr-koban";
+
+/// `dcrtime` v2 result code: invalid operation on backend.
+pub const RESULT_INVALID: i32 = 0;
+/// `dcrtime` v2 result code: operation succeeded.
+pub const RESULT_OK: i32 = 1;
+/// `dcrtime` v2 result code: digest already exists on server.
+pub const RESULT_EXISTS: i32 = 2;
+/// `dcrtime` v2 result code: digest does not exist on server.
+pub const RESULT_DOESNT_EXIST: i32 = 3;
+/// `dcrtime` v2 result code: querying is disabled.
+pub const RESULT_DISABLED: i32 = 4;
+
+/// Maximum leaf count accepted when verifying an untrusted Merkle branch.
+const MAX_MERKLE_LEAVES: u32 = 1_048_576;
+
+/// Returns the default `dcrtime` HTTPS base URL for the active Decred network.
+#[must_use]
+pub const fn default_server_url(is_testnet: bool) -> &'static str {
+    if is_testnet {
+        DCRTIME_TESTNET_URL
+    } else {
+        DCRTIME_MAINNET_URL
+    }
+}
+
+/// Returns the default `dcrtime` host:port display label for the active Decred network.
+#[must_use]
+pub const fn default_server_host(is_testnet: bool) -> &'static str {
+    if is_testnet {
+        DCRTIME_TESTNET_HOST
+    } else {
+        DCRTIME_MAINNET_HOST
+    }
+}
+
+/// Normalized target resolved from either a local file path or a raw 64-char SHA-256 hex digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashedTarget {
+    /// Lowercase 64-character SHA-256 hex digest.
+    pub digest: String,
+    /// Human-friendly file basename or shortened SHA-256 label.
+    pub label: String,
+    /// File size in bytes when hashed from a local file, or `None` for pre-hashed digests.
+    pub file_size: Option<u64>,
+}
+
+/// Wire representation of `v2.MerkleBranch` returned inside `chaininformation.merklepath`.
+///
+/// Go's `dcrtime/api/v2` marshals `Hashes` and `Flags` as JSON `null` before a
+/// digest is flushed/anchored, so both fields use `Option` to accept `null` or missing keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DcrtimeMerkleBranch {
+    /// Total number of leaves in the hourly `dcrtime` Merkle tree.
+    #[serde(rename = "NumLeaves", default)]
+    pub num_leaves: u32,
+    /// Ordered 32-byte SHA-256 leaf and sibling hashes along the authentication path.
+    #[serde(rename = "Hashes", default)]
+    pub hashes: Option<Vec<[u8; 32]>>,
+    /// Base64-encoded LSB-first depth-first traversal bitmap.
+    #[serde(rename = "Flags", default)]
+    pub flags: Option<String>,
+}
+
+/// Wire representation of `v2.ChainInformation` returned by `/v2/verify/batch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DcrtimeChainInfo {
+    /// Block timestamp (UNIX seconds) once the anchor transaction reaches required confirmations.
+    #[serde(rename = "chaintimestamp", default)]
+    pub chain_timestamp: i64,
+    /// Current confirmations of a broadcast anchor transaction prior to finalization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<i32>,
+    /// Minimum confirmations required by `dcrtimed` before populating `chaintimestamp`.
+    #[serde(rename = "minconfirmations", default)]
+    pub min_confirmations: i32,
+    /// Decred blockchain anchor transaction hash (64-char hex), empty while queued.
+    #[serde(default)]
+    pub transaction: String,
+    /// 64-char hex SHA-256 Merkle root committed in the anchor transaction's `OP_RETURN`.
+    #[serde(rename = "merkleroot", default)]
+    pub merkle_root: String,
+    /// Partial Merkle tree authentication path proving leaf inclusion in `merkle_root`.
+    #[serde(rename = "merklepath", default)]
+    pub merkle_path: DcrtimeMerkleBranch,
+}
+
+/// Wire representation of `v2.VerifyDigest` returned by `/v2/verify/batch` and exported proofs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DcrtimeVerifyDigest {
+    /// Lowercase 64-char SHA-256 digest being verified.
+    #[serde(default)]
+    pub digest: String,
+    /// Hourly server collection bucket timestamp (UNIX seconds).
+    #[serde(rename = "servertimestamp", default)]
+    pub server_timestamp: i64,
+    /// Timestamp when the server flushed the hourly batch to chain (UNIX seconds).
+    #[serde(rename = "flushtimestamp", default)]
+    pub flush_timestamp: i64,
+    /// `dcrtime` v2 result code (`1 = OK`, `2 = Exists`, `3 = Doesn't exist`, `4 = Disabled`).
+    #[serde(default)]
+    pub result: i32,
+    /// On-chain anchor metadata and Merkle authentication branch.
+    #[serde(rename = "chaininformation", default)]
+    pub chain_information: DcrtimeChainInfo,
+}
+
+/// High-level verification state derived after inspecting `dcrtime` metadata and
+/// cryptographically validating the Merkle inclusion path locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DcrtimeAnchorState {
+    /// Confirmed on the Decred blockchain with a locally verified Merkle inclusion proof.
+    Anchored,
+    /// Broadcast on the Decred blockchain (valid Merkle proof) and awaiting confirmations.
+    Confirming {
+        /// Current anchor transaction confirmations.
+        confirmations: u32,
+        /// Target confirmations before `dcrtimed` finalizes `chaintimestamp`.
+        min_confirmations: u32,
+    },
+    /// Accepted by the `dcrtime` server and queued for the next hourly anchor transaction.
+    PendingServerFlush,
+    /// Digest has not been submitted to this `dcrtime` server.
+    NotFound,
+    /// Server response or exported proof JSON failed cryptographic Merkle verification.
+    InvalidProof(String),
+}
+
+/// Evaluated verification report for a single SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DcrtimeDigestReport {
+    /// Lowercase 64-char SHA-256 digest.
+    pub digest: String,
+    /// Classified anchor and cryptographic verification verdict.
+    pub state: DcrtimeAnchorState,
+    /// Hourly collection bucket timestamp reported by `dcrtime` (UNIX seconds, `0` if absent).
+    pub server_timestamp: i64,
+    /// Batch flush timestamp reported by `dcrtime` (UNIX seconds, `0` if absent).
+    pub flush_timestamp: i64,
+    /// Anchored Decred block timestamp (UNIX seconds, `0` until confirmed).
+    pub chain_timestamp: i64,
+    /// Decred anchor transaction hash (`""` while pending server flush).
+    pub transaction: String,
+    /// 64-char hex Merkle root (`""` while pending server flush).
+    pub merkle_root: String,
+    /// `true` strictly when [`verify_merkle_branch`] cryptographically proved inclusion.
+    pub merkle_verified: bool,
+    /// Number of leaves in the anchored hourly Merkle tree (`0` if unanchored).
+    pub num_leaves: u32,
+    /// Pretty-printed canonical `VerifyDigest` JSON proof.
+    pub proof_json: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TimestampBatchRequest<'a> {
+    id: &'a str,
+    digests: &'a [String],
+}
+
+#[derive(Debug, Deserialize)]
+struct TimestampBatchReply {
+    #[serde(rename = "servertimestamp", default)]
+    server_timestamp: i64,
+    #[serde(default)]
+    digests: Vec<String>,
+    #[serde(default)]
+    results: Vec<i32>,
+}
+
+#[derive(Debug, Serialize)]
+struct VerifyBatchRequest<'a> {
+    id: &'a str,
+    digests: &'a [String],
+    timestamps: &'a [i64],
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyBatchReply {
+    #[serde(default)]
+    digests: Vec<DcrtimeVerifyDigest>,
+}
+
+/// Validates and lowercases a 64-character hexadecimal SHA-256 digest string.
+#[must_use]
+pub fn normalize_sha256_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Decodes a 64-character hexadecimal SHA-256 digest into 32 raw bytes.
+///
+/// # Errors
+/// Returns an error if `raw` is not valid 64-character hex.
+pub fn decode_sha256_hex(raw: &str) -> Result<[u8; 32], String> {
+    let norm = normalize_sha256_hex(raw)
+        .ok_or_else(|| "expected a 64-character hexadecimal SHA-256 digest".to_string())?;
+    let bytes = norm.as_bytes();
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex byte: 0x{b:02x}")),
+    }
+}
+
+/// Encodes arbitrary bytes as lowercase hexadecimal.
+#[must_use]
+pub fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Formats a long hex digest or TxID as `abcd1234…ef567890` for compact table rows.
+#[must_use]
+pub fn short_hex_id(hex_str: &str) -> String {
+    let trimmed = hex_str.trim();
+    if trimmed.len() <= 18 {
+        return trimmed.to_string();
+    }
+    format!("{}…{}", &trimmed[..8], &trimmed[trimmed.len() - 8..])
+}
+
+/// Computes the SHA-256 digest of a local file by streaming it in 64 KiB chunks.
+///
+/// # Errors
+/// Returns an error if the path is not a readable regular file.
+pub fn sha256_file(path: &Path) -> Result<(String, u64), String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("Failed to inspect file {}: {err}", path.display()))?;
+    if meta.is_dir() {
+        return Err(
+            "Selected path is a directory — choose a file or enter a 64-character SHA-256 digest"
+                .to_string(),
+        );
+    }
+    if !meta.is_file() {
+        return Err(format!("Path is not a regular file: {}", path.display()));
+    }
+    let mut file =
+        File::open(path).map_err(|err| format!("Failed to open file {}: {err}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|err| format!("Failed to read file {}: {err}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let digest = encode_hex_lower(&hasher.finalize());
+    Ok((digest, total))
+}
+
+fn unescape_file_uri(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let Some(stripped) = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))
+    else {
+        return trimmed.to_string();
+    };
+    let bytes = stripped.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Ok(hi), Ok(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded).unwrap_or_else(|_| stripped.to_string())
+}
+
+/// Resolves user input as either an existing local file (hashed locally with
+/// streaming SHA-256) or a pre-computed 64-character SHA-256 hex digest.
+///
+/// # Errors
+/// Returns a user-facing error if the input is empty, points to a directory, or
+/// is neither an existing file nor a valid 64-character SHA-256 hex string.
+pub fn resolve_target_digest(input: &str) -> Result<HashedTarget, String> {
+    let candidate = unescape_file_uri(input);
+    if candidate.is_empty() {
+        return Err("Choose a file or enter a 64-character SHA-256 hex digest".to_string());
+    }
+
+    let path = Path::new(&candidate);
+    if path.exists() {
+        if path.is_dir() {
+            return Err(
+                "Selected path is a directory — choose a file or enter a 64-character SHA-256 digest"
+                    .to_string(),
+            );
+        }
+        let (digest, size) = sha256_file(path)?;
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("SHA-256 · {}", short_hex_id(&digest)));
+        return Ok(HashedTarget {
+            digest,
+            label,
+            file_size: Some(size),
+        });
+    }
+
+    if let Some(digest) = normalize_sha256_hex(&candidate) {
+        let label = format!("SHA-256 · {}", short_hex_id(&digest));
+        return Ok(HashedTarget {
+            digest,
+            label,
+            file_size: None,
+        });
+    }
+
+    Err("Enter an existing file path or a valid 64-character SHA-256 hex digest".to_string())
+}
+
+/// Builds a valid single-leaf [`DcrtimeMerkleBranch`] for a single digest (used in
+/// tests and deterministic demo proofs).
+#[must_use]
+pub fn build_single_leaf_branch(digest: [u8; 32]) -> DcrtimeMerkleBranch {
+    DcrtimeMerkleBranch {
+        num_leaves: 1,
+        hashes: Some(vec![digest]),
+        flags: Some("AQ==".to_string()),
+    }
+}
+
+fn calc_tree_width(num_leaves: u32, height: u32) -> u32 {
+    if height >= 32 {
+        return u32::from(num_leaves > 0);
+    }
+    let width = (u64::from(num_leaves) + (1u64 << height) - 1) >> height;
+    u32::try_from(width).unwrap_or(u32::MAX)
+}
+
+fn tree_height(num_leaves: u32) -> u32 {
+    let mut height = 0u32;
+    while calc_tree_width(num_leaves, height) > 1 {
+        height += 1;
+    }
+    height
+}
+
+fn sha256_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(left);
+    h.update(right);
+    let digest = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+struct BranchVerifier<'a> {
+    num_leaves: u32,
+    bits: Vec<u8>,
+    in_hashes: &'a [[u8; 32]],
+    bits_used: usize,
+    hash_used: usize,
+    matched_leaves: Vec<[u8; 32]>,
+}
+
+impl BranchVerifier<'_> {
+    fn extract(&mut self, height: u32, pos: u32) -> Result<[u8; 32], String> {
+        let Some(&parent_of_match) = self.bits.get(self.bits_used) else {
+            return Err("merkle branch truncated: ran out of flag bits".to_string());
+        };
+        self.bits_used += 1;
+
+        if height == 0 || parent_of_match == 0 {
+            let Some(&hash) = self.in_hashes.get(self.hash_used) else {
+                return Err("merkle branch truncated: ran out of sibling hashes".to_string());
+            };
+            self.hash_used += 1;
+            if height == 0 && parent_of_match == 1 {
+                self.matched_leaves.push(hash);
+            }
+            return Ok(hash);
+        }
+
+        let left_pos = pos
+            .checked_mul(2)
+            .ok_or_else(|| "merkle branch node index overflow".to_string())?;
+        let left = self.extract(height - 1, left_pos)?;
+        let width_below = calc_tree_width(self.num_leaves, height - 1);
+        if left_pos.saturating_add(1) < width_below {
+            let right = self.extract(height - 1, left_pos + 1)?;
+            if left == right {
+                return Err("invalid merkle branch: duplicate sibling hashes".to_string());
+            }
+            Ok(sha256_pair(&left, &right))
+        } else {
+            Ok(sha256_pair(&left, &left))
+        }
+    }
+}
+
+/// Cryptographically verifies a `dcrtime` partial Merkle tree authentication branch
+/// against both the queried leaf `expected_digest` and the anchored `expected_root_hex`.
+///
+/// Mirrors `decred/dcrtime/merkle.VerifyAuthPath` while also enforcing bounds safety,
+/// strict trailing-bit checks, and explicit proof that `expected_digest` is among the
+/// matched leaves of the branch.
+///
+/// # Errors
+/// Returns a descriptive verification error if the branch is empty, malformed, fails
+/// to bind `expected_digest`, or computes a root different from `expected_root_hex`.
+pub fn verify_merkle_branch(
+    expected_digest: &[u8; 32],
+    expected_root_hex: &str,
+    branch: &DcrtimeMerkleBranch,
+) -> Result<[u8; 32], String> {
+    if branch.num_leaves == 0 {
+        return Err("empty merkle branch (NumLeaves == 0)".to_string());
+    }
+    if branch.num_leaves > MAX_MERKLE_LEAVES {
+        return Err(format!(
+            "merkle branch exceeds safety limit ({} > {MAX_MERKLE_LEAVES} leaves)",
+            branch.num_leaves
+        ));
+    }
+    let hashes = branch
+        .hashes
+        .as_deref()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "empty merkle branch (missing hashes)".to_string())?;
+    let flags_b64 = branch
+        .flags
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "empty merkle branch (missing flag bitmap)".to_string())?;
+
+    let flag_bytes = base64::engine::general_purpose::STANDARD
+        .decode(flags_b64)
+        .map_err(|err| format!("invalid base64 merkle flags: {err}"))?;
+    if flag_bytes.is_empty() {
+        return Err("empty merkle flag bitmap".to_string());
+    }
+
+    let mut bits = Vec::with_capacity(flag_bytes.len().saturating_mul(8));
+    for &byte in &flag_bytes {
+        for bit in 0..8u8 {
+            bits.push((byte >> bit) & 0x01);
+        }
+    }
+
+    let mut verifier = BranchVerifier {
+        num_leaves: branch.num_leaves,
+        bits,
+        in_hashes: hashes,
+        bits_used: 0,
+        hash_used: 0,
+        matched_leaves: Vec::new(),
+    };
+
+    let height = tree_height(branch.num_leaves);
+    let computed_root = verifier.extract(height, 0)?;
+
+    let expected_flag_bytes = verifier.bits_used.div_ceil(8);
+    if flag_bytes.len() != expected_flag_bytes {
+        return Err("did not consume all merkle flag bytes".to_string());
+    }
+    if verifier.bits[verifier.bits_used..]
+        .iter()
+        .any(|&bit| bit != 0)
+    {
+        return Err("unconsumed non-zero trailing merkle flag bits".to_string());
+    }
+    if verifier.hash_used != hashes.len() {
+        return Err("did not consume all merkle branch hashes".to_string());
+    }
+    if !verifier.matched_leaves.contains(expected_digest) {
+        return Err("merkle branch does not prove inclusion of the requested digest".to_string());
+    }
+
+    let expected_root = decode_sha256_hex(expected_root_hex)
+        .map_err(|_| "invalid merkle root hex in chain information".to_string())?;
+    if computed_root != expected_root {
+        return Err("computed merkle root does not match anchored merkle root".to_string());
+    }
+
+    Ok(computed_root)
+}
+
+/// Evaluates a `dcrtime` `VerifyDigest` payload and runs local cryptographic Merkle
+/// inclusion verification whenever chain anchor data is present.
+///
+/// # Errors
+/// Returns an error only if the payload's own `digest` field is not valid 64-char hex.
+pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestReport, String> {
+    let digest = normalize_sha256_hex(&vd.digest)
+        .ok_or_else(|| "dcrtime reply contained an invalid SHA-256 digest".to_string())?;
+    let digest_bytes = decode_sha256_hex(&digest)?;
+    let proof_json = serde_json::to_string_pretty(vd).unwrap_or_default();
+    let ci = &vd.chain_information;
+    let txid = ci.transaction.trim().to_string();
+    let merkle_root = ci.merkle_root.trim().to_ascii_lowercase();
+    let num_leaves = ci.merkle_path.num_leaves;
+
+    if vd.result == RESULT_DOESNT_EXIST {
+        return Ok(DcrtimeDigestReport {
+            digest,
+            state: DcrtimeAnchorState::NotFound,
+            server_timestamp: vd.server_timestamp,
+            flush_timestamp: vd.flush_timestamp,
+            chain_timestamp: 0,
+            transaction: String::new(),
+            merkle_root: String::new(),
+            merkle_verified: false,
+            num_leaves: 0,
+            proof_json,
+        });
+    }
+
+    if vd.result == RESULT_DISABLED {
+        return Ok(DcrtimeDigestReport {
+            digest,
+            state: DcrtimeAnchorState::InvalidProof(
+                "dcrtime server rejected query (RESULT_DISABLED)".to_string(),
+            ),
+            server_timestamp: vd.server_timestamp,
+            flush_timestamp: vd.flush_timestamp,
+            chain_timestamp: ci.chain_timestamp,
+            transaction: txid,
+            merkle_root,
+            merkle_verified: false,
+            num_leaves,
+            proof_json,
+        });
+    }
+
+    let has_chain_claim =
+        ci.chain_timestamp > 0 || !txid.is_empty() || !merkle_root.is_empty() || num_leaves > 0;
+
+    if !has_chain_claim {
+        let state = if vd.result == RESULT_OK || vd.result == RESULT_EXISTS {
+            DcrtimeAnchorState::PendingServerFlush
+        } else {
+            DcrtimeAnchorState::NotFound
+        };
+        return Ok(DcrtimeDigestReport {
+            digest,
+            state,
+            server_timestamp: vd.server_timestamp,
+            flush_timestamp: vd.flush_timestamp,
+            chain_timestamp: 0,
+            transaction: String::new(),
+            merkle_root: String::new(),
+            merkle_verified: false,
+            num_leaves: 0,
+            proof_json,
+        });
+    }
+
+    match verify_merkle_branch(&digest_bytes, &merkle_root, &ci.merkle_path) {
+        Ok(_) => {
+            let state = if ci.chain_timestamp > 0 && !txid.is_empty() {
+                DcrtimeAnchorState::Anchored
+            } else if !txid.is_empty() {
+                let confs = ci
+                    .confirmations
+                    .and_then(|c| u32::try_from(c).ok())
+                    .unwrap_or(0);
+                let min_confs = u32::try_from(ci.min_confirmations).unwrap_or(6).max(1);
+                DcrtimeAnchorState::Confirming {
+                    confirmations: confs,
+                    min_confirmations: min_confs,
+                }
+            } else {
+                DcrtimeAnchorState::PendingServerFlush
+            };
+            Ok(DcrtimeDigestReport {
+                digest,
+                state,
+                server_timestamp: vd.server_timestamp,
+                flush_timestamp: vd.flush_timestamp,
+                chain_timestamp: ci.chain_timestamp,
+                transaction: txid,
+                merkle_root,
+                merkle_verified: true,
+                num_leaves,
+                proof_json,
+            })
+        }
+        Err(reason) => Ok(DcrtimeDigestReport {
+            digest,
+            state: DcrtimeAnchorState::InvalidProof(reason),
+            server_timestamp: vd.server_timestamp,
+            flush_timestamp: vd.flush_timestamp,
+            chain_timestamp: ci.chain_timestamp,
+            transaction: txid,
+            merkle_root,
+            merkle_verified: false,
+            num_leaves,
+            proof_json,
+        }),
+    }
+}
+
+/// Parses and cryptographically verifies a standalone `dcrtime` JSON proof
+/// (either a single `VerifyDigest` object or a `VerifyBatchReply` containing `digests`)
+/// completely offline.
+///
+/// # Errors
+/// Returns an error if the JSON cannot be parsed as a `dcrtime` proof document.
+pub fn parse_and_verify_proof_json(raw_json: &str) -> Result<DcrtimeDigestReport, String> {
+    let trimmed = raw_json.trim();
+    if let Ok(vd) = serde_json::from_str::<DcrtimeVerifyDigest>(trimmed)
+        && !vd.digest.is_empty()
+    {
+        return evaluate_verify_digest(&vd);
+    }
+    if let Ok(batch) = serde_json::from_str::<VerifyBatchReply>(trimmed)
+        && let Some(first) = batch.digests.first()
+    {
+        return evaluate_verify_digest(first);
+    }
+    Err(
+        "Invalid dcrtime proof JSON — expected a VerifyDigest or VerifyBatchReply object"
+            .to_string(),
+    )
+}
+
+/// Submits one or more SHA-256 digests to `POST {server_url}/v2/timestamp/batch`.
+///
+/// Returns `(digest, server_timestamp, already_existed)` for each submitted digest.
+///
+/// # Errors
+/// Returns an error if any digest is invalid, the HTTPS request fails, or the
+/// server returns a rejected result code.
+pub fn timestamp_digests(
+    server_url: &str,
+    digests: &[String],
+    dial: Option<&DialFn>,
+) -> Result<Vec<(String, i64, bool)>, String> {
+    if digests.is_empty() {
+        return Err("No digests supplied for dcrtime submission".to_string());
+    }
+    let mut normalized = Vec::with_capacity(digests.len());
+    for d in digests {
+        let norm = normalize_sha256_hex(d)
+            .ok_or_else(|| format!("Invalid SHA-256 digest for timestamping: {d}"))?;
+        normalized.push(norm);
+    }
+
+    let base = server_url.trim().trim_end_matches('/');
+    let url = format!("{base}/v2/timestamp/batch");
+    let req_body = serde_json::to_vec(&TimestampBatchRequest {
+        id: DCRTIME_CLIENT_ID,
+        digests: &normalized,
+    })
+    .map_err(|err| format!("Failed to encode dcrtime timestamp request: {err}"))?;
+
+    let raw = http_post_json(&url, &req_body, dial)?;
+    let reply: TimestampBatchReply = serde_json::from_slice(&raw)
+        .map_err(|err| format!("Failed to decode dcrtime timestamp reply: {err}"))?;
+
+    if reply.digests.len() != reply.results.len() || reply.digests.is_empty() {
+        return Err("dcrtime server returned a malformed timestamp batch response".to_string());
+    }
+
+    let mut out = Vec::with_capacity(reply.digests.len());
+    for (digest, result_code) in reply.digests.into_iter().zip(reply.results) {
+        let norm = normalize_sha256_hex(&digest)
+            .ok_or_else(|| "dcrtime server echoed an invalid digest".to_string())?;
+        match result_code {
+            RESULT_OK => out.push((norm, reply.server_timestamp, false)),
+            RESULT_EXISTS => out.push((norm, reply.server_timestamp, true)),
+            RESULT_DISABLED => {
+                return Err("dcrtime server rejected timestamping (disabled)".to_string());
+            }
+            other => {
+                return Err(format!(
+                    "dcrtime server rejected digest {norm} (code {other})"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Queries `POST {server_url}/v2/verify/batch` for one or more SHA-256 digests and
+/// runs local cryptographic Merkle inclusion verification on every returned record.
+///
+/// # Errors
+/// Returns an error if any digest is invalid or the HTTPS request / JSON decode fails.
+pub fn verify_digests(
+    server_url: &str,
+    digests: &[String],
+    dial: Option<&DialFn>,
+) -> Result<Vec<DcrtimeDigestReport>, String> {
+    if digests.is_empty() {
+        return Err("No digests supplied for dcrtime verification".to_string());
+    }
+    let mut normalized = Vec::with_capacity(digests.len());
+    for d in digests {
+        let norm = normalize_sha256_hex(d)
+            .ok_or_else(|| format!("Invalid SHA-256 digest for verification: {d}"))?;
+        normalized.push(norm);
+    }
+
+    let base = server_url.trim().trim_end_matches('/');
+    let url = format!("{base}/v2/verify/batch");
+    let req_body = serde_json::to_vec(&VerifyBatchRequest {
+        id: DCRTIME_CLIENT_ID,
+        digests: &normalized,
+        timestamps: &[],
+    })
+    .map_err(|err| format!("Failed to encode dcrtime verify request: {err}"))?;
+
+    let raw = http_post_json(&url, &req_body, dial)?;
+    let reply: VerifyBatchReply = serde_json::from_slice(&raw)
+        .map_err(|err| format!("Failed to decode dcrtime verify reply: {err}"))?;
+
+    let mut reports = Vec::with_capacity(reply.digests.len());
+    for item in &reply.digests {
+        reports.push(evaluate_verify_digest(item)?);
+    }
+    Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Authentic Mainnet `/v2/verify/batch` reply from `time.decred.org:49152` covering:
+    /// 1. Single-leaf confirming anchor (`NumLeaves: 1`, `Flags: "AQ=="`, `confirmations: 0`)
+    /// 2. 3-leaf anchored left child (`NumLeaves: 3`, `Flags: "Bw=="`)
+    /// 3. 3-leaf anchored odd right child (`NumLeaves: 3`, `Flags: "DQ=="`)
+    /// 4. 2020 Mainnet genesis zero-digest anchor (`0000...0000`, `NumLeaves: 3`, `Flags: "Bw=="`)
+    const LIVE_MAINNET_VERIFY_BATCH_JSON: &str = r#"{
+        "id":"koban",
+        "digests":[
+            {
+                "digest":"d7ceb688ac8dcc8e130f038fe6c8968540454b8c933037343fb91a3b39acba46",
+                "servertimestamp":1797141600,
+                "flushtimestamp":1797145210,
+                "result":1,
+                "chaininformation":{
+                    "chaintimestamp":0,
+                    "confirmations":0,
+                    "minconfirmations":6,
+                    "transaction":"2a8cc24e74e865532be0a2a1e7398b297cfb4ea9c895d8faf0dd5d4c9fdda790",
+                    "merkleroot":"d7ceb688ac8dcc8e130f038fe6c8968540454b8c933037343fb91a3b39acba46",
+                    "merklepath":{
+                        "NumLeaves":1,
+                        "Hashes":[[215,206,182,136,172,141,204,142,19,15,3,143,230,200,150,133,64,69,75,140,147,48,55,52,63,185,26,59,57,172,186,70]],
+                        "Flags":"AQ=="
+                    }
+                }
+            },
+            {
+                "digest":"895add4eda41133087d7e302cbd1ccaaa4904e575193f1c0d70e20bb6a5dae0f",
+                "servertimestamp":1797138000,
+                "flushtimestamp":1797141610,
+                "result":1,
+                "chaininformation":{
+                    "chaintimestamp":1797141783,
+                    "transaction":"5e1d062156c7220e0f6021cbcc32cb82b5ef21a7fab58c69015cad9c0960d160",
+                    "merkleroot":"9261ddc89de8da1ff920ce3759def02d4f3833729ec069aab1265fc55f5f3a5c",
+                    "merklepath":{
+                        "NumLeaves":3,
+                        "Hashes":[
+                            [137,90,221,78,218,65,19,48,135,215,227,2,203,209,204,170,164,144,78,87,81,147,241,192,215,14,32,187,106,93,174,15],
+                            [211,69,58,196,73,200,160,198,231,125,249,107,158,143,0,136,160,205,95,171,1,142,234,253,160,221,172,26,211,65,22,155],
+                            [151,22,25,120,201,217,205,20,123,145,137,98,11,1,134,121,6,23,130,255,127,22,39,198,154,20,143,136,103,203,221,83]
+                        ],
+                        "Flags":"Bw=="
+                    }
+                }
+            },
+            {
+                "digest":"e436221d0d92e6794a3fa7419f014bdfb2c9a0d035bf36437e7592edf87c664d",
+                "servertimestamp":1797138000,
+                "flushtimestamp":1797141610,
+                "result":1,
+                "chaininformation":{
+                    "chaintimestamp":1797141783,
+                    "transaction":"5e1d062156c7220e0f6021cbcc32cb82b5ef21a7fab58c69015cad9c0960d160",
+                    "merkleroot":"9261ddc89de8da1ff920ce3759def02d4f3833729ec069aab1265fc55f5f3a5c",
+                    "merklepath":{
+                        "NumLeaves":3,
+                        "Hashes":[
+                            [234,133,255,223,76,118,88,166,219,123,212,2,125,42,45,23,177,24,83,135,5,31,238,127,62,29,242,250,252,199,219,10],
+                            [228,54,34,29,13,146,230,121,74,63,167,65,159,1,75,223,178,201,160,208,53,191,54,67,126,117,146,237,248,124,102,77]
+                        ],
+                        "Flags":"DQ=="
+                    }
+                }
+            },
+            {
+                "digest":"0000000000000000000000000000000000000000000000000000000000000000",
+                "servertimestamp":0,
+                "flushtimestamp":1582246810,
+                "result":1,
+                "chaininformation":{
+                    "chaintimestamp":1582247835,
+                    "transaction":"32cae77b66a9b41a2aed26973be8b0ed1c67b072729ba48284f028226aa08f99",
+                    "merkleroot":"813d559b2313a0970027c927144821cc11db68fd6895287b8daa46a0ef179d10",
+                    "merklepath":{
+                        "NumLeaves":3,
+                        "Hashes":[
+                            [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+                            [56,225,173,84,160,53,92,142,196,194,116,164,14,58,105,108,236,142,184,34,0,0,0,0,0,0,0,0,0,0,0,0],
+                            [216,56,115,55,195,142,86,186,17,98,208,242,88,178,17,158,188,93,103,29,104,3,240,117,2,116,93,211,138,72,84,47]
+                        ],
+                        "Flags":"Bw=="
+                    }
+                }
+            }
+        ],
+        "timestamps":[]
+    }"#;
+
+    #[test]
+    fn verifies_all_four_mainnet_merkle_vectors_and_detects_tampering() {
+        let reply: VerifyBatchReply =
+            serde_json::from_str(LIVE_MAINNET_VERIFY_BATCH_JSON).expect("parse live batch reply");
+        assert_eq!(reply.digests.len(), 4);
+
+        let r0 = evaluate_verify_digest(&reply.digests[0]).expect("eval confirming");
+        assert_eq!(
+            r0.state,
+            DcrtimeAnchorState::Confirming {
+                confirmations: 0,
+                min_confirmations: 6
+            }
+        );
+        assert!(r0.merkle_verified);
+        assert_eq!(r0.num_leaves, 1);
+
+        for (idx, item) in reply.digests.iter().enumerate().skip(1) {
+            let report = evaluate_verify_digest(item).expect("eval anchored");
+            assert_eq!(
+                report.state,
+                DcrtimeAnchorState::Anchored,
+                "vector {idx} should verify as Anchored"
+            );
+            assert!(report.merkle_verified);
+            assert_eq!(report.num_leaves, 3);
+        }
+
+        // Tamper 1: mismatched digest (valid tree, wrong leaf claimed)
+        let mut wrong_leaf = reply.digests[1].clone();
+        wrong_leaf.digest = "f".repeat(64);
+        let r_wrong_leaf = evaluate_verify_digest(&wrong_leaf).expect("eval wrong leaf");
+        assert!(matches!(
+            r_wrong_leaf.state,
+            DcrtimeAnchorState::InvalidProof(_)
+        ));
+        assert!(!r_wrong_leaf.merkle_verified);
+
+        // Tamper 2: flipped root nibble
+        let mut wrong_root = reply.digests[2].clone();
+        wrong_root.chain_information.merkle_root = "0".repeat(64);
+        let r_wrong_root = evaluate_verify_digest(&wrong_root).expect("eval wrong root");
+        assert!(matches!(
+            r_wrong_root.state,
+            DcrtimeAnchorState::InvalidProof(_)
+        ));
+
+        // Tamper 3: non-zero unconsumed trailing flag bit (0x07 | 0x80 = 0x87 -> "hw==")
+        let mut bad_flags = reply.digests[1].clone();
+        bad_flags.chain_information.merkle_path.flags = Some("hw==".to_string());
+        let r_bad_flags = evaluate_verify_digest(&bad_flags).expect("eval bad flags");
+        assert!(matches!(
+            r_bad_flags.state,
+            DcrtimeAnchorState::InvalidProof(_)
+        ));
+
+        // Tamper 4: truncated hashes must return Err, never panic
+        let mut truncated = reply.digests[1].clone();
+        truncated
+            .chain_information
+            .merkle_path
+            .hashes
+            .as_mut()
+            .unwrap()
+            .pop();
+        let r_trunc = evaluate_verify_digest(&truncated).expect("eval truncated");
+        assert!(matches!(r_trunc.state, DcrtimeAnchorState::InvalidProof(_)));
+
+        // Tamper 5: duplicate sibling hashes rejected
+        let mut dup_sib = reply.digests[1].clone();
+        let h0 = dup_sib
+            .chain_information
+            .merkle_path
+            .hashes
+            .as_ref()
+            .unwrap()[0];
+        dup_sib
+            .chain_information
+            .merkle_path
+            .hashes
+            .as_mut()
+            .unwrap()[1] = h0;
+        let r_dup = evaluate_verify_digest(&dup_sib).expect("eval duplicate sibling");
+        assert!(matches!(r_dup.state, DcrtimeAnchorState::InvalidProof(_)));
+    }
+
+    #[test]
+    fn deserializes_pending_null_merkle_fields_and_not_found() {
+        let pending_json = r#"{
+            "digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "servertimestamp":1797145200,
+            "flushtimestamp":0,
+            "result":1,
+            "chaininformation":{
+                "chaintimestamp":0,
+                "transaction":"",
+                "merkleroot":"",
+                "merklepath":{"NumLeaves":0,"Hashes":null,"Flags":null}
+            }
+        }"#;
+        let pending = parse_and_verify_proof_json(pending_json).expect("parse pending json");
+        assert_eq!(pending.state, DcrtimeAnchorState::PendingServerFlush);
+        assert!(!pending.merkle_verified);
+        assert_eq!(pending.server_timestamp, 1_797_145_200);
+
+        let missing_json = r#"{
+            "digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "servertimestamp":0,
+            "flushtimestamp":0,
+            "result":3,
+            "chaininformation":{
+                "chaintimestamp":0,
+                "transaction":"",
+                "merkleroot":"",
+                "merklepath":{"NumLeaves":0,"Hashes":null,"Flags":null}
+            }
+        }"#;
+        let missing = parse_and_verify_proof_json(missing_json).expect("parse missing json");
+        assert_eq!(missing.state, DcrtimeAnchorState::NotFound);
+    }
+
+    #[test]
+    fn streaming_sha256_file_and_target_resolution_work_across_chunks() {
+        let tmp =
+            std::env::temp_dir().join(format!("koban-dcrtime-hash-{}.bin", std::process::id()));
+        let payload = vec![0x42u8; 150_000];
+        std::fs::write(&tmp, &payload).expect("write fixture");
+
+        let expected = encode_hex_lower(&Sha256::digest(&payload));
+        let (actual, size) = sha256_file(&tmp).expect("hash fixture");
+        assert_eq!(actual, expected);
+        assert_eq!(size, 150_000);
+
+        let via_uri = format!("file://{}", tmp.display());
+        let target = resolve_target_digest(&via_uri).expect("resolve file:// target");
+        assert_eq!(target.digest, expected);
+        assert_eq!(target.file_size, Some(150_000));
+
+        let raw_target =
+            resolve_target_digest(&expected.to_ascii_uppercase()).expect("resolve raw hex");
+        assert_eq!(raw_target.digest, expected);
+        assert_eq!(raw_target.file_size, None);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn offline_proof_json_roundtrips_cleanly() {
+        let digest_hex = "c".repeat(64);
+        let digest_bytes = decode_sha256_hex(&digest_hex).unwrap();
+        let proof = DcrtimeVerifyDigest {
+            digest: digest_hex.clone(),
+            server_timestamp: 1_797_138_000,
+            flush_timestamp: 1_797_141_610,
+            result: RESULT_OK,
+            chain_information: DcrtimeChainInfo {
+                chain_timestamp: 1_797_141_783,
+                confirmations: None,
+                min_confirmations: 0,
+                transaction: "1".repeat(64),
+                merkle_root: digest_hex.clone(),
+                merkle_path: build_single_leaf_branch(digest_bytes),
+            },
+        };
+        let serialized = serde_json::to_string_pretty(&proof).unwrap();
+        let report = parse_and_verify_proof_json(&serialized).expect("offline verify");
+        assert_eq!(report.state, DcrtimeAnchorState::Anchored);
+        assert!(report.merkle_verified);
+        assert_eq!(report.num_leaves, 1);
+    }
+}

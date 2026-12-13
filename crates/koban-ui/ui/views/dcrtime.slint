@@ -1,0 +1,778 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../tokens.slint";
+import { TimestampRow } from "../types.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip } from "../components.slint";
+import { SmoothCircle, IconCheck, IconClose } from "../icons.slint";
+
+export component DcrtimeView inherits ScrollView {
+    in property <string> dcrtime-server: "time.decred.org:49152";
+    in property <int> tor-mode: 0;
+    in property <bool> strict-privacy: false;
+    in property <string> explorer-label: "data.dcr.pw";
+    in property <[TimestampRow]> timestamps;
+    in-out property <int> selected-timestamp-index: -1;
+
+    // Timestamp card state
+    in-out property <string> timestamp-input: "";
+    in property <string> timestamp-preview-label: "";
+    in property <string> timestamp-preview-size: "";
+    in property <string> timestamp-preview-digest: "";
+
+    // Verify card state
+    in-out property <string> verify-input: "";
+    in property <bool> has-verify-result: false;
+    in property <TimestampRow> verify-result;
+
+    // Ledger filter: 0 = All, 1 = Anchored, 2 = Pending
+    property <int> active-filter: 0;
+
+    callback pick-timestamp-file();
+    callback pick-verify-file();
+    callback timestamp-input-changed(string);
+    callback submit-timestamp(string);
+    callback submit-verify(string);
+    callback refresh-timestamps();
+    callback export-timestamp-proof(string, string);
+    callback open-in-explorer(string);
+    callback copy-text(string, string);
+
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
+
+    VerticalLayout {
+        padding: 28px;
+        spacing: 20px;
+        alignment: start;
+
+        // Top Service Status & Privacy Strip
+        KobanCard {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 16px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        Text {
+                            text: "Decentralized File Timestamping · dcrtime";
+                            color: Theme.text-primary;
+                            font-size: 16px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "Prove a file existed at a point in time by anchoring its SHA-256 hash into the Decred blockchain. Files are hashed locally and never leave your device.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        KobanButton {
+                            label: "Refresh Pending";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.refresh-timestamps(); }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    KobanPill {
+                        label: root.dcrtime-server;
+                        tone: 1;
+                    }
+                    KobanPill {
+                        label: root.tor-mode == 1 ? "Routed via Built-In Tor (Arti)"
+                            : root.tor-mode == 2 ? "Routed via External SOCKS5"
+                            : "Direct HTTPS · TLS";
+                        tone: root.tor-mode > 0 ? 2 : 0;
+                    }
+                    KobanPill {
+                        label: "Free · 0 DCR Fee · Hourly Anchor";
+                        tone: 0;
+                    }
+                    if root.strict-privacy : KobanPill {
+                        label: "Strict Privacy Active · Offline Proof JSON Only";
+                        tone: 3;
+                    }
+                }
+            }
+        }
+
+        // Side-by-Side Timestamp & Verify Action Cards
+        HorizontalLayout {
+            spacing: 20px;
+
+            // Left Card: Timestamp File or SHA-256
+            KobanCard {
+                horizontal-stretch: 1;
+                gold-accent: true;
+
+                VerticalLayout {
+                    padding: 22px;
+                    spacing: 14px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "Timestamp File or SHA-256";
+                            color: Theme.text-primary;
+                            font-size: 15px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: "Select any file to hash locally in streaming chunks, or paste a 64-character SHA-256 digest to queue for the next hourly Decred anchor.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        KobanInput {
+                            horizontal-stretch: 1;
+                            text <=> root.timestamp-input;
+                            placeholder: "File path or 64-char SHA-256 hex digest...";
+                            edited(v) => { root.timestamp-input-changed(v); }
+                            accepted(v) => { root.submit-timestamp(v); }
+                        }
+                        KobanButton {
+                            label: "Choose File…";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.pick-timestamp-file(); }
+                        }
+                    }
+
+                    // Live Local SHA-256 Preview Box
+                    if root.timestamp-preview-digest != "" || root.timestamp-preview-label != "" : Rectangle {
+                        border-radius: Theme.radius-md;
+                        background: Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: space-between;
+                                Text {
+                                    text: root.timestamp-preview-label;
+                                    color: Theme.text-primary;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                if root.timestamp-preview-size != "" : Text {
+                                    text: root.timestamp-preview-size;
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            if root.timestamp-preview-digest != "" : HorizontalLayout {
+                                spacing: 8px;
+                                alignment: space-between;
+                                Text {
+                                    text: root.timestamp-preview-digest;
+                                    color: Theme.accent-mint;
+                                    font-family: Theme.font-mono;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                KobanButton {
+                                    label: "Copy";
+                                    variant: 1;
+                                    compact: true;
+                                    clicked => {
+                                        root.copy-text(
+                                            root.timestamp-preview-digest,
+                                            "SHA-256 digest copied to clipboard"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        Text {
+                            text: "Only the 32-byte SHA-256 digest is sent.";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        KobanButton {
+                            label: "Timestamp on Decred";
+                            variant: 0;
+                            compact: true;
+                            clicked => { root.submit-timestamp(root.timestamp-input); }
+                        }
+                    }
+                }
+            }
+
+            // Right Card: Verify File, Digest, or Offline Proof JSON
+            KobanCard {
+                horizontal-stretch: 1;
+
+                VerticalLayout {
+                    padding: 22px;
+                    spacing: 14px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "Verify File, Digest, or Proof JSON";
+                            color: Theme.text-primary;
+                            font-size: 15px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: "Verify against dcrtime and cryptographically validate the Merkle inclusion branch locally, or paste an exported .dcrtime.json proof offline.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        KobanInput {
+                            horizontal-stretch: 1;
+                            text <=> root.verify-input;
+                            placeholder: "File path, SHA-256 digest, or proof JSON...";
+                            accepted(v) => { root.submit-verify(v); }
+                        }
+                        KobanButton {
+                            label: "Choose File…";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.pick-verify-file(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        Text {
+                            text: "Merkle paths are verified locally in Rust.";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        KobanButton {
+                            label: "Verify Timestamp";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.submit-verify(root.verify-input); }
+                        }
+                    }
+
+                    // Verification Verdict Card
+                    if root.has-verify-result : Rectangle {
+                        border-radius: Theme.radius-md;
+                        background: root.verify-result.status-code == 0 ? Theme.accent-mint-soft
+                            : root.verify-result.status-code == 1 ? Theme.accent-gold-soft
+                            : root.verify-result.status-code == 3 ? Theme.accent-danger-soft
+                            : Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: root.verify-result.status-code == 0 ? Theme.border-mint
+                            : root.verify-result.status-code == 1 ? Theme.border-gold
+                            : root.verify-result.status-code == 3 ? Theme.border-danger
+                            : Theme.border-strong;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+
+                                Rectangle {
+                                    width: 22px;
+                                    height: 22px;
+                                    y: 1px;
+                                    SmoothCircle {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        fill-color: root.verify-result.status-code == 0 ? Theme.accent-mint
+                                            : root.verify-result.status-code == 1 ? Theme.accent-gold
+                                            : root.verify-result.status-code == 3 ? Theme.accent-danger
+                                            : Theme.text-muted;
+                                    }
+                                    if root.verify-result.status-code == 0 : IconCheck {
+                                        x: 4px;
+                                        y: 4px;
+                                        width: 14px;
+                                        height: 14px;
+                                        icon-color: Theme.text-on-gold;
+                                    }
+                                    if root.verify-result.status-code == 3 : IconClose {
+                                        x: 4px;
+                                        y: 4px;
+                                        width: 14px;
+                                        height: 14px;
+                                        icon-color: #FFFFFF;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: root.verify-result.status-label + " · " + root.verify-result.label;
+                                        color: Theme.text-primary;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: root.verify-result.status-detail;
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: space-between;
+                                Text {
+                                    text: "SHA-256: " + root.verify-result.short-digest;
+                                    color: Theme.text-secondary;
+                                    font-family: Theme.font-mono;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: root.verify-result.chain-time;
+                                    color: Theme.text-primary;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: end;
+
+                                if root.verify-result.status-code == 2 && !root.strict-privacy : KobanButton {
+                                    label: "Timestamp Now";
+                                    variant: 0;
+                                    compact: true;
+                                    clicked => {
+                                        root.timestamp-input = root.verify-input;
+                                        root.submit-timestamp(root.verify-result.digest);
+                                    }
+                                }
+                                if root.verify-result.txid != "" && !root.strict-privacy : KobanButton {
+                                    label: "View on " + root.explorer-label + " ↗";
+                                    variant: 1;
+                                    compact: true;
+                                    clicked => { root.open-in-explorer(root.verify-result.txid); }
+                                }
+                                if root.verify-result.txid != "" : KobanButton {
+                                    label: "Copy TxID";
+                                    variant: 1;
+                                    compact: true;
+                                    clicked => {
+                                        root.copy-text(
+                                            root.verify-result.txid,
+                                            "Anchor transaction hash copied to clipboard"
+                                        );
+                                    }
+                                }
+                                if root.verify-result.proof-json != "" : KobanButton {
+                                    label: "Export Proof";
+                                    variant: 1;
+                                    compact: true;
+                                    clicked => {
+                                        root.export-timestamp-proof(
+                                            root.verify-result.digest,
+                                            root.verify-result.proof-json
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Expandable Proof Detail Drawer (when a ledger row is selected)
+        if selected-timestamp-index >= 0 && selected-timestamp-index < timestamps.length : KobanCard {
+            gold-accent: true;
+            property <TimestampRow> rec: timestamps[selected-timestamp-index];
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: rec.label;
+                            color: Theme.text-primary;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        KobanPill {
+                            label: rec.status-label;
+                            tone: rec.status-code == 0 ? 2 : rec.status-code == 1 ? 1 : rec.status-code == 3 ? 3 : 0;
+                        }
+                        if rec.merkle-verified : KobanPill {
+                            label: "Merkle Proof Verified · " + rec.leaves-label;
+                            tone: 2;
+                        }
+                    }
+
+                    KobanButton {
+                        label: "Close";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.selected-timestamp-index = -1; }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+
+                // Detail Metadata Grid
+                Rectangle {
+                    height: 44px;
+                    property <length> w: self.width;
+
+                    VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.w * 0.48 - 10px;
+                        spacing: 4px;
+                        Text { text: "SHA-256 Digest"; color: Theme.text-muted; font-size: 11px; }
+                        Text { text: rec.digest; color: Theme.text-primary; font-family: Theme.font-mono; font-size: 11px; overflow: elide; }
+                    }
+                    VerticalLayout {
+                        x: parent.w * 0.48;
+                        y: 0px;
+                        width: parent.w * 0.26 - 10px;
+                        spacing: 4px;
+                        Text { text: "Server Receipt"; color: Theme.text-muted; font-size: 11px; }
+                        Text { text: rec.server-time; color: Theme.text-secondary; font-size: 12px; overflow: elide; }
+                    }
+                    VerticalLayout {
+                        x: parent.w * 0.74;
+                        y: 0px;
+                        width: parent.w * 0.26;
+                        spacing: 4px;
+                        Text { text: "Chain Anchor"; color: Theme.text-muted; font-size: 11px; }
+                        Text {
+                            text: rec.chain-time;
+                            color: rec.status-code == 0 ? Theme.accent-mint : Theme.accent-gold;
+                            font-size: 12px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 44px;
+                    property <length> w: self.width;
+
+                    VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.w * 0.50 - 10px;
+                        spacing: 4px;
+                        Text { text: "Merkle Root (OP_RETURN)"; color: Theme.text-muted; font-size: 11px; }
+                        Text {
+                            text: rec.merkle-root != "" ? rec.merkle-root : "Pending hourly Merkle tree flush";
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                    VerticalLayout {
+                        x: parent.w * 0.50;
+                        y: 0px;
+                        width: parent.w * 0.50;
+                        spacing: 4px;
+                        Text { text: "Decred Anchor Transaction"; color: Theme.text-muted; font-size: 11px; }
+                        Text {
+                            text: rec.txid != "" ? rec.txid : "Not yet broadcast";
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+
+                    if rec.txid != "" && !root.strict-privacy : KobanButton {
+                        label: "View on " + root.explorer-label + " ↗";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.open-in-explorer(rec.txid); }
+                    }
+                    KobanButton {
+                        label: "Copy Hash";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.copy-text(rec.digest, "SHA-256 digest copied to clipboard"); }
+                    }
+                    if rec.txid != "" : KobanButton {
+                        label: "Copy TxID";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.copy-text(rec.txid, "Anchor transaction hash copied to clipboard"); }
+                    }
+                    if rec.proof-json != "" : KobanButton {
+                        label: "Copy Proof JSON";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.copy-text(rec.proof-json, "dcrtime proof JSON copied to clipboard"); }
+                    }
+                    if rec.proof-json != "" : KobanButton {
+                        label: "Export Proof (.json)";
+                        variant: 0;
+                        compact: true;
+                        clicked => { root.export-timestamp-proof(rec.digest, rec.proof-json); }
+                    }
+                }
+            }
+        }
+
+        // Timestamped Files & Proofs Ledger
+        KobanCard {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: "Timestamped Files & Proofs";
+                            color: Theme.text-primary;
+                            font-size: 16px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            FilterChip { label: "All"; active: active-filter == 0; clicked => { active-filter = 0; } }
+                            FilterChip { label: "Anchored"; active: active-filter == 1; clicked => { active-filter = 1; } }
+                            FilterChip { label: "Pending"; active: active-filter == 2; clicked => { active-filter = 2; } }
+                        }
+                    }
+
+                    Text {
+                        text: timestamps.length + (timestamps.length == 1 ? " tracked item" : " tracked items");
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Proportional Table Header
+                Rectangle {
+                    height: 20px;
+                    property <length> w: self.width - 24px;
+                    Text { x: 12px; width: parent.w * 0.30; height: parent.height; text: "File / SHA-256 Digest"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.30; width: parent.w * 0.18; height: parent.height; text: "Server Receipt"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.48; width: parent.w * 0.19; height: parent.height; text: "Chain Anchor"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.67; width: parent.w * 0.17; height: parent.height; text: "Merkle Proof"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.84; width: parent.w * 0.16; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                if timestamps.length == 0 : Rectangle {
+                    height: 84px;
+                    border-radius: Theme.radius-md;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        Text {
+                            text: "No files timestamped in this wallet yet";
+                            color: Theme.text-primary;
+                            font-size: 13px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "Choose a file or paste a SHA-256 digest above to anchor it into the Decred blockchain via dcrtime.";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 0px;
+
+                    for item[idx] in timestamps : Rectangle {
+                        height: self.matches-filter ? 58px : 0px;
+                        property <bool> matches-filter:
+                            active-filter == 0
+                            || (active-filter == 1 && item.status-code == 0)
+                            || (active-filter == 2 && item.status-code == 1);
+                        visible: self.matches-filter;
+                        clip: true;
+
+                        if self.matches-filter : Rectangle {
+                            x: 0px;
+                            y: 2px;
+                            width: parent.width;
+                            height: 54px;
+                            property <length> w: self.width - 24px;
+                            border-radius: Theme.radius-sm;
+                            background: idx == root.selected-timestamp-index
+                                ? Theme.accent-gold-soft
+                                : (row-ta.has-hover ? Theme.bg-hover : transparent);
+                            border-width: 1px;
+                            border-color: idx == root.selected-timestamp-index ? Theme.border-gold : transparent;
+                            animate background, border-color { duration: 150ms; easing: ease-out; }
+
+                            row-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.selected-timestamp-index = (root.selected-timestamp-index == idx) ? -1 : idx;
+                                }
+                            }
+
+                            VerticalLayout {
+                                x: 12px;
+                                y: 0px;
+                                width: parent.w * 0.30 - 10px;
+                                height: parent.height;
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: item.label;
+                                    color: Theme.text-primary;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: item.short-digest + " · " + item.size-label;
+                                    color: Theme.text-muted;
+                                    font-family: Theme.font-mono;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            Text {
+                                x: 12px + parent.w * 0.30;
+                                y: 0px;
+                                width: parent.w * 0.18 - 8px;
+                                height: parent.height;
+                                text: item.server-time;
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                x: 12px + parent.w * 0.48;
+                                y: 0px;
+                                width: parent.w * 0.19 - 8px;
+                                height: parent.height;
+                                text: item.chain-time;
+                                color: item.status-code == 0 ? Theme.text-primary : Theme.accent-gold;
+                                font-size: 12px;
+                                font-weight: item.status-code == 0 ? 500 : 600;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                x: 12px + parent.w * 0.67;
+                                y: 0px;
+                                width: parent.w * 0.17 - 8px;
+                                height: parent.height;
+                                text: item.merkle-verified ? ("Verified · " + item.leaves-label) : "Awaiting batch";
+                                color: item.merkle-verified ? Theme.accent-mint : Theme.text-muted;
+                                font-size: 12px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                x: 12px + parent.w * 0.84;
+                                y: 0px;
+                                width: parent.w * 0.16;
+                                height: parent.height;
+                                clip: true;
+
+                                KobanPill {
+                                    x: max(0px, parent.width - self.width);
+                                    y: (parent.height - self.height) / 2;
+                                    label: item.status-label;
+                                    tone: item.status-code == 0 ? 2 : item.status-code == 1 ? 1 : item.status-code == 3 ? 3 : 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

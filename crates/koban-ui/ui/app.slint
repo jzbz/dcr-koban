@@ -11,11 +11,11 @@ import "../assets/fonts/JetBrainsMono-Medium.ttf";
 import { Theme } from "tokens.slint";
 import {
     TxRow, TicketRow, VspRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem,
-    HardwareDeviceItem, SeedWordItem, RewardChartSeries
+    HardwareDeviceItem, SeedWordItem, RewardChartSeries, TimestampRow
 } from "types.slint";
 import {
     KobanLogo, IconOverview, IconTransactions, IconStaking, IconPrivacy,
-    IconGovernance, IconAccounts, IconTools, IconSettings, IconLock, IconUnlock,
+    IconGovernance, IconAccounts, IconTimestamp, IconTools, IconSettings, IconLock, IconUnlock,
     IconEye, IconEyeOff, IconSun, IconMoon, IconClose, SmoothCircle
 } from "icons.slint";
 import { KobanCard, KobanButton, KobanInput, PulsingDot } from "components.slint";
@@ -26,10 +26,11 @@ import { StakingView } from "views/staking.slint";
 import { PrivacyView } from "views/privacy.slint";
 import { GovernanceView } from "views/governance.slint";
 import { AccountsView } from "views/accounts.slint";
+import { DcrtimeView } from "views/dcrtime.slint";
 import { ToolsView } from "views/tools.slint";
 import { SettingsView } from "views/settings.slint";
 
-export { Theme, TxRow, TicketRow, VspRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem, HardwareDeviceItem, SeedWordItem, RewardChartSeries }
+export { Theme, TxRow, TicketRow, VspRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem, HardwareDeviceItem, SeedWordItem, RewardChartSeries, TimestampRow }
 
 component NavRow inherits Rectangle {
     in property <string> label;
@@ -190,7 +191,7 @@ export component MainWindow inherits Window {
     in property <int> verify-idx-2: 19;
     in property <string> launcher-error: "";
 
-    // Navigation route: 0=Overview, 1=Transactions, 2=Privacy, 3=Staking, 4=Governance, 5=Accounts, 6=Tools, 7=Settings
+    // Navigation route: 0=Overview, 1=Transactions, 2=Privacy, 3=Staking, 4=Governance, 5=Accounts, 6=Timestamps, 7=Tools, 8=Settings
     in-out property <int> active-route: 0;
 
     // Header / global wallet state
@@ -276,6 +277,18 @@ export component MainWindow inherits Window {
     in property <[TSpendRow]> tspends;
     in property <[AccountRow]> accounts;
 
+    // dcrtime Timestamps state & model
+    in property <string> dcrtime-server: "time.decred.org:49152";
+    in property <[TimestampRow]> timestamps;
+    in-out property <int> selected-timestamp-index: -1;
+    in-out property <string> timestamp-input: "";
+    in property <string> timestamp-preview-label: "";
+    in property <string> timestamp-preview-size: "";
+    in property <string> timestamp-preview-digest: "";
+    in-out property <string> verify-input: "";
+    in property <bool> has-verify-result: false;
+    in property <TimestampRow> verify-result;
+
     // Launcher callbacks
     callback open-wallet(int);
     callback open-demo();
@@ -318,6 +331,13 @@ export component MainWindow inherits Window {
     callback create-account(string);
     callback rename-account(int, string);
     callback copy-xpub(string, string);
+    callback pick-timestamp-file();
+    callback pick-verify-file();
+    callback timestamp-input-changed(string);
+    callback submit-timestamp(string);
+    callback submit-verify(string);
+    callback refresh-timestamps();
+    callback export-timestamp-proof(string, string);
     callback run-verified-backup();
     callback validate-address(string);
     callback sign-message(string, string);
@@ -367,6 +387,10 @@ export component MainWindow inherits Window {
                     root.selected-tx-index = -1;
                     return accept;
                 }
+                if !root.show-launcher && root.active-route == 6 && root.selected-timestamp-index >= 0 {
+                    root.selected-timestamp-index = -1;
+                    return accept;
+                }
                 if root.toast-visible {
                     root.dismiss-toast();
                     return accept;
@@ -388,6 +412,7 @@ export component MainWindow inherits Window {
                 if event.text == "6" { root.active-route = 5; return accept; }
                 if event.text == "7" { root.active-route = 6; return accept; }
                 if event.text == "8" { root.active-route = 7; return accept; }
+                if event.text == "9" { root.active-route = 8; return accept; }
             }
 
             return reject;
@@ -545,7 +570,7 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // Primary 6 destinations (Privacy before Staking)
+                    // Primary 7 destinations (Privacy before Staking; Timestamps below Accounts)
                     VerticalLayout {
                         spacing: 4px;
 
@@ -593,6 +618,13 @@ export component MainWindow inherits Window {
                             clicked => { active-route = 5; }
                             IconAccounts { y: 11px; icon-color: active-route == 5 ? Theme.accent-gold : Theme.text-secondary; }
                         }
+                        NavRow {
+                            label: "Timestamps";
+                            shortcut-hint: "^7";
+                            active: active-route == 6;
+                            clicked => { active-route = 6; }
+                            IconTimestamp { y: 11px; icon-color: active-route == 6 ? Theme.accent-gold : Theme.text-secondary; }
+                        }
                     }
                 }
 
@@ -604,17 +636,17 @@ export component MainWindow inherits Window {
 
                     NavRow {
                         label: "Tools";
-                        shortcut-hint: "^7";
-                        active: active-route == 6;
-                        clicked => { active-route = 6; }
-                        IconTools { y: 11px; icon-color: active-route == 6 ? Theme.accent-gold : Theme.text-secondary; }
-                    }
-                    NavRow {
-                        label: "Settings";
                         shortcut-hint: "^8";
                         active: active-route == 7;
                         clicked => { active-route = 7; }
-                        IconSettings { y: 11px; icon-color: active-route == 7 ? Theme.accent-gold : Theme.text-secondary; }
+                        IconTools { y: 11px; icon-color: active-route == 7 ? Theme.accent-gold : Theme.text-secondary; }
+                    }
+                    NavRow {
+                        label: "Settings";
+                        shortcut-hint: "^9";
+                        active: active-route == 8;
+                        clicked => { active-route = 8; }
+                        IconSettings { y: 11px; icon-color: active-route == 8 ? Theme.accent-gold : Theme.text-secondary; }
                     }
 
                     Rectangle {
@@ -628,7 +660,7 @@ export component MainWindow inherits Window {
 
                         sync-ta := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { active-route = 7; }
+                            clicked => { active-route = 8; }
                         }
 
                         HorizontalLayout {
@@ -709,7 +741,8 @@ export component MainWindow inherits Window {
                             : active-route == 3 ? "Staking"
                             : active-route == 4 ? "Governance"
                             : active-route == 5 ? "Accounts"
-                            : active-route == 6 ? "Security & Tools"
+                            : active-route == 6 ? "Timestamps · dcrtime"
+                            : active-route == 7 ? "Security & Tools"
                             : "Settings";
                         color: Theme.text-primary;
                         font-size: 22px;
@@ -982,6 +1015,36 @@ export component MainWindow inherits Window {
 
                 RoutePane {
                     active: active-route == 6;
+                    DcrtimeView {
+                        width: parent.width;
+                        height: parent.height;
+                        dcrtime-server: root.dcrtime-server;
+                        tor-mode: root.tor-mode;
+                        strict-privacy: root.strict-privacy;
+                        explorer-label: root.explorer-label;
+                        timestamps: root.timestamps;
+                        selected-timestamp-index <=> root.selected-timestamp-index;
+                        timestamp-input <=> root.timestamp-input;
+                        timestamp-preview-label: root.timestamp-preview-label;
+                        timestamp-preview-size: root.timestamp-preview-size;
+                        timestamp-preview-digest: root.timestamp-preview-digest;
+                        verify-input <=> root.verify-input;
+                        has-verify-result: root.has-verify-result;
+                        verify-result: root.verify-result;
+                        pick-timestamp-file => { root.pick-timestamp-file(); }
+                        pick-verify-file => { root.pick-verify-file(); }
+                        timestamp-input-changed(v) => { root.timestamp-input-changed(v); }
+                        submit-timestamp(v) => { root.submit-timestamp(v); }
+                        submit-verify(v) => { root.submit-verify(v); }
+                        refresh-timestamps => { root.refresh-timestamps(); }
+                        export-timestamp-proof(d, j) => { root.export-timestamp-proof(d, j); }
+                        open-in-explorer(txid) => { root.open-in-explorer(txid); }
+                        copy-text(t, m) => { root.copy-text(t, m); }
+                    }
+                }
+
+                RoutePane {
+                    active: active-route == 7;
                     ToolsView {
                         width: parent.width;
                         height: parent.height;
@@ -1000,7 +1063,7 @@ export component MainWindow inherits Window {
                 }
 
                 RoutePane {
-                    active: active-route == 7;
+                    active: active-route == 8;
                     SettingsView {
                         width: parent.width;
                         height: parent.height;

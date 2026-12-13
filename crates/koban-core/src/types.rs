@@ -6,6 +6,9 @@
 
 use std::fmt;
 
+use koban_services::dcrtime::{DcrtimeAnchorState, DcrtimeDigestReport, short_hex_id};
+use serde::{Deserialize, Serialize};
+
 /// Number of atoms in one Decred (`1 DCR = 100_000_000 atoms`).
 pub const ATOMS_PER_DCR: i64 = 100_000_000;
 
@@ -799,6 +802,194 @@ pub struct NetworkPrivacyConfig {
     pub hardware_device: Option<String>,
 }
 
+/// Verification and on-chain anchoring state of a `dcrtime` file/digest timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimestampStatus {
+    /// Confirmed on the Decred blockchain with a locally verified Merkle proof.
+    Anchored,
+    /// Accepted by `dcrtime` (either queued for hourly flush or broadcast awaiting confirmations).
+    PendingAnchor,
+    /// Digest has not been submitted to `dcrtime`.
+    NotFound,
+    /// Cryptographic Merkle proof failed local verification.
+    InvalidProof,
+}
+
+/// Persisted `dcrtime` timestamp entry displayed in the Timestamps ledger and proof drawer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimestampRecord {
+    /// Friendly filename (e.g. `"contract.pdf"`) or shortened SHA-256 label.
+    pub label: String,
+    /// Full 64-character lowercase SHA-256 hex digest.
+    pub digest: String,
+    /// Compact SHA-256 preview (`895add4e…5dae0f`).
+    pub short_digest: String,
+    /// Human-readable file size (e.g. `"2.4 MiB"`) or `"Pre-hashed SHA-256"`.
+    pub file_size_label: String,
+    /// Current anchor and verification status.
+    pub status: TimestampStatus,
+    /// Detailed status explanation shown in the proof drawer and verification verdict card.
+    pub status_detail: String,
+    /// Formatted UTC server receipt bucket timestamp (or `"—"`).
+    pub server_timestamp_label: String,
+    /// Formatted UTC Decred block anchor timestamp (or `"Awaiting anchor"` / `"Confirming (2/6)"`).
+    pub chain_timestamp_label: String,
+    /// Full 64-character Decred anchor transaction hash (`""` while queued).
+    pub txid: String,
+    /// Compact anchor TxID preview (`"5e1d0621…0960d160"` or `"—"`).
+    pub short_txid: String,
+    /// Full 64-character Merkle root committed on-chain (`""` while queued).
+    pub merkle_root: String,
+    /// Whether the partial Merkle authentication path cryptographically verified locally.
+    pub merkle_verified: bool,
+    /// Number of leaves in the hourly `dcrtime` Merkle tree (`0` while queued).
+    pub num_leaves: u32,
+    /// `dcrtime` server host:port that issued or verified this proof.
+    pub server_host: String,
+    /// Pretty-printed canonical `dcrtime` `VerifyDigest` JSON proof.
+    pub proof_json: String,
+}
+
+impl TimestampRecord {
+    /// Builds a [`TimestampRecord`] from an evaluated [`DcrtimeDigestReport`].
+    #[must_use]
+    pub fn from_report(
+        label: String,
+        file_size: Option<u64>,
+        server_host: String,
+        report: &DcrtimeDigestReport,
+    ) -> Self {
+        let short_digest = short_hex_id(&report.digest);
+        let file_size_label = file_size
+            .map(format_byte_size)
+            .unwrap_or_else(|| "Pre-hashed SHA-256".to_string());
+        let server_timestamp_label = format_utc_timestamp(report.server_timestamp);
+        let short_txid = if report.transaction.is_empty() {
+            "—".to_string()
+        } else {
+            short_hex_id(&report.transaction)
+        };
+
+        let (status, status_detail, chain_timestamp_label) = match &report.state {
+            DcrtimeAnchorState::Anchored => {
+                let chain_utc = format_utc_timestamp(report.chain_timestamp);
+                let leaf_word = if report.num_leaves == 1 {
+                    "leaf"
+                } else {
+                    "leaves"
+                };
+                (
+                    TimestampStatus::Anchored,
+                    format!(
+                        "Anchored on Decred · {chain_utc} · Merkle proof verified ({} {leaf_word})",
+                        format_with_commas(u64::from(report.num_leaves))
+                    ),
+                    chain_utc,
+                )
+            }
+            DcrtimeAnchorState::Confirming {
+                confirmations,
+                min_confirmations,
+            } => (
+                TimestampStatus::PendingAnchor,
+                format!(
+                    "Anchor tx broadcast ({confirmations}/{min_confirmations} confirmations) · Merkle proof verified locally"
+                ),
+                format!("Confirming ({confirmations}/{min_confirmations})"),
+            ),
+            DcrtimeAnchorState::PendingServerFlush => (
+                TimestampStatus::PendingAnchor,
+                if report.server_timestamp > 0 {
+                    format!(
+                        "Received by dcrtime ({server_timestamp_label}) · queued for next hourly Decred anchor tx"
+                    )
+                } else {
+                    "Received by dcrtime · queued for next hourly Decred anchor tx".to_string()
+                },
+                "Awaiting hourly anchor".to_string(),
+            ),
+            DcrtimeAnchorState::NotFound => (
+                TimestampStatus::NotFound,
+                "Digest not found on dcrtime — submit it to anchor on the Decred blockchain"
+                    .to_string(),
+                "—".to_string(),
+            ),
+            DcrtimeAnchorState::InvalidProof(reason) => (
+                TimestampStatus::InvalidProof,
+                format!("Merkle proof verification failed: {reason}"),
+                if report.chain_timestamp > 0 {
+                    format_utc_timestamp(report.chain_timestamp)
+                } else {
+                    "Invalid".to_string()
+                },
+            ),
+        };
+
+        Self {
+            label,
+            digest: report.digest.clone(),
+            short_digest,
+            file_size_label,
+            status,
+            status_detail,
+            server_timestamp_label,
+            chain_timestamp_label,
+            txid: report.transaction.clone(),
+            short_txid,
+            merkle_root: report.merkle_root.clone(),
+            merkle_verified: report.merkle_verified,
+            num_leaves: report.num_leaves,
+            server_host,
+            proof_json: report.proof_json.clone(),
+        }
+    }
+}
+
+/// Formats a byte count using human-readable IEC units (`B`, `KiB`, `MiB`, `GiB`).
+#[must_use]
+pub fn format_byte_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{} B", format_with_commas(bytes))
+    } else if b < MIB {
+        format!("{:.1} KiB", b / KIB)
+    } else if b < GIB {
+        format!("{:.2} MiB", b / MIB)
+    } else {
+        format!("{:.2} GiB", b / GIB)
+    }
+}
+
+/// Formats a positive UNIX timestamp (seconds) as `YYYY-MM-DD HH:MM UTC`
+/// using Howard Hinnant's civil-from-days algorithm, or `"—"` when `<= 0`.
+#[must_use]
+pub fn format_utc_timestamp(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "—".to_string();
+    }
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
 /// Complete immutable snapshot of wallet state pushed to the UI layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalletSnapshot {
@@ -834,6 +1025,10 @@ pub struct WalletSnapshot {
     pub tspends: Vec<TreasurySpend>,
     /// Wallet accounts.
     pub accounts: Vec<AccountSummary>,
+    /// Tracked `dcrtime` file/digest timestamps and proofs (newest first).
+    pub timestamps: Vec<TimestampRecord>,
+    /// Active `dcrtime` server endpoint label (`time.decred.org:49152` on Mainnet).
+    pub dcrtime_server: String,
     /// Last verified `.redb` backup summary.
     pub last_backup_label: String,
 }
@@ -967,5 +1162,19 @@ mod tests {
             assert!(range.line_svg.ends_with("294.0 12.0"));
             assert!(range.area_svg.ends_with("L 294.0 120.0 L 0.0 120.0 Z"));
         }
+    }
+
+    #[test]
+    fn byte_size_and_utc_timestamp_formatters_work() {
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(842), "842 B");
+        assert_eq!(format_byte_size(1536), "1.5 KiB");
+        assert_eq!(format_byte_size(2 * 1024 * 1024), "2.00 MiB");
+        assert_eq!(format_utc_timestamp(0), "—");
+        assert_eq!(format_utc_timestamp(-10), "—");
+        // 2020-02-21 00:57:15 UTC = 1582246635 -> 1582247835 = 2020-02-21 01:17 UTC
+        assert_eq!(format_utc_timestamp(1_582_247_835), "2020-02-21 01:17 UTC");
+        // Leap day: 2024-02-29 12:34:00 UTC = 1709210040
+        assert_eq!(format_utc_timestamp(1_709_210_040), "2024-02-29 12:34 UTC");
     }
 }

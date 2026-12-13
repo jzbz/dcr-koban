@@ -5,11 +5,13 @@
 //! Pure-Rust HTTPS clients for external Decred ecosystem services:
 //! - Decred VSP Registry (`https://api.decred.org/?c=vsp`) + direct `/api/v3/vspinfo`
 //! - Politeia governance API (`https://proposals.decred.org`, Phase M5)
+//! - `dcrtime` decentralized file timestamping (`https://time.decred.org:49152`)
 //! - Optional fiat exchange rate ticker (disabled in Strict Privacy mode)
 //!
 //! All outbound connections honor Decred Koban's network privacy policy
 //! (Direct, Built-in Arti Tor, or External SOCKS5 proxy via `DialFn`).
 
+pub mod dcrtime;
 pub mod http;
 pub mod politeia;
 pub mod rates;
