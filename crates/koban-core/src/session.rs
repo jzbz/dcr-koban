@@ -709,6 +709,7 @@ impl PurseSession {
             .dir_path
             .parent()
             .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.entry.dir_path.clone())
     }

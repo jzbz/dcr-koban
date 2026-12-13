@@ -4260,6 +4260,7 @@ version = "0.1.0"
 dependencies = [
  "arti-client",
  "crossbeam-channel",
+ "dcroxide-tlscrypto",
  "futures",
  "getrandom 0.4.4",
  "purse-config",

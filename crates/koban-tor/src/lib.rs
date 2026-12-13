@@ -84,6 +84,10 @@ impl ArtiBridge {
     /// Returns an error if the local loopback socket or Tokio runtime cannot be
     /// initialized.
     pub fn start(tor_dir: PathBuf, on_update: Option<Sender<()>>) -> Result<Self, String> {
+        // Ensure a pure-Rust process-wide rustls CryptoProvider is installed before
+        // `tor-rtcompat` constructs `RustlsProvider` (which panics otherwise).
+        let _ = dcroxide_tlscrypto::default_provider().install_default();
+
         let auth_secret = Arc::new(generate_session_secret()?);
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
             .map_err(|err| format!("Failed to bind local Arti SOCKS5 bridge: {err}"))?;
@@ -128,15 +132,32 @@ impl ArtiBridge {
                         return;
                     }
                 };
-                rt.block_on(run_arti_loop(
-                    tor_dir,
-                    std_listener,
-                    secret_bg,
-                    status_bg,
-                    ready_bg,
-                    on_update,
-                    shutdown_rx,
-                ));
+                let status_panic = Arc::clone(&status_bg);
+                let ready_panic = Arc::clone(&ready_bg);
+                let update_panic = on_update.clone();
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rt.block_on(run_arti_loop(
+                        tor_dir,
+                        std_listener,
+                        secret_bg,
+                        status_bg,
+                        ready_bg,
+                        on_update,
+                        shutdown_rx,
+                    ));
+                })) {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("unknown panic");
+                    set_arti_error(
+                        &status_panic,
+                        &ready_panic,
+                        &update_panic,
+                        format!("Built-In Tor (Arti) worker panicked: {msg}"),
+                    );
+                }
             })
             .map_err(|err| format!("Failed to spawn Arti worker thread: {err}"))?;
 
@@ -275,8 +296,13 @@ async fn run_arti_loop(
         );
         return;
     }
+    tighten_dir_permissions(&tor_dir);
+    tighten_dir_permissions(&state_dir);
+    tighten_dir_permissions(&cache_dir);
 
-    let config = match TorClientConfigBuilder::from_directories(state_dir, cache_dir).build() {
+    let mut cfg_builder = TorClientConfigBuilder::from_directories(state_dir, cache_dir);
+    cfg_builder.storage().permissions().ignore_prefix(&tor_dir);
+    let config = match cfg_builder.build() {
         Ok(c) => c,
         Err(err) => {
             set_arti_error(
@@ -518,6 +544,14 @@ async fn write_socks5_reply(stream: &mut TcpStream, rep: u8) -> io::Result<()> {
         .await
 }
 
+fn tighten_dir_permissions(_path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(_path, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
 fn set_arti_error(
     status: &Arc<Mutex<ArtiStatus>>,
     ready_flag: &Arc<AtomicBool>,
@@ -588,5 +622,60 @@ mod tests {
         assert!(ct_eq(s1.as_bytes(), s1.as_bytes()));
         assert!(!ct_eq(s1.as_bytes(), s2.as_bytes()));
         assert!(!ct_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn arti_client_initializes_with_dcroxide_tlscrypto_provider() {
+        let _ = dcroxide_tlscrypto::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("koban-arti-init-{}", std::process::id()));
+        let state_dir = dir.join("state");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        tighten_dir_permissions(&dir);
+        tighten_dir_permissions(&state_dir);
+        tighten_dir_permissions(&cache_dir);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut builder = TorClientConfigBuilder::from_directories(&state_dir, &cache_dir);
+            builder.storage().permissions().ignore_prefix(&dir);
+            let cfg = builder.build().unwrap();
+            let client = TorClient::builder()
+                .config(cfg)
+                .bootstrap_behavior(arti_client::BootstrapBehavior::Manual)
+                .create_unbootstrapped();
+            assert!(client.is_ok(), "TorClient init failed: {:?}", client.err());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires live internet access to bootstrap against the Tor network"]
+    fn live_arti_bootstrap_reaches_ready() {
+        let dir = std::env::temp_dir().join(format!("koban-arti-live-{}", std::process::id()));
+        let mut bridge = ArtiBridge::start(dir.clone(), None).expect("start ArtiBridge");
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(60) {
+            let st = bridge.status();
+            if st.ready {
+                bridge.shutdown();
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            if let Some(err) = st.error {
+                bridge.shutdown();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("Arti bootstrap failed: {err}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let last = bridge.status();
+        bridge.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        panic!("Arti did not reach ready within 60s; last status: {last:?}");
     }
 }
