@@ -12,13 +12,18 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use crossbeam_channel::Sender;
 use dcroxide_chaincfg::Params;
+use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr::decode_address;
+use dcroxide_wire::TxOut;
 use purse_config::INSECURE_PUB_PASSPHRASE;
 use purse_ctx::{Cancel, Ctx};
 use purse_dcrutil::Amount;
@@ -30,13 +35,16 @@ use purse_spv::{
 };
 use purse_store::{BackupInfo, BirthState, Hash32};
 use purse_udb::txstore::verify_backup as verify_udb_backup;
-use purse_wallet::{Config as PurseWalletConfig, GapPolicy, TransactionType, Wallet};
+use purse_wallet::{
+    Config as PurseWalletConfig, GapPolicy, OutputSelectionAlgorithm, ProcessRandom,
+    TransactionType, Wallet, verify_message as purse_verify_message,
+};
 use zeroize::Zeroizing;
 
 use crate::types::{
-    AccountRole, AccountSummary, Atoms, BalanceSummary, MixEpochStage, MixStatus,
-    NetworkPrivacyConfig, StakingConfig, SyncBackendMode, ThemeMode, TorMode, TxKind, TxRecord,
-    WalletSnapshot,
+    AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, MixEpochStage, MixStatus,
+    NetworkPrivacyConfig, SendPreview, StakingConfig, SyncBackendMode, ThemeMode, TorMode, TxKind,
+    TxRecord, WalletSnapshot, format_transactions_csv, parse_decred_uri,
 };
 use crate::wallets::{NetworkKind, WalletEntry, WalletRegistry, decode_seed_input};
 
@@ -73,6 +81,7 @@ pub struct PurseSession {
     hide_balances: bool,
     strict_privacy: bool,
     tor_mode: TorMode,
+    block_explorer: BlockExplorer,
     socks5_addr: String,
     last_backup_label: String,
 }
@@ -292,6 +301,7 @@ impl PurseSession {
             hide_balances: false,
             strict_privacy: false,
             tor_mode: TorMode::Direct,
+            block_explorer: BlockExplorer::DataDcrPw,
             socks5_addr: "127.0.0.1:9050".to_string(),
             last_backup_label: "Not yet backed up".to_string(),
         }
@@ -320,6 +330,15 @@ impl PurseSession {
             "Strict Privacy enabled — optional external APIs disabled"
         } else {
             "Strict Privacy disabled"
+        }
+    }
+
+    /// Selects the external block explorer (`data.dcr.pw` default or `dcrdata.org`).
+    pub fn set_block_explorer(&mut self, explorer: BlockExplorer) -> &'static str {
+        self.block_explorer = explorer;
+        match explorer {
+            BlockExplorer::DataDcrPw => "Block explorer set to data.dcr.pw",
+            BlockExplorer::DcrdataOrg => "Block explorer set to dcrdata.org",
         }
     }
 
@@ -392,6 +411,205 @@ impl PurseSession {
         Ok(format!("Created account \"{clean}\" (#{idx})"))
     }
 
+    /// Renames an existing BIP0044 account.
+    ///
+    /// # Errors
+    /// Returns an error if the name is empty, duplicate, or invalid.
+    pub fn rename_account(&self, account: u32, new_name: &str) -> Result<String, String> {
+        let clean = new_name.trim();
+        if clean.is_empty() {
+            return Err("New account name cannot be empty".to_string());
+        }
+        self.wallet
+            .rename_account(account, clean.as_bytes())
+            .map_err(|err| format!("Failed to rename account: {err}"))?;
+        Ok(format!("Renamed account #{account} to \"{clean}\""))
+    }
+
+    /// Returns the BIP0044 extended public key (`dpub`/`tpub`) for `account`.
+    ///
+    /// # Errors
+    /// Returns an error if the account does not exist or has no xpub.
+    pub fn account_xpub(&self, account: u32) -> Result<String, String> {
+        self.wallet
+            .account_xpub(account)
+            .map(|k| (*k.string()).clone())
+            .map_err(|err| format!("Failed to read account xpub: {err}"))
+    }
+
+    /// Authors an unsigned preview transaction via `Wallet::new_unsigned_transaction`
+    /// to verify inputs and calculate the exact fee before user confirmation.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet is locked, the address/amount is invalid,
+    /// or spendable funds are insufficient.
+    pub fn preview_send(&self, recipient_raw: &str, amount_str: &str) -> Result<SendPreview, String> {
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets cannot sign or send transactions".to_string());
+        }
+        if self.wallet.locked() {
+            return Err("Unlock wallet before sending DCR".to_string());
+        }
+        let parsed = parse_decred_uri(recipient_raw);
+        let addr = decode_address(&parsed.address, &self.params)
+            .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
+        let effective_amt = if amount_str.trim().is_empty() {
+            parsed.amount.as_deref().unwrap_or("")
+        } else {
+            amount_str
+        };
+        let amount = Atoms::parse_dcr(effective_amt).map_err(str::to_string)?;
+        if amount.0 <= 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+
+        let (version, pk_script) = addr.payment_script();
+        let tx_out = TxOut {
+            value: amount.0,
+            version,
+            pk_script,
+        };
+        let (acct_idx, acct_name) = self.default_spend_account();
+        let relay_fee = self.wallet.relay_fee();
+        let mut rng = ProcessRandom;
+        let authored = self
+            .wallet
+            .new_unsigned_transaction(
+                &[tx_out],
+                relay_fee,
+                acct_idx,
+                1,
+                OutputSelectionAlgorithm::Default,
+                None,
+                None,
+                &mut rng,
+            )
+            .map_err(|err| format!("Cannot build transaction: {err}"))?;
+
+        let total_out: i64 = authored.tx.tx_out.iter().map(|o| o.value).sum();
+        let fee = authored.total_input.0.saturating_sub(total_out).max(0);
+        Ok(SendPreview {
+            recipient: parsed.address,
+            amount,
+            estimated_fee: Atoms(fee),
+            source_account: acct_idx,
+            source_account_name: acct_name,
+        })
+    }
+
+    /// Signs, records, and broadcasts a DCR transfer via `Wallet::send_outputs`.
+    ///
+    /// # Errors
+    /// Returns an error if locked, offline, invalid address/amount, or broadcast fails.
+    pub fn send_dcr(&self, recipient_raw: &str, amount_str: &str) -> Result<String, String> {
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets cannot send transactions".to_string());
+        }
+        if self.wallet.locked() {
+            return Err("Unlock wallet before sending DCR".to_string());
+        }
+        let parsed = parse_decred_uri(recipient_raw);
+        let addr = decode_address(&parsed.address, &self.params)
+            .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
+        let amount = Atoms::parse_dcr(amount_str).map_err(str::to_string)?;
+        if amount.0 <= 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        let (version, pk_script) = addr.payment_script();
+        let tx_out = TxOut {
+            value: amount.0,
+            version,
+            pk_script,
+        };
+        let (acct_idx, acct_name) = self.default_spend_account();
+        let change_acct = self.default_change_account(acct_idx);
+        let ctx = Ctx::background();
+        let hash = self
+            .wallet
+            .send_outputs(&ctx, &[tx_out], acct_idx, change_acct, 1)
+            .map_err(|err| format!("Send failed: {err}"))?;
+        let short = truncate_middle(&hash.to_string(), 8, 6);
+        Ok(format!(
+            "Broadcast {} DCR from {acct_name} ({short})",
+            amount.format_short()
+        ))
+    }
+
+    /// Abandons an unmined transaction via `Wallet::abandon_transaction`.
+    ///
+    /// # Errors
+    /// Returns an error if the hash is invalid or the transaction is mined.
+    pub fn abandon_transaction(&self, txid: &str) -> Result<String, String> {
+        let hash = Hash::from_str(txid.trim()).map_err(|_| "Invalid transaction hash".to_string())?;
+        self.wallet
+            .abandon_transaction(&hash)
+            .map_err(|err| format!("Could not abandon transaction: {err}"))?;
+        Ok(format!("Abandoned transaction {}", truncate_middle(txid.trim(), 8, 6)))
+    }
+
+    /// Changes the wallet's private encryption passphrase via
+    /// `Wallet::change_private_passphrase`, wiping both secrets on drop.
+    ///
+    /// # Errors
+    /// Returns an error if the old passphrase is wrong or the new one is too short.
+    pub fn change_private_passphrase(
+        &self,
+        old_pass: &str,
+        new_pass: &str,
+    ) -> Result<&'static str, String> {
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets do not have a private passphrase".to_string());
+        }
+        if new_pass.len() < 4 {
+            return Err("New passphrase must be at least 4 characters".to_string());
+        }
+        let old_secret = Zeroizing::new(old_pass.as_bytes().to_vec());
+        let new_secret = Zeroizing::new(new_pass.as_bytes().to_vec());
+        self.wallet
+            .change_private_passphrase(&old_secret, &new_secret)
+            .map_err(|err| format!("Passphrase change failed: {err}"))?;
+        Ok("Private passphrase updated")
+    }
+
+    /// Consolidates fragmented confirmed UTXOs via `Wallet::consolidate`.
+    ///
+    /// # Errors
+    /// Returns an error if locked, offline, or fewer than two UTXOs exist.
+    pub fn consolidate_utxos(&self, max_inputs: i64) -> Result<String, String> {
+        if self.wallet.locked() {
+            return Err("Unlock wallet before consolidating UTXOs".to_string());
+        }
+        let (acct_idx, acct_name) = self.default_spend_account();
+        let ctx = Ctx::background();
+        let hash = self
+            .wallet
+            .consolidate(&ctx, max_inputs.max(2), acct_idx, None)
+            .map_err(|err| format!("Consolidation skipped: {err}"))?;
+        Ok(format!(
+            "Consolidated UTXOs in {acct_name} ({})",
+            truncate_middle(&hash.to_string(), 8, 6)
+        ))
+    }
+
+    /// Exports wallet transaction history to an RFC-4180 CSV file under
+    /// `<wallet-dir>/exports/`.
+    ///
+    /// # Errors
+    /// Returns an error if the export file cannot be written.
+    pub fn export_history_csv(&self) -> Result<PathBuf, String> {
+        let exports_dir = self.entry.dir_path.join("exports");
+        fs::create_dir_all(&exports_dir)
+            .map_err(|err| format!("Failed to create exports directory: {err}"))?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = exports_dir.join(format!("koban-history-{now_secs}.csv"));
+        let csv = format_transactions_csv(&self.snapshot().transactions);
+        fs::write(&path, csv).map_err(|err| format!("Failed to write CSV export: {err}"))?;
+        Ok(path)
+    }
+
     /// Validates a Decred address against the active network and checks whether
     /// it belongs to this wallet.
     ///
@@ -413,7 +631,8 @@ impl PurseSession {
         ))
     }
 
-    /// Signs a plain-text message using a wallet-owned address.
+    /// Signs a plain-text message using a wallet-owned address, returning a
+    /// standard Base64 signature compatible with Decrediton & `dcrwallet`.
     ///
     /// # Errors
     /// Returns an error if the wallet is locked, the address is not owned, or
@@ -428,8 +647,21 @@ impl PurseSession {
             .wallet
             .sign_message(msg, &addr)
             .map_err(|err| format!("Signing failed: {err}"))?;
-        let hex: String = sig.iter().map(|b| format!("{b:02x}")).collect();
-        Ok(format!("Signature ({} bytes): {}...", sig.len(), &hex[..24.min(hex.len())]))
+        Ok(BASE64_STD.encode(sig))
+    }
+
+    /// Verifies a Base64-encoded compact ECDSA message signature against `addr_str`.
+    ///
+    /// # Errors
+    /// Returns an error if the address or Base64 signature is malformed.
+    pub fn verify_message(&self, addr_str: &str, msg: &str, sig_b64: &str) -> Result<bool, String> {
+        let addr = decode_address(addr_str.trim(), &self.params)
+            .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
+        let sig_bytes = BASE64_STD
+            .decode(sig_b64.trim())
+            .map_err(|_| "Signature must be valid Base64".to_string())?;
+        purse_verify_message(msg, &addr, &sig_bytes, &self.params)
+            .map_err(|err| format!("Verification error: {err}"))
     }
 
     /// Runs a live atomic compacted backup of `wallet.redb` via `purse-store`
@@ -537,17 +769,29 @@ impl PurseSession {
                         } else {
                             AccountRole::Standard
                         };
+                        let (xpub_full, xpub_preview) = match self.wallet.account_xpub(acct_num) {
+                            Ok(k) => {
+                                let full = (*k.string()).clone();
+                                let prev = truncate_middle(&full, 14, 6);
+                                (full, prev)
+                            }
+                            Err(_) => (
+                                String::new(),
+                                format!(
+                                    "Ext #{} · Int #{}",
+                                    a.properties.last_returned_external_index,
+                                    a.properties.last_returned_internal_index
+                                ),
+                            ),
+                        };
                         AccountSummary {
                             index: acct_num,
                             name: acct_name,
                             role,
                             total: Atoms(bal.total.0),
                             spendable: Atoms(bal.spendable.0),
-                            xpub_preview: format!(
-                                "Ext #{} · Int #{}",
-                                a.properties.last_returned_external_index,
-                                a.properties.last_returned_internal_index
-                            ),
+                            xpub_preview,
+                            xpub_full,
                             hidden: false,
                         }
                     })
@@ -614,6 +858,7 @@ impl PurseSession {
             network: NetworkPrivacyConfig {
                 sync_mode: SyncBackendMode::Spv,
                 tor_mode: self.tor_mode,
+                block_explorer: self.block_explorer,
                 arti_bootstrap_pct: 100,
                 socks5_addr: self.socks5_addr.clone(),
                 tor_isolation: true,
@@ -645,6 +890,30 @@ impl PurseSession {
             return unmixed.properties.account_number;
         }
         0
+    }
+
+    fn default_spend_account(&self) -> (u32, String) {
+        if let Ok(ar) = self.wallet.accounts()
+            && let Some(mixed) = ar
+                .accounts
+                .iter()
+                .find(|a| a.properties.account_name.eq_ignore_ascii_case(b"mixed"))
+        {
+            return (mixed.properties.account_number, "mixed".to_string());
+        }
+        (0, "default".to_string())
+    }
+
+    fn default_change_account(&self, spend_acct: u32) -> u32 {
+        if let Ok(ar) = self.wallet.accounts()
+            && let Some(unmixed) = ar
+                .accounts
+                .iter()
+                .find(|a| a.properties.account_name.eq_ignore_ascii_case(b"unmixed"))
+        {
+            return unmixed.properties.account_number;
+        }
+        spend_acct
     }
 
     fn read_recent_transactions(
@@ -965,6 +1234,30 @@ mod tests {
         let addr2 = session.next_receive_address().unwrap();
         assert_ne!(addr1, addr2);
         assert!(session.validate_address(&addr1).unwrap().contains("belongs to this wallet"));
+
+        // Real Base64 message sign & verify roundtrip (valid + tampered)
+        let sig = session.sign_message(&addr1, "Decred Koban M2").unwrap();
+        assert!(session.verify_message(&addr1, "Decred Koban M2", &sig).unwrap());
+        assert!(!session.verify_message(&addr1, "Tampered message", &sig).unwrap());
+
+        // Real BIP0044 account creation, xpub export, and rename
+        let xpub0 = session.account_xpub(0).unwrap();
+        assert!(!xpub0.is_empty());
+        session.create_account("Savings").unwrap();
+        session.rename_account(1, "Vault").unwrap();
+        assert!(session.snapshot().accounts.iter().any(|a| a.name == "Vault"));
+
+        // Real private passphrase change + re-unlock
+        session
+            .change_private_passphrase("test-passphrase-123", "new-strong-pass-456")
+            .unwrap();
+        session.lock();
+        assert!(session.unlock("test-passphrase-123").is_err());
+        session.unlock("new-strong-pass-456").unwrap();
+
+        // Real CSV export
+        let csv_path = session.export_history_csv().unwrap();
+        assert!(csv_path.is_file());
 
         let backup_msg = session.run_verified_backup().unwrap();
         assert!(backup_msg.contains("BLAKE-256"));

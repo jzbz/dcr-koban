@@ -12,9 +12,12 @@ export component AccountsView inherits ScrollView {
     in property <bool> hide-balances: false;
 
     callback create-account(string);
-    callback copy-xpub(string);
+    callback rename-account(int, string);
+    callback copy-xpub(string, string);
 
     in-out property <string> new-account-name: "";
+    property <int> renaming-index: -1;
+    in-out property <string> rename-input: "";
 
     content-width: self.width;
 
@@ -34,7 +37,7 @@ export component AccountsView inherits ScrollView {
                     spacing: 2px;
                     Text { text: "BIP0044 Wallet Accounts"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
                     Text {
-                        text: "Koban manages mixed and unmixed accounts automatically; add custom accounts whenever needed.";
+                        text: "Koban manages mixed and unmixed accounts automatically; add, rename, or export extended public keys anytime.";
                         color: Theme.text-secondary;
                         font-size: 12px;
                     }
@@ -67,55 +70,103 @@ export component AccountsView inherits ScrollView {
 
         // Account cards
         for acct in accounts : KobanCard {
-            HorizontalLayout {
+            VerticalLayout {
                 padding: 20px;
-                spacing: 16px;
-                alignment: space-between;
+                spacing: 12px;
 
-                VerticalLayout {
-                    spacing: 6px;
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Text { text: acct.name; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
-                        KobanPill {
-                            label: acct.role-label;
-                            tone: acct.role-code == 0 ? 2 : (acct.role-code == 1 ? 1 : 0);
+                HorizontalLayout {
+                    spacing: 16px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: acct.name; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                            KobanPill {
+                                label: acct.role-label;
+                                tone: acct.role-code == 0 ? 2 : (acct.role-code == 1 ? 1 : 0);
+                            }
+                            KobanPill { label: "#" + acct.index; tone: 0; }
                         }
-                        KobanPill { label: "#" + acct.index; tone: 0; }
+                        Text {
+                            text: "Extended Public Key: " + acct.xpub-preview;
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                        }
                     }
-                    Text {
-                        text: "Extended Public Key: " + acct.xpub-preview;
-                        color: Theme.text-muted;
-                        font-size: 12px;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: hide-balances ? "•••• DCR" : acct.total-label;
+                                color: Theme.text-primary;
+                                font-size: 16px;
+                                font-weight: 700;
+                                horizontal-alignment: right;
+                            }
+                            Text {
+                                text: hide-balances ? "Spendable: ••••" : ("Spendable: " + acct.spendable-label);
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                horizontal-alignment: right;
+                            }
+                        }
+
+                        if acct.index > 0 : KobanButton {
+                            label: "Rename";
+                            variant: 2;
+                            compact: true;
+                            y: 6px;
+                            clicked => {
+                                if root.renaming-index == acct.index {
+                                    root.renaming-index = -1;
+                                } else {
+                                    root.renaming-index = acct.index;
+                                    root.rename-input = acct.name;
+                                }
+                            }
+                        }
+
+                        KobanButton {
+                            label: "Copy xpub";
+                            variant: 1;
+                            compact: true;
+                            y: 6px;
+                            clicked => { root.copy-xpub(acct.name, acct.xpub-full); }
+                        }
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 20px;
-                    VerticalLayout {
-                        alignment: center;
-                        spacing: 2px;
-                        Text {
-                            text: hide-balances ? "•••• DCR" : acct.total-label;
-                            color: Theme.text-primary;
-                            font-size: 16px;
-                            font-weight: 700;
-                            horizontal-alignment: right;
-                        }
-                        Text {
-                            text: hide-balances ? "Spendable: ••••" : ("Spendable: " + acct.spendable-label);
-                            color: Theme.text-secondary;
-                            font-size: 12px;
-                            horizontal-alignment: right;
+                if root.renaming-index == acct.index : HorizontalLayout {
+                    spacing: 8px;
+                    KobanInput {
+                        horizontal-stretch: 1;
+                        height: 34px;
+                        text <=> root.rename-input;
+                        placeholder: "New account name";
+                        accepted(v) => {
+                            root.rename-account(acct.index, v);
+                            root.renaming-index = -1;
                         }
                     }
-
                     KobanButton {
-                        label: "Copy xpub";
+                        label: "Save";
+                        variant: 0;
+                        compact: true;
+                        clicked => {
+                            root.rename-account(acct.index, root.rename-input);
+                            root.renaming-index = -1;
+                        }
+                    }
+                    KobanButton {
+                        label: "Cancel";
                         variant: 1;
                         compact: true;
-                        y: 6px;
-                        clicked => { root.copy-xpub(acct.name); }
+                        clicked => { root.renaming-index = -1; }
                     }
                 }
             }

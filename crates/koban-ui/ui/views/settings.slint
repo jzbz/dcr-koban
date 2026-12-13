@@ -12,6 +12,8 @@ export component SettingsView inherits ScrollView {
     in-out property <int> sync-mode: 0;
     /// 0 = Direct, 1 = Built-in Tor (Arti), 2 = External SOCKS5
     in-out property <int> tor-mode: 0;
+    /// 0 = data.dcr.pw (default), 1 = dcrdata.org
+    in-out property <int> block-explorer: 0;
     in-out property <string> socks5-addr: "127.0.0.1:9050";
     in-out property <bool> tor-isolation: true;
     in-out property <bool> strict-privacy: false;
@@ -19,6 +21,7 @@ export component SettingsView inherits ScrollView {
     callback set-light-mode(bool);
     callback set-sync-mode(int);
     callback set-tor-mode(int);
+    callback set-block-explorer(int);
     callback toggle-strict-privacy();
 
     content-width: self.width;
@@ -157,6 +160,22 @@ export component SettingsView inherits ScrollView {
                             accent: 1;
                             y: 6px;
                         }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "External Block Explorer"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
+                        Text { text: "Used for transaction links in the detail drawer (disabled automatically in Strict Privacy Mode)."; color: Theme.text-secondary; font-size: 12px; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        FilterChip { label: "data.dcr.pw (Default)"; active: block-explorer == 0; clicked => { root.set-block-explorer(0); } }
+                        FilterChip { label: "dcrdata.org"; active: block-explorer == 1; clicked => { root.set-block-explorer(1); } }
                     }
                 }
 

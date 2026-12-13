@@ -110,6 +110,11 @@ export component MainWindow inherits Window {
     in-out property <bool> has-active-wallet: false;
     in-out property <bool> show-unlock-modal: false;
     in-out property <string> unlock-pass-input: "";
+    in-out property <bool> show-send-confirm: false;
+    in property <string> confirm-send-recipient: "";
+    in property <string> confirm-send-amount: "";
+    in property <string> confirm-send-fee: "";
+    in property <string> confirm-send-account: "";
     in property <[WalletListItem]> available-wallets;
     in property <string> generated-mnemonic: "";
     in property <int> verify-idx-1: 4;
@@ -161,11 +166,15 @@ export component MainWindow inherits Window {
 
     // Transactions / Receive
     in property <string> receive-address: "";
+    in property <image> receive-qr;
+    in property <string> last-signature: "";
 
     // Governance & Settings
     in property <int> open-proposals: 0;
     in-out property <int> sync-mode: 0;
     in-out property <int> tor-mode: 0;
+    in-out property <int> block-explorer: 0;
+    in property <string> explorer-label: "data.dcr.pw";
     in-out property <string> socks5-addr: "127.0.0.1:9050";
     in-out property <bool> strict-privacy: false;
     in property <string> last-backup-label: "Not yet backed up";
@@ -191,10 +200,15 @@ export component MainWindow inherits Window {
     callback toggle-hide-balances();
     callback toggle-lock();
     callback set-light-mode(bool);
-    callback send-dcr(string, string);
+    callback preview-send(string, string);
+    callback confirm-send();
     callback new-receive-address();
     callback copy-address();
+    callback copy-text(string, string);
+    callback open-in-explorer(string);
     callback export-csv();
+    callback search-changed(string);
+    callback abandon-tx(string);
     callback toggle-auto-staking();
     callback apply-liquid-reserve(string);
     callback buy-ticket-now();
@@ -205,13 +219,17 @@ export component MainWindow inherits Window {
     callback vote-agenda(int, int);
     callback vote-tspend(int, int);
     callback create-account(string);
-    callback copy-xpub(string);
+    callback rename-account(int, string);
+    callback copy-xpub(string, string);
     callback run-verified-backup();
     callback validate-address(string);
     callback sign-message(string, string);
+    callback verify-message(string, string, string);
+    callback change-passphrase(string, string, string);
     callback optimize-utxos();
     callback set-sync-mode(int);
     callback set-tor-mode(int);
+    callback set-block-explorer(int);
     callback toggle-strict-privacy();
     callback dismiss-toast();
 
@@ -628,14 +646,21 @@ export component MainWindow inherits Window {
                     width: parent.width;
                     height: parent.height;
                     receive-address: root.receive-address;
+                    receive-qr: root.receive-qr;
                     spendable-short: root.spendable-short;
                     auto-mix-active: root.auto-mix-enabled;
                     hide-balances: root.hide-balances;
+                    strict-privacy: root.strict-privacy;
+                    explorer-label: root.explorer-label;
                     transactions: root.transactions;
-                    send-submitted(addr, amt) => { root.send-dcr(addr, amt); }
+                    preview-send(addr, amt) => { root.preview-send(addr, amt); }
                     new-receive-address => { root.new-receive-address(); }
                     copy-address => { root.copy-address(); }
+                    copy-text(t, m) => { root.copy-text(t, m); }
+                    open-in-explorer(txid) => { root.open-in-explorer(txid); }
                     export-csv => { root.export-csv(); }
+                    search-changed(q) => { root.search-changed(q); }
+                    abandon-tx(txid) => { root.abandon-tx(txid); }
                 }
 
                 if active-route == 2 : PrivacyView {
@@ -690,16 +715,21 @@ export component MainWindow inherits Window {
                     accounts: root.accounts;
                     hide-balances: root.hide-balances;
                     create-account(n) => { root.create-account(n); }
-                    copy-xpub(n) => { root.copy-xpub(n); }
+                    rename-account(i, n) => { root.rename-account(i, n); }
+                    copy-xpub(n, x) => { root.copy-xpub(n, x); }
                 }
 
                 if active-route == 6 : ToolsView {
                     width: parent.width;
                     height: parent.height;
                     last-backup-label: root.last-backup-label;
+                    last-signature: root.last-signature;
                     run-verified-backup => { root.run-verified-backup(); }
                     validate-address(a) => { root.validate-address(a); }
                     sign-message(a, m) => { root.sign-message(a, m); }
+                    verify-message(a, m, s) => { root.verify-message(a, m, s); }
+                    copy-text(t, m) => { root.copy-text(t, m); }
+                    change-passphrase(o, n1, n2) => { root.change-passphrase(o, n1, n2); }
                     optimize-utxos => { root.optimize-utxos(); }
                 }
 
@@ -708,12 +738,93 @@ export component MainWindow inherits Window {
                     height: parent.height;
                     sync-mode <=> root.sync-mode;
                     tor-mode <=> root.tor-mode;
+                    block-explorer <=> root.block-explorer;
                     socks5-addr <=> root.socks5-addr;
                     strict-privacy <=> root.strict-privacy;
                     set-light-mode(v) => { root.set-light-mode(v); }
                     set-sync-mode(m) => { root.set-sync-mode(m); }
                     set-tor-mode(m) => { root.set-tor-mode(m); }
+                    set-block-explorer(e) => { root.set-block-explorer(e); }
                     toggle-strict-privacy => { root.toggle-strict-privacy(); }
+                }
+            }
+        }
+    }
+
+    // GLASSY CONFIRM SEND MODAL
+    if show-send-confirm : Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #04070ECC;
+
+        TouchArea {
+            clicked => { root.show-send-confirm = false; }
+        }
+
+        KobanCard {
+            width: 460px;
+            height: 280px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            gold-accent: true;
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                alignment: space-between;
+
+                Text { text: "Confirm Transaction"; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
+
+                Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Recipient"; color: Theme.text-muted; font-size: 12px; }
+                            Text { text: root.confirm-send-recipient; color: Theme.text-primary; font-size: 12px; overflow: elide; }
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Amount"; color: Theme.text-muted; font-size: 12px; }
+                            Text { text: root.confirm-send-amount; color: Theme.accent-gold; font-size: 14px; font-weight: 700; }
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Estimated Fee"; color: Theme.text-muted; font-size: 12px; }
+                            Text { text: root.confirm-send-fee; color: Theme.text-secondary; font-size: 12px; }
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Source Account"; color: Theme.text-muted; font-size: 12px; }
+                            Text { text: root.confirm-send-account; color: Theme.accent-mint; font-size: 12px; font-weight: 600; }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    KobanButton {
+                        label: "Cancel";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.show-send-confirm = false; }
+                    }
+                    KobanButton {
+                        label: "Confirm & Broadcast";
+                        variant: 0;
+                        compact: true;
+                        clicked => {
+                            root.show-send-confirm = false;
+                            root.confirm-send();
+                        }
+                    }
                 }
             }
         }

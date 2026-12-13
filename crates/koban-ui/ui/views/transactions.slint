@@ -5,24 +5,32 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TxRow } from "../types.slint";
-import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip, MockQrCode } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip } from "../components.slint";
 
 export component TransactionsView inherits ScrollView {
     in property <string> receive-address;
+    in property <image> receive-qr;
     in property <string> spendable-short;
     in property <bool> auto-mix-active: true;
     in property <bool> hide-balances: false;
+    in property <bool> strict-privacy: false;
+    in property <string> explorer-label: "data.dcr.pw";
     in property <[TxRow]> transactions;
 
-    callback send-submitted(string, string);
+    callback preview-send(string, string);
     callback new-receive-address();
     callback copy-address();
+    callback copy-text(string, string);
+    callback open-in-explorer(string);
     callback export-csv();
+    callback search-changed(string);
+    callback abandon-tx(string);
 
     in-out property <string> recipient-input: "";
-    in-out property <string> amount-input: "25.00";
+    in-out property <string> amount-input: "";
     in-out property <string> search-query: "";
     in-out property <int> active-filter: 0; // 0=All, 1=Sent, 2=Received, 3=Staking, 4=Mixes
+    in-out property <int> selected-tx-index: -1;
     property <bool> show-advanced: false;
 
     content-width: self.width;
@@ -56,10 +64,10 @@ export component TransactionsView inherits ScrollView {
 
                     VerticalLayout {
                         spacing: 6px;
-                        Text { text: "Recipient Address"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                        Text { text: "Recipient Address or Payment URI"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                         KobanInput {
                             text <=> root.recipient-input;
-                            placeholder: "Ds... or paste decred: payment URI";
+                            placeholder: "Ds... / Ts... or decred:<addr>?amount=...";
                         }
                     }
 
@@ -90,7 +98,7 @@ export component TransactionsView inherits ScrollView {
                         }
                     }
 
-                    // Smart routing strip + Advanced Coin Control toggle
+                    // Smart routing strip + Advanced disclosure
                     Rectangle {
                         border-radius: Theme.radius-md;
                         background: Theme.bg-elevated;
@@ -105,8 +113,8 @@ export component TransactionsView inherits ScrollView {
                                 alignment: space-between;
                                 Text {
                                     text: auto-mix-active
-                                        ? "Sending from Mixed (Private) · Est. fee 0.00012 DCR"
-                                        : "Sending from Default · Est. fee 0.00012 DCR";
+                                        ? "Spending from Mixed (Private) · Live fee preview before broadcast"
+                                        : "Spending from Default · Live fee preview before broadcast";
                                     color: Theme.text-secondary;
                                     font-size: 12px;
                                     vertical-alignment: center;
@@ -128,7 +136,7 @@ export component TransactionsView inherits ScrollView {
                             }
 
                             if show-advanced : Text {
-                                text: "Coin Control & multi-recipient outputs enabled in M2 — UTXO selection, custom fee rate, and internal account transfers stay cleanly tucked here.";
+                                text: "Supports decred: payment URIs (auto-parses ?amount=), automatic change routing to Unmixed when Privacy is enabled, and exact pre-sign fee estimation.";
                                 color: Theme.text-muted;
                                 font-size: 11px;
                                 wrap: word-wrap;
@@ -140,13 +148,13 @@ export component TransactionsView inherits ScrollView {
                         label: "Review & Send";
                         variant: 0;
                         clicked => {
-                            root.send-submitted(root.recipient-input, root.amount-input);
+                            root.preview-send(root.recipient-input, root.amount-input);
                         }
                     }
                 }
             }
 
-            // Receive DCR Card
+            // Receive DCR Card (real live QR code rendered from receive-address)
             KobanCard {
                 horizontal-stretch: 4;
 
@@ -159,7 +167,27 @@ export component TransactionsView inherits ScrollView {
 
                     HorizontalLayout {
                         alignment: center;
-                        MockQrCode { }
+                        Rectangle {
+                            width: 156px;
+                            height: 156px;
+                            border-radius: 12px;
+                            background: #FFFFFF;
+                            border-width: 1px;
+                            border-color: #E2DFD7;
+                            drop-shadow-blur: 14px;
+                            drop-shadow-offset-y: 4px;
+                            drop-shadow-color: #00000022;
+
+                            Image {
+                                x: 10px;
+                                y: 10px;
+                                width: 136px;
+                                height: 136px;
+                                source: root.receive-qr;
+                                image-fit: contain;
+                                image-rendering: pixelated;
+                            }
+                        }
                     }
 
                     VerticalLayout {
@@ -216,6 +244,85 @@ export component TransactionsView inherits ScrollView {
             }
         }
 
+        // Slide-over / expandable Transaction Detail Drawer when a row is selected
+        for tx[idx] in transactions : Rectangle {
+            if idx == root.selected-tx-index : KobanCard {
+                gold-accent: true;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: tx.kind-label + " · Transaction Details"; color: Theme.text-primary; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                            KobanPill {
+                                label: tx.status-label;
+                                tone: tx.confirmed ? 2 : 1;
+                                show-dot: true;
+                            }
+                        }
+                        KobanButton {
+                            label: "Close";
+                            variant: 2;
+                            compact: true;
+                            clicked => { root.selected-tx-index = -1; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 24px;
+                        VerticalLayout {
+                            horizontal-stretch: 2;
+                            spacing: 4px;
+                            Text { text: "Transaction Hash (TxID)"; color: Theme.text-muted; font-size: 11px; }
+                            Text { text: tx.txid; color: Theme.text-primary; font-size: 12px; overflow: elide; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Amount / Fee"; color: Theme.text-muted; font-size: 11px; }
+                            Text { text: tx.amount-label + "  (fee " + tx.fee-label + ")"; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Block / Account"; color: Theme.text-muted; font-size: 11px; }
+                            Text { text: tx.block-label + " · " + tx.account; color: Theme.text-secondary; font-size: 12px; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: end;
+                        if !root.strict-privacy : KobanButton {
+                            label: "View on " + root.explorer-label + " ↗";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.open-in-explorer(tx.txid); }
+                        }
+                        KobanButton {
+                            label: "Copy TxID";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.copy-text(tx.txid, "Transaction hash copied to clipboard"); }
+                        }
+                        if !tx.confirmed : KobanButton {
+                            label: "Abandon Unconfirmed Tx";
+                            variant: 3;
+                            compact: true;
+                            clicked => {
+                                root.abandon-tx(tx.txid);
+                                root.selected-tx-index = -1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Unified History Ledger
         KobanCard {
             VerticalLayout {
@@ -247,6 +354,7 @@ export component TransactionsView inherits ScrollView {
                             height: 32px;
                             text <=> root.search-query;
                             placeholder: "Search txid or account...";
+                            edited(q) => { root.search-changed(q); }
                         }
                         KobanButton {
                             label: "Export CSV";
@@ -270,7 +378,18 @@ export component TransactionsView inherits ScrollView {
 
                 Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                for tx in transactions : Rectangle {
+                if transactions.length == 0 : Rectangle {
+                    height: 72px;
+                    Text {
+                        text: "No matching transactions yet.";
+                        color: Theme.text-muted;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                for tx[idx] in transactions : Rectangle {
                     property <bool> matches-filter:
                         active-filter == 0
                         || (active-filter == 1 && tx.kind-code == 1)
@@ -281,9 +400,16 @@ export component TransactionsView inherits ScrollView {
                     if matches-filter : Rectangle {
                         height: 50px;
                         border-radius: Theme.radius-sm;
-                        background: tx-ta.has-hover ? Theme.bg-hover : transparent;
+                        background: idx == root.selected-tx-index
+                            ? Theme.accent-gold-soft
+                            : (tx-ta.has-hover ? Theme.bg-hover : transparent);
 
-                        tx-ta := TouchArea { }
+                        tx-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.selected-tx-index = (root.selected-tx-index == idx) ? -1 : idx;
+                            }
+                        }
 
                         HorizontalLayout {
                             padding-left: 10px;

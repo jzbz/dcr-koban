@@ -8,15 +8,25 @@ import { KobanCard, KobanButton, KobanPill, KobanInput } from "../components.sli
 
 export component ToolsView inherits ScrollView {
     in property <string> last-backup-label: "Verified today · BLAKE-256 OK";
+    in property <string> last-signature: "";
 
     callback run-verified-backup();
     callback validate-address(string);
     callback sign-message(string, string);
+    callback verify-message(string, string, string);
+    callback copy-text(string, string);
+    callback change-passphrase(string, string, string);
     callback optimize-utxos();
 
     in-out property <string> validate-input: "";
     in-out property <string> sign-addr-input: "";
     in-out property <string> sign-msg-input: "";
+    in-out property <string> verify-addr-input: "";
+    in-out property <string> verify-msg-input: "";
+    in-out property <string> verify-sig-input: "";
+    in-out property <string> old-pass-input: "";
+    in-out property <string> new-pass-input: "";
+    in-out property <string> confirm-pass-input: "";
 
     content-width: self.width;
 
@@ -57,11 +67,10 @@ export component ToolsView inherits ScrollView {
             }
         }
 
-        // 2-column utilities grid
+        // 2-column utilities grid: Validate Address + UTXO Optimizer
         HorizontalLayout {
             spacing: 16px;
 
-            // Validate Address
             KobanCard {
                 horizontal-stretch: 1;
                 VerticalLayout {
@@ -69,14 +78,14 @@ export component ToolsView inherits ScrollView {
                     spacing: 12px;
                     Text { text: "Validate Address"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
                     Text {
-                        text: "Check Decred address checksum, network, script type, and wallet ownership.";
+                        text: "Check Decred address checksum, active network match, and wallet ownership.";
                         color: Theme.text-secondary;
                         font-size: 12px;
                         wrap: word-wrap;
                     }
                     KobanInput {
                         text <=> root.validate-input;
-                        placeholder: "Ds... or Dk...";
+                        placeholder: "Ds... / Ts... / Ss...";
                     }
                     KobanButton {
                         label: "Validate";
@@ -86,7 +95,6 @@ export component ToolsView inherits ScrollView {
                 }
             }
 
-            // UTXO Consolidation
             KobanCard {
                 horizontal-stretch: 1;
                 VerticalLayout {
@@ -94,12 +102,11 @@ export component ToolsView inherits ScrollView {
                     spacing: 12px;
                     Text { text: "UTXO Optimizer"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
                     Text {
-                        text: "Consolidate fragmented small outputs cleanly using Wallet::consolidate to reduce future send fees.";
+                        text: "Consolidate fragmented small outputs cleanly using Wallet::consolidate to reduce future transaction fees.";
                         color: Theme.text-secondary;
                         font-size: 12px;
                         wrap: word-wrap;
                     }
-                    KobanPill { label: "UTXO Health: Optimal (12 UTXOs)"; tone: 2; }
                     KobanButton {
                         label: "Consolidate Small UTXOs";
                         variant: 1;
@@ -109,35 +116,106 @@ export component ToolsView inherits ScrollView {
             }
         }
 
-        // Sign & Verify Message
+        // Sign & Verify Message (2-column split)
+        HorizontalLayout {
+            spacing: 16px;
+
+            KobanCard {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    Text { text: "Sign Message"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                    Text {
+                        text: "Sign any message with a wallet address (Base64 ECDSA compatible with Decrediton & dcrctl).";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    KobanInput { text <=> root.sign-addr-input; placeholder: "Wallet address (Ds... / Ts...)"; }
+                    KobanInput { text <=> root.sign-msg-input; placeholder: "Message to sign..."; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        KobanButton {
+                            label: "Sign";
+                            variant: 0;
+                            compact: true;
+                            clicked => { root.sign-message(root.sign-addr-input, root.sign-msg-input); }
+                        }
+                        if root.last-signature != "" : KobanButton {
+                            label: "Copy Signature";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.copy-text(root.last-signature, "Signature copied to clipboard"); }
+                        }
+                    }
+                    if root.last-signature != "" : Text {
+                        text: root.last-signature;
+                        color: Theme.accent-mint;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            KobanCard {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    Text { text: "Verify Message"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                    Text {
+                        text: "Cryptographically verify a Base64 message signature against any Decred address.";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    KobanInput { text <=> root.verify-addr-input; placeholder: "Signer address (Ds... / Ts...)"; }
+                    KobanInput { text <=> root.verify-msg-input; placeholder: "Original message..."; }
+                    KobanInput { text <=> root.verify-sig-input; placeholder: "Base64 signature..."; }
+                    KobanButton {
+                        label: "Verify Signature";
+                        variant: 1;
+                        compact: true;
+                        clicked => {
+                            root.verify-message(
+                                root.verify-addr-input,
+                                root.verify-msg-input,
+                                root.verify-sig-input
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Change Private Passphrase Card
         KobanCard {
             VerticalLayout {
                 padding: 20px;
                 spacing: 12px;
 
-                Text { text: "Sign Message"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                Text { text: "Change Private Passphrase"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
                 Text {
-                    text: "Prove ownership of any wallet address with a compact ECDSA signature compatible with dcrwallet & Decrediton.";
+                    text: "Re-encrypts private keys in wallet.redb with scrypt; passphrases are zeroized immediately after use.";
                     color: Theme.text-secondary;
                     font-size: 12px;
                 }
 
                 HorizontalLayout {
-                    spacing: 12px;
-                    KobanInput {
-                        horizontal-stretch: 1;
-                        text <=> root.sign-addr-input;
-                        placeholder: "Wallet address (Ds...)";
-                    }
-                    KobanInput {
-                        horizontal-stretch: 2;
-                        text <=> root.sign-msg-input;
-                        placeholder: "Message to sign...";
-                    }
+                    spacing: 10px;
+                    KobanInput { horizontal-stretch: 1; text <=> root.old-pass-input; placeholder: "Current passphrase"; password: true; }
+                    KobanInput { horizontal-stretch: 1; text <=> root.new-pass-input; placeholder: "New passphrase"; password: true; }
+                    KobanInput { horizontal-stretch: 1; text <=> root.confirm-pass-input; placeholder: "Confirm new passphrase"; password: true; }
                     KobanButton {
-                        label: "Sign";
-                        variant: 0;
-                        clicked => { root.sign-message(root.sign-addr-input, root.sign-msg-input); }
+                        label: "Update";
+                        variant: 1;
+                        clicked => {
+                            root.change-passphrase(root.old-pass-input, root.new-pass-input, root.confirm-pass-input);
+                            root.old-pass-input = "";
+                            root.new-pass-input = "";
+                            root.confirm-pass-input = "";
+                        }
                     }
                 }
             }

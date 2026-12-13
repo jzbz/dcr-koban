@@ -10,10 +10,10 @@
 //! `purse-vsp`, `purse-ticketbuyer`).
 
 use crate::types::{
-    AccountRole, AccountSummary, Atoms, BalanceSummary, ConsensusAgenda, GovernanceProposal,
-    MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus, StakingConfig,
-    SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TorMode, TreasurySpend, TxKind,
-    TxRecord, VoteChoice, WalletSnapshot,
+    AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
+    GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
+    StakingConfig, SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TorMode, TreasurySpend,
+    TxKind, TxRecord, VoteChoice, WalletSnapshot,
 };
 
 const RECEIVE_ADDR_POOL: &[&str] = &[
@@ -81,6 +81,7 @@ impl MockWalletEngine {
             network: NetworkPrivacyConfig {
                 sync_mode: SyncBackendMode::Spv,
                 tor_mode: TorMode::Direct,
+                block_explorer: BlockExplorer::DataDcrPw,
                 arti_bootstrap_pct: 100,
                 socks5_addr: "127.0.0.1:9050".to_string(),
                 tor_isolation: true,
@@ -300,6 +301,7 @@ impl MockWalletEngine {
                     total: Atoms::from_dcr_cents(4028, 20),
                     spendable: Atoms::from_dcr_cents(888, 20),
                     xpub_preview: "dpubZ9169KDAEU...8kR4mN".to_string(),
+                    xpub_full: "dpubZ9169KDAEUMixedDemoExtendedPublicKey8kR4mN".to_string(),
                     hidden: false,
                 },
                 AccountSummary {
@@ -309,6 +311,7 @@ impl MockWalletEngine {
                     total: Atoms::from_dcr_cents(257, 20),
                     spendable: Atoms::from_dcr_cents(232, 20),
                     xpub_preview: "dpubZ9169KDAEU...3vT9qP".to_string(),
+                    xpub_full: "dpubZ9169KDAEUUnmixedDemoExtendedPublicKey3vT9qP".to_string(),
                     hidden: false,
                 },
                 AccountSummary {
@@ -318,6 +321,7 @@ impl MockWalletEngine {
                     total: Atoms::ZERO,
                     spendable: Atoms::ZERO,
                     xpub_preview: "dpubZ9169KDAEU...1aW7cK".to_string(),
+                    xpub_full: "dpubZ9169KDAEUDefaultDemoExtendedPublicKey1aW7cK".to_string(),
                     hidden: false,
                 },
             ],
@@ -628,9 +632,93 @@ impl MockWalletEngine {
             total: Atoms::ZERO,
             spendable: Atoms::ZERO,
             xpub_preview: format!("dpubZ9169KDAEU...{next_idx}xK8pQ"),
+            xpub_full: format!("dpubZ9169KDAEUCustomAccount{next_idx}ExtendedKey{next_idx}xK8pQ"),
             hidden: false,
         });
         Ok(format!("Created account \"{clean}\" (#{next_idx})"))
+    }
+
+    /// Renames an existing account in demo mode.
+    ///
+    /// # Errors
+    /// Returns an error if the name is empty, duplicate, or account index is invalid.
+    pub fn rename_account(&mut self, index: u32, new_name: &str) -> Result<String, String> {
+        let clean = new_name.trim();
+        if clean.is_empty() {
+            return Err("New account name cannot be empty".to_string());
+        }
+        if self
+            .snapshot
+            .accounts
+            .iter()
+            .any(|a| a.index != index && a.name.eq_ignore_ascii_case(clean))
+        {
+            return Err(format!("Account \"{clean}\" already exists"));
+        }
+        let Some(acct) = self.snapshot.accounts.iter_mut().find(|a| a.index == index) else {
+            return Err("Account not found".to_string());
+        };
+        let old = acct.name.clone();
+        acct.name = clean.to_string();
+        Ok(format!("Renamed account \"{old}\" → \"{clean}\""))
+    }
+
+    /// Abandons an unconfirmed demo transaction.
+    ///
+    /// # Errors
+    /// Returns an error if the transaction is missing or already confirmed.
+    pub fn abandon_transaction(&mut self, txid: &str) -> Result<String, String> {
+        let Some(pos) = self
+            .snapshot
+            .transactions
+            .iter()
+            .position(|t| t.txid == txid)
+        else {
+            return Err("Transaction not found".to_string());
+        };
+        if self.snapshot.transactions[pos].confirmations > 0 {
+            return Err("Only unconfirmed transactions can be abandoned".to_string());
+        }
+        let removed = self.snapshot.transactions.remove(pos);
+        if removed.amount.0 < 0 {
+            let refund = removed.amount.0.abs().saturating_add(removed.fee.0);
+            self.snapshot.balances.spendable.0 += refund;
+        }
+        Ok(format!("Abandoned unconfirmed tx {}", removed.short_txid))
+    }
+
+    /// Builds a send preview for demo confirmation.
+    ///
+    /// # Errors
+    /// Returns a validation error if locked, address invalid, or insufficient balance.
+    pub fn preview_send(&self, recipient: &str, amount_str: &str) -> Result<crate::SendPreview, String> {
+        if self.snapshot.locked {
+            return Err("Unlock wallet before sending DCR".to_string());
+        }
+        let parsed = crate::parse_decred_uri(recipient);
+        if parsed.address.len() < 10 || !parsed.address.starts_with('D') {
+            return Err("Enter a valid Decred address starting with 'D'".to_string());
+        }
+        let amount = Atoms::parse_dcr(amount_str).map_err(str::to_string)?;
+        if amount.0 <= 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        let fee = Atoms(12_000);
+        if amount.0.saturating_add(fee.0) > self.snapshot.balances.spendable.0 {
+            return Err("Insufficient spendable balance".to_string());
+        }
+        let (source_account, source_account_name) = if self.snapshot.mix.enabled {
+            (1, "mixed".to_string())
+        } else {
+            (0, "default".to_string())
+        };
+        Ok(crate::SendPreview {
+            recipient: parsed.address,
+            amount,
+            estimated_fee: fee,
+            source_account,
+            source_account_name,
+        })
     }
 
     /// Updates sync backend (`SPV`, `ManagedDcroxide`, or `ExternalRpc`).
@@ -662,6 +750,15 @@ impl MockWalletEngine {
                 "Built-in Tor (Arti) active — all traffic stream-isolated"
             }
             TorMode::ExternalSocks5 => "Routing traffic via external SOCKS5 proxy",
+        }
+    }
+
+    /// Selects the external block explorer (`data.dcr.pw` default or `dcrdata.org`).
+    pub fn set_block_explorer(&mut self, explorer: BlockExplorer) -> &'static str {
+        self.snapshot.network.block_explorer = explorer;
+        match explorer {
+            BlockExplorer::DataDcrPw => "Block explorer set to data.dcr.pw",
+            BlockExplorer::DcrdataOrg => "Block explorer set to dcrdata.org",
         }
     }
 

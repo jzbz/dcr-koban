@@ -17,9 +17,10 @@ pub mod wallets;
 pub use mock::MockWalletEngine;
 pub use session::PurseSession;
 pub use types::{
-    AccountRole, AccountSummary, Atoms, BalanceSummary, ConsensusAgenda, GovernanceProposal,
-    MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus, StakingConfig,
-    SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TorMode, TreasurySpend, TxKind,
-    TxRecord, VoteChoice, WalletSnapshot,
+    AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
+    GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ParsedPaymentUri,
+    ProposalStatus, SendPreview, StakingConfig, SyncBackendMode, ThemeMode, TicketRecord,
+    TicketStatus, TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, WalletSnapshot,
+    format_transactions_csv, parse_decred_uri,
 };
 pub use wallets::{GeneratedSeed, NetworkKind, WalletEntry, WalletRegistry, decode_seed_input};

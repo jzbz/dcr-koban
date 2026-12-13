@@ -12,8 +12,10 @@ description = "Core wallet domain model, automation orchestrator, and backend ab
 workspace = true
 
 [dependencies]
+base64.workspace = true
 crossbeam-channel.workspace = true
 dcroxide-chaincfg.workspace = true
+dcroxide-chainhash.workspace = true
 dcroxide-txscript.workspace = true
 dcroxide-wire.workspace = true
 purse-config.workspace = true

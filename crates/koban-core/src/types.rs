@@ -442,8 +442,140 @@ pub struct AccountSummary {
     pub spendable: Atoms,
     /// Extended public key preview (`dpub...`).
     pub xpub_preview: String,
+    /// Full extended public key (`dpub...`/`tpub...`) for clipboard copy.
+    pub xpub_full: String,
     /// Whether hidden from default balance views.
     pub hidden: bool,
+}
+
+/// Preview of a pending send transaction prior to final user confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendPreview {
+    /// Decoded recipient address.
+    pub recipient: String,
+    /// Send amount in atoms.
+    pub amount: Atoms,
+    /// Estimated transaction fee in atoms.
+    pub estimated_fee: Atoms,
+    /// Source account index.
+    pub source_account: u32,
+    /// Source account display name.
+    pub source_account_name: String,
+}
+
+/// Parsed `decred:` payment URI or plain Decred address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPaymentUri {
+    /// Target Decred address string.
+    pub address: String,
+    /// Optional prefilled amount string from `?amount=...`.
+    pub amount: Option<String>,
+}
+
+/// Parses either a plain Decred address (`Ds...`, `Ts...`) or a BIP-21-style
+/// `decred:<address>?amount=<dcr>` payment URI.
+#[must_use]
+pub fn parse_decred_uri(raw: &str) -> ParsedPaymentUri {
+    let trimmed = raw.trim();
+    let without_scheme = trimmed
+        .strip_prefix("decred:")
+        .or_else(|| trimmed.strip_prefix("DECRED:"))
+        .unwrap_or(trimmed);
+    let (addr_part, query_part) = match without_scheme.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (without_scheme, None),
+    };
+    let mut amount = None;
+    if let Some(q) = query_part {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k.eq_ignore_ascii_case("amount")
+                && !v.trim().is_empty()
+            {
+                amount = Some(v.trim().to_string());
+            }
+        }
+    }
+    ParsedPaymentUri {
+        address: addr_part.trim().to_string(),
+        amount,
+    }
+}
+
+/// Formats wallet transactions into a Decrediton-compatible RFC-4180 CSV string.
+#[must_use]
+pub fn format_transactions_csv(transactions: &[TxRecord]) -> String {
+    let mut out = String::from(
+        "timestamp,txid,type,account,amount_dcr,fee_dcr,confirmations,block_height,counterparty\n",
+    );
+    for tx in transactions {
+        let kind = match tx.kind {
+            TxKind::Received => "received",
+            TxKind::Sent => "sent",
+            TxKind::TicketPurchase => "ticket_purchase",
+            TxKind::TicketVote => "ticket_vote",
+            TxKind::CoinJoinMix => "coinjoin_mix",
+            TxKind::SelfTransfer => "self_transfer",
+        };
+        let block = tx
+            .block_height
+            .map_or_else(|| "unmined".to_string(), |h| h.to_string());
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{}\n",
+            csv_escape(&tx.timestamp),
+            csv_escape(&tx.txid),
+            kind,
+            csv_escape(&tx.account),
+            tx.amount.format_ledger().replace(',', ""),
+            tx.fee.format_ledger().replace(',', ""),
+            tx.confirmations,
+            block,
+            csv_escape(&tx.counterparty),
+        ));
+    }
+    out
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+/// Preferred external block explorer (disabled automatically in Strict Privacy mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlockExplorer {
+    /// `data.dcr.pw` (Decred Koban default).
+    #[default]
+    DataDcrPw,
+    /// `dcrdata.org` (optional alternative).
+    DcrdataOrg,
+}
+
+impl BlockExplorer {
+    /// Human-readable domain label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DataDcrPw => "data.dcr.pw",
+            Self::DcrdataOrg => "dcrdata.org",
+        }
+    }
+
+    /// Builds a transaction URL for the given network (`None` on local simnet).
+    #[must_use]
+    pub fn tx_url(self, network_name: &str, txid: &str) -> Option<String> {
+        let base = match (self, network_name) {
+            (Self::DataDcrPw, "Mainnet") => "https://data.dcr.pw",
+            (Self::DataDcrPw, "Testnet3") => "https://testnet.data.dcr.pw",
+            (Self::DcrdataOrg, "Mainnet") => "https://dcrdata.org",
+            (Self::DcrdataOrg, "Testnet3") => "https://testnet.dcrdata.org",
+            _ => return None,
+        };
+        Some(format!("{base}/tx/{}", txid.trim()))
+    }
 }
 
 /// Network and privacy settings persisted across sessions.
@@ -453,6 +585,8 @@ pub struct NetworkPrivacyConfig {
     pub sync_mode: SyncBackendMode,
     /// Network privacy transport (`Direct`, `BuiltInArti`, or `ExternalSocks5`).
     pub tor_mode: TorMode,
+    /// Preferred external block explorer (`data.dcr.pw` default, or `dcrdata.org`).
+    pub block_explorer: BlockExplorer,
     /// Arti bootstrap progress percentage (`0..=100`).
     pub arti_bootstrap_pct: u8,
     /// External SOCKS5 proxy address (e.g. `"127.0.0.1:9050"`).
@@ -556,5 +690,40 @@ mod tests {
         };
         assert_eq!(b.total(), Atoms::from_dcr_cents(4285, 40));
         assert_eq!(b.privacy_percent(), 94);
+    }
+
+    #[test]
+    fn parse_decred_uri_and_csv_export() {
+        let parsed = parse_decred_uri("decred:Dsf8k2Q9mL4p?amount=12.5&label=Coffee");
+        assert_eq!(parsed.address, "Dsf8k2Q9mL4p");
+        assert_eq!(parsed.amount.as_deref(), Some("12.5"));
+
+        let plain = parse_decred_uri("Dsf8k2Q9mL4p");
+        assert_eq!(plain.address, "Dsf8k2Q9mL4p");
+        assert_eq!(plain.amount, None);
+
+        let csv = format_transactions_csv(&[TxRecord {
+            txid: "abc123".to_string(),
+            short_txid: "abc123".to_string(),
+            kind: TxKind::Received,
+            amount: Atoms::from_dcr_cents(10, 0),
+            fee: Atoms(10_000),
+            timestamp: "Today, 14:22".to_string(),
+            account: "Mixed".to_string(),
+            confirmations: 6,
+            block_height: Some(100),
+            counterparty: "Ds...1".to_string(),
+        }]);
+        assert!(csv.contains("\"Today, 14:22\",abc123,received,Mixed,10.0000,0.0001,6,100,Ds...1"));
+
+        assert_eq!(
+            BlockExplorer::DataDcrPw.tx_url("Mainnet", "abcd").as_deref(),
+            Some("https://data.dcr.pw/tx/abcd")
+        );
+        assert_eq!(
+            BlockExplorer::DcrdataOrg.tx_url("Testnet3", "abcd").as_deref(),
+            Some("https://testnet.dcrdata.org/tx/abcd")
+        );
+        assert_eq!(BlockExplorer::DataDcrPw.tx_url("Simnet", "abcd"), None);
     }
 }
