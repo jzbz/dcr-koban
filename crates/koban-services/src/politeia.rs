@@ -580,17 +580,17 @@ fn parse_cast_ballot_reply(bytes: &[u8]) -> Result<CastBallotOutcome, String> {
 }
 
 fn format_usd_cents(cents: u64) -> String {
-    let dollars = cents / 100;
-    let s = dollars.to_string();
-    let mut grouped = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
-            grouped.push(',');
+    let digits = (cents / 100).to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(1 + len + len / 3);
+    out.push('$');
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
         }
-        grouped.push(ch);
+        out.push(ch);
     }
-    let formatted: String = grouped.chars().rev().collect();
-    format!("${formatted}")
+    out
 }
 
 fn format_blocks_remaining(blocks: u32, block_secs: u64) -> String {
@@ -736,5 +736,16 @@ mod tests {
         assert_eq!(out.accepted, 1);
         assert_eq!(out.already_voted, 1);
         assert_eq!(out.errors.len(), 1);
+    }
+
+    #[test]
+    fn format_usd_cents_groups_thousands_accurately() {
+        assert_eq!(format_usd_cents(0), "$0");
+        assert_eq!(format_usd_cents(99), "$0");
+        assert_eq!(format_usd_cents(100), "$1");
+        assert_eq!(format_usd_cents(99_900), "$999");
+        assert_eq!(format_usd_cents(100_000), "$1,000");
+        assert_eq!(format_usd_cents(12_345_600), "$123,456");
+        assert_eq!(format_usd_cents(u64::MAX), "$184,467,440,737,095,516");
     }
 }
