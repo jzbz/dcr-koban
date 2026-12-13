@@ -10,13 +10,13 @@ use std::cell::RefCell;
 use std::fs;
 use std::rc::Rc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Sender, bounded};
 use koban_core::{
-    AccountRole, BlockExplorer, GeneratedSeed, MockWalletEngine, NetworkKind, ProposalStatus,
-    PurseSession, SendPreview, SyncBackendMode, ThemeMode, TicketStatus, TorMode, TxKind,
-    VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot, format_transactions_csv,
+    AccountRole, BlockExplorer, GeneratedSeed, MixEpochStage, MockWalletEngine, NetworkKind,
+    ProposalStatus, PurseSession, SendPreview, SyncBackendMode, ThemeMode, TicketStatus, TorMode,
+    TxKind, VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot, format_transactions_csv,
 };
 use koban_ui::{
     AccountRow, AgendaRow, MainWindow, ProposalRow, TSpendRow, Theme, TicketRow, TxRow,
@@ -38,6 +38,8 @@ struct AppState {
     pending_send: Option<(SendPreview, String)>,
     tx_search_query: String,
     last_qr_text: String,
+    last_toast_text: String,
+    toast_deadline: Option<Instant>,
     backend: ActiveBackend,
     spv_notify_tx: Sender<()>,
 }
@@ -54,6 +56,8 @@ impl AppState {
             pending_send: None,
             tx_search_query: String::new(),
             last_qr_text: String::new(),
+            last_toast_text: String::new(),
+            toast_deadline: None,
             backend: ActiveBackend::None,
             spv_notify_tx,
         }
@@ -106,11 +110,23 @@ fn main() -> Result<(), slint::PlatformError> {
             while refresh_rx.try_recv().is_ok() {
                 dirty = true;
             }
-            if dirty
-                && let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade())
-            {
+            if let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade()) {
                 let mut s = st.borrow_mut();
-                if let Some(snap) = s.snapshot() {
+                let current_toast = win.get_toast_message().to_string();
+                if current_toast.is_empty() {
+                    s.last_toast_text.clear();
+                    s.toast_deadline = None;
+                } else if current_toast != s.last_toast_text {
+                    s.last_toast_text = current_toast;
+                    s.toast_deadline = Some(Instant::now() + Duration::from_secs(4));
+                } else if let Some(deadline) = s.toast_deadline
+                    && Instant::now() >= deadline
+                {
+                    s.last_toast_text.clear();
+                    s.toast_deadline = None;
+                    win.set_toast_message(SharedString::new());
+                }
+                if dirty && let Some(snap) = s.snapshot() {
                     sync_ui(&win, &snap, &mut s);
                 }
             }
@@ -513,7 +529,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &s.backend {
+            let res = match &mut s.backend {
                 ActiveBackend::Live(live) => live.unlock(pass.as_str()),
                 _ => return,
             };
@@ -824,7 +840,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Privacy callbacks (M3 wires live StakeShuffle)
+    // Privacy callbacks (live one-click StakeShuffle in PurseSession + Demo)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -833,18 +849,22 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            match &mut s.backend {
-                ActiveBackend::Demo(mock) => {
-                    let msg = mock.toggle_auto_mix();
-                    if let Some(snap) = s.snapshot() {
-                        sync_ui(&w, &snap, &mut s);
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => Ok(mock.toggle_auto_mix().to_string()),
+                ActiveBackend::Live(live) => live.toggle_auto_mix(),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast_timed(&w, &mut s, &msg, false),
+                Err(err) => {
+                    if err.contains("Unlock wallet") {
+                        w.set_show_unlock_modal(true);
                     }
-                    show_toast(&w, msg, false);
+                    show_toast_timed(&w, &mut s, &err, true);
                 }
-                ActiveBackend::Live(_) => {
-                    show_toast(&w, "Live one-click StakeShuffle mixing lands in Milestone M3", false);
-                }
-                ActiveBackend::None => {}
             }
         });
     }
@@ -856,12 +876,17 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            if let ActiveBackend::Demo(mock) = &mut s.backend {
-                let msg = mock.toggle_mix_pause();
-                if let Some(snap) = s.snapshot() {
-                    sync_ui(&w, &snap, &mut s);
-                }
-                show_toast(&w, msg, false);
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => Ok(mock.toggle_mix_pause()),
+                ActiveBackend::Live(live) => live.toggle_mix_pause(),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast_timed(&w, &mut s, msg, false),
+                Err(err) => show_toast_timed(&w, &mut s, &err, true),
             }
         });
     }
@@ -1263,7 +1288,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     }
     {
         let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
         ui.on_dismiss_toast(move || {
+            st.borrow_mut().toast_deadline = None;
             if let Some(w) = ui_weak.upgrade() {
                 w.set_toast_message(SharedString::new());
             }
@@ -1294,6 +1321,11 @@ fn sync_launcher(ui: &MainWindow, state: &AppState) {
 fn show_toast(ui: &MainWindow, message: &str, is_error: bool) {
     ui.set_toast_is_error(is_error);
     ui.set_toast_message(message.into());
+}
+
+fn show_toast_timed(ui: &MainWindow, state: &mut AppState, message: &str, is_error: bool) {
+    state.toast_deadline = Some(Instant::now() + Duration::from_secs(4));
+    show_toast(ui, message, is_error);
 }
 
 fn decode_vote_choice(code: i32) -> VoteChoice {
@@ -1346,6 +1378,12 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     // Privacy
     ui.set_auto_mix_enabled(snap.mix.enabled);
     ui.set_mix_paused(snap.mix.paused);
+    ui.set_mix_stage(match snap.mix.stage {
+        MixEpochStage::Queue => 0,
+        MixEpochStage::Pairings => 1,
+        MixEpochStage::MixRound => 2,
+        MixEpochStage::Broadcast => 3,
+    });
     ui.set_privacy_pct(i32::from(snap.balances.privacy_percent()));
     ui.set_mixed_balance(format!("{} DCR", snap.balances.mixed.format_short()).into());
     ui.set_unmixed_balance(format!("{} DCR", snap.balances.unmixed.format_short()).into());

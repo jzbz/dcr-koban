@@ -2,6 +2,12 @@
 // Use of this source code is governed by an ISC license that can be found in
 // the LICENSE file.
 
+import "../assets/fonts/Sora-Regular.ttf";
+import "../assets/fonts/Sora-SemiBold.ttf";
+import "../assets/fonts/Sora-Bold.ttf";
+import "../assets/fonts/JetBrainsMono-Regular.ttf";
+import "../assets/fonts/JetBrainsMono-Medium.ttf";
+
 import { Theme } from "tokens.slint";
 import {
     TxRow, TicketRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem
@@ -99,6 +105,7 @@ component NavRow inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "Decred Koban";
+    default-font-family: Theme.font-sans;
     min-width: 1080px;
     min-height: 700px;
     preferred-width: 1360px;
@@ -145,6 +152,7 @@ export component MainWindow inherits Window {
     // Privacy
     in-out property <bool> auto-mix-enabled: false;
     in property <bool> mix-paused: true;
+    in property <int> mix-stage: 0;
     in property <int> privacy-pct: 0;
     in property <string> mixed-balance: "0.00 DCR";
     in property <string> unmixed-balance: "0.00 DCR";
@@ -581,39 +589,6 @@ export component MainWindow inherits Window {
 
             Rectangle { height: 1px; background: Theme.border-subtle; }
 
-            // Interactive Feedback Toast Banner
-            if toast-message != "" : Rectangle {
-                height: 40px;
-                background: toast-is-error ? Theme.accent-danger-soft : Theme.accent-mint-soft;
-
-                HorizontalLayout {
-                    padding-left: 28px;
-                    padding-right: 28px;
-                    alignment: space-between;
-
-                    Text {
-                        text: toast-message;
-                        color: toast-is-error ? Theme.accent-danger : Theme.accent-mint;
-                        font-size: 13px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-
-                    TouchArea {
-                        width: 24px;
-                        mouse-cursor: pointer;
-                        clicked => { root.dismiss-toast(); }
-                        Text {
-                            text: "✕";
-                            color: Theme.text-secondary;
-                            font-size: 13px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-            }
-
             // Active Route Content
             Rectangle {
                 vertical-stretch: 1;
@@ -668,6 +643,7 @@ export component MainWindow inherits Window {
                     height: parent.height;
                     auto-mix-enabled <=> root.auto-mix-enabled;
                     mix-paused: root.mix-paused;
+                    mix-stage: root.mix-stage;
                     privacy-pct: root.privacy-pct;
                     mixed-balance: root.mixed-balance;
                     unmixed-balance: root.unmixed-balance;
@@ -894,6 +870,61 @@ export component MainWindow inherits Window {
                             root.unlock-pass-input = "";
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // FLOATING FROSTED TOAST OVERLAY (zero layout shift, auto-dismisses after 4s)
+    if toast-message != "" : Rectangle {
+        x: parent.width - self.width - 24px;
+        y: parent.height - self.height - 24px;
+        min-width: 280px;
+        max-width: 540px;
+        height: 44px;
+        border-radius: Theme.radius-md;
+        background: Theme.bg-surface-hi;
+        border-width: 1px;
+        border-color: toast-is-error ? Theme.accent-danger : Theme.accent-mint;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: Theme.shadow-card;
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 12px;
+            spacing: 10px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 9px;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    y: (parent.height - self.height) / 2;
+                    background: toast-is-error ? Theme.accent-danger : Theme.accent-mint;
+                }
+                Text {
+                    text: toast-message;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    font-weight: 500;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+            }
+
+            TouchArea {
+                width: 24px;
+                mouse-cursor: pointer;
+                clicked => { root.dismiss-toast(); }
+                Text {
+                    text: "✕";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
             }
         }

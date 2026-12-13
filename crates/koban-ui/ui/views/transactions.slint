@@ -67,6 +67,7 @@ export component TransactionsView inherits ScrollView {
                         Text { text: "Recipient Address or Payment URI"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                         KobanInput {
                             text <=> root.recipient-input;
+                            monospace: true;
                             placeholder: "Ds... / Ts... or decred:<addr>?amount=...";
                         }
                     }
@@ -205,6 +206,7 @@ export component TransactionsView inherits ScrollView {
                                 Text {
                                     text: root.receive-address;
                                     color: Theme.text-primary;
+                                    font-family: Theme.font-mono;
                                     font-size: 12px;
                                     overflow: elide;
                                     vertical-alignment: center;
@@ -278,7 +280,7 @@ export component TransactionsView inherits ScrollView {
                             horizontal-stretch: 2;
                             spacing: 4px;
                             Text { text: "Transaction Hash (TxID)"; color: Theme.text-muted; font-size: 11px; }
-                            Text { text: tx.txid; color: Theme.text-primary; font-size: 12px; overflow: elide; }
+                            Text { text: tx.txid; color: Theme.text-primary; font-family: Theme.font-mono; font-size: 11px; overflow: elide; }
                         }
                         VerticalLayout {
                             horizontal-stretch: 1;
@@ -419,7 +421,7 @@ export component TransactionsView inherits ScrollView {
                                 horizontal-stretch: 2;
                                 alignment: center;
                                 Text { text: tx.kind-label; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
-                                Text { text: tx.short-txid; color: Theme.text-muted; font-size: 11px; }
+                                Text { text: tx.short-txid; color: Theme.text-muted; font-family: Theme.font-mono; font-size: 11px; }
                             }
 
                             Text {

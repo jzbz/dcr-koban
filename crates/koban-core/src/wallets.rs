@@ -93,6 +93,8 @@ pub struct WalletEntry {
     pub dir_path: PathBuf,
     /// Whether this wallet is watching-only (`dpub...`).
     pub watch_only: bool,
+    /// Whether one-click automatic StakeShuffle privacy is enabled.
+    pub auto_mix: bool,
 }
 
 /// Freshly generated 256-bit seed + 33-word PGP mnemonic for wallet creation.
@@ -220,13 +222,14 @@ impl WalletRegistry {
                     continue;
                 }
                 let slug = item.file_name().to_string_lossy().to_string();
-                let (name, watch_only) = read_wallet_meta(&path, &slug);
+                let (name, watch_only, auto_mix) = read_wallet_meta(&path, &slug);
                 entries.push(WalletEntry {
                     slug,
                     name,
                     network: net,
                     dir_path: path,
                     watch_only,
+                    auto_mix,
                 });
             }
         }
@@ -266,27 +269,34 @@ impl WalletRegistry {
         Ok((slug, dir))
     }
 
-    /// Writes lightweight display metadata (`wallet.meta`) beside `wallet.redb`.
+    /// Writes lightweight display & automation metadata (`wallet.meta`) beside `wallet.redb`.
     ///
     /// # Errors
     /// Returns an I/O error message if writing fails.
-    pub fn write_wallet_meta(dir: &Path, name: &str, watch_only: bool) -> Result<(), String> {
+    pub fn write_wallet_meta(
+        dir: &Path,
+        name: &str,
+        watch_only: bool,
+        auto_mix: bool,
+    ) -> Result<(), String> {
         let content = format!(
-            "name={}\nwatch_only={}\n",
+            "name={}\nwatch_only={}\nauto_mix={}\n",
             name.trim().replace(['\n', '\r'], " "),
-            watch_only
+            watch_only,
+            auto_mix,
         );
         fs::write(dir.join("wallet.meta"), content)
             .map_err(|err| format!("failed to save wallet metadata: {err}"))
     }
 }
 
-fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> (String, bool) {
+fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> (String, bool, bool) {
     let Ok(text) = fs::read_to_string(dir.join("wallet.meta")) else {
-        return (fallback_slug.to_string(), false);
+        return (fallback_slug.to_string(), false, false);
     };
     let mut name = fallback_slug.to_string();
     let mut watch_only = false;
+    let mut auto_mix = false;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("name=")
             && !v.trim().is_empty()
@@ -294,9 +304,11 @@ fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> (String, bool) {
             name = v.trim().to_string();
         } else if let Some(v) = line.strip_prefix("watch_only=") {
             watch_only = v.trim() == "true";
+        } else if let Some(v) = line.strip_prefix("auto_mix=") {
+            auto_mix = v.trim() == "true";
         }
     }
-    (name, watch_only)
+    (name, watch_only, auto_mix)
 }
 
 fn slugify(name: &str) -> String {

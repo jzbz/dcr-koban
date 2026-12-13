@@ -237,6 +237,7 @@ export component KobanInput inherits Rectangle {
                 color: Theme.text-primary;
                 selection-background-color: Theme.accent-gold-soft;
                 selection-foreground-color: Theme.text-primary;
+                font-family: root.monospace ? Theme.font-mono : Theme.font-sans;
                 font-size: 13px;
                 input-type: root.password ? InputType.password : InputType.text;
                 vertical-alignment: center;

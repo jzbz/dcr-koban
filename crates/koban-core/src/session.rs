@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -23,7 +23,7 @@ use crossbeam_channel::Sender;
 use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr::decode_address;
-use dcroxide_wire::TxOut;
+use dcroxide_wire::{MsgTx, TxOut};
 use purse_config::INSECURE_PUB_PASSPHRASE;
 use purse_ctx::{Cancel, Ctx};
 use purse_dcrutil::Amount;
@@ -34,10 +34,11 @@ use purse_spv::{
     WalletSpvMixingHook, spv_sync_loop,
 };
 use purse_store::{BackupInfo, BirthState, Hash32};
+use purse_udb::addrmgr::INTERNAL_BRANCH;
 use purse_udb::txstore::verify_backup as verify_udb_backup;
 use purse_wallet::{
     Config as PurseWalletConfig, GapPolicy, OutputSelectionAlgorithm, ProcessRandom,
-    TransactionType, Wallet, verify_message as purse_verify_message,
+    TransactionType, Wallet, possible_coinjoin, verify_message as purse_verify_message,
 };
 use zeroize::Zeroizing;
 
@@ -68,15 +69,41 @@ impl Default for LiveSyncState {
     }
 }
 
-/// Active in-process `dcr-purse` wallet session with live SPV sync.
+/// Live StakeShuffle mixing telemetry updated by the background mix driver.
+#[derive(Debug, Clone)]
+struct LiveMixState {
+    stage: MixEpochStage,
+    status_note: String,
+    rounds_completed: u32,
+}
+
+impl Default for LiveMixState {
+    fn default() -> Self {
+        Self {
+            stage: MixEpochStage::Queue,
+            status_note: "Waiting for unlocked wallet and synced SPV peers".to_string(),
+            rounds_completed: 0,
+        }
+    }
+}
+
+/// Active in-process `dcr-purse` wallet session with live SPV sync and
+/// one-click StakeShuffle privacy mixing.
 pub struct PurseSession {
     entry: WalletEntry,
     params: Params,
     loader: Arc<Loader>,
     wallet: Arc<Wallet>,
     sync_state: Arc<Mutex<LiveSyncState>>,
+    mix_state: Arc<Mutex<LiveMixState>>,
     cancel: Option<Cancel>,
     sync_thread: Option<JoinHandle<()>>,
+    mix_cancel: Option<Cancel>,
+    mix_client_thread: Option<JoinHandle<()>>,
+    mix_driver_thread: Option<JoinHandle<()>>,
+    on_update: Option<Sender<()>>,
+    auto_mix_enabled: bool,
+    mix_paused: bool,
     theme: ThemeMode,
     hide_balances: bool,
     strict_privacy: bool,
@@ -131,13 +158,14 @@ impl PurseSession {
         };
         let _ = wallet.set_birth_state(&birth);
 
-        WalletRegistry::write_wallet_meta(&dir_path, name, false)?;
+        WalletRegistry::write_wallet_meta(&dir_path, name, false, false)?;
         let entry = WalletEntry {
             slug,
             name: name.trim().to_string(),
             network,
             dir_path,
             watch_only: false,
+            auto_mix: false,
         };
         Ok(Self::finish_open(entry, params, loader, wallet, start_spv, on_update))
     }
@@ -185,13 +213,14 @@ impl PurseSession {
             let _ = wallet.set_birth_state(&birth);
         }
 
-        WalletRegistry::write_wallet_meta(&dir_path, name, false)?;
+        WalletRegistry::write_wallet_meta(&dir_path, name, false, false)?;
         let entry = WalletEntry {
             slug,
             name: name.trim().to_string(),
             network,
             dir_path,
             watch_only: false,
+            auto_mix: false,
         };
         Ok(Self::finish_open(entry, params, loader, wallet, start_spv, on_update))
     }
@@ -224,13 +253,14 @@ impl PurseSession {
             .create_watching_only_wallet(trimmed_xpub, INSECURE_PUB_PASSPHRASE.as_bytes())
             .map_err(|err| format!("Invalid extended public key: {err}"))?;
 
-        WalletRegistry::write_wallet_meta(&dir_path, name, true)?;
+        WalletRegistry::write_wallet_meta(&dir_path, name, true, false)?;
         let entry = WalletEntry {
             slug,
             name: name.trim().to_string(),
             network,
             dir_path,
             watch_only: true,
+            auto_mix: false,
         };
         Ok(Self::finish_open(entry, params, loader, wallet, start_spv, on_update))
     }
@@ -283,20 +313,28 @@ impl PurseSession {
                 entry.dir_path.clone(),
                 Arc::clone(&wallet),
                 Arc::clone(&sync_state),
-                on_update,
+                on_update.clone(),
             )
         } else {
             None
         };
 
+        let auto_mix_enabled = entry.auto_mix && !entry.watch_only;
         Self {
             entry,
             params,
             loader,
             wallet,
             sync_state,
+            mix_state: Arc::new(Mutex::new(LiveMixState::default())),
             cancel: Some(cancel),
             sync_thread,
+            mix_cancel: None,
+            mix_client_thread: None,
+            mix_driver_thread: None,
+            on_update,
+            auto_mix_enabled,
+            mix_paused: false,
             theme: ThemeMode::ObsidianGold,
             hide_balances: false,
             strict_privacy: false,
@@ -356,11 +394,12 @@ impl PurseSession {
         }
     }
 
-    /// Unlocks the wallet in memory using `passphrase` (wiped after use).
+    /// Unlocks the wallet in memory using `passphrase` (wiped after use),
+    /// automatically resuming StakeShuffle mixing if Auto-Privacy is active.
     ///
     /// # Errors
     /// Returns an error if the passphrase is incorrect or wallet is watch-only.
-    pub fn unlock(&self, passphrase: &str) -> Result<&'static str, String> {
+    pub fn unlock(&mut self, passphrase: &str) -> Result<&'static str, String> {
         if self.wallet.watching_only() {
             return Err("Watch-only wallets have no private keys to unlock".to_string());
         }
@@ -368,13 +407,186 @@ impl PurseSession {
         self.wallet
             .unlock(&secret, None)
             .map_err(|_| "Incorrect private passphrase".to_string())?;
+        if self.auto_mix_enabled && !self.mix_paused {
+            let _ = self.start_mix_workers();
+            return Ok("Wallet unlocked — StakeShuffle privacy active");
+        }
         Ok("Wallet unlocked")
     }
 
-    /// Locks the wallet immediately, wiping decrypted keys from memory.
-    pub fn lock(&self) -> &'static str {
+    /// Locks the wallet immediately, stopping StakeShuffle workers and wiping
+    /// decrypted keys from memory.
+    pub fn lock(&mut self) -> &'static str {
+        self.stop_mix_workers();
         self.wallet.lock();
-        "Wallet locked"
+        if self.auto_mix_enabled {
+            "Wallet locked — StakeShuffle mixing paused until unlocked"
+        } else {
+            "Wallet locked"
+        }
+    }
+
+    /// Toggles one-click Automatic Privacy (StakeShuffle):
+    /// - Automatically provisions (or adopts) `mixed` and `unmixed` accounts.
+    /// - Routes incoming receives and change to `unmixed` and spends to `mixed`.
+    /// - Starts the background `Wallet::run` + `Wallet::mix_account` threads.
+    ///
+    /// # Errors
+    /// Returns an error if watch-only, locked, or account setup fails.
+    pub fn toggle_auto_mix(&mut self) -> Result<String, String> {
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets cannot participate in StakeShuffle mixing".to_string());
+        }
+        if self.auto_mix_enabled {
+            self.auto_mix_enabled = false;
+            self.mix_paused = false;
+            self.entry.auto_mix = false;
+            self.stop_mix_workers();
+            let _ = WalletRegistry::write_wallet_meta(
+                &self.entry.dir_path,
+                &self.entry.name,
+                self.entry.watch_only,
+                false,
+            );
+            return Ok("Automatic StakeShuffle privacy disabled".to_string());
+        }
+
+        if self.wallet.locked() {
+            return Err("Unlock wallet to activate one-click StakeShuffle privacy".to_string());
+        }
+
+        let (mixed_acct, unmixed_acct) = self.ensure_privacy_accounts()?;
+        self.auto_mix_enabled = true;
+        self.mix_paused = false;
+        self.entry.auto_mix = true;
+        WalletRegistry::write_wallet_meta(
+            &self.entry.dir_path,
+            &self.entry.name,
+            self.entry.watch_only,
+            true,
+        )?;
+        self.start_mix_workers()?;
+        Ok(format!(
+            "Automatic StakeShuffle enabled (mixed #{mixed_acct} · unmixed #{unmixed_acct})"
+        ))
+    }
+
+    /// Pauses or resumes active StakeShuffle mixing rounds while keeping
+    /// privacy account routing intact.
+    ///
+    /// # Errors
+    /// Returns an error if locked when resuming.
+    pub fn toggle_mix_pause(&mut self) -> Result<&'static str, String> {
+        if !self.auto_mix_enabled {
+            self.toggle_auto_mix()?;
+            return Ok("StakeShuffle privacy started");
+        }
+        if self.mix_paused {
+            if self.wallet.locked() {
+                return Err("Unlock wallet to resume StakeShuffle mixing".to_string());
+            }
+            self.mix_paused = false;
+            self.start_mix_workers()?;
+            Ok("StakeShuffle mixing resumed")
+        } else {
+            self.mix_paused = true;
+            self.stop_mix_workers();
+            Ok("StakeShuffle mixing paused")
+        }
+    }
+
+    fn ensure_privacy_accounts(&self) -> Result<(u32, u32), String> {
+        let ar = self
+            .wallet
+            .accounts()
+            .map_err(|err| format!("Failed to list accounts: {err}"))?;
+        let ctx = Ctx::background();
+
+        let mixed_acct = if let Some(a) = ar
+            .accounts
+            .iter()
+            .find(|a| a.properties.account_name.eq_ignore_ascii_case(b"mixed"))
+        {
+            a.properties.account_number
+        } else {
+            self.wallet
+                .next_account(&ctx, b"mixed")
+                .map_err(|err| format!("Failed to create mixed account: {err}"))?
+        };
+
+        let unmixed_acct = if let Some(a) = ar
+            .accounts
+            .iter()
+            .find(|a| a.properties.account_name.eq_ignore_ascii_case(b"unmixed"))
+        {
+            a.properties.account_number
+        } else {
+            self.wallet
+                .next_account(&ctx, b"unmixed")
+                .map_err(|err| format!("Failed to create unmixed account: {err}"))?
+        };
+
+        Ok((mixed_acct, unmixed_acct))
+    }
+
+    fn start_mix_workers(&mut self) -> Result<(), String> {
+        if self.mix_cancel.is_some() {
+            return Ok(());
+        }
+        let (mixed_acct, unmixed_acct) = self.ensure_privacy_accounts()?;
+        let (mix_ctx, mix_cancel) = Ctx::background().with_cancel();
+
+        // Worker 1: `Wallet::run` StakeShuffle epoch coordinator & solver.
+        let w_client = Arc::clone(&self.wallet);
+        let ctx_client = mix_ctx.clone();
+        let client_handle = thread::Builder::new()
+            .name("koban-mix-client".to_string())
+            .spawn(move || {
+                let _ = w_client.run(&ctx_client);
+            })
+            .map_err(|err| format!("Failed to spawn mix client thread: {err}"))?;
+
+        // Worker 2: Continuous account mixer feeding eligible unmixed UTXOs into `mixed/1`.
+        let w_driver = Arc::clone(&self.wallet);
+        let ctx_driver = mix_ctx;
+        let mix_state = Arc::clone(&self.mix_state);
+        let sync_state = Arc::clone(&self.sync_state);
+        let notify = self.on_update.clone();
+        let driver_handle = thread::Builder::new()
+            .name("koban-mix-driver".to_string())
+            .spawn(move || {
+                run_mix_driver(
+                    ctx_driver,
+                    w_driver,
+                    unmixed_acct,
+                    mixed_acct,
+                    mix_state,
+                    sync_state,
+                    notify,
+                );
+            })
+            .map_err(|err| format!("Failed to spawn mix driver thread: {err}"))?;
+
+        self.mix_cancel = Some(mix_cancel);
+        self.mix_client_thread = Some(client_handle);
+        self.mix_driver_thread = Some(driver_handle);
+        Ok(())
+    }
+
+    fn stop_mix_workers(&mut self) {
+        if let Some(cancel) = self.mix_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(h) = self.mix_driver_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.mix_client_thread.take() {
+            let _ = h.join();
+        }
+        if let Ok(mut g) = self.mix_state.lock() {
+            g.stage = MixEpochStage::Queue;
+            g.status_note = "Mixing paused".to_string();
+        }
     }
 
     /// Generates and persists a fresh external receive address via `purse-wallet`.
@@ -818,9 +1030,17 @@ impl PurseSession {
             .block_height
             .max(u32::try_from(tip_height.max(0)).unwrap_or(0));
 
+        let (epoch_number, next_epoch_in) = current_mix_epoch(self.wallet.mixpool().epoch_secs());
+        let mix_live = self
+            .mix_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let locked = self.wallet.locked();
+
         WalletSnapshot {
             wallet_name: format!("{} ({})", self.entry.name, self.entry.network.display_name()),
-            locked: self.wallet.locked(),
+            locked,
             hide_balances: self.hide_balances,
             theme: self.theme,
             usd_cents_per_dcr: 1500,
@@ -833,12 +1053,16 @@ impl PurseSession {
             },
             receive_address,
             mix: MixStatus {
-                enabled: false,
-                paused: true,
-                epoch_number: 0,
-                stage: MixEpochStage::Queue,
+                enabled: self.auto_mix_enabled,
+                paused: !self.auto_mix_enabled || self.mix_paused || locked,
+                epoch_number,
+                stage: mix_live.stage,
                 active_peers: sync.peer_count,
-                next_epoch_in: "Ready in M3".to_string(),
+                next_epoch_in: if self.auto_mix_enabled && !self.mix_paused && !locked {
+                    format!("{next_epoch_in} · {}", mix_live.status_note)
+                } else {
+                    next_epoch_in
+                },
                 mixed_account: "mixed".to_string(),
                 unmixed_account: "unmixed".to_string(),
                 mix_change: true,
@@ -937,19 +1161,48 @@ impl PurseSession {
                 let total_in: i64 = tx.my_inputs.iter().map(|i| i.previous_amount.0).sum();
                 let total_out: i64 = tx.my_outputs.iter().map(|o| o.amount.0).sum();
                 let net = total_out.saturating_sub(total_in);
-                let kind = match tx.tx_type {
-                    TransactionType::TicketPurchase => TxKind::TicketPurchase,
-                    TransactionType::Vote => TxKind::TicketVote,
-                    TransactionType::Revocation => TxKind::SelfTransfer,
-                    TransactionType::Regular | TransactionType::Coinbase => {
-                        if total_in == 0 {
-                            TxKind::Received
-                        } else if net < 0 {
-                            TxKind::Sent
-                        } else {
-                            TxKind::SelfTransfer
+                let coinjoin_info = if tx.tx_type == TransactionType::Regular {
+                    MsgTx::from_bytes(&tx.transaction)
+                        .ok()
+                        .map(|(parsed, _)| possible_coinjoin(&parsed))
+                        .filter(|(is_cj, _, _)| *is_cj)
+                } else {
+                    None
+                };
+
+                let (kind, display_amount, counterparty) = if let Some((_, mix_amt, mix_cnt)) =
+                    coinjoin_info
+                {
+                    let my_mixed: i64 = tx
+                        .my_outputs
+                        .iter()
+                        .filter(|o| o.amount.0 == mix_amt)
+                        .map(|o| o.amount.0)
+                        .sum();
+                    let vol = if my_mixed > 0 { my_mixed } else { mix_amt };
+                    (
+                        TxKind::CoinJoinMix,
+                        Atoms(vol),
+                        format!("{mix_cnt} mixed outputs"),
+                    )
+                } else {
+                    let kind = match tx.tx_type {
+                        TransactionType::TicketPurchase => TxKind::TicketPurchase,
+                        TransactionType::Vote => TxKind::TicketVote,
+                        TransactionType::Revocation => TxKind::SelfTransfer,
+                        TransactionType::Regular | TransactionType::Coinbase => {
+                            if total_in == 0 {
+                                TxKind::Received
+                            } else if net < 0 {
+                                TxKind::Sent
+                            } else {
+                                TxKind::SelfTransfer
+                            }
                         }
-                    }
+                    };
+                    let cp = block_height
+                        .map_or_else(|| "Mempool".to_string(), |h| format!("Block #{h}"));
+                    (kind, Atoms(net), cp)
                 };
                 let acct_idx = tx
                     .my_outputs
@@ -967,14 +1220,13 @@ impl PurseSession {
                     txid,
                     short_txid,
                     kind,
-                    amount: Atoms(net),
+                    amount: display_amount,
                     fee: Atoms(tx.fee.0),
                     timestamp: format_unix_approx(tx.timestamp),
                     account,
                     confirmations,
                     block_height,
-                    counterparty: block_height
-                        .map_or_else(|| "Mempool".to_string(), |h| format!("Block #{h}")),
+                    counterparty,
                 });
             }
             Ok(out.len() >= 100)
@@ -986,6 +1238,7 @@ impl PurseSession {
 
 impl Drop for PurseSession {
     fn drop(&mut self) {
+        self.stop_mix_workers();
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
@@ -1006,11 +1259,118 @@ fn default_wallet_config() -> PurseWalletConfig {
         watch_last: 20,
         disable_coin_type_upgrades: false,
         voting_enabled: false,
-        mixing_enabled: false,
+        mixing_enabled: true,
         manual_tickets: false,
         vsp_max_fee: Amount(5_000_000),
         mix_split_limit: 10,
     }
+}
+
+fn current_mix_epoch(epoch_secs: i64) -> (u64, String) {
+    let dur = u64::try_from(epoch_secs.max(60)).unwrap_or(600);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let epoch = now / dur;
+    let rem = dur - (now % dur);
+    let mins = rem / 60;
+    let secs = rem % 60;
+    (epoch, format!("{mins:02}:{secs:02}"))
+}
+
+fn run_mix_driver(
+    ctx: Ctx,
+    wallet: Arc<Wallet>,
+    unmixed_acct: u32,
+    mixed_acct: u32,
+    mix_state: Arc<Mutex<LiveMixState>>,
+    sync_state: Arc<Mutex<LiveSyncState>>,
+    notify: Option<Sender<()>>,
+) {
+    let ping = || {
+        if let Some(ref tx) = notify {
+            let _ = tx.try_send(());
+        }
+    };
+
+    while !ctx.is_done() {
+        let synced = sync_state.lock().map(|g| g.synced).unwrap_or(false);
+        if wallet.locked() || !synced {
+            if let Ok(mut g) = mix_state.lock() {
+                g.stage = MixEpochStage::Queue;
+                g.status_note = if wallet.locked() {
+                    "Locked — unlock to mix".to_string()
+                } else {
+                    "Waiting for SPV sync".to_string()
+                };
+            }
+            ping();
+            if sleep_cancelable(&ctx, Duration::from_secs(3)) {
+                return;
+            }
+            continue;
+        }
+
+        let unmixed_spendable = wallet
+            .account_balance(unmixed_acct, 1)
+            .map(|b| b.spendable.0)
+            .unwrap_or(0);
+
+        if unmixed_spendable <= 0 {
+            if let Ok(mut g) = mix_state.lock() {
+                g.stage = MixEpochStage::Queue;
+                g.status_note = "Watching unmixed account".to_string();
+            }
+            ping();
+            if sleep_cancelable(&ctx, Duration::from_secs(5)) {
+                return;
+            }
+            continue;
+        }
+
+        if let Ok(mut g) = mix_state.lock() {
+            g.stage = MixEpochStage::MixRound;
+            g.status_note = "Mixing eligible outputs".to_string();
+        }
+        ping();
+
+        match wallet.mix_account(&ctx, unmixed_acct, mixed_acct, INTERNAL_BRANCH) {
+            Ok(()) => {
+                if let Ok(mut g) = mix_state.lock() {
+                    g.stage = MixEpochStage::Broadcast;
+                    g.rounds_completed = g.rounds_completed.saturating_add(1);
+                    g.status_note = "Mix round broadcast".to_string();
+                }
+                ping();
+            }
+            Err(_) if ctx.is_done() => return,
+            Err(_) => {
+                if let Ok(mut g) = mix_state.lock() {
+                    g.stage = MixEpochStage::Pairings;
+                    g.status_note = "Awaiting peers in next epoch".to_string();
+                }
+                ping();
+            }
+        }
+
+        if sleep_cancelable(&ctx, Duration::from_secs(10)) {
+            return;
+        }
+    }
+}
+
+fn sleep_cancelable(ctx: &Ctx, dur: Duration) -> bool {
+    let step = Duration::from_millis(150);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < dur {
+        if ctx.is_done() {
+            return true;
+        }
+        thread::sleep(step);
+        elapsed += step;
+    }
+    ctx.is_done()
 }
 
 fn spawn_spv_thread(
@@ -1259,16 +1619,30 @@ mod tests {
         let csv_path = session.export_history_csv().unwrap();
         assert!(csv_path.is_file());
 
+        // One-click StakeShuffle Auto-Privacy provisioning, routing, and persistence
+        let priv_msg = session.toggle_auto_mix().unwrap();
+        assert!(priv_msg.contains("mixed"));
+        assert!(priv_msg.contains("unmixed"));
+        let snap_priv = session.snapshot();
+        assert!(snap_priv.mix.enabled);
+        assert!(snap_priv.accounts.iter().any(|a| a.name == "mixed"));
+        assert!(snap_priv.accounts.iter().any(|a| a.name == "unmixed"));
+        session.lock();
+        assert!(session.snapshot().mix.paused);
+        session.unlock("new-strong-pass-456").unwrap();
+        assert!(!session.snapshot().mix.paused);
+
         let backup_msg = session.run_verified_backup().unwrap();
         assert!(backup_msg.contains("BLAKE-256"));
 
         let entry = session.entry().clone();
         drop(session);
 
-        // Reopen existing wallet.redb from registry
+        // Reopen existing wallet.redb from registry (auto_mix preference persisted)
         let listed = registry.list_wallets();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "Test Simnet");
+        assert!(listed[0].auto_mix);
 
         let reopened = PurseSession::open_existing(entry, false, None).unwrap();
         assert!(!reopened.snapshot().accounts.is_empty());

@@ -10,6 +10,8 @@ import { KobanCard, KobanButton, KobanPill, KobanToggle } from "../components.sl
 export component PrivacyView inherits ScrollView {
     in-out property <bool> auto-mix-enabled: true;
     in property <bool> mix-paused: false;
+    /// 0 = Queue, 1 = Pairings, 2 = MixRound, 3 = Broadcast
+    in property <int> mix-stage: 2;
     in property <int> privacy-pct: 94;
     in property <string> mixed-balance: "4,028.20 DCR";
     in property <string> unmixed-balance: "257.20 DCR";
@@ -51,6 +53,34 @@ export component PrivacyView inherits ScrollView {
                     accent: 1;
                     y: 4px;
                     toggled => { root.toggle-auto-mix(); }
+                }
+            }
+        }
+
+        // One-Click Privacy activation card when not yet enabled
+        if !auto-mix-enabled : KobanCard {
+            gold-accent: true;
+
+            HorizontalLayout {
+                padding: 20px;
+                spacing: 16px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "One-Click Automatic Privacy"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
+                    Text {
+                        text: "Automatically creates mixed & unmixed accounts, routes incoming DCR to unmixed, mixes continuously in P2P epochs, and spends strictly from mixed.";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                KobanButton {
+                    label: "Enable Automatic Privacy";
+                    variant: 0;
+                    clicked => { root.toggle-auto-mix(); }
                 }
             }
         }
@@ -187,7 +217,7 @@ export component PrivacyView inherits ScrollView {
                     spacing: 8px;
                     alignment: space-between;
 
-                    // Step 1
+                    // Step 1: Queue
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 6px;
@@ -195,18 +225,26 @@ export component PrivacyView inherits ScrollView {
                             alignment: center;
                             Rectangle {
                                 width: 28px; height: 28px; border-radius: 14px;
-                                background: Theme.accent-mint;
-                                Text { text: "✓"; color: #080B12; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                background: (!mix-paused && mix-stage > 0)
+                                    ? Theme.accent-mint
+                                    : (!mix-paused && mix-stage == 0 ? Theme.accent-mint-soft : Theme.bg-elevated);
+                                border-width: (!mix-paused && mix-stage == 0) ? 2px : 1px;
+                                border-color: !mix-paused ? Theme.accent-mint : Theme.border-strong;
+                                if !mix-paused && mix-stage > 0 : Text { text: "✓"; color: #080B12; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                             }
                         }
                         Text { text: "1. Queue"; color: Theme.text-primary; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
-                        Text { text: "Completed"; color: Theme.text-muted; font-size: 11px; horizontal-alignment: center; }
+                        Text {
+                            text: mix-paused ? "Idle" : (mix-stage > 0 ? "Completed" : "Active");
+                            color: (!mix-paused && mix-stage == 0) ? Theme.accent-mint : Theme.text-muted;
+                            font-size: 11px; horizontal-alignment: center;
+                        }
                     }
 
                     // Connector
-                    Rectangle { horizontal-stretch: 1; height: 2px; y: 13px; background: Theme.accent-mint; }
+                    Rectangle { horizontal-stretch: 1; height: 2px; y: 13px; background: (!mix-paused && mix-stage >= 1) ? Theme.accent-mint : Theme.border-subtle; }
 
-                    // Step 2
+                    // Step 2: Pairings
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 6px;
@@ -214,18 +252,26 @@ export component PrivacyView inherits ScrollView {
                             alignment: center;
                             Rectangle {
                                 width: 28px; height: 28px; border-radius: 14px;
-                                background: Theme.accent-mint;
-                                Text { text: "✓"; color: #080B12; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                background: (!mix-paused && mix-stage > 1)
+                                    ? Theme.accent-mint
+                                    : (!mix-paused && mix-stage == 1 ? Theme.accent-mint-soft : Theme.bg-elevated);
+                                border-width: (!mix-paused && mix-stage == 1) ? 2px : 1px;
+                                border-color: (!mix-paused && mix-stage >= 1) ? Theme.accent-mint : Theme.border-strong;
+                                if !mix-paused && mix-stage > 1 : Text { text: "✓"; color: #080B12; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                             }
                         }
                         Text { text: "2. Pairings"; color: Theme.text-primary; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
-                        Text { text: "Completed"; color: Theme.text-muted; font-size: 11px; horizontal-alignment: center; }
+                        Text {
+                            text: mix-paused ? "Idle" : (mix-stage > 1 ? "Completed" : (mix-stage == 1 ? "Active" : "Pending"));
+                            color: (!mix-paused && mix-stage == 1) ? Theme.accent-mint : Theme.text-muted;
+                            font-size: 11px; horizontal-alignment: center;
+                        }
                     }
 
                     // Connector
-                    Rectangle { horizontal-stretch: 1; height: 2px; y: 13px; background: Theme.accent-mint; }
+                    Rectangle { horizontal-stretch: 1; height: 2px; y: 13px; background: (!mix-paused && mix-stage >= 2) ? Theme.accent-mint : Theme.border-subtle; }
 
-                    // Step 3 (Active)
+                    // Step 3: Mix Round
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 6px;
@@ -233,23 +279,30 @@ export component PrivacyView inherits ScrollView {
                             alignment: center;
                             Rectangle {
                                 width: 28px; height: 28px; border-radius: 14px;
-                                background: mix-paused ? Theme.bg-elevated : Theme.accent-mint-soft;
-                                border-width: 2px;
-                                border-color: mix-paused ? Theme.border-strong : Theme.accent-mint;
-                                Rectangle {
+                                background: (!mix-paused && mix-stage > 2)
+                                    ? Theme.accent-mint
+                                    : (!mix-paused && mix-stage == 2 ? Theme.accent-mint-soft : Theme.bg-elevated);
+                                border-width: (!mix-paused && mix-stage == 2) ? 2px : 1px;
+                                border-color: (!mix-paused && mix-stage >= 2) ? Theme.accent-mint : Theme.border-strong;
+                                if !mix-paused && mix-stage > 2 : Text { text: "✓"; color: #080B12; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                if !mix-paused && mix-stage == 2 : Rectangle {
                                     x: 8px; y: 8px; width: 12px; height: 12px; border-radius: 6px;
-                                    background: mix-paused ? Theme.text-muted : Theme.accent-mint;
+                                    background: Theme.accent-mint;
                                 }
                             }
                         }
                         Text { text: "3. Mix Round"; color: Theme.text-primary; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
-                        Text { text: mix-paused ? "Paused" : "Active"; color: mix-paused ? Theme.text-muted : Theme.accent-mint; font-size: 11px; horizontal-alignment: center; }
+                        Text {
+                            text: mix-paused ? "Paused" : (mix-stage > 2 ? "Completed" : (mix-stage == 2 ? "Active" : "Pending"));
+                            color: (!mix-paused && mix-stage == 2) ? Theme.accent-mint : Theme.text-muted;
+                            font-size: 11px; horizontal-alignment: center;
+                        }
                     }
 
                     // Connector
-                    Rectangle { horizontal-stretch: 1; height: 2px; y: 13px; background: Theme.border-subtle; }
+                    Rectangle { horizontal-stretch: 1; height: 2px; y: 13px; background: (!mix-paused && mix-stage >= 3) ? Theme.accent-mint : Theme.border-subtle; }
 
-                    // Step 4
+                    // Step 4: Broadcast
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 6px;
@@ -257,13 +310,18 @@ export component PrivacyView inherits ScrollView {
                             alignment: center;
                             Rectangle {
                                 width: 28px; height: 28px; border-radius: 14px;
-                                background: Theme.bg-elevated;
+                                background: (!mix-paused && mix-stage >= 3) ? Theme.accent-mint : Theme.bg-elevated;
                                 border-width: 1px;
-                                border-color: Theme.border-strong;
+                                border-color: (!mix-paused && mix-stage >= 3) ? Theme.accent-mint : Theme.border-strong;
+                                if !mix-paused && mix-stage >= 3 : Text { text: "✓"; color: #080B12; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                             }
                         }
                         Text { text: "4. Broadcast"; color: Theme.text-secondary; font-size: 13px; font-weight: 500; horizontal-alignment: center; }
-                        Text { text: "Pending"; color: Theme.text-muted; font-size: 11px; horizontal-alignment: center; }
+                        Text {
+                            text: (!mix-paused && mix-stage >= 3) ? "Broadcast ✓" : "Pending";
+                            color: (!mix-paused && mix-stage >= 3) ? Theme.accent-mint : Theme.text-muted;
+                            font-size: 11px; horizontal-alignment: center;
+                        }
                     }
                 }
 

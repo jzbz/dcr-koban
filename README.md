@@ -41,3 +41,5 @@ Decred Koban source code is licensed under the **ISC License** — see [LICENSE]
 Copyright (c) 2026 The Decred Koban developers.
 
 Built with the [Slint](https://slint.dev) GUI toolkit (licensed under GNU GPLv3 / Slint Royalty-Free License).
+
+Bundled typefaces: **Sora** and **JetBrains Mono** (licensed under the SIL Open Font License 1.1; see `crates/koban-ui/assets/fonts/OFL-*.txt`).
