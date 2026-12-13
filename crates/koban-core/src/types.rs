@@ -187,7 +187,7 @@ pub enum ThemeMode {
 pub enum SyncBackendMode {
     /// Embedded lightweight SPV peer sync (`purse-spv`, default).
     Spv,
-    /// Managed local `dcroxide` full node via pipe IPC (`koban-node`).
+    /// Managed local `dcroxide` full node over loopback TLS JSON-RPC (`koban-node`).
     ManagedDcroxide,
     /// External `dcroxide` or `dcrd` node over TLS WebSocket JSON-RPC.
     ExternalRpc,

@@ -16,7 +16,7 @@ A pure-Rust, Slint-powered desktop wallet for [Decred](https://decred.org), buil
 | `koban-core` | Pure-ISC wallet controller, domain models, and automation orchestrator (zero Slint/Tokio dependency) |
 | `koban-tor` | Embedded Arti Tor client + authenticated ephemeral loopback SOCKS5 bridge with stream isolation |
 | `koban-services` | Pure-Rust HTTPS clients for Politeia, Decred VSP Registry, and optional fiat exchange rates |
-| `koban-node` | Supervised `dcroxide` full-node child-process lifecycle (pipe IPC) and external RPC support |
+| `koban-node` | Supervised `dcroxide` full-node child-process lifecycle over loopback TLS JSON-RPC |
 | `koban-hw` | Trezor (Bridge + USB HID) and Ledger (USB HID + Speculos) hardware wallet transports and Decred signers |
 | `koban-ui` | Slint design tokens, vector icons, reusable components, and desktop views |
 | `koban-app` | Desktop application entrypoint (`dcr-koban`) |

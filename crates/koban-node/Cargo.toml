@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Managed dcroxide full-node supervisor over pipe IPC for Decred Koban"
+description = "Managed dcroxide full-node supervisor over loopback TLS JSON-RPC for Decred Koban"
 
 [lints]
 workspace = true

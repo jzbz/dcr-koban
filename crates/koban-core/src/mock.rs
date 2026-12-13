@@ -5,7 +5,7 @@
 //! Stateful deterministic mock wallet engine powering the Milestone M0
 //! interactive desktop prototype and headless UI test suites.
 //!
-//! Replaced in Milestone M1 by `PurseWalletEngine` backed directly by
+//! Replaced for live wallets by `PurseSession` backed directly by
 //! `dcr-purse` (`purse-wallet`, `purse-spv`, `purse-rpcsync`, `purse-mixclient`,
 //! `purse-vsp`, `purse-ticketbuyer`).
 

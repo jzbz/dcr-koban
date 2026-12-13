@@ -195,7 +195,7 @@ impl ManagedNodeSupervisor {
         })
     }
 
-    /// Returns a lock-free snapshot of the node's parsed telemetry without
+    /// Returns a snapshot of the node's parsed telemetry and recent logs without
     /// requiring mutable access to the child process handle.
     #[must_use]
     pub fn status_snapshot(&self) -> ManagedNodeStatus {
