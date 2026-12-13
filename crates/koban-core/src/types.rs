@@ -827,6 +827,37 @@ pub fn resolve_op_return_payload(
     }
 }
 
+/// Resolves a Decred send amount from both an optional `decred:` URI `?amount=`
+/// query parameter and the explicit `Amount (DCR)` field, failing closed when
+/// both are non-empty and encode different atom amounts.
+///
+/// # Errors
+/// Returns a user-facing error if either amount string is malformed, neither is
+/// provided, or both are provided with conflicting atom amounts.
+pub fn resolve_send_amount(
+    uri_amount: Option<&str>,
+    explicit_amount: &str,
+) -> Result<Atoms, String> {
+    let from_uri = match uri_amount.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(Atoms::parse_dcr(raw).map_err(str::to_string)?),
+        None => None,
+    };
+    let from_field = if explicit_amount.trim().is_empty() {
+        None
+    } else {
+        Some(Atoms::parse_dcr(explicit_amount).map_err(str::to_string)?)
+    };
+    match (from_uri, from_field) {
+        (Some(a), Some(b)) if a != b => Err(
+            "Conflicting amount in decred: URI and Amount field — clear one before sending"
+                .to_string(),
+        ),
+        (_, Some(b)) => Ok(b),
+        (Some(a), None) => Ok(a),
+        (None, None) => Atoms::parse_dcr("").map_err(str::to_string),
+    }
+}
+
 /// Builds a standard version-0 provably-pruneable `OP_RETURN` script (`STNullData`)
 /// carrying `data` (at most 256 bytes) using `dcroxide_txscript`.
 ///
@@ -1402,5 +1433,20 @@ mod tests {
             resolve_op_return_payload(Some("aabb"), "AABB").unwrap(),
             Some(vec![0xaa, 0xbb])
         );
+        assert_eq!(
+            resolve_send_amount(Some("12.5"), "").unwrap(),
+            Atoms(1_250_000_000)
+        );
+        assert_eq!(
+            resolve_send_amount(None, "12.5").unwrap(),
+            Atoms(1_250_000_000)
+        );
+        assert_eq!(
+            resolve_send_amount(Some("12.50000000"), "12.5").unwrap(),
+            Atoms(1_250_000_000)
+        );
+        assert!(resolve_send_amount(Some("25.5"), "1.0").is_err());
+        assert!(resolve_send_amount(Some("not-a-number"), "1.0").is_err());
+        assert!(resolve_send_amount(None, "").is_err());
     }
 }

@@ -497,12 +497,7 @@ impl MockWalletEngine {
         {
             return Err("Enter a valid Decred address starting with 'D'".to_string());
         }
-        let effective_amt = if amount_str.trim().is_empty() {
-            parsed.amount.as_deref().unwrap_or("")
-        } else {
-            amount_str
-        };
-        let amount = Atoms::parse_dcr(effective_amt).map_err(str::to_string)?;
+        let amount = crate::resolve_send_amount(parsed.amount.as_deref(), amount_str)?;
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
@@ -974,12 +969,7 @@ impl MockWalletEngine {
         {
             return Err("Enter a valid Decred address starting with 'D'".to_string());
         }
-        let effective_amt = if amount_str.trim().is_empty() {
-            parsed.amount.as_deref().unwrap_or("")
-        } else {
-            amount_str
-        };
-        let amount = Atoms::parse_dcr(effective_amt).map_err(str::to_string)?;
+        let amount = crate::resolve_send_amount(parsed.amount.as_deref(), amount_str)?;
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }

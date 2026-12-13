@@ -80,7 +80,7 @@ use crate::types::{
     TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord,
     VoteChoice, VspOption, WalletSnapshot, build_op_return_script, encode_hex_lower,
     extract_op_return_payload, format_transactions_csv, format_with_commas, parse_decred_uri,
-    resolve_op_return_payload,
+    resolve_op_return_payload, resolve_send_amount,
 };
 use crate::wallets::{
     BIRTHDAY_HEIGHT_SAFETY_BLOCKS, NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday,
@@ -2157,12 +2157,7 @@ impl PurseSession {
         let parsed = parse_decred_uri(recipient_raw);
         let addr = decode_address(&parsed.address, &self.params)
             .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
-        let effective_amt = if amount_str.trim().is_empty() {
-            parsed.amount.as_deref().unwrap_or("")
-        } else {
-            amount_str
-        };
-        let amount = Atoms::parse_dcr(effective_amt).map_err(str::to_string)?;
+        let amount = resolve_send_amount(parsed.amount.as_deref(), amount_str)?;
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
@@ -2245,12 +2240,7 @@ impl PurseSession {
         let parsed = parse_decred_uri(recipient_raw);
         let addr = decode_address(&parsed.address, &self.params)
             .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
-        let effective_amt = if amount_str.trim().is_empty() {
-            parsed.amount.as_deref().unwrap_or("")
-        } else {
-            amount_str
-        };
-        let amount = Atoms::parse_dcr(effective_amt).map_err(str::to_string)?;
+        let amount = resolve_send_amount(parsed.amount.as_deref(), amount_str)?;
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
@@ -2406,12 +2396,7 @@ impl PurseSession {
         let parsed = parse_decred_uri(recipient_raw);
         let addr = decode_address(&parsed.address, &self.params)
             .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
-        let effective_amt = if amount_str.trim().is_empty() {
-            parsed.amount.as_deref().unwrap_or("")
-        } else {
-            amount_str
-        };
-        let amount = Atoms::parse_dcr(effective_amt).map_err(str::to_string)?;
+        let amount = resolve_send_amount(parsed.amount.as_deref(), amount_str)?;
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
