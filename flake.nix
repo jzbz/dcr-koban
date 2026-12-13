@@ -1,10 +1,20 @@
 {
   description = "Pure-Rust Decred desktop wallet with SPV, StakeShuffle privacy, automated staking, and built-in Tor";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    dcroxide = {
+      url = "github:jzbz/dcroxide/513effb09cbe2edfe0e9040281f5da5ae1637fdc";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      dcroxide,
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -33,6 +43,7 @@
           inherit (pkgs) lib;
           runtimeLibs = runtimeLibsFor pkgs;
           rustPlatform = pkgs.rustPackages_1_100.rustPlatform;
+          dcroxidePkg = dcroxide.packages.${pkgs.stdenv.hostPlatform.system}.dcroxide;
         in
         rustPlatform.buildRustPackage {
           pname = "dcr-koban";
@@ -66,6 +77,7 @@
           ++ runtimeLibs;
 
           postInstall = ''
+            install -Dm755 ${dcroxidePkg}/bin/dcroxide $out/bin/dcroxide
             install -Dm644 packaging/linux/pw.dcr.Koban.desktop \
               $out/share/applications/pw.dcr.Koban.desktop
             install -Dm644 packaging/linux/pw.dcr.Koban.metainfo.xml \

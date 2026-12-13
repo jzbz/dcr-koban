@@ -102,6 +102,13 @@ echo "  arches:    $(lipo -archs "$APP/Contents/MacOS/dcr-koban" 2>/dev/null || 
 xattr -cr "$APP"
 
 step "Signing"
+if [ -f "$APP/Contents/MacOS/dcroxide" ]; then
+    echo "  dcroxide:  $(lipo -archs "$APP/Contents/MacOS/dcroxide" 2>/dev/null || echo '?')"
+    run codesign --sign "$IDENTITY" \
+                 --force --timestamp --options runtime \
+                 --verbose "$APP/Contents/MacOS/dcroxide" \
+        || die "codesign failed on nested dcroxide binary"
+fi
 run codesign --sign "$IDENTITY" \
              --force --timestamp --options runtime \
              --verbose "$APP" \

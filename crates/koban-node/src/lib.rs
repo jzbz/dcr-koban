@@ -4,29 +4,49 @@
 
 //! Managed `dcroxide` full-node child-process supervisor for Decred Koban.
 //!
-//! Launches `dcroxide` (or `dcrd` fallback) on an ephemeral loopback RPC port
-//! with per-session random RPC credentials, optional SOCKS5/Arti proxy flags,
-//! automatic TLS `rpc.cert` discovery, bounded log capture, and clean shutdown
-//! on drop.
+//! Launches a bundled or host-installed `dcroxide` (or `dcrd` fallback) on an
+//! ephemeral loopback RPC port with per-session random RPC credentials,
+//! `--nolisten`, optional SOCKS5/Arti proxy flags, automatic TLS `rpc.cert`
+//! discovery, bounded log capture, and graceful shutdown (`stop` JSON-RPC /
+//! `SIGTERM` with timeout fallback) on drop.
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use crossbeam_channel::Sender;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, SignatureScheme,
+    StreamOwned,
+};
 
 /// Maximum log lines retained in memory for the live node log viewer.
 const MAX_LOG_LINES: usize = 120;
 
+/// Maximum time to wait for a graceful node shutdown before forcing exit.
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Optional environment variable pointing directly at a `dcroxide` binary.
+pub const DCROXIDE_BIN_ENV: &str = "KOBAN_DCROXIDE_BIN";
+
 /// Configuration for launching a supervised `dcroxide` full node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedNodeConfig {
-    /// Optional explicit binary path; when `None`, searches `PATH` for `dcroxide` then `dcrd`.
+    /// Optional explicit binary path; when `None`, searches bundled sibling
+    /// locations (`<exe_dir>/dcroxide`, `<exe_dir>/../lib/dcr-koban/dcroxide`)
+    /// and `PATH` for `dcroxide` then `dcrd`.
     pub binary_path: Option<PathBuf>,
     /// Dedicated node application data directory (`--appdata`).
     pub data_dir: PathBuf,
@@ -55,11 +75,19 @@ pub struct ManagedNodeStatus {
     pub cert_path: PathBuf,
     /// Human-readable status summary.
     pub stage: String,
+    /// Live peer count parsed from `dcroxide` log lines.
+    pub peer_count: u32,
+    /// Latest block height parsed from `dcroxide` log lines, if known.
+    pub sync_height: Option<u32>,
+    /// Latest sync progress in tenths of a percent (`0..=1000`, e.g. `62` = `6.2%`).
+    pub sync_progress_tenths: Option<u16>,
+    /// Concise live sync label for the sidebar status pill (e.g. `"Headers 6.2%"`).
+    pub sync_summary: Option<String>,
     /// Most recent stdout/stderr log lines.
     pub recent_logs: Vec<String>,
 }
 
-/// Supervised `dcroxide` full-node child process. Terminates cleanly on drop.
+/// Supervised `dcroxide` full-node child process. Shuts down gracefully on drop.
 pub struct ManagedNodeSupervisor {
     child: Option<Child>,
     status: Arc<Mutex<ManagedNodeStatus>>,
@@ -94,6 +122,14 @@ impl ManagedNodeSupervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        // Prevent a stray black console window from appearing on Windows GUI builds.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("Failed to launch managed node ({}): {err}", bin.display()))?;
@@ -112,11 +148,16 @@ impl ManagedNodeSupervisor {
             rpc_pass,
             cert_path,
             stage: format!("Managed {binary_name} running"),
+            peer_count: 0,
+            sync_height: None,
+            sync_progress_tenths: None,
+            sync_summary: Some("Starting node...".to_string()),
             recent_logs: Vec::new(),
         }));
 
         let stdout_thread = child.stdout.take().and_then(|out| {
             let logs_bg = Arc::clone(&logs);
+            let status_bg = Arc::clone(&status);
             let upd = on_update.clone();
             thread::Builder::new()
                 .name("koban-node-stdout".to_string())
@@ -124,6 +165,7 @@ impl ManagedNodeSupervisor {
                     let reader = BufReader::new(out);
                     for line in reader.lines().map_while(Result::ok) {
                         push_log_line(&logs_bg, &line);
+                        observe_node_log_line(&status_bg, &line);
                         if let Some(ref tx) = upd {
                             let _ = tx.try_send(());
                         }
@@ -134,6 +176,7 @@ impl ManagedNodeSupervisor {
 
         let stderr_thread = child.stderr.take().and_then(|err_pipe| {
             let logs_bg = Arc::clone(&logs);
+            let status_bg = Arc::clone(&status);
             let upd = on_update;
             thread::Builder::new()
                 .name("koban-node-stderr".to_string())
@@ -141,6 +184,7 @@ impl ManagedNodeSupervisor {
                     let reader = BufReader::new(err_pipe);
                     for line in reader.lines().map_while(Result::ok) {
                         push_log_line(&logs_bg, &line);
+                        observe_node_log_line(&status_bg, &line);
                         if let Some(ref tx) = upd {
                             let _ = tx.try_send(());
                         }
@@ -156,6 +200,37 @@ impl ManagedNodeSupervisor {
             stdout_thread,
             stderr_thread,
         })
+    }
+
+    /// Returns a lock-free snapshot of the node's parsed telemetry without
+    /// requiring mutable access to the child process handle.
+    #[must_use]
+    pub fn status_snapshot(&self) -> ManagedNodeStatus {
+        let recent_logs: Vec<String> = self
+            .logs
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Ok(g) = self.status.lock() {
+            let mut snap = g.clone();
+            snap.recent_logs = recent_logs;
+            snap
+        } else {
+            ManagedNodeStatus {
+                running: false,
+                binary_name: "dcroxide".to_string(),
+                rpc_addr: String::new(),
+                rpc_user: String::new(),
+                rpc_pass: String::new(),
+                cert_path: PathBuf::new(),
+                stage: "Unavailable".to_string(),
+                peer_count: 0,
+                sync_height: None,
+                sync_progress_tenths: None,
+                sync_summary: None,
+                recent_logs,
+            }
+        }
     }
 
     /// Returns a live status snapshot including captured log lines and process liveness.
@@ -185,6 +260,10 @@ impl ManagedNodeSupervisor {
                 rpc_pass: String::new(),
                 cert_path: PathBuf::new(),
                 stage: "Unavailable".to_string(),
+                peer_count: 0,
+                sync_height: None,
+                sync_progress_tenths: None,
+                sync_summary: None,
                 recent_logs,
             }
         }
@@ -197,11 +276,41 @@ impl ManagedNodeSupervisor {
         fs::read(path).ok().filter(|b| !b.is_empty())
     }
 
-    /// Terminates the supervised child process and joins its log readers.
+    /// Gracefully stops the supervised node so its UTXO cache flushes cleanly,
+    /// falling back to forced termination if it does not exit within the timeout.
     pub fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let already_exited = matches!(child.try_wait(), Ok(Some(_)));
+            if !already_exited {
+                let rpc_info = self.status.lock().ok().map(|g| {
+                    (
+                        g.rpc_addr.clone(),
+                        g.rpc_user.clone(),
+                        g.rpc_pass.clone(),
+                        g.cert_path.clone(),
+                    )
+                });
+                let rpc_stopped = rpc_info.as_ref().is_some_and(|(addr, user, pass, cert)| {
+                    send_rpc_stop(addr, user, pass, cert).is_ok()
+                });
+                if !rpc_stopped {
+                    request_os_graceful_stop(&child);
+                }
+
+                let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
+                let mut exited = false;
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                if !exited {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
         }
         if let Some(h) = self.stdout_thread.take() {
             let _ = h.join();
@@ -235,6 +344,7 @@ pub fn build_node_args(
         format!("--rpclisten={rpc_addr}"),
         format!("--rpcuser={rpc_user}"),
         format!("--rpcpass={rpc_pass}"),
+        "--nolisten".to_string(),
     ];
     if cfg.network.starts_with("test") {
         args.push("--testnet".to_string());
@@ -256,36 +366,232 @@ pub fn build_node_args(
     args
 }
 
-/// Searches explicit path or `PATH` for `dcroxide` (preferred) or `dcrd`.
+/// Searches explicit path, `KOBAN_DCROXIDE_BIN`, bundled locations adjacent to
+/// the running `dcr-koban` executable, and `PATH` for `dcroxide` (preferred) or
+/// `dcrd`.
 ///
 /// # Errors
-/// Returns a user-facing error if neither binary is installed on `PATH`.
+/// Returns a user-facing error if no node binary is found.
 pub fn resolve_node_binary(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    let env_override = std::env::var_os(DCROXIDE_BIN_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+
+    resolve_node_binary_in(
+        explicit,
+        env_override.as_deref(),
+        exe_dir.as_deref(),
+        &path_dirs,
+    )
+}
+
+fn resolve_node_binary_in(
+    explicit: Option<&Path>,
+    env_override: Option<&Path>,
+    exe_dir: Option<&Path>,
+    path_dirs: &[PathBuf],
+) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         if p.is_file() {
             return Ok(p.to_path_buf());
         }
         return Err(format!("Configured node binary not found: {}", p.display()));
     }
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(p) = env_override {
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        return Err(format!("{DCROXIDE_BIN_ENV} not found: {}", p.display()));
+    }
+
     let names = if cfg!(windows) {
         ["dcroxide.exe", "dcrd.exe"]
     } else {
         ["dcroxide", "dcrd"]
     };
+
+    // 1. Bundled binary directories relative to `dcr-koban`:
+    //    - same directory (`/app/bin`, `$out/bin`, `Contents/MacOS`, Windows `{app}`, `target/debug`)
+    //    - private libexec/lib sibling (`../lib/dcr-koban` for Linux distro packages such as AUR)
+    let mut bundled_dirs = Vec::new();
+    if let Some(dir) = exe_dir {
+        bundled_dirs.push(dir.to_path_buf());
+        if let Some(parent) = dir.parent() {
+            bundled_dirs.push(parent.join("lib").join("dcr-koban"));
+        }
+    }
     for name in names {
-        for dir in std::env::split_paths(&path_var) {
+        for dir in &bundled_dirs {
             let candidate = dir.join(name);
             if candidate.is_file() {
                 return Ok(candidate);
             }
         }
     }
+
+    // 2. Host PATH fallback
+    for name in names {
+        for dir in path_dirs {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
     Err(
-        "No `dcroxide` (or `dcrd`) binary found on PATH — install dcroxide or switch to SPV / External RPC"
+        "No bundled `dcroxide` (or `dcrd`) binary found next to dcr-koban or on PATH — build/install dcroxide or switch to SPV / External RPC"
             .to_string(),
     )
 }
+
+/// Verifies that the managed node presents the exact self-signed `rpc.cert`
+/// generated in its `--appdata` directory (which carries `BasicConstraints: CA=TRUE`
+/// like `dcrd`, so webpki's default end-entity verifier rejects it).
+#[derive(Debug)]
+struct PinnedSelfSignedVerifier {
+    expected: Vec<Vec<u8>>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedSelfSignedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        if self
+            .expected
+            .iter()
+            .any(|c| c.as_slice() == end_entity.as_ref())
+        {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Sends a JSON-RPC `stop` command to the managed node over loopback HTTPS so
+/// it flushes its UTXO cache and closes its block database cleanly on all OSes.
+fn send_rpc_stop(
+    rpc_addr: &str,
+    rpc_user: &str,
+    rpc_pass: &str,
+    cert_path: &Path,
+) -> Result<(), String> {
+    let pem = fs::read(cert_path).map_err(|e| format!("read cert: {e}"))?;
+    if pem.is_empty() {
+        return Err("empty cert".to_string());
+    }
+    let expected: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(&pem)
+        .flatten()
+        .map(|c| c.as_ref().to_vec())
+        .collect();
+    if expected.is_empty() {
+        return Err("no PEM certs parsed".to_string());
+    }
+
+    let provider = Arc::new(dcroxide_tlscrypto::default_provider());
+    let verifier = Arc::new(PinnedSelfSignedVerifier {
+        expected,
+        provider: Arc::clone(&provider),
+    });
+    let tls_cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("tls versions: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+
+    let sock_addr: std::net::SocketAddr = rpc_addr.parse().map_err(|e| format!("addr: {e}"))?;
+    let tcp = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2))
+        .map_err(|e| format!("tcp: {e}"))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
+    let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
+        .map_err(|e| format!("tls conn: {e}"))?;
+    let mut tls = StreamOwned::new(conn, tcp);
+
+    let auth = BASE64_STD.encode(format!("{rpc_user}:{rpc_pass}"));
+    let body = r#"{"jsonrpc":"1.0","id":"koban-stop","method":"stop","params":[]}"#;
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: {rpc_addr}\r\nAuthorization: Basic {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tls.write_all(req.as_bytes())
+        .map_err(|e| format!("tls write: {e}"))?;
+    tls.flush().map_err(|e| format!("tls flush: {e}"))?;
+
+    let mut resp = [0u8; 256];
+    let n = tls.read(&mut resp).map_err(|e| format!("tls read: {e}"))?;
+    let status = String::from_utf8_lossy(&resp[..n]);
+    if n > 0 && status.contains("200") {
+        Ok(())
+    } else {
+        Err(format!("unexpected RPC reply ({n} bytes): {status}"))
+    }
+}
+
+#[cfg(unix)]
+fn request_os_graceful_stop(child: &Child) {
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(unix))]
+fn request_os_graceful_stop(_child: &Child) {}
 
 fn pick_free_loopback_port() -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -318,6 +624,93 @@ fn push_log_line(logs: &Arc<Mutex<VecDeque<String>>>, line: &str) {
     }
 }
 
+fn observe_node_log_line(status: &Arc<Mutex<ManagedNodeStatus>>, line: &str) {
+    let Ok(mut g) = status.lock() else {
+        return;
+    };
+    apply_log_line_to_status(&mut g, line);
+}
+
+fn apply_log_line_to_status(st: &mut ManagedNodeStatus, line: &str) {
+    if line.contains("New valid peer ") {
+        st.peer_count = st.peer_count.saturating_add(1);
+    } else if line.contains("Lost peer ") || line.contains("Disconnected peer ") {
+        st.peer_count = st.peer_count.saturating_sub(1);
+    }
+
+    if line.contains("Loading block database") || line.contains("Loading block index") {
+        st.sync_summary = Some("Loading chain DB...".to_string());
+        return;
+    }
+    if line.contains("UTXO cache initializing") {
+        st.sync_summary = Some("Loading UTXO cache...".to_string());
+        return;
+    }
+    if line.contains("Syncing headers to block height ") {
+        if st.sync_progress_tenths.is_none() {
+            st.sync_summary = Some("Headers 0.0%".to_string());
+        }
+        return;
+    }
+
+    if let Some(pct) = parse_progress_pct(line) {
+        let tenths = (pct.clamp(0.0, 100.0) * 10.0).round() as u16;
+        st.sync_progress_tenths = Some(tenths);
+        if let Some(height) = parse_height_field(line) {
+            st.sync_height = Some(height);
+        }
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if line.contains(" header") {
+            st.sync_summary = Some(format!("Headers {whole}.{frac}%"));
+        } else if line.contains(" block") {
+            let summary = match st.sync_height {
+                Some(h) if tenths >= 1000 => {
+                    format!("Synced · #{}", format_u64_commas(u64::from(h)))
+                }
+                Some(h) => format!(
+                    "Blocks {whole}.{frac}% · #{}",
+                    format_u64_commas(u64::from(h))
+                ),
+                None if tenths >= 1000 => "Synced".to_string(),
+                None => format!("Blocks {whole}.{frac}%"),
+            };
+            st.sync_summary = Some(summary);
+        }
+    }
+}
+
+fn parse_progress_pct(line: &str) -> Option<f32> {
+    let idx = line.find("progress ")?;
+    let rest = &line[idx + "progress ".len()..];
+    let end = rest.find('%')?;
+    rest[..end].trim().parse::<f32>().ok()
+}
+
+fn parse_height_field(line: &str) -> Option<u32> {
+    let idx = line.find("height ")?;
+    let rest = &line[idx + "height ".len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+fn format_u64_commas(value: u64) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,10 +731,148 @@ mod tests {
         let args = build_node_args(&cfg, "127.0.0.1:19109", "koban", "rpcpass");
         assert!(args.contains(&"--appdata=/tmp/koban-node-test".to_string()));
         assert!(args.contains(&"--rpclisten=127.0.0.1:19109".to_string()));
+        assert!(args.contains(&"--nolisten".to_string()));
         assert!(args.contains(&"--testnet".to_string()));
         assert!(args.contains(&"--proxy=127.0.0.1:19050".to_string()));
         assert!(args.contains(&"--proxyuser=dcroxide".to_string()));
         assert!(args.contains(&"--proxypass=secret123".to_string()));
         assert!(!args.contains(&"--torisolation".to_string()));
+    }
+
+    #[test]
+    fn resolves_bundled_sibling_and_private_lib_before_path() {
+        let root = std::env::temp_dir().join(format!("koban-node-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bin_dir = root.join("bin");
+        let lib_dir = root.join("lib").join("dcr-koban");
+        let path_dir = root.join("path");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::create_dir_all(&path_dir).unwrap();
+
+        let exe_name = if cfg!(windows) {
+            "dcroxide.exe"
+        } else {
+            "dcroxide"
+        };
+        let path_bin = path_dir.join(exe_name);
+        let lib_bin = lib_dir.join(exe_name);
+        let sibling_bin = bin_dir.join(exe_name);
+
+        fs::write(&path_bin, b"path").unwrap();
+        assert_eq!(
+            resolve_node_binary_in(None, None, Some(&bin_dir), std::slice::from_ref(&path_dir))
+                .unwrap(),
+            path_bin
+        );
+
+        fs::write(&lib_bin, b"lib").unwrap();
+        assert_eq!(
+            resolve_node_binary_in(None, None, Some(&bin_dir), std::slice::from_ref(&path_dir))
+                .unwrap(),
+            lib_bin
+        );
+
+        fs::write(&sibling_bin, b"sibling").unwrap();
+        assert_eq!(
+            resolve_node_binary_in(None, None, Some(&bin_dir), &[path_dir]).unwrap(),
+            sibling_bin
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_dcroxide_header_block_and_peer_progress_lines() {
+        let mut st = ManagedNodeStatus {
+            running: true,
+            binary_name: "dcroxide".to_string(),
+            rpc_addr: String::new(),
+            rpc_user: String::new(),
+            rpc_pass: String::new(),
+            cert_path: PathBuf::new(),
+            stage: String::new(),
+            peer_count: 0,
+            sync_height: None,
+            sync_progress_tenths: None,
+            sync_summary: None,
+            recent_logs: Vec::new(),
+        };
+
+        apply_log_line_to_status(
+            &mut st,
+            "2026-12-12 22:23:00.041 [INF] SRVR: New valid peer 51.75.121.157:19108 (outbound)",
+        );
+        assert_eq!(st.peer_count, 1);
+
+        apply_log_line_to_status(
+            &mut st,
+            "2026-12-12 22:24:09.355 [INF] SYNC: Processed 18000 headers in the last 11.03s (progress 6.22%)",
+        );
+        assert_eq!(st.sync_summary.as_deref(), Some("Headers 6.2%"));
+
+        apply_log_line_to_status(
+            &mut st,
+            "2026-12-12 22:25:00.000 [INF] SYNC: Processed 200 blocks in the last 10.01s (5 transactions, 1 ticket, 10 votes, 1 revocation, height 1042300, progress 50.45%)",
+        );
+        assert_eq!(st.sync_height, Some(1_042_300));
+        assert_eq!(
+            st.sync_summary.as_deref(),
+            Some("Blocks 50.5% · #1,042,300")
+        );
+
+        apply_log_line_to_status(
+            &mut st,
+            "2026-12-12 22:30:00.000 [INF] SYNC: Processed 1 block in the last 2.00s (1 transaction, 0 tickets, 0 votes, 0 revocations, height 2066658, progress 100.00%)",
+        );
+        assert_eq!(st.sync_summary.as_deref(), Some("Synced · #2,066,658"));
+    }
+
+    #[test]
+    #[ignore = "requires a compiled dcroxide binary in target/debug or PATH"]
+    fn live_managed_dcroxide_starts_generates_cert_and_stops_gracefully() {
+        let data_dir =
+            std::env::temp_dir().join(format!("koban-live-dcroxide-simnet-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data_dir);
+
+        let cfg = ManagedNodeConfig {
+            binary_path: None,
+            data_dir: data_dir.clone(),
+            network: "simnet".to_string(),
+            socks_proxy: None,
+            tor_isolation: false,
+        };
+        let mut sup = ManagedNodeSupervisor::start(cfg, None).expect("start managed dcroxide");
+
+        // Wait up to 10s for dcroxide to generate rpc.cert and bind its RPC listener.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut cert_ready = false;
+        while Instant::now() < deadline {
+            if sup.read_rpc_cert_pem().is_some() {
+                cert_ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let st = sup.status();
+        assert!(
+            st.running,
+            "managed dcroxide exited early; logs:\n{}",
+            st.recent_logs.join("\n")
+        );
+        assert!(cert_ready, "dcroxide did not write rpc.cert within 10s");
+
+        // Give the RPC listener a moment to finish starting, then verify graceful JSON-RPC stop.
+        thread::sleep(Duration::from_millis(400));
+        let rpc_res = send_rpc_stop(&st.rpc_addr, &st.rpc_user, &st.rpc_pass, &st.cert_path);
+        assert!(
+            rpc_res.is_ok(),
+            "graceful JSON-RPC stop failed ({rpc_res:?}); logs:\n{}",
+            sup.status().recent_logs.join("\n")
+        );
+        sup.stop();
+        assert!(!sup.status().running);
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

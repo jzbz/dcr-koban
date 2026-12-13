@@ -18,6 +18,7 @@ export component StakingView inherits ScrollView {
     in property <string> total-rewards-label: "+84.62 DCR";
     in property <string> est-apy-label: "Est. 6.4% APY";
     in property <string> vsp-fee-summary: "14 / 14 Paid";
+    in property <bool> hide-balances: false;
     in property <[TicketRow]> tickets;
 
     callback toggle-auto-staking();
@@ -175,8 +176,8 @@ export component StakingView inherits ScrollView {
             KpiCard {
                 horizontal-stretch: 1;
                 title: "Live Tickets";
-                value: live-tickets-label;
-                subtitle: staked-locked-label;
+                value: hide-balances ? "••" : live-tickets-label;
+                subtitle: hide-balances ? "•••• DCR locked" : staked-locked-label;
             }
             KpiCard {
                 horizontal-stretch: 1;
@@ -187,14 +188,14 @@ export component StakingView inherits ScrollView {
             KpiCard {
                 horizontal-stretch: 1;
                 title: "Total Rewards";
-                value: total-rewards-label;
+                value: hide-balances ? "+•••• DCR" : total-rewards-label;
                 subtitle: est-apy-label;
                 highlight-mint: true;
             }
             KpiCard {
                 horizontal-stretch: 1;
                 title: "VSP Fee Status";
-                value: vsp-fee-summary;
+                value: hide-balances ? "•• / •• Paid" : vsp-fee-summary;
                 subtitle: "✓ All tickets active";
                 highlight-mint: true;
             }
@@ -233,13 +234,25 @@ export component StakingView inherits ScrollView {
 
                 Rectangle { height: 1px; background: Theme.border-subtle; }
 
+                if hide-balances : Rectangle {
+                    height: 56px;
+                    Text {
+                        text: "Ticket list hidden while balances are hidden.";
+                        color: Theme.text-muted;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
                 for t in tickets : Rectangle {
                     property <bool> visible-row:
-                        ticket-filter == 0
-                        || (ticket-filter == 1 && t.status-code == 0)
-                        || (ticket-filter == 2 && t.status-code == 1)
-                        || (ticket-filter == 3 && t.status-code == 2)
-                        || (ticket-filter == 4 && t.status-code == 3);
+                        !hide-balances
+                        && (ticket-filter == 0
+                            || (ticket-filter == 1 && t.status-code == 0)
+                            || (ticket-filter == 2 && t.status-code == 1)
+                            || (ticket-filter == 3 && t.status-code == 2)
+                            || (ticket-filter == 4 && t.status-code == 3));
 
                     if visible-row : Rectangle {
                         height: 48px;

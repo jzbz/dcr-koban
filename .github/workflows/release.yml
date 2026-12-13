@@ -175,7 +175,18 @@ jobs:
           exit 1
 
       - name: Generate the offline cargo sources
-        run: python3 packaging/cargo-sources.py > packaging/cargo-sources.json
+        run: |
+          set -euo pipefail
+          source packaging/dcroxide.env
+          python3 packaging/cargo-sources.py > packaging/cargo-sources.json
+          tmp_dcroxide=$(mktemp -d)
+          trap 'rm -rf "$tmp_dcroxide"' EXIT
+          git init -q "$tmp_dcroxide"
+          git -C "$tmp_dcroxide" remote add origin "$DCROXIDE_REPO"
+          git -C "$tmp_dcroxide" fetch --depth 1 origin "$DCROXIDE_REV"
+          git -C "$tmp_dcroxide" checkout -q FETCH_HEAD
+          python3 packaging/cargo-sources.py --lockfile "$tmp_dcroxide/Cargo.lock" \
+            > packaging/dcroxide-cargo-sources.json
 
       - name: Point the manifest at this commit
         env:
@@ -193,9 +204,13 @@ jobs:
           sha, tag = sys.argv[1], sys.argv[2]
           p = pathlib.Path("packaging/pw.dcr.Koban.yml")
           s = p.read_text()
-          s, n = re.subn(r"^        commit: [0-9a-f]{40}$",
-                         f"        commit: {sha}", s, flags=re.M)
-          assert n == 1, f"expected one commit: line in manifest, found {n}"
+          s, n = re.subn(
+              r"(url: https://github\.com/jzbz/dcr-koban\.git\n(?:        tag: \S+\n)?(?:        #.*\n)*        commit: )[0-9a-f]{40}$",
+              rf"\g<1>{sha}",
+              s,
+              flags=re.M,
+          )
+          assert n == 1, f"expected one dcr-koban commit: line in manifest, found {n}"
           if tag:
               s, n = re.subn(r"^        tag: \S+$", f"        tag: {tag}", s, flags=re.M)
           else:
@@ -255,15 +270,34 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
 
+      - name: Checkout bundled dcroxide
+        shell: pwsh
+        run: |
+          $envFile = Get-Content packaging/dcroxide.env | Where-Object { $_ -match '^[A-Z0-9_]+=' }
+          $cfg = @{}
+          foreach ($line in $envFile) {
+            $k, $v = $line -split '=', 2
+            $cfg[$k.Trim()] = $v.Trim()
+          }
+          New-Item -ItemType Directory -Force -Path dcroxide-src | Out-Null
+          git init -q dcroxide-src
+          git -C dcroxide-src remote add origin $cfg['DCROXIDE_REPO']
+          git -C dcroxide-src fetch --depth 1 origin $cfg['DCROXIDE_REV']
+          git -C dcroxide-src checkout -q FETCH_HEAD
+
       - name: Build
         shell: pwsh
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --locked -p koban-app
+        run: |
+          cargo build --release --locked -p koban-app
+          cargo build --release --locked --manifest-path dcroxide-src/Cargo.toml -p dcroxide-node --bin dcroxide
 
       - name: No Visual C++ runtime imports
         shell: pwsh
-        run: ./packaging/windows-imports.ps1 target/release/dcr-koban.exe
+        run: |
+          ./packaging/windows-imports.ps1 target/release/dcr-koban.exe
+          ./packaging/windows-imports.ps1 dcroxide-src/target/release/dcroxide.exe
 
       - name: Stage the binary
         id: stage
@@ -318,6 +352,7 @@ jobs:
         shell: pwsh
         run: |
           $exe = (Resolve-Path -LiteralPath "dcr-koban-$env:TAG-x86_64.exe").Path
+          $dcroxide = (Resolve-Path -LiteralPath "dcroxide-src\target\release\dcroxide.exe").Path
           $version = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
           if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
             throw "exe ProductVersion is '$version', not X.Y.Z"
@@ -329,15 +364,18 @@ jobs:
           $name = "dcr-koban-$env:TAG-x86_64-setup"
           $again = Join-Path $env:RUNNER_TEMP 'setup-again'
           $copy = Join-Path $again 'source\dcr-koban.exe'
+          $dcroxideCopy = Join-Path $again 'source\dcroxide.exe'
           New-Item -ItemType Directory -Force -Path (Split-Path -Parent $copy) | Out-Null
           Copy-Item -LiteralPath $exe -Destination $copy
-          function Compile([string] $source, [string] $dir) {
+          Copy-Item -LiteralPath $dcroxide -Destination $dcroxideCopy
+          function Compile([string] $source, [string] $nodeExe, [string] $dir) {
             & $iscc --quiet "--define=AppVersion=$version" "--define=SourceExe=$source" `
+              "--define=DcroxideExe=$nodeExe" `
               "--output-dir=$dir" "--output-filename=$name" packaging\windows\dcr-koban.iss
             if ($LASTEXITCODE -ne 0) { throw "ISCC exited $LASTEXITCODE" }
           }
-          Compile $exe $PWD.Path
-          Compile $copy $again
+          Compile $exe $dcroxide $PWD.Path
+          Compile $copy $dcroxideCopy $again
           $first = (Get-FileHash -Algorithm SHA256 -LiteralPath "$name.exe").Hash
           $second = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $again "$name.exe")).Hash
           if ($first -ne $second) {
@@ -384,6 +422,10 @@ jobs:
           if ((Get-FileHash -LiteralPath $installed).Hash -ne $env:STAGED_SHA256) {
             throw "$installed hash mismatch"
           }
+          $installedNode = Join-Path $app 'dcroxide.exe'
+          if (-not (Test-Path -LiteralPath $installedNode)) {
+            throw "missing bundled $installedNode"
+          }
           if (-not (Test-Path -LiteralPath $lnk)) { throw "missing Start Menu shortcut at $lnk" }
           if ((Get-Item -LiteralPath $appPaths).GetValue('') -ne $installed) { throw "App Paths mismatch" }
           $entry = Get-ItemProperty -LiteralPath $arp
@@ -421,6 +463,16 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
 
+      - name: Checkout bundled dcroxide
+        run: |
+          set -euo pipefail
+          source packaging/dcroxide.env
+          mkdir -p dcroxide-src
+          git init -q dcroxide-src
+          git -C dcroxide-src remote add origin "$DCROXIDE_REPO"
+          git -C dcroxide-src fetch --depth 1 origin "$DCROXIDE_REV"
+          git -C dcroxide-src checkout -q FETCH_HEAD
+
       - name: Add the Intel target
         run: rustup target add x86_64-apple-darwin
 
@@ -431,6 +483,8 @@ jobs:
           set -euo pipefail
           cargo build --release --locked -p koban-app --target aarch64-apple-darwin
           cargo build --release --locked -p koban-app --target x86_64-apple-darwin
+          cargo build --release --locked --manifest-path dcroxide-src/Cargo.toml -p dcroxide-node --bin dcroxide --target aarch64-apple-darwin
+          cargo build --release --locked --manifest-path dcroxide-src/Cargo.toml -p dcroxide-node --bin dcroxide --target x86_64-apple-darwin
 
       - name: Assemble the app bundle
         run: |
@@ -441,6 +495,8 @@ jobs:
           plutil -lint "$APP/Contents/Info.plist"
           lipo -archs "$APP/Contents/MacOS/dcr-koban"
           otool -L "$APP/Contents/MacOS/dcr-koban"
+          lipo -archs "$APP/Contents/MacOS/dcroxide"
+          otool -L "$APP/Contents/MacOS/dcroxide"
 
           NAME="dcr-koban-${TAG}-macos-universal-unsigned.zip"
           ditto -c -k --keepParent "$APP" "$NAME"

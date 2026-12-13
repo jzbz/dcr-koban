@@ -104,6 +104,25 @@ jobs:
       - name: Verify offline Flatpak cargo sources
         run: python3 packaging/cargo-sources.py > /dev/null
 
+      - name: Verify bundled dcroxide pin consistency
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+
+          env_lines = dict(
+              line.split("=", 1)
+              for line in pathlib.Path("packaging/dcroxide.env").read_text().splitlines()
+              if "=" in line and not line.lstrip().startswith("#")
+          )
+          rev = env_lines["DCROXIDE_REV"].strip()
+          for path in ["flake.nix", "packaging/pw.dcr.Koban.yml", "packaging/aur/PKGBUILD"]:
+              text = pathlib.Path(path).read_text()
+              if rev not in text:
+                  print(f"::error::{path} does not reference pinned DCROXIDE_REV {rev}")
+                  sys.exit(1)
+          print(f"Verified DCROXIDE_REV={rev} matches flake.nix, Flatpak manifest, and PKGBUILD")
+          PY
+
       - name: Validate Linux desktop entry and AppStream metadata
         run: |
           set -euo pipefail

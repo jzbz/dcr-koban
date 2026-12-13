@@ -15,6 +15,9 @@
 #ifndef SourceExe
   #error Pass --define=SourceExe= with the full path of dcr-koban-vX.Y.Z-x86_64.exe
 #endif
+#ifndef DcroxideExe
+  #error Pass --define=DcroxideExe= with the full path of dcroxide.exe
+#endif
 
 [Setup]
 AppId=DecredKoban.DecredKoban
@@ -45,6 +48,7 @@ CloseApplications=yes
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "dcr-koban.exe"; Flags: ignoreversion notimestamp
+Source: "{#DcroxideExe}"; DestDir: "{app}"; DestName: "dcroxide.exe"; Flags: ignoreversion notimestamp
 
 [Icons]
 Name: "{autoprograms}\Decred Koban"; Filename: "{app}\dcr-koban.exe"; WorkingDir: "{app}"; Comment: "Pure-Rust Decred desktop wallet"

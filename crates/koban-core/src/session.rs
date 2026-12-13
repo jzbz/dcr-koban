@@ -801,13 +801,26 @@ impl PurseSession {
                     g.stage = format!("Connecting to managed {} ({rpc_addr})...", st.binary_name);
                 }
 
+                let cert_ctx = ctx.clone();
                 let thread = spawn_rpc_sync_thread(
                     ctx,
                     Arc::clone(&self.wallet),
                     Arc::clone(&self.sync_state),
                     self.on_update.clone(),
                     move || {
-                        let ca = fs::read(&cert_path).unwrap_or_default();
+                        let mut ca = fs::read(&cert_path).unwrap_or_default();
+                        if ca.is_empty() {
+                            for _ in 0..60 {
+                                if cert_ctx.is_done() {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(50));
+                                ca = fs::read(&cert_path).unwrap_or_default();
+                                if !ca.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
                         RpcOptions {
                             address: rpc_addr.clone(),
                             default_port: default_port.clone(),
@@ -2223,11 +2236,37 @@ impl PurseSession {
                 100
             },
         );
+        let node_status = if self.sync_mode == SyncBackendMode::ManagedDcroxide {
+            self.managed_node
+                .as_ref()
+                .map(ManagedNodeSupervisor::status_snapshot)
+        } else {
+            None
+        };
+        let effective_peer_count = node_status
+            .as_ref()
+            .map_or(sync.peer_count, |ns| ns.peer_count);
+        let effective_block_height = node_status
+            .as_ref()
+            .and_then(|ns| ns.sync_height)
+            .map_or(block_height, |h| block_height.max(h));
+        let effective_sync_pct = if sync.synced {
+            100
+        } else {
+            node_status
+                .as_ref()
+                .and_then(|ns| ns.sync_progress_tenths)
+                .map_or(0, |t| ((t / 10).min(99)) as u8)
+        };
         let sync_stage = if self.tor_mode == TorMode::BuiltInArti
             && let Some(ref ast) = arti_status
             && !ast.ready
         {
             ast.stage.clone()
+        } else if !sync.synced
+            && let Some(summary) = node_status.as_ref().and_then(|ns| ns.sync_summary.as_ref())
+        {
+            summary.clone()
         } else {
             sync.stage.clone()
         };
@@ -2294,9 +2333,9 @@ impl PurseSession {
                 tor_isolation: true,
                 strict_privacy: self.strict_privacy,
                 network_name: self.entry.network.display_name().to_string(),
-                peer_count: sync.peer_count,
-                block_height,
-                sync_pct: if sync.synced { 100 } else { 0 },
+                peer_count: effective_peer_count,
+                block_height: effective_block_height,
+                sync_pct: effective_sync_pct,
                 sync_stage,
                 watch_only: self.wallet.watching_only(),
             },

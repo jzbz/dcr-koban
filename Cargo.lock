@@ -4235,8 +4235,11 @@ version = "0.1.0"
 name = "koban-node"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "crossbeam-channel",
+ "dcroxide-tlscrypto",
  "getrandom 0.4.4",
+ "rustls",
 ]
 
 [[package]]

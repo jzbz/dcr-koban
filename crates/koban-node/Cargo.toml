@@ -12,5 +12,8 @@ description = "Managed dcroxide full-node supervisor over pipe IPC for Decred Ko
 workspace = true
 
 [dependencies]
+base64.workspace = true
 crossbeam-channel.workspace = true
+dcroxide-tlscrypto.workspace = true
 getrandom.workspace = true
+rustls.workspace = true

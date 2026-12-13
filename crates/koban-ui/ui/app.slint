@@ -690,6 +690,7 @@ export component MainWindow inherits Window {
                         privacy-pct: root.privacy-pct;
                         mixed-balance: root.mixed-balance;
                         unmixed-balance: root.unmixed-balance;
+                        hide-balances: root.hide-balances;
                         epoch-label: root.epoch-label;
                         mixpool-status: root.mixpool-status;
                         transactions: root.transactions;
@@ -713,6 +714,7 @@ export component MainWindow inherits Window {
                         total-rewards-label: root.total-rewards-label;
                         est-apy-label: root.est-apy-label;
                         vsp-fee-summary: root.vsp-fee-summary;
+                        hide-balances: root.hide-balances;
                         tickets: root.tickets;
                         toggle-auto-staking => { root.toggle-auto-staking(); }
                         apply-liquid-reserve(v) => { root.apply-liquid-reserve(v); }
@@ -730,6 +732,7 @@ export component MainWindow inherits Window {
                         proposals: root.proposals;
                         agendas: root.agendas;
                         tspends: root.tspends;
+                        hide-balances: root.hide-balances;
                         vote-proposal(i, c) => { root.vote-proposal(i, c); }
                         vote-agenda(i, c) => { root.vote-agenda(i, c); }
                         vote-tspend(i, c) => { root.vote-tspend(i, c); }

@@ -27,6 +27,12 @@ A pure-Rust, Slint-powered desktop wallet for [Decred](https://decred.org), buil
 cargo run -p koban-app
 ```
 
+To enable one-click **Managed `dcroxide` Full Node** mode during local development, build the pinned `dcroxide` sibling binary next to `dcr-koban` (packaged releases bundle `dcroxide` automatically):
+
+```sh
+./packaging/build-dcroxide.sh
+```
+
 Run checks, unit tests, and integration tests:
 
 ```sh

@@ -1,5 +1,26 @@
 {
   "nodes": {
+    "dcroxide": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797125709,
+        "narHash": "sha256-oFmHigx090a7JOzaQYdwxbk+a7nN3KjA7RApXyK9a5o=",
+        "owner": "jzbz",
+        "repo": "dcroxide",
+        "rev": "513effb09cbe2edfe0e9040281f5da5ae1637fdc",
+        "type": "github"
+      },
+      "original": {
+        "owner": "jzbz",
+        "repo": "dcroxide",
+        "rev": "513effb09cbe2edfe0e9040281f5da5ae1637fdc",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1796840808,
@@ -18,6 +39,7 @@
     },
     "root": {
       "inputs": {
+        "dcroxide": "dcroxide",
         "nixpkgs": "nixpkgs"
       }
     }

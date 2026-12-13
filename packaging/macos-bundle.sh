@@ -18,6 +18,16 @@ lipo -create \
     -output "$app/Contents/MacOS/dcr-koban"
 chmod +x "$app/Contents/MacOS/dcr-koban"
 
+dcroxide_target="${DCROXIDE_TARGET_DIR:-$root/dcroxide-src/target}"
+if [ -f "$dcroxide_target/aarch64-apple-darwin/release/dcroxide" ] \
+    && [ -f "$dcroxide_target/x86_64-apple-darwin/release/dcroxide" ]; then
+    lipo -create \
+        "$dcroxide_target/aarch64-apple-darwin/release/dcroxide" \
+        "$dcroxide_target/x86_64-apple-darwin/release/dcroxide" \
+        -output "$app/Contents/MacOS/dcroxide"
+    chmod +x "$app/Contents/MacOS/dcroxide"
+fi
+
 iconset="$root/dist/dcr-koban.iconset"
 rm -rf "$iconset"
 mkdir -p "$iconset"
@@ -68,6 +78,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+if [ -f "$app/Contents/MacOS/dcroxide" ]; then
+    codesign --force --sign - "$app/Contents/MacOS/dcroxide"
+fi
 codesign --force --sign - "$app"
 
 echo "built $app"

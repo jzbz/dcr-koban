@@ -3,6 +3,7 @@
 pkgname=dcr-koban
 pkgver=0.1.0
 pkgrel=1
+_dcroxide_rev=513effb09cbe2edfe0e9040281f5da5ae1637fdc
 pkgdesc='Pure-Rust Decred desktop wallet with SPV, StakeShuffle privacy, automated staking, and built-in Tor'
 arch=('x86_64' 'aarch64')
 url='https://koban.dcr.pw/'
@@ -30,32 +31,50 @@ makedepends=(
   'pkgconf'
 )
 options=('!lto')
-source=("$pkgname-$pkgver.tar.gz::https://github.com/jzbz/dcr-koban/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+source=(
+  "$pkgname-$pkgver.tar.gz::https://github.com/jzbz/dcr-koban/archive/refs/tags/v$pkgver.tar.gz"
+  "dcroxide-${_dcroxide_rev}.tar.gz::https://github.com/jzbz/dcroxide/archive/${_dcroxide_rev}.tar.gz"
+)
+sha256sums=('SKIP' 'SKIP')
 
 prepare() {
-  cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
-  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  local target
+  target="$(rustc -vV | sed -n 's/host: //p')"
+
+  cd "$srcdir/$pkgname-$pkgver"
+  cargo fetch --locked --target "$target"
+
+  cd "$srcdir/dcroxide-${_dcroxide_rev}"
+  cargo fetch --locked --target "$target"
 }
 
 build() {
-  cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+
+  cd "$srcdir/$pkgname-$pkgver"
   cargo build --frozen --release -p koban-app
+
+  cd "$srcdir/dcroxide-${_dcroxide_rev}"
+  cargo build --frozen --release -p dcroxide-node --bin dcroxide
 }
 
 check() {
-  cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+
+  cd "$srcdir/$pkgname-$pkgver"
   cargo test --frozen --workspace
 }
 
 package() {
-  cd "$pkgname-$pkgver"
+  cd "$srcdir/$pkgname-$pkgver"
   install -Dm755 target/release/dcr-koban "$pkgdir/usr/bin/dcr-koban"
+  # Install bundled dcroxide under /usr/lib/dcr-koban so it never conflicts
+  # with a standalone /usr/bin/dcroxide package; koban-node resolves it automatically.
+  install -Dm755 "$srcdir/dcroxide-${_dcroxide_rev}/target/release/dcroxide" \
+    "$pkgdir/usr/lib/dcr-koban/dcroxide"
   install -Dm644 packaging/linux/pw.dcr.Koban.desktop \
     "$pkgdir/usr/share/applications/pw.dcr.Koban.desktop"
   install -Dm644 packaging/linux/pw.dcr.Koban.metainfo.xml \

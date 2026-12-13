@@ -8,6 +8,7 @@ so cargo runs `--offline` against a vendored directory.
     python3 packaging/cargo-sources.py > packaging/cargo-sources.json
 """
 
+import argparse
 import json
 import sys
 import tomllib
@@ -19,8 +20,17 @@ VENDOR = "cargo/vendor"
 
 
 def main() -> int:
-    root = Path(__file__).resolve().parent.parent
-    lock = tomllib.loads((root / "Cargo.lock").read_text())
+    parser = argparse.ArgumentParser(
+        description="Generate Flatpak offline cargo-sources.json from a Cargo.lock"
+    )
+    parser.add_argument(
+        "--lockfile",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent / "Cargo.lock",
+        help="Path to Cargo.lock (defaults to repository root Cargo.lock)",
+    )
+    args = parser.parse_args()
+    lock = tomllib.loads(args.lockfile.read_text())
 
     sources = []
     vendored = {}

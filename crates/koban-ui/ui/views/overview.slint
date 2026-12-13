@@ -251,13 +251,13 @@ export component OverviewView inherits ScrollView {
                     VerticalLayout {
                         spacing: 4px;
                         Text {
-                            text: live-tickets-label + " Live Tickets";
+                            text: (hide-balances ? "••" : live-tickets-label) + " Live Tickets";
                             color: Theme.text-primary;
                             font-size: 22px;
                             font-weight: 700;
                         }
                         Text {
-                            text: liquid-reserve-label + " liquid reserve · VSP Healthy";
+                            text: (hide-balances ? "•••• DCR" : liquid-reserve-label) + " liquid reserve · VSP Healthy";
                             color: Theme.text-muted;
                             font-size: 12px;
                         }
@@ -288,7 +288,7 @@ export component OverviewView inherits ScrollView {
                     VerticalLayout {
                         spacing: 4px;
                         Text {
-                            text: live-tickets-label + " Eligible Votes";
+                            text: (hide-balances ? "••" : live-tickets-label) + " Eligible Votes";
                             color: Theme.text-primary;
                             font-size: 22px;
                             font-weight: 700;

@@ -15,6 +15,7 @@ export component PrivacyView inherits ScrollView {
     in property <int> privacy-pct: 94;
     in property <string> mixed-balance: "4,028.20 DCR";
     in property <string> unmixed-balance: "257.20 DCR";
+    in property <bool> hide-balances: false;
     in property <string> epoch-label: "Epoch #492,014";
     in property <string> mixpool-status: "P2P Mixpool Connected · 18 peers in current round · Next epoch in 02:14";
     in property <[TxRow]> transactions;
@@ -144,14 +145,14 @@ export component PrivacyView inherits ScrollView {
                         HorizontalLayout {
                             spacing: 10px;
                             Rectangle { width: 10px; height: 10px; border-radius: 5px; y: 6px; background: Theme.accent-mint; }
-                            Text { text: mixed-balance; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
+                            Text { text: hide-balances ? "•••• DCR" : mixed-balance; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
                             Text { text: "Mixed"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
                         }
 
                         HorizontalLayout {
                             spacing: 10px;
                             Rectangle { width: 10px; height: 10px; border-radius: 5px; y: 6px; background: Theme.accent-gold; }
-                            Text { text: unmixed-balance; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
+                            Text { text: hide-balances ? "•••• DCR" : unmixed-balance; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
                             Text { text: "Unmixed"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
                         }
                     }
@@ -369,7 +370,7 @@ export component PrivacyView inherits ScrollView {
                                 KobanPill { y: 11px; label: "CoinJoin Mix"; tone: 2; }
                             }
                             Text { horizontal-stretch: 2; text: tx.counterparty; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
-                            Text { horizontal-stretch: 2; text: tx.amount-label; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                            Text { horizontal-stretch: 2; text: hide-balances ? "••••" : tx.amount-label; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
                             Text { horizontal-stretch: 2; text: tx.short-txid; color: Theme.text-muted; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
                         }
                     }

@@ -11,6 +11,7 @@ export component GovernanceView inherits ScrollView {
     in property <[ProposalRow]> proposals;
     in property <[AgendaRow]> agendas;
     in property <[TSpendRow]> tspends;
+    in property <bool> hide-balances: false;
 
     callback vote-proposal(int, int); // (index, 1=Yes | 2=No)
     callback vote-agenda(int, int);   // (index, 0=Abstain | 1=Yes | 2=No)
@@ -251,10 +252,10 @@ export component GovernanceView inherits ScrollView {
                                     text: p.status-code != 0
                                         ? ("Status: " + p.status-label)
                                         : (p.user-vote == 1
-                                            ? ("✓ Voted Yes with " + p.eligible-tickets-label + " tickets")
+                                            ? ("✓ Voted Yes with " + (hide-balances ? "••" : p.eligible-tickets-label) + " tickets")
                                             : (p.user-vote == 2
-                                                ? ("✓ Voted No with " + p.eligible-tickets-label + " tickets")
-                                                : (p.eligible-tickets-label + " eligible tickets ready to vote (0 voted)")));
+                                                ? ("✓ Voted No with " + (hide-balances ? "••" : p.eligible-tickets-label) + " tickets")
+                                                : ((hide-balances ? "••" : p.eligible-tickets-label) + " eligible tickets ready to vote (0 voted)")));
                                     color: p.user-vote > 0 ? Theme.accent-mint : Theme.text-secondary;
                                     font-size: 13px;
                                     font-weight: 500;
@@ -269,7 +270,7 @@ export component GovernanceView inherits ScrollView {
                                         clicked => { root.vote-proposal(idx, 2); }
                                     }
                                     KobanButton {
-                                        label: "Vote Yes (" + p.eligible-tickets-label + " Tickets)";
+                                        label: "Vote Yes (" + (hide-balances ? "••" : p.eligible-tickets-label) + " Tickets)";
                                         variant: 0;
                                         clicked => { root.vote-proposal(idx, 1); }
                                     }

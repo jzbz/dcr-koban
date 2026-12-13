@@ -30,6 +30,22 @@ finish-args:
   - --share=network
 
 modules:
+  - name: dcroxide
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_HOME: /run/build/dcroxide/cargo
+        CARGO_NET_OFFLINE: 'true'
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline build --release --verbose -p dcroxide-node --bin dcroxide
+      - install -Dm755 target/release/dcroxide /app/bin/dcroxide
+    sources:
+      - type: git
+        url: https://github.com/jzbz/dcroxide.git
+        commit: 513effb09cbe2edfe0e9040281f5da5ae1637fdc
+      - dcroxide-cargo-sources.json
+
   - name: dcr-koban
     buildsystem: simple
     build-options:
