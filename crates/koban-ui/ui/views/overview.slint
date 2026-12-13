@@ -1,0 +1,471 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../tokens.slint";
+import { TxRow } from "../types.slint";
+import { IconReceived, IconSent, IconShuffle, IconTicket } from "../icons.slint";
+import { KobanCard, KobanButton, KobanPill, AllocationBar, FilterChip } from "../components.slint";
+
+export component OverviewView inherits ScrollView {
+    in property <string> total-balance;
+    in property <string> fiat-balance;
+    in property <string> spendable-balance;
+    in property <string> staked-balance;
+    in property <string> mixing-balance;
+    in property <float> spendable-ratio: 0.26;
+    in property <float> staked-ratio: 0.73;
+    in property <bool> hide-balances: false;
+    in property <bool> strict-privacy: false;
+
+    in property <int> privacy-pct: 94;
+    in property <bool> auto-mix-active: true;
+    in property <bool> auto-staking-active: true;
+    in property <int> live-tickets: 14;
+    in property <string> liquid-reserve-label: "500.00 DCR";
+    in property <int> open-proposals: 2;
+
+    in property <[TxRow]> recent-txs;
+
+    callback navigate-to(int);
+    callback buy-ticket-now();
+
+    property <int> chart-range: 0; // 0=30D, 1=90D, 2=1Y, 3=ALL
+
+    content-width: self.width;
+
+    VerticalLayout {
+        padding: 28px;
+        spacing: 20px;
+        alignment: start;
+
+        // Hero Balance Card
+        KobanCard {
+            gold-accent: true;
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 18px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "Total Balance";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            font-weight: 500;
+                        }
+                        Text {
+                            text: hide-balances ? "•••••• DCR" : total-balance;
+                            color: Theme.text-primary;
+                            font-size: 34px;
+                            font-weight: 700;
+                        }
+                        if !strict-privacy : Text {
+                            text: hide-balances ? "≈ $•••••• USD" : ("≈ " + fiat-balance);
+                            color: Theme.text-muted;
+                            font-size: 14px;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: end;
+
+                        KobanButton {
+                            label: "Send";
+                            variant: 0;
+                            y: 12px;
+                            clicked => { root.navigate-to(1); }
+                        }
+                        KobanButton {
+                            label: "Receive";
+                            variant: 1;
+                            y: 12px;
+                            clicked => { root.navigate-to(1); }
+                        }
+                        KobanButton {
+                            label: "Buy Tickets";
+                            variant: 1;
+                            y: 12px;
+                            clicked => { root.navigate-to(3); }
+                        }
+                    }
+                }
+
+                AllocationBar {
+                    spendable-ratio: root.spendable-ratio;
+                    staked-ratio: root.staked-ratio;
+                }
+
+                HorizontalLayout {
+                    spacing: 28px;
+                    alignment: start;
+
+                    // Spendable legend
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            width: 8px; height: 8px; border-radius: 4px;
+                            y: 6px; background: Theme.accent-mint;
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text { text: "Spendable"; color: Theme.text-secondary; font-size: 12px; }
+                            Text {
+                                text: hide-balances ? "••••" : spendable-balance;
+                                color: Theme.text-primary; font-size: 14px; font-weight: 600;
+                            }
+                        }
+                    }
+
+                    // Staked legend
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            width: 8px; height: 8px; border-radius: 4px;
+                            y: 6px; background: Theme.accent-gold;
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text { text: "Staked"; color: Theme.text-secondary; font-size: 12px; }
+                            Text {
+                                text: hide-balances ? "••••" : staked-balance;
+                                color: Theme.text-primary; font-size: 14px; font-weight: 600;
+                            }
+                        }
+                    }
+
+                    // Mixing / Immature legend
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            width: 8px; height: 8px; border-radius: 4px;
+                            y: 6px; background: Theme.accent-cobalt;
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text { text: "Mixing / Immature"; color: Theme.text-secondary; font-size: 12px; }
+                            Text {
+                                text: hide-balances ? "••••" : mixing-balance;
+                                color: Theme.text-primary; font-size: 14px; font-weight: 600;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Smart Automation Bento Strip
+        HorizontalLayout {
+            spacing: 16px;
+
+            // Card 1: Privacy Mixing
+            KobanCard {
+                horizontal-stretch: 1;
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.navigate-to(2); }
+                }
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text { text: "Privacy Mixing"; color: Theme.text-secondary; font-size: 13px; font-weight: 500; vertical-alignment: center; }
+                        KobanPill {
+                            label: auto-mix-active ? "Active" : "Paused";
+                            tone: auto-mix-active ? 2 : 0;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: privacy-pct + "% Mixed";
+                                color: Theme.text-primary;
+                                font-size: 22px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "Auto-mixing change · StakeShuffle";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                            }
+                        }
+
+                        // Compact radial ring badge
+                        Rectangle {
+                            width: 44px;
+                            height: 44px;
+                            Path {
+                                width: 44px;
+                                height: 44px;
+                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 44; viewbox-height: 44;
+                                stroke: Theme.bg-elevated;
+                                stroke-width: 4px;
+                                fill: transparent;
+                                commands: "M 22 4 A 18 18 0 1 1 21.99 4";
+                            }
+                            Path {
+                                width: 44px;
+                                height: 44px;
+                                viewbox-x: 0; viewbox-y: 0; viewbox-width: 44; viewbox-height: 44;
+                                stroke: Theme.accent-mint;
+                                stroke-width: 4px;
+                                fill: transparent;
+                                commands: "M 22 4 A 18 18 0 1 1 11 7.8";
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Card 2: Auto-Staking
+            KobanCard {
+                horizontal-stretch: 1;
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.navigate-to(3); }
+                }
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text { text: "Auto-Staking"; color: Theme.text-secondary; font-size: 13px; font-weight: 500; vertical-alignment: center; }
+                        KobanPill {
+                            label: auto-staking-active ? "Active" : "Paused";
+                            tone: auto-staking-active ? 1 : 0;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: live-tickets + " Live Tickets";
+                            color: Theme.text-primary;
+                            font-size: 22px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: liquid-reserve-label + " liquid reserve · VSP Healthy";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                        }
+                    }
+                }
+            }
+
+            // Card 3: Governance
+            KobanCard {
+                horizontal-stretch: 1;
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.navigate-to(4); }
+                }
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text { text: "Governance"; color: Theme.text-secondary; font-size: 13px; font-weight: 500; vertical-alignment: center; }
+                        KobanPill {
+                            label: open-proposals > 0 ? (open-proposals + " Open") : "Up to date";
+                            tone: open-proposals > 0 ? 3 : 2;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: live-tickets + " Eligible Votes";
+                            color: Theme.text-primary;
+                            font-size: 22px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: open-proposals > 0 ? "Politeia proposals awaiting vote →" : "All active proposals voted ✓";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom 2-column grid: Recent Activity (60%) + Staking Rewards Chart (40%)
+        HorizontalLayout {
+            spacing: 16px;
+
+            KobanCard {
+                horizontal-stretch: 6;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text { text: "Recent Activity"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                        KobanButton {
+                            label: "View All";
+                            variant: 2;
+                            compact: true;
+                            clicked => { root.navigate-to(1); }
+                        }
+                    }
+
+                    for tx[idx] in recent-txs : Rectangle {
+                        if idx < 4 : Rectangle {
+                            height: 54px;
+                            border-radius: Theme.radius-md;
+                            background: row-ta.has-hover ? Theme.bg-hover : transparent;
+
+                            row-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.navigate-to(1); }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 12px;
+                                alignment: space-between;
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Rectangle {
+                                        width: 34px; height: 34px; border-radius: 17px;
+                                        y: (parent.height - self.height) / 2;
+                                        background: tx.kind-code == 0 ? Theme.accent-mint-soft
+                                            : tx.kind-code == 3 ? Theme.accent-gold-soft
+                                            : tx.kind-code == 4 ? Theme.accent-mint-soft
+                                            : Theme.bg-elevated;
+
+                                        if tx.kind-code == 0 : IconReceived {
+                                            x: 8px; y: 8px; width: 18px; height: 18px;
+                                            icon-color: Theme.accent-mint;
+                                        }
+                                        if tx.kind-code == 1 : IconSent {
+                                            x: 8px; y: 8px; width: 18px; height: 18px;
+                                            icon-color: Theme.text-secondary;
+                                        }
+                                        if tx.kind-code == 2 || tx.kind-code == 3 : IconTicket {
+                                            x: 8px; y: 8px; width: 18px; height: 18px;
+                                            icon-color: tx.kind-code == 3 ? Theme.accent-gold : Theme.text-secondary;
+                                        }
+                                        if tx.kind-code == 4 || tx.kind-code == 5 : IconShuffle {
+                                            x: 8px; y: 8px; width: 18px; height: 18px;
+                                            icon-color: Theme.accent-mint;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text { text: tx.kind-label; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
+                                        Text { text: tx.timestamp + " · " + tx.short-txid; color: Theme.text-muted; font-size: 11px; }
+                                    }
+                                }
+
+                                Text {
+                                    text: hide-balances ? "••••" : tx.amount-label;
+                                    color: tx.kind-code == 0 || tx.kind-code == 4 ? Theme.accent-mint
+                                        : tx.kind-code == 3 ? Theme.accent-gold
+                                        : Theme.text-primary;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            KobanCard {
+                horizontal-stretch: 4;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text { text: "Staking Rewards"; color: Theme.text-primary; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+
+                        HorizontalLayout {
+                            spacing: 4px;
+                            FilterChip { label: "30D"; active: chart-range == 0; clicked => { chart-range = 0; } }
+                            FilterChip { label: "90D"; active: chart-range == 1; clicked => { chart-range = 1; } }
+                            FilterChip { label: "1Y"; active: chart-range == 2; clicked => { chart-range = 2; } }
+                            FilterChip { label: "ALL"; active: chart-range == 3; clicked => { chart-range = 3; } }
+                        }
+                    }
+
+                    Text {
+                        text: hide-balances ? "+•••• DCR"
+                            : (chart-range == 0 ? "+18.42 DCR (30d)"
+                            : chart-range == 1 ? "+51.90 DCR (90d)"
+                            : chart-range == 2 ? "+194.20 DCR (1y)"
+                            : "+342.85 DCR (all)");
+                        color: Theme.accent-gold;
+                        font-size: 20px;
+                        font-weight: 700;
+                    }
+
+                    // Crisp vector area chart in Koban Gold
+                    Rectangle {
+                        height: 148px;
+                        background: transparent;
+
+                        // Subtle horizontal gridlines
+                        Rectangle { y: 24px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.45; }
+                        Rectangle { y: 68px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.45; }
+                        Rectangle { y: 112px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.45; }
+
+                        Path {
+                            width: parent.width;
+                            height: parent.height;
+                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 300; viewbox-height: 120;
+                            fill: @linear-gradient(180deg, #E5B85C44 0%, #E5B85C05 100%);
+                            stroke: transparent;
+                            commands: chart-range == 0
+                                ? "M 0 105 C 45 96, 85 92, 120 74 C 155 56, 200 60, 240 36 C 268 22, 285 16, 300 10 L 300 120 L 0 120 Z"
+                                : "M 0 110 C 60 92, 110 80, 160 58 C 210 38, 255 24, 300 8 L 300 120 L 0 120 Z";
+                        }
+
+                        Path {
+                            width: parent.width;
+                            height: parent.height;
+                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 300; viewbox-height: 120;
+                            fill: transparent;
+                            stroke: Theme.accent-gold;
+                            stroke-width: 2.2px;
+                            commands: chart-range == 0
+                                ? "M 0 105 C 45 96, 85 92, 120 74 C 155 56, 200 60, 240 36 C 268 22, 285 16, 300 10"
+                                : "M 0 110 C 60 92, 110 80, 160 58 C 210 38, 255 24, 300 8";
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text { text: "Nov 13"; color: Theme.text-muted; font-size: 11px; }
+                        Text { text: "Nov 27"; color: Theme.text-muted; font-size: 11px; }
+                        Text { text: "Dec 12"; color: Theme.text-muted; font-size: 11px; }
+                    }
+                }
+            }
+        }
+    }
+}

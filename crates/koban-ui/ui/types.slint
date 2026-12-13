@@ -1,0 +1,90 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+export struct TxRow {
+    txid: string,
+    short-txid: string,
+    kind-label: string,
+    /// 0 = Received, 1 = Sent, 2 = TicketPurchase, 3 = TicketVote, 4 = CoinJoinMix, 5 = Self
+    kind-code: int,
+    amount-label: string,
+    fee-label: string,
+    timestamp: string,
+    account: string,
+    status-label: string,
+    confirmed: bool,
+    block-label: string,
+    counterparty: string,
+}
+
+export struct TicketRow {
+    short-hash: string,
+    full-hash: string,
+    status-label: string,
+    /// 0 = Live, 1 = Immature, 2 = Voted, 3 = Revoked
+    status-code: int,
+    price-label: string,
+    vsp-host: string,
+    fee-paid: bool,
+    age: string,
+}
+
+export struct ProposalRow {
+    token: string,
+    title: string,
+    author: string,
+    budget: string,
+    status-label: string,
+    /// 0 = VotingActive, 1 = Approved, 2 = Rejected, 3 = PreVote
+    status-code: int,
+    time-label: string,
+    summary: string,
+    yes-pct: float,
+    yes-label: string,
+    no-label: string,
+    quorum-pct: float,
+    quorum-label: string,
+    eligible-tickets: int,
+    /// 0 = Abstain (Not voted), 1 = Yes, 2 = No
+    user-vote: int,
+}
+
+export struct AgendaRow {
+    id: string,
+    title: string,
+    description: string,
+    status: string,
+    /// 0 = Abstain, 1 = Yes, 2 = No
+    choice: int,
+}
+
+export struct TSpendRow {
+    hash: string,
+    label: string,
+    amount-label: string,
+    expires-in: string,
+    /// 0 = Abstain, 1 = Yes, 2 = No
+    choice: int,
+}
+
+export struct AccountRow {
+    index: int,
+    name: string,
+    role-label: string,
+    /// 0 = Mixed, 1 = Unmixed, 2 = Standard
+    role-code: int,
+    total-label: string,
+    spendable-label: string,
+    xpub-preview: string,
+    hidden: bool,
+}
+
+export struct WalletListItem {
+    slug: string,
+    name: string,
+    network-label: string,
+    /// 0 = Mainnet, 1 = Testnet3, 2 = Simnet
+    network-code: int,
+    watch-only: bool,
+}

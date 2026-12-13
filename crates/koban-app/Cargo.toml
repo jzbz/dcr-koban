@@ -1,0 +1,22 @@
+[package]
+name = "koban-app"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Decred Koban desktop wallet application"
+
+[[bin]]
+name = "dcr-koban"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+koban-core.workspace = true
+koban-ui.workspace = true
+slint.workspace = true

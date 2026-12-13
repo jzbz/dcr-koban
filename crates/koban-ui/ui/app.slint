@@ -1,0 +1,790 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+import { Theme } from "tokens.slint";
+import {
+    TxRow, TicketRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem
+} from "types.slint";
+import {
+    KobanLogo, IconOverview, IconTransactions, IconStaking, IconPrivacy,
+    IconGovernance, IconAccounts, IconTools, IconSettings, IconLock, IconUnlock,
+    IconEye, IconEyeOff, IconSun, IconMoon
+} from "icons.slint";
+import { KobanCard, KobanButton, KobanInput } from "components.slint";
+import { LauncherView } from "views/launcher.slint";
+import { OverviewView } from "views/overview.slint";
+import { TransactionsView } from "views/transactions.slint";
+import { StakingView } from "views/staking.slint";
+import { PrivacyView } from "views/privacy.slint";
+import { GovernanceView } from "views/governance.slint";
+import { AccountsView } from "views/accounts.slint";
+import { ToolsView } from "views/tools.slint";
+import { SettingsView } from "views/settings.slint";
+
+export { Theme, TxRow, TicketRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem }
+
+component NavRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> show-mint-dot: false;
+    in property <int> badge-count: 0;
+    callback clicked();
+
+    height: 40px;
+    border-radius: Theme.radius-md;
+    background: active
+        ? Theme.bg-nav-active
+        : (ta.has-hover ? Theme.bg-hover : transparent);
+    border-width: 1px;
+    border-color: active ? Theme.border-strong : transparent;
+    animate background, border-color { duration: 140ms; }
+
+    // Gold left indicator bar on active route
+    if active : Rectangle {
+        x: 0;
+        y: 8px;
+        width: 3px;
+        height: parent.height - 16px;
+        border-radius: 2px;
+        background: Theme.accent-gold;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 12px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 12px;
+            @children
+            Text {
+                text: root.label;
+                color: active ? Theme.text-primary : Theme.text-secondary;
+                font-size: 13px;
+                font-weight: active ? 600 : 500;
+                vertical-alignment: center;
+            }
+        }
+
+        if show-mint-dot : Rectangle {
+            width: 8px; height: 8px; border-radius: 4px;
+            y: (parent.height - self.height) / 2;
+            background: Theme.accent-mint;
+        }
+
+        if badge-count > 0 : Rectangle {
+            min-width: 20px;
+            height: 20px;
+            border-radius: 10px;
+            y: (parent.height - self.height) / 2;
+            background: Theme.accent-gold;
+            Text {
+                text: badge-count + "";
+                color: Theme.text-on-gold;
+                font-size: 11px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Decred Koban";
+    min-width: 1080px;
+    min-height: 700px;
+    preferred-width: 1360px;
+    preferred-height: 860px;
+    background: Theme.bg-canvas;
+
+    // Launcher & Modal state
+    in-out property <bool> show-launcher: true;
+    in-out property <bool> has-active-wallet: false;
+    in-out property <bool> show-unlock-modal: false;
+    in-out property <string> unlock-pass-input: "";
+    in property <[WalletListItem]> available-wallets;
+    in property <string> generated-mnemonic: "";
+    in property <int> verify-idx-1: 4;
+    in property <int> verify-idx-2: 21;
+    in property <string> launcher-error: "";
+
+    // Navigation route: 0=Overview, 1=Transactions, 2=Privacy, 3=Staking, 4=Governance, 5=Accounts, 6=Tools, 7=Settings
+    in-out property <int> active-route: 0;
+
+    // Header / global wallet state
+    in property <string> wallet-name: "Main Wallet";
+    in property <bool> wallet-locked: false;
+    in property <bool> hide-balances: false;
+    in property <string> sync-status-label: "SPV · 8 peers · Synced";
+    in property <string> toast-message: "";
+    in property <bool> toast-is-error: false;
+
+    // Overview & balances
+    in property <string> total-balance: "0.00 DCR";
+    in property <string> fiat-balance: "$0.00 USD";
+    in property <string> spendable-balance: "0.00 DCR";
+    in property <string> spendable-short: "0.00";
+    in property <string> staked-balance: "0.00 DCR";
+    in property <string> mixing-balance: "0.00 DCR";
+    in property <float> spendable-ratio: 0.26;
+    in property <float> staked-ratio: 0.73;
+
+    // Privacy
+    in-out property <bool> auto-mix-enabled: false;
+    in property <bool> mix-paused: true;
+    in property <int> privacy-pct: 0;
+    in property <string> mixed-balance: "0.00 DCR";
+    in property <string> unmixed-balance: "0.00 DCR";
+    in property <string> epoch-label: "Epoch #0";
+    in property <string> mixpool-status: "StakeShuffle ready";
+
+    // Staking
+    in-out property <bool> auto-staking-enabled: false;
+    in-out property <string> liquid-reserve-input: "500.00";
+    in property <string> liquid-reserve-label: "500.00 DCR";
+    in property <string> vsp-badge-label: "Auto-VSP";
+    in property <int> live-tickets: 0;
+    in property <string> staked-locked-label: "0.00 DCR locked";
+    in property <string> ticket-price-label: "—";
+    in property <string> next-window-label: "Syncing";
+    in property <string> total-rewards-label: "+0.00 DCR";
+    in property <string> est-apy-label: "—";
+    in property <string> vsp-fee-summary: "0 / 0 Paid";
+
+    // Transactions / Receive
+    in property <string> receive-address: "";
+
+    // Governance & Settings
+    in property <int> open-proposals: 0;
+    in-out property <int> sync-mode: 0;
+    in-out property <int> tor-mode: 0;
+    in-out property <string> socks5-addr: "127.0.0.1:9050";
+    in-out property <bool> strict-privacy: false;
+    in property <string> last-backup-label: "Not yet backed up";
+
+    // Models
+    in property <[TxRow]> transactions;
+    in property <[TicketRow]> tickets;
+    in property <[ProposalRow]> proposals;
+    in property <[AgendaRow]> agendas;
+    in property <[TSpendRow]> tspends;
+    in property <[AccountRow]> accounts;
+
+    // Launcher callbacks
+    callback open-wallet(int);
+    callback open-demo();
+    callback regenerate-seed();
+    callback create-wallet(string, int, string, string, string, string);
+    callback restore-wallet(string, int, string, string, string, string);
+    callback create-watch-only(string, int, string);
+    callback submit-unlock(string);
+
+    // Workspace callbacks
+    callback toggle-hide-balances();
+    callback toggle-lock();
+    callback set-light-mode(bool);
+    callback send-dcr(string, string);
+    callback new-receive-address();
+    callback copy-address();
+    callback export-csv();
+    callback toggle-auto-staking();
+    callback apply-liquid-reserve(string);
+    callback buy-ticket-now();
+    callback sync-vsps();
+    callback toggle-auto-mix();
+    callback toggle-mix-pause();
+    callback vote-proposal(int, int);
+    callback vote-agenda(int, int);
+    callback vote-tspend(int, int);
+    callback create-account(string);
+    callback copy-xpub(string);
+    callback run-verified-backup();
+    callback validate-address(string);
+    callback sign-message(string, string);
+    callback optimize-utxos();
+    callback set-sync-mode(int);
+    callback set-tor-mode(int);
+    callback toggle-strict-privacy();
+    callback dismiss-toast();
+
+    // Atmospheric ambient backdrop behind frosted glass surfaces
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: @linear-gradient(145deg, Theme.bg-canvas-alt 0%, Theme.bg-canvas 55%, Theme.bg-canvas-alt 100%);
+        clip: true;
+
+        Rectangle {
+            x: 120px;
+            y: -160px;
+            width: 640px;
+            height: 460px;
+            background: @radial-gradient(circle,
+                Theme.light-mode ? #C8942E18 : #E5B85C1C 0%,
+                transparent 70%);
+        }
+
+        Rectangle {
+            x: parent.width - 520px;
+            y: parent.height - 380px;
+            width: 640px;
+            height: 480px;
+            background: @radial-gradient(circle,
+                Theme.light-mode ? #2463EB12 : #2ED6A114 0%,
+                transparent 70%);
+        }
+    }
+
+    // MULTI-WALLET LAUNCHER / ONBOARDING
+    if show-launcher : LauncherView {
+        width: parent.width;
+        height: parent.height;
+        wallets: root.available-wallets;
+        generated-mnemonic: root.generated-mnemonic;
+        verify-idx-1: root.verify-idx-1;
+        verify-idx-2: root.verify-idx-2;
+        status-error: root.launcher-error;
+        has-active-wallet: root.has-active-wallet;
+        open-wallet(i) => { root.open-wallet(i); }
+        open-demo => { root.open-demo(); }
+        regenerate-seed => { root.regenerate-seed(); }
+        create-wallet(n, net, w1, w2, p1, p2) => { root.create-wallet(n, net, w1, w2, p1, p2); }
+        restore-wallet(n, net, s, b, p1, p2) => { root.restore-wallet(n, net, s, b, p1, p2); }
+        create-watch-only(n, net, x) => { root.create-watch-only(n, net, x); }
+        set-light-mode(v) => { root.set-light-mode(v); }
+        return-to-wallet => { root.show-launcher = false; }
+    }
+
+    // MAIN WALLET SHELL
+    if !show-launcher : HorizontalLayout {
+        width: parent.width;
+        height: parent.height;
+
+        // Frosted Glass Left Navigation Rail (228px)
+        Rectangle {
+            width: Theme.rail-width;
+            background: Theme.bg-rail;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 14px;
+                alignment: space-between;
+
+                // Top brand + primary navigation
+                VerticalLayout {
+                    spacing: 16px;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        padding-left: 4px;
+                        KobanLogo { logo-height: 38px; }
+                        VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: "Decred Koban";
+                                color: Theme.text-primary;
+                                font-size: 16px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "Sovereign Wallet";
+                                color: Theme.text-muted;
+                                font-size: 10px;
+                            }
+                        }
+                    }
+
+                    // Wallet Switcher Pill (opens Multi-Wallet Launcher)
+                    Rectangle {
+                        height: 36px;
+                        border-radius: Theme.radius-md;
+                        background: ws-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: ws-ta.has-hover ? Theme.border-gold : Theme.border-subtle;
+                        animate border-color { duration: 140ms; }
+
+                        ws-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.show-launcher = true; }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            alignment: space-between;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 7px; height: 7px; border-radius: 4px;
+                                    y: (parent.height - self.height) / 2;
+                                    background: Theme.accent-mint;
+                                }
+                                Text {
+                                    text: root.wallet-name;
+                                    color: Theme.text-primary;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Text {
+                                text: "▾";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // Primary 6 destinations (Privacy before Staking)
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        NavRow {
+                            label: "Overview";
+                            active: active-route == 0;
+                            clicked => { active-route = 0; }
+                            IconOverview { y: 11px; icon-color: active-route == 0 ? Theme.accent-gold : Theme.text-secondary; }
+                        }
+                        NavRow {
+                            label: "Transactions";
+                            active: active-route == 1;
+                            clicked => { active-route = 1; }
+                            IconTransactions { y: 11px; icon-color: active-route == 1 ? Theme.accent-gold : Theme.text-secondary; }
+                        }
+                        NavRow {
+                            label: "Privacy";
+                            active: active-route == 2;
+                            show-mint-dot: auto-mix-enabled && !mix-paused;
+                            clicked => { active-route = 2; }
+                            IconPrivacy { y: 11px; icon-color: active-route == 2 ? Theme.accent-mint : Theme.text-secondary; }
+                        }
+                        NavRow {
+                            label: "Staking";
+                            active: active-route == 3;
+                            clicked => { active-route = 3; }
+                            IconStaking { y: 11px; icon-color: active-route == 3 ? Theme.accent-gold : Theme.text-secondary; }
+                        }
+                        NavRow {
+                            label: "Governance";
+                            active: active-route == 4;
+                            badge-count: root.open-proposals;
+                            clicked => { active-route = 4; }
+                            IconGovernance { y: 11px; icon-color: active-route == 4 ? Theme.accent-gold : Theme.text-secondary; }
+                        }
+                        NavRow {
+                            label: "Accounts";
+                            active: active-route == 5;
+                            clicked => { active-route = 5; }
+                            IconAccounts { y: 11px; icon-color: active-route == 5 ? Theme.accent-gold : Theme.text-secondary; }
+                        }
+                    }
+                }
+
+                // Bottom Utility Cluster (SPV status anchored below Tools & Settings)
+                VerticalLayout {
+                    spacing: 8px;
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    NavRow {
+                        label: "Tools";
+                        active: active-route == 6;
+                        clicked => { active-route = 6; }
+                        IconTools { y: 11px; icon-color: active-route == 6 ? Theme.accent-gold : Theme.text-secondary; }
+                    }
+                    NavRow {
+                        label: "Settings";
+                        active: active-route == 7;
+                        clicked => { active-route = 7; }
+                        IconSettings { y: 11px; icon-color: active-route == 7 ? Theme.accent-gold : Theme.text-secondary; }
+                    }
+
+                    Rectangle {
+                        height: 32px;
+                        border-radius: Theme.radius-md;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { active-route = 7; }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 7px;
+                            Rectangle {
+                                width: 7px; height: 7px; border-radius: 4px;
+                                y: (parent.height - self.height) / 2;
+                                background: Theme.accent-mint;
+                            }
+                            Text {
+                                text: root.sync-status-label;
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rail vertical divider
+        Rectangle { width: 1px; background: Theme.border-subtle; }
+
+        // Main Workspace Area
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            // Frosted Glass Top Header Bar
+            Rectangle {
+                height: 64px;
+                background: Theme.bg-header;
+
+                HorizontalLayout {
+                    padding-left: 28px;
+                    padding-right: 28px;
+                    alignment: space-between;
+
+                    Text {
+                        text: active-route == 0 ? "Overview"
+                            : active-route == 1 ? "Transactions"
+                            : active-route == 2 ? "Privacy · StakeShuffle"
+                            : active-route == 3 ? "Staking"
+                            : active-route == 4 ? "Governance"
+                            : active-route == 5 ? "Accounts"
+                            : active-route == 6 ? "Security & Tools"
+                            : "Settings";
+                        color: Theme.text-primary;
+                        font-size: 22px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        // Theme quick toggle pill with crisp SVG sun/moon
+                        Rectangle {
+                            height: 34px;
+                            y: 15px;
+                            border-radius: Theme.radius-md;
+                            background: theme-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+
+                            theme-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.set-light-mode(!Theme.light-mode); }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 11px; padding-right: 11px; spacing: 6px;
+                                if Theme.light-mode : IconMoon { y: 9px; width: 16px; height: 16px; icon-color: Theme.text-secondary; }
+                                if !Theme.light-mode : IconSun { y: 9px; width: 16px; height: 16px; icon-color: Theme.accent-gold; }
+                                Text {
+                                    text: Theme.light-mode ? "Dark" : "Light";
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Privacy Eye toggle
+                        Rectangle {
+                            width: 34px; height: 34px; y: 15px;
+                            border-radius: Theme.radius-md;
+                            background: hide-balances ? Theme.accent-gold-soft
+                                : (eye-ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+                            border-width: 1px;
+                            border-color: hide-balances ? Theme.border-gold : Theme.border-subtle;
+
+                            eye-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-hide-balances(); }
+                            }
+                            if !hide-balances : IconEye {
+                                x: 8px; y: 8px;
+                                icon-color: Theme.text-secondary;
+                            }
+                            if hide-balances : IconEyeOff {
+                                x: 8px; y: 8px;
+                                icon-color: Theme.accent-gold;
+                            }
+                        }
+
+                        // Wallet Lock / Unlock toggle
+                        Rectangle {
+                            height: 34px; y: 15px;
+                            border-radius: Theme.radius-md;
+                            background: wallet-locked ? Theme.accent-danger-soft
+                                : (lock-ta.has-hover ? Theme.bg-hover : Theme.bg-surface);
+                            border-width: 1px;
+                            border-color: wallet-locked ? Theme.accent-danger : Theme.border-subtle;
+
+                            lock-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-lock(); }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 10px;
+                                spacing: 6px;
+                                if wallet-locked : IconLock { y: 8px; icon-color: Theme.accent-danger; }
+                                if !wallet-locked : IconUnlock { y: 8px; icon-color: Theme.accent-mint; }
+                                Text {
+                                    text: wallet-locked ? "Locked" : "Unlocked";
+                                    color: wallet-locked ? Theme.accent-danger : Theme.text-secondary;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            // Interactive Feedback Toast Banner
+            if toast-message != "" : Rectangle {
+                height: 40px;
+                background: toast-is-error ? Theme.accent-danger-soft : Theme.accent-mint-soft;
+
+                HorizontalLayout {
+                    padding-left: 28px;
+                    padding-right: 28px;
+                    alignment: space-between;
+
+                    Text {
+                        text: toast-message;
+                        color: toast-is-error ? Theme.accent-danger : Theme.accent-mint;
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    TouchArea {
+                        width: 24px;
+                        mouse-cursor: pointer;
+                        clicked => { root.dismiss-toast(); }
+                        Text {
+                            text: "✕";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // Active Route Content
+            Rectangle {
+                vertical-stretch: 1;
+                background: transparent;
+
+                if active-route == 0 : OverviewView {
+                    width: parent.width;
+                    height: parent.height;
+                    total-balance: root.total-balance;
+                    fiat-balance: root.fiat-balance;
+                    spendable-balance: root.spendable-balance;
+                    staked-balance: root.staked-balance;
+                    mixing-balance: root.mixing-balance;
+                    spendable-ratio: root.spendable-ratio;
+                    staked-ratio: root.staked-ratio;
+                    hide-balances: root.hide-balances;
+                    strict-privacy: root.strict-privacy;
+                    privacy-pct: root.privacy-pct;
+                    auto-mix-active: root.auto-mix-enabled && !root.mix-paused;
+                    auto-staking-active: root.auto-staking-enabled;
+                    live-tickets: root.live-tickets;
+                    liquid-reserve-label: root.liquid-reserve-label;
+                    open-proposals: root.open-proposals;
+                    recent-txs: root.transactions;
+                    navigate-to(r) => { root.active-route = r; }
+                    buy-ticket-now => { root.buy-ticket-now(); }
+                }
+
+                if active-route == 1 : TransactionsView {
+                    width: parent.width;
+                    height: parent.height;
+                    receive-address: root.receive-address;
+                    spendable-short: root.spendable-short;
+                    auto-mix-active: root.auto-mix-enabled;
+                    hide-balances: root.hide-balances;
+                    transactions: root.transactions;
+                    send-submitted(addr, amt) => { root.send-dcr(addr, amt); }
+                    new-receive-address => { root.new-receive-address(); }
+                    copy-address => { root.copy-address(); }
+                    export-csv => { root.export-csv(); }
+                }
+
+                if active-route == 2 : PrivacyView {
+                    width: parent.width;
+                    height: parent.height;
+                    auto-mix-enabled <=> root.auto-mix-enabled;
+                    mix-paused: root.mix-paused;
+                    privacy-pct: root.privacy-pct;
+                    mixed-balance: root.mixed-balance;
+                    unmixed-balance: root.unmixed-balance;
+                    epoch-label: root.epoch-label;
+                    mixpool-status: root.mixpool-status;
+                    transactions: root.transactions;
+                    toggle-auto-mix => { root.toggle-auto-mix(); }
+                    toggle-pause => { root.toggle-mix-pause(); }
+                }
+
+                if active-route == 3 : StakingView {
+                    width: parent.width;
+                    height: parent.height;
+                    auto-staking-enabled <=> root.auto-staking-enabled;
+                    liquid-reserve-input <=> root.liquid-reserve-input;
+                    vsp-badge-label: root.vsp-badge-label;
+                    live-tickets: root.live-tickets;
+                    staked-locked-label: root.staked-locked-label;
+                    ticket-price-label: root.ticket-price-label;
+                    next-window-label: root.next-window-label;
+                    total-rewards-label: root.total-rewards-label;
+                    est-apy-label: root.est-apy-label;
+                    vsp-fee-summary: root.vsp-fee-summary;
+                    tickets: root.tickets;
+                    toggle-auto-staking => { root.toggle-auto-staking(); }
+                    apply-liquid-reserve(v) => { root.apply-liquid-reserve(v); }
+                    buy-ticket-now => { root.buy-ticket-now(); }
+                    sync-vsps => { root.sync-vsps(); }
+                }
+
+                if active-route == 4 : GovernanceView {
+                    width: parent.width;
+                    height: parent.height;
+                    proposals: root.proposals;
+                    agendas: root.agendas;
+                    tspends: root.tspends;
+                    vote-proposal(i, c) => { root.vote-proposal(i, c); }
+                    vote-agenda(i, c) => { root.vote-agenda(i, c); }
+                    vote-tspend(i, c) => { root.vote-tspend(i, c); }
+                }
+
+                if active-route == 5 : AccountsView {
+                    width: parent.width;
+                    height: parent.height;
+                    accounts: root.accounts;
+                    hide-balances: root.hide-balances;
+                    create-account(n) => { root.create-account(n); }
+                    copy-xpub(n) => { root.copy-xpub(n); }
+                }
+
+                if active-route == 6 : ToolsView {
+                    width: parent.width;
+                    height: parent.height;
+                    last-backup-label: root.last-backup-label;
+                    run-verified-backup => { root.run-verified-backup(); }
+                    validate-address(a) => { root.validate-address(a); }
+                    sign-message(a, m) => { root.sign-message(a, m); }
+                    optimize-utxos => { root.optimize-utxos(); }
+                }
+
+                if active-route == 7 : SettingsView {
+                    width: parent.width;
+                    height: parent.height;
+                    sync-mode <=> root.sync-mode;
+                    tor-mode <=> root.tor-mode;
+                    socks5-addr <=> root.socks5-addr;
+                    strict-privacy <=> root.strict-privacy;
+                    set-light-mode(v) => { root.set-light-mode(v); }
+                    set-sync-mode(m) => { root.set-sync-mode(m); }
+                    set-tor-mode(m) => { root.set-tor-mode(m); }
+                    toggle-strict-privacy => { root.toggle-strict-privacy(); }
+                }
+            }
+        }
+    }
+
+    // GLASSY UNLOCK PASSPHRASE MODAL
+    if show-unlock-modal : Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #04070ECC;
+
+        TouchArea {
+            clicked => { root.show-unlock-modal = false; }
+        }
+
+        KobanCard {
+            width: 420px;
+            height: 224px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            gold-accent: true;
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Unlock Wallet"; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
+                    Text {
+                        text: "Enter your private passphrase to unlock spending, mixing, and signing keys in memory.";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                KobanInput {
+                    text <=> root.unlock-pass-input;
+                    placeholder: "Private passphrase";
+                    password: true;
+                    accepted(p) => {
+                        root.submit-unlock(p);
+                        root.unlock-pass-input = "";
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    KobanButton {
+                        label: "Cancel";
+                        variant: 1;
+                        compact: true;
+                        clicked => {
+                            root.unlock-pass-input = "";
+                            root.show-unlock-modal = false;
+                        }
+                    }
+                    KobanButton {
+                        label: "Unlock";
+                        variant: 0;
+                        compact: true;
+                        clicked => {
+                            root.submit-unlock(root.unlock-pass-input);
+                            root.unlock-pass-input = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

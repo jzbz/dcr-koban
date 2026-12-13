@@ -1,0 +1,245 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../tokens.slint";
+import { TicketRow } from "../types.slint";
+import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, KpiCard, FilterChip } from "../components.slint";
+
+export component StakingView inherits ScrollView {
+    in-out property <bool> auto-staking-enabled: true;
+    in-out property <string> liquid-reserve-input: "500.00";
+    in property <string> vsp-badge-label: "Auto-VSP · 1.5% fee · 99.98% uptime";
+    in property <int> live-tickets: 14;
+    in property <string> staked-locked-label: "3,140.00 DCR locked";
+    in property <string> ticket-price-label: "224.35 DCR";
+    in property <string> next-window-label: "Next window in 4h 12m";
+    in property <string> total-rewards-label: "+84.62 DCR";
+    in property <string> est-apy-label: "Est. 6.4% APY";
+    in property <string> vsp-fee-summary: "14 / 14 Paid";
+    in property <[TicketRow]> tickets;
+
+    callback toggle-auto-staking();
+    callback apply-liquid-reserve(string);
+    callback buy-ticket-now();
+    callback sync-vsps();
+
+    property <int> ticket-filter: 0; // 0=All, 1=Live, 2=Immature, 3=Voted, 4=Revoked
+
+    content-width: self.width;
+
+    VerticalLayout {
+        padding: 28px;
+        spacing: 20px;
+        alignment: start;
+
+        // Top action row
+        HorizontalLayout {
+            alignment: space-between;
+            Text {
+                text: "Automate your Decred PoS staking with zero VSP configuration.";
+                color: Theme.text-secondary;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                KobanButton {
+                    label: "Sync VSPs";
+                    variant: 1;
+                    clicked => { root.sync-vsps(); }
+                }
+                KobanButton {
+                    label: "Buy Ticket Now";
+                    variant: 0;
+                    clicked => { root.buy-ticket-now(); }
+                }
+            }
+        }
+
+        // Auto-Staking Hero Card
+        KobanCard {
+            gold-accent: true;
+
+            VerticalLayout {
+                padding: 22px;
+                spacing: 16px;
+
+                Text { text: "Auto-Staking"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
+
+                HorizontalLayout {
+                    spacing: 24px;
+                    alignment: space-between;
+
+                    // Left: Master Switch
+                    HorizontalLayout {
+                        spacing: 14px;
+                        VerticalLayout {
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: "Automatic Staking"; color: Theme.text-primary; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                                KobanToggle {
+                                    checked <=> root.auto-staking-enabled;
+                                    accent: 0;
+                                    toggled => { root.toggle-auto-staking(); }
+                                }
+                            }
+                            Text {
+                                text: "Automatically buys tickets with mixed funds and pays VSP fees.";
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                            }
+                        }
+                    }
+
+                    // Center: Single Liquid Reserve input
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "Liquid Reserve (DCR)"; color: Theme.text-secondary; font-size: 11px; font-weight: 600; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            KobanInput {
+                                width: 170px;
+                                height: 36px;
+                                text <=> root.liquid-reserve-input;
+                                placeholder: "500.00";
+                                accepted(v) => { root.apply-liquid-reserve(v); }
+                            }
+                            KobanButton {
+                                label: "Save";
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.apply-liquid-reserve(root.liquid-reserve-input); }
+                            }
+                        }
+                        Text { text: "Keep this amount spendable; stake the rest"; color: Theme.text-muted; font-size: 11px; }
+                    }
+
+                    // Right: Auto-VSP health pill
+                    VerticalLayout {
+                        alignment: center;
+                        KobanPill {
+                            label: root.vsp-badge-label;
+                            tone: 2;
+                            show-dot: true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4 KPI Metric Cards
+        HorizontalLayout {
+            spacing: 16px;
+            KpiCard {
+                horizontal-stretch: 1;
+                title: "Live Tickets";
+                value: live-tickets + "";
+                subtitle: staked-locked-label;
+            }
+            KpiCard {
+                horizontal-stretch: 1;
+                title: "Ticket Price";
+                value: ticket-price-label;
+                subtitle: next-window-label;
+            }
+            KpiCard {
+                horizontal-stretch: 1;
+                title: "Total Rewards";
+                value: total-rewards-label;
+                subtitle: est-apy-label;
+                highlight-mint: true;
+            }
+            KpiCard {
+                horizontal-stretch: 1;
+                title: "VSP Fee Status";
+                value: vsp-fee-summary;
+                subtitle: "✓ All tickets active";
+                highlight-mint: true;
+            }
+        }
+
+        // My Tickets Table
+        KobanCard {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text { text: "My Tickets"; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        FilterChip { label: "All"; active: ticket-filter == 0; clicked => { ticket-filter = 0; } }
+                        FilterChip { label: "Live"; active: ticket-filter == 1; clicked => { ticket-filter = 1; } }
+                        FilterChip { label: "Immature"; active: ticket-filter == 2; clicked => { ticket-filter = 2; } }
+                        FilterChip { label: "Voted"; active: ticket-filter == 3; clicked => { ticket-filter = 3; } }
+                        FilterChip { label: "Revoked"; active: ticket-filter == 4; clicked => { ticket-filter = 4; } }
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text { text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 1; }
+                    Text { text: "Ticket Hash"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 2; }
+                    Text { text: "Purchase Price"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 2; }
+                    Text { text: "VSP"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 2; }
+                    Text { text: "Fee Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-stretch: 1; }
+                    Text { text: "Age"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; horizontal-stretch: 1; }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                for t in tickets : Rectangle {
+                    property <bool> visible-row:
+                        ticket-filter == 0
+                        || (ticket-filter == 1 && t.status-code == 0)
+                        || (ticket-filter == 2 && t.status-code == 1)
+                        || (ticket-filter == 3 && t.status-code == 2)
+                        || (ticket-filter == 4 && t.status-code == 3);
+
+                    if visible-row : Rectangle {
+                        height: 48px;
+                        border-radius: Theme.radius-sm;
+                        background: row-ta.has-hover ? Theme.bg-hover : transparent;
+                        row-ta := TouchArea { }
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                alignment: start;
+                                KobanPill {
+                                    y: (parent.height - self.height) / 2;
+                                    label: t.status-label;
+                                    tone: t.status-code == 0 ? 1
+                                        : t.status-code == 1 ? 3
+                                        : t.status-code == 2 ? 2
+                                        : 4;
+                                }
+                            }
+                            Text { horizontal-stretch: 2; text: t.short-hash; color: Theme.text-primary; font-size: 13px; vertical-alignment: center; }
+                            Text { horizontal-stretch: 2; text: t.price-label; color: Theme.text-primary; font-size: 13px; vertical-alignment: center; }
+                            Text { horizontal-stretch: 2; text: t.vsp-host; color: Theme.text-secondary; font-size: 13px; vertical-alignment: center; }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: t.fee-paid ? "Paid ✓" : "Retry";
+                                color: t.fee-paid ? Theme.accent-mint : Theme.accent-danger;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            Text { horizontal-stretch: 1; text: t.age; color: Theme.text-muted; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,18 @@
+# Build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Wallet databases, backups, and runtime logs
+*.redb
+*.db
+*.log
+*.log.gz
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/

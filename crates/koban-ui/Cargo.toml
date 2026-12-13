@@ -1,0 +1,25 @@
+[package]
+name = "koban-ui"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Slint design system, components, and views for Decred Koban"
+
+# Slint's generated `ItemTreeVTable_static!` expands with `#[allow(unsafe_code)]`
+# inside this codegen-only crate; all handwritten Rust crates inherit the
+# workspace's `unsafe_code = "forbid"` lint.
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+slint.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true

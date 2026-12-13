@@ -1,0 +1,12 @@
+[package]
+name = "koban-hw"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hardware wallet signer abstraction for Decred Koban (Phase M8)"
+
+[lints]
+workspace = true

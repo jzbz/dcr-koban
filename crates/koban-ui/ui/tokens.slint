@@ -1,0 +1,59 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+/// Dual-theme glassy design tokens:
+/// - Default Dark: "Obsidian & Koban Gold" (frosted glass over deep midnight obsidian)
+/// - Light Mode:   "Washi & Ink" (luminous translucent ceramic glass over warm paper)
+export global Theme {
+    in-out property <bool> light-mode: false;
+
+    // Surface hierarchy (translucent frosted layers)
+    out property <color> bg-canvas:       light-mode ? #F3F1EA : #060911;
+    out property <color> bg-canvas-alt:   light-mode ? #ECE9DF : #0C1220;
+    out property <color> bg-rail:         light-mode ? #EFECE4E0 : #0B101CD9;
+    out property <color> bg-header:       light-mode ? #F5F3ECC8 : #090D17B8;
+    out property <color> bg-surface:      light-mode ? #FFFFFFCC : #111827B8;
+    out property <color> bg-surface-hi:   light-mode ? #FFFFFFEB : #161F33CC;
+    out property <color> bg-elevated:     light-mode ? #F8F6F0CC : #192338B0;
+    out property <color> bg-input:        light-mode ? #FFFFFFE6 : #0A0F1BD0;
+    out property <color> bg-hover:        light-mode ? #EAE6DC99 : #1F2B4499;
+    out property <color> bg-nav-active:   light-mode ? #FFFFFFEB : #1A243BB8;
+
+    // Glass rim, hairlines & ambient shadows
+    out property <color> glass-sheen:     light-mode ? #FFFFFFF0 : #FFFFFF1A;
+    out property <color> glass-sheen-end: light-mode ? #FFFFFF00 : #FFFFFF03;
+    out property <color> border-subtle:   light-mode ? #DCD8CEB8 : #FFFFFF16;
+    out property <color> border-strong:   light-mode ? #CBC5B7CC : #FFFFFF26;
+    out property <color> border-gold:     light-mode ? #C8942E77 : #E5B85C66;
+    out property <color> shadow-card:     light-mode ? #14182412 : #00000055;
+    out property <color> shadow-glow-gold: light-mode ? #C8942E22 : #E5B85C28;
+
+    // Typography
+    out property <color> text-primary:    light-mode ? #121621 : #F4F6FA;
+    out property <color> text-secondary:  light-mode ? #565D6E : #9BA7C0;
+    out property <color> text-muted:      light-mode ? #82899A : #667491;
+    out property <color> text-on-gold:    light-mode ? #FFFFFF : #090C12;
+
+    // Signature Accents
+    out property <color> accent-gold:       light-mode ? #C58F28 : #E6BA61;
+    out property <color> accent-gold-hi:    light-mode ? #D7A13B : #F5D082;
+    out property <color> accent-gold-lo:    light-mode ? #AF7B1B : #C9983B;
+    out property <color> accent-gold-soft:  light-mode ? #C58F281A : #E6BA611F;
+
+    out property <color> accent-mint:       light-mode ? #15A073 : #2ED6A1;
+    out property <color> accent-mint-soft:  light-mode ? #15A0731A : #2ED6A11E;
+
+    out property <color> accent-cobalt:     light-mode ? #2463EB : #3B82F6;
+    out property <color> accent-cobalt-soft: light-mode ? #2463EB18 : #3B82F620;
+
+    out property <color> accent-danger:     light-mode ? #D63B51 : #EF5A6F;
+    out property <color> accent-danger-soft: light-mode ? #D63B5118 : #EF5A6F20;
+
+    // Radii & Layout
+    out property <length> radius-sm: 8px;
+    out property <length> radius-md: 11px;
+    out property <length> radius-lg: 16px;
+    out property <length> radius-pill: 999px;
+    out property <length> rail-width: 228px;
+}

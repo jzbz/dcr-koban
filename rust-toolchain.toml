@@ -1,0 +1,4 @@
+# Pinned Rust toolchain (kept in lockstep with workspace rust-version).
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

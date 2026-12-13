@@ -1,0 +1,479 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../tokens.slint";
+import { WalletListItem } from "../types.slint";
+import { KobanLogo, IconSun, IconMoon } from "../icons.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip } from "../components.slint";
+
+export component LauncherView inherits ScrollView {
+    in property <[WalletListItem]> wallets;
+    in property <string> generated-mnemonic;
+    in property <int> verify-idx-1: 4;
+    in property <int> verify-idx-2: 21;
+    in property <string> status-error: "";
+    in property <bool> has-active-wallet: false;
+
+    callback open-wallet(int);
+    callback open-demo();
+    callback regenerate-seed();
+    /// (name, network_code, word1, word2, pass, confirm_pass)
+    callback create-wallet(string, int, string, string, string, string);
+    /// (name, network_code, seed_input, birthday_height_str, pass, confirm_pass)
+    callback restore-wallet(string, int, string, string, string, string);
+    /// (name, network_code, xpub)
+    callback create-watch-only(string, int, string);
+    callback set-light-mode(bool);
+    callback return-to-wallet();
+
+    /// 0 = My Wallets, 1 = Create New, 2 = Restore Seed, 3 = Watch-Only
+    in-out property <int> mode: 0;
+
+    // Create form
+    in-out property <string> create-name: "Main Wallet";
+    in-out property <int> create-net: 1; // Default Testnet3 for safe first try; Mainnet is one click away
+    in-out property <string> verify-word-1: "";
+    in-out property <string> verify-word-2: "";
+    in-out property <string> create-pass: "";
+    in-out property <string> create-pass-confirm: "";
+
+    // Restore form
+    in-out property <string> restore-name: "Restored Wallet";
+    in-out property <int> restore-net: 1;
+    in-out property <string> restore-seed: "";
+    in-out property <string> restore-birthday: "";
+    in-out property <string> restore-pass: "";
+    in-out property <string> restore-pass-confirm: "";
+
+    // Watch-only form
+    in-out property <string> watch-name: "Watch Wallet";
+    in-out property <int> watch-net: 1;
+    in-out property <string> watch-xpub: "";
+
+    content-width: self.width;
+
+    VerticalLayout {
+        padding: 36px;
+        spacing: 24px;
+        alignment: start;
+
+        // Top utility bar
+        HorizontalLayout {
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 12px;
+                KobanLogo { logo-height: 46px; }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text { text: "Decred Koban"; color: Theme.text-primary; font-size: 22px; font-weight: 700; }
+                    Text { text: "Pure-Rust Sovereign Wallet · Powered by dcr-purse & dcroxide"; color: Theme.text-secondary; font-size: 12px; }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                if has-active-wallet : KobanButton {
+                    label: "← Back to Wallet";
+                    variant: 1;
+                    compact: true;
+                    y: 7px;
+                    clicked => { root.return-to-wallet(); }
+                }
+                Rectangle {
+                    height: 34px;
+                    y: 6px;
+                    border-radius: Theme.radius-md;
+                    background: theme-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    theme-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.set-light-mode(!Theme.light-mode); }
+                    }
+                    HorizontalLayout {
+                        padding-left: 11px; padding-right: 11px; spacing: 6px;
+                        if Theme.light-mode : IconMoon { y: 8px; width: 16px; height: 16px; icon-color: Theme.text-secondary; }
+                        if !Theme.light-mode : IconSun { y: 8px; width: 16px; height: 16px; icon-color: Theme.accent-gold; }
+                        Text {
+                            text: Theme.light-mode ? "Dark" : "Light";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Centered Glassy Launcher Card
+        HorizontalLayout {
+            alignment: center;
+
+            KobanCard {
+                width: min(760px, root.width - 72px);
+                gold-accent: true;
+
+                VerticalLayout {
+                    padding: 28px;
+                    spacing: 20px;
+
+                    // Mode tabs
+                    HorizontalLayout {
+                        alignment: space-between;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            FilterChip { label: "My Wallets"; active: mode == 0; clicked => { mode = 0; } }
+                            FilterChip { label: "Create New"; active: mode == 1; clicked => { mode = 1; } }
+                            FilterChip { label: "Restore Seed"; active: mode == 2; clicked => { mode = 2; } }
+                            FilterChip { label: "Watch-Only"; active: mode == 3; clicked => { mode = 3; } }
+                        }
+
+                        KobanButton {
+                            label: "Interactive Demo";
+                            variant: 2;
+                            compact: true;
+                            clicked => { root.open-demo(); }
+                        }
+                    }
+
+                    if status-error != "" : Rectangle {
+                        border-radius: Theme.radius-md;
+                        background: Theme.accent-danger-soft;
+                        border-width: 1px;
+                        border-color: Theme.accent-danger;
+                        HorizontalLayout {
+                            padding: 12px;
+                            Text {
+                                text: status-error;
+                                color: Theme.accent-danger;
+                                font-size: 12px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // MODE 0: Discovered Wallets
+                    if mode == 0 : VerticalLayout {
+                        spacing: 14px;
+
+                        if wallets.length == 0 : Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: Theme.bg-elevated;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            VerticalLayout {
+                                padding: 28px;
+                                spacing: 12px;
+                                alignment: center;
+                                Text {
+                                    text: "No local wallets yet";
+                                    color: Theme.text-primary;
+                                    font-size: 16px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "Create a new Decred wallet in seconds with zero-config SPV sync, restore an existing 33-word seed, or explore the Interactive Demo.";
+                                    color: Theme.text-secondary;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 10px;
+                                    KobanButton {
+                                        label: "Create New Wallet";
+                                        variant: 0;
+                                        clicked => { root.mode = 1; }
+                                    }
+                                    KobanButton {
+                                        label: "Restore from Seed";
+                                        variant: 1;
+                                        clicked => { root.mode = 2; }
+                                    }
+                                    KobanButton {
+                                        label: "Explore Demo";
+                                        variant: 1;
+                                        clicked => { root.open-demo(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        for w[idx] in wallets : Rectangle {
+                            height: 64px;
+                            border-radius: Theme.radius-md;
+                            background: w-ta.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+                            border-width: 1px;
+                            border-color: w-ta.has-hover ? Theme.border-gold : Theme.border-subtle;
+                            animate border-color { duration: 140ms; }
+
+                            w-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.open-wallet(idx); }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                alignment: space-between;
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Rectangle {
+                                        width: 10px; height: 10px; border-radius: 5px;
+                                        y: (parent.height - self.height) / 2;
+                                        background: w.network-code == 0 ? Theme.accent-gold : Theme.accent-mint;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text { text: w.name; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                                        Text { text: "wallet.redb · SPV sync"; color: Theme.text-muted; font-size: 11px; }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    if w.watch-only : KobanPill { y: 19px; label: "Watch-Only"; tone: 3; }
+                                    KobanPill {
+                                        y: 19px;
+                                        label: w.network-label;
+                                        tone: w.network-code == 0 ? 1 : (w.network-code == 1 ? 2 : 0);
+                                    }
+                                    KobanButton {
+                                        y: 16px;
+                                        label: "Open";
+                                        variant: 0;
+                                        compact: true;
+                                        clicked => { root.open-wallet(idx); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // MODE 1: Create New Wallet
+                    if mode == 1 : VerticalLayout {
+                        spacing: 14px;
+
+                        HorizontalLayout {
+                            spacing: 14px;
+                            VerticalLayout {
+                                horizontal-stretch: 2;
+                                spacing: 6px;
+                                Text { text: "Wallet Name"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                KobanInput { text <=> root.create-name; placeholder: "Main Wallet"; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Text { text: "Network"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    FilterChip { label: "Mainnet"; active: create-net == 0; clicked => { create-net = 0; } }
+                                    FilterChip { label: "Testnet3"; active: create-net == 1; clicked => { create-net = 1; } }
+                                    FilterChip { label: "Simnet"; active: create-net == 2; clicked => { create-net = 2; } }
+                                }
+                            }
+                        }
+
+                        // 33-Word Recovery Seed Card
+                        Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: Theme.bg-input;
+                            border-width: 1px;
+                            border-color: Theme.border-gold;
+
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "33-Word Recovery Seed (write down offline)"; color: Theme.accent-gold; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                                    KobanButton {
+                                        label: "Regenerate";
+                                        variant: 1;
+                                        compact: true;
+                                        clicked => { root.regenerate-seed(); }
+                                    }
+                                }
+                                Text {
+                                    text: root.generated-mnemonic;
+                                    color: Theme.text-primary;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Quick 2-word confirmation quiz
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Text { text: "Confirm Word #" + verify-idx-1; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                KobanInput { text <=> root.verify-word-1; placeholder: "Type word #" + verify-idx-1; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Text { text: "Confirm Word #" + verify-idx-2; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                KobanInput { text <=> root.verify-word-2; placeholder: "Type word #" + verify-idx-2; }
+                            }
+                        }
+
+                        // Private Passphrase
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Text { text: "Private Passphrase (encrypts spending keys)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                KobanInput { text <=> root.create-pass; placeholder: "Enter passphrase"; password: true; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Text { text: "Confirm Passphrase"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                KobanInput { text <=> root.create-pass-confirm; placeholder: "Re-enter passphrase"; password: true; }
+                            }
+                        }
+
+                        KobanButton {
+                            label: "Create Wallet & Start SPV Sync";
+                            variant: 0;
+                            clicked => {
+                                root.create-wallet(
+                                    root.create-name,
+                                    root.create-net,
+                                    root.verify-word-1,
+                                    root.verify-word-2,
+                                    root.create-pass,
+                                    root.create-pass-confirm
+                                );
+                            }
+                        }
+                    }
+
+                    // MODE 2: Restore Wallet from Seed
+                    if mode == 2 : VerticalLayout {
+                        spacing: 14px;
+
+                        HorizontalLayout {
+                            spacing: 14px;
+                            VerticalLayout {
+                                horizontal-stretch: 2;
+                                spacing: 6px;
+                                Text { text: "Wallet Name"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                KobanInput { text <=> root.restore-name; placeholder: "Restored Wallet"; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Text { text: "Network"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    FilterChip { label: "Mainnet"; active: restore-net == 0; clicked => { restore-net = 0; } }
+                                    FilterChip { label: "Testnet3"; active: restore-net == 1; clicked => { restore-net = 1; } }
+                                    FilterChip { label: "Simnet"; active: restore-net == 2; clicked => { restore-net = 2; } }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: "33-Word PGP Mnemonic or 64-Character Hex Seed"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                            KobanInput { text <=> root.restore-seed; placeholder: "Paste 33 words separated by spaces or hex seed..."; }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: "Birthday Block Height (Optional — speeds up initial SPV rescan)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                            KobanInput { text <=> root.restore-birthday; placeholder: "Leave blank to scan from genesis (e.g. 950000)"; }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Text { text: "New Private Passphrase"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                KobanInput { text <=> root.restore-pass; placeholder: "Enter passphrase"; password: true; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Text { text: "Confirm Passphrase"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                KobanInput { text <=> root.restore-pass-confirm; placeholder: "Re-enter passphrase"; password: true; }
+                            }
+                        }
+
+                        KobanButton {
+                            label: "Restore Wallet & Discover Accounts";
+                            variant: 0;
+                            clicked => {
+                                root.restore-wallet(
+                                    root.restore-name,
+                                    root.restore-net,
+                                    root.restore-seed,
+                                    root.restore-birthday,
+                                    root.restore-pass,
+                                    root.restore-pass-confirm
+                                );
+                            }
+                        }
+                    }
+
+                    // MODE 3: Watch-Only Wallet
+                    if mode == 3 : VerticalLayout {
+                        spacing: 14px;
+
+                        HorizontalLayout {
+                            spacing: 14px;
+                            VerticalLayout {
+                                horizontal-stretch: 2;
+                                spacing: 6px;
+                                Text { text: "Wallet Name"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                KobanInput { text <=> root.watch-name; placeholder: "Watch Wallet"; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Text { text: "Network"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    FilterChip { label: "Mainnet"; active: watch-net == 0; clicked => { watch-net = 0; } }
+                                    FilterChip { label: "Testnet3"; active: watch-net == 1; clicked => { watch-net = 1; } }
+                                    FilterChip { label: "Simnet"; active: watch-net == 2; clicked => { watch-net = 2; } }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: "Account Extended Public Key (dpub / tpub)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                            KobanInput { text <=> root.watch-xpub; placeholder: "dpub... or tpub..."; }
+                        }
+
+                        KobanButton {
+                            label: "Create Watch-Only Wallet";
+                            variant: 0;
+                            clicked => {
+                                root.create-watch-only(root.watch-name, root.watch-net, root.watch-xpub);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

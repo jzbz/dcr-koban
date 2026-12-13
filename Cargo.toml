@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+authors = ["The Decred Koban developers"]
+edition = "2024"
+rust-version = "1.100.1"
+license = "ISC"
+repository = "https://github.com/jzbz/dcr-koban"
+
+[workspace.dependencies]
+koban-core = { path = "crates/koban-core" }
+koban-ui = { path = "crates/koban-ui" }
+
+# Decred primitives (exact rev pinned by dcr-purse to avoid duplicate crates)
+dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+
+# Pure-Rust Decred wallet stack (dcr-purse master)
+purse-config = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-ctx = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-dcrutil = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-loader = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-logging = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-p2p = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-seed = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-spv = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-store = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-udb = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-wallet = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+
+crossbeam-channel = "0.5"
+slint = "1.19.1"
+slint-build = "1.19.1"
+zeroize = "1.9"
+
+# Keep scrypt, argon2, redb, and secp256k1 fast in dev builds (mirrors dcr-purse).
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+debug = "line-tables-only"
+panic = "abort"
+
+[profile.dist]
+inherits = "release"
+strip = "debuginfo"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

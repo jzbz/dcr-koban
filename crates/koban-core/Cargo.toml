@@ -1,0 +1,30 @@
+[package]
+name = "koban-core"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core wallet domain model, automation orchestrator, and backend abstraction for Decred Koban"
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+dcroxide-chaincfg.workspace = true
+dcroxide-txscript.workspace = true
+dcroxide-wire.workspace = true
+purse-config.workspace = true
+purse-ctx.workspace = true
+purse-dcrutil.workspace = true
+purse-loader.workspace = true
+purse-logging.workspace = true
+purse-p2p.workspace = true
+purse-seed.workspace = true
+purse-spv.workspace = true
+purse-store.workspace = true
+purse-udb.workspace = true
+purse-wallet.workspace = true
+zeroize.workspace = true

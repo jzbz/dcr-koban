@@ -1,0 +1,146 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../tokens.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput } from "../components.slint";
+
+export component ToolsView inherits ScrollView {
+    in property <string> last-backup-label: "Verified today · BLAKE-256 OK";
+
+    callback run-verified-backup();
+    callback validate-address(string);
+    callback sign-message(string, string);
+    callback optimize-utxos();
+
+    in-out property <string> validate-input: "";
+    in-out property <string> sign-addr-input: "";
+    in-out property <string> sign-msg-input: "";
+
+    content-width: self.width;
+
+    VerticalLayout {
+        padding: 28px;
+        spacing: 20px;
+        alignment: start;
+
+        // Verified Live Backup Card
+        KobanCard {
+            gold-accent: true;
+
+            HorizontalLayout {
+                padding: 22px;
+                spacing: 16px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "Live Verified Database Backup"; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                        KobanPill { label: root.last-backup-label; tone: 2; show-dot: true; }
+                    }
+                    Text {
+                        text: "Creates a compacted atomic wallet.redb snapshot via purse-store and verifies its full BLAKE-256 digest — preserving account names, VSP records, and voting preferences.";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                KobanButton {
+                    label: "Backup & Verify Now";
+                    variant: 0;
+                    clicked => { root.run-verified-backup(); }
+                }
+            }
+        }
+
+        // 2-column utilities grid
+        HorizontalLayout {
+            spacing: 16px;
+
+            // Validate Address
+            KobanCard {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    Text { text: "Validate Address"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                    Text {
+                        text: "Check Decred address checksum, network, script type, and wallet ownership.";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    KobanInput {
+                        text <=> root.validate-input;
+                        placeholder: "Ds... or Dk...";
+                    }
+                    KobanButton {
+                        label: "Validate";
+                        variant: 1;
+                        clicked => { root.validate-address(root.validate-input); }
+                    }
+                }
+            }
+
+            // UTXO Consolidation
+            KobanCard {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    Text { text: "UTXO Optimizer"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                    Text {
+                        text: "Consolidate fragmented small outputs cleanly using Wallet::consolidate to reduce future send fees.";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    KobanPill { label: "UTXO Health: Optimal (12 UTXOs)"; tone: 2; }
+                    KobanButton {
+                        label: "Consolidate Small UTXOs";
+                        variant: 1;
+                        clicked => { root.optimize-utxos(); }
+                    }
+                }
+            }
+        }
+
+        // Sign & Verify Message
+        KobanCard {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                Text { text: "Sign Message"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                Text {
+                    text: "Prove ownership of any wallet address with a compact ECDSA signature compatible with dcrwallet & Decrediton.";
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    KobanInput {
+                        horizontal-stretch: 1;
+                        text <=> root.sign-addr-input;
+                        placeholder: "Wallet address (Ds...)";
+                    }
+                    KobanInput {
+                        horizontal-stretch: 2;
+                        text <=> root.sign-msg-input;
+                        placeholder: "Message to sign...";
+                    }
+                    KobanButton {
+                        label: "Sign";
+                        variant: 0;
+                        clicked => { root.sign-message(root.sign-addr-input, root.sign-msg-input); }
+                    }
+                }
+            }
+        }
+    }
+}

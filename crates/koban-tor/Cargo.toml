@@ -1,0 +1,12 @@
+[package]
+name = "koban-tor"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embedded Arti Tor client and authenticated loopback SOCKS5 bridge for Decred Koban"
+
+[lints]
+workspace = true

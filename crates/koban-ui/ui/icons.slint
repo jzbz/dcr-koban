@@ -1,0 +1,101 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+import { Theme } from "tokens.slint";
+
+/// Crisp SVG oval gold Koban coin embossed with the canonical Decred symbol.
+export component KobanLogo inherits Rectangle {
+    in property <length> logo-height: 38px;
+    width: logo-height * 48 / 56;
+    height: logo-height;
+    background: transparent;
+
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: @image-url("../assets/icons/koban-logo.svg");
+        image-fit: contain;
+    }
+}
+
+/// Crisp HiDPI vector icon tinted via Slint's built-in resvg renderer.
+export component SvgIcon inherits Image {
+    in property <color> icon-color: Theme.text-secondary;
+    width: 18px;
+    height: 18px;
+    image-fit: contain;
+    colorize: icon-color;
+}
+
+export component IconOverview inherits SvgIcon {
+    source: @image-url("../assets/icons/overview.svg");
+}
+
+export component IconTransactions inherits SvgIcon {
+    source: @image-url("../assets/icons/transactions.svg");
+}
+
+export component IconPrivacy inherits SvgIcon {
+    source: @image-url("../assets/icons/privacy.svg");
+}
+
+export component IconStaking inherits SvgIcon {
+    source: @image-url("../assets/icons/staking.svg");
+}
+
+export component IconGovernance inherits SvgIcon {
+    source: @image-url("../assets/icons/governance.svg");
+}
+
+export component IconAccounts inherits SvgIcon {
+    source: @image-url("../assets/icons/accounts.svg");
+}
+
+export component IconTools inherits SvgIcon {
+    source: @image-url("../assets/icons/tools.svg");
+}
+
+export component IconSettings inherits SvgIcon {
+    source: @image-url("../assets/icons/settings.svg");
+}
+
+export component IconLock inherits SvgIcon {
+    source: @image-url("../assets/icons/lock.svg");
+}
+
+export component IconUnlock inherits SvgIcon {
+    source: @image-url("../assets/icons/unlock.svg");
+}
+
+export component IconEye inherits SvgIcon {
+    source: @image-url("../assets/icons/eye.svg");
+}
+
+export component IconEyeOff inherits SvgIcon {
+    source: @image-url("../assets/icons/eye-off.svg");
+}
+
+export component IconSun inherits SvgIcon {
+    source: @image-url("../assets/icons/sun.svg");
+}
+
+export component IconMoon inherits SvgIcon {
+    source: @image-url("../assets/icons/moon.svg");
+}
+
+export component IconReceived inherits SvgIcon {
+    source: @image-url("../assets/icons/arrow-down-left.svg");
+}
+
+export component IconSent inherits SvgIcon {
+    source: @image-url("../assets/icons/arrow-up-right.svg");
+}
+
+export component IconShuffle inherits SvgIcon {
+    source: @image-url("../assets/icons/shuffle.svg");
+}
+
+export component IconTicket inherits SvgIcon {
+    source: @image-url("../assets/icons/ticket.svg");
+}

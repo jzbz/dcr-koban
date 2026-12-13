@@ -1,0 +1,322 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../tokens.slint";
+import { TxRow } from "../types.slint";
+import { KobanCard, KobanButton, KobanPill, KobanToggle } from "../components.slint";
+
+export component PrivacyView inherits ScrollView {
+    in-out property <bool> auto-mix-enabled: true;
+    in property <bool> mix-paused: false;
+    in property <int> privacy-pct: 94;
+    in property <string> mixed-balance: "4,028.20 DCR";
+    in property <string> unmixed-balance: "257.20 DCR";
+    in property <string> epoch-label: "Epoch #492,014";
+    in property <string> mixpool-status: "P2P Mixpool Connected · 18 peers in current round · Next epoch in 02:14";
+    in property <[TxRow]> transactions;
+
+    callback toggle-auto-mix();
+    callback toggle-pause();
+
+    property <bool> show-mapping: false;
+
+    content-width: self.width;
+
+    VerticalLayout {
+        padding: 28px;
+        spacing: 20px;
+        alignment: start;
+
+        // Top master control bar
+        HorizontalLayout {
+            alignment: space-between;
+            Text {
+                text: "One-click CoinJoin privacy powered by pure-Rust StakeShuffle (sntrup4591761 + purse-mixsolver).";
+                color: Theme.text-secondary;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                KobanPill {
+                    label: (auto-mix-enabled && !mix-paused) ? "Auto-Mix: Active" : "Auto-Mix: Paused";
+                    tone: (auto-mix-enabled && !mix-paused) ? 2 : 0;
+                    show-dot: true;
+                    y: 4px;
+                }
+                KobanToggle {
+                    checked <=> root.auto-mix-enabled;
+                    accent: 1;
+                    y: 4px;
+                    toggled => { root.toggle-auto-mix(); }
+                }
+            }
+        }
+
+        // Hero Privacy Ring + Automatic Routing Card
+        KobanCard {
+            HorizontalLayout {
+                padding: 24px;
+                spacing: 28px;
+
+                // Left: Radial Progress Ring + Mixed/Unmixed figures
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 24px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 132px;
+                        height: 132px;
+
+                        Path {
+                            width: 132px; height: 132px;
+                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 132; viewbox-height: 132;
+                            stroke: Theme.bg-elevated;
+                            stroke-width: 10px;
+                            fill: transparent;
+                            commands: "M 66 10 A 56 56 0 1 1 65.99 10";
+                        }
+
+                        Path {
+                            width: 132px; height: 132px;
+                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 132; viewbox-height: 132;
+                            stroke: Theme.accent-mint;
+                            stroke-width: 10px;
+                            fill: transparent;
+                            commands: "M 66 10 A 56 56 0 1 1 36 18.6";
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: privacy-pct + "%";
+                                color: Theme.text-primary;
+                                font-size: 28px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "Private Balance";
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 14px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Rectangle { width: 10px; height: 10px; border-radius: 5px; y: 6px; background: Theme.accent-mint; }
+                            Text { text: mixed-balance; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
+                            Text { text: "Mixed"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Rectangle { width: 10px; height: 10px; border-radius: 5px; y: 6px; background: Theme.accent-gold; }
+                            Text { text: unmixed-balance; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
+                            Text { text: "Unmixed"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                        }
+                    }
+                }
+
+                Rectangle { width: 1px; background: Theme.border-subtle; }
+
+                // Right: Automatic Routing summary
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 10px;
+                    alignment: center;
+
+                    Text { text: "Automatic Routing"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        KobanPill { label: "Receive → Unmixed Account"; tone: 0; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        KobanPill { label: "Spend & Stake → Mixed Account"; tone: 2; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        KobanPill { label: "Change → Auto-Remix"; tone: 0; }
+                    }
+
+                    TouchArea {
+                        height: 22px;
+                        mouse-cursor: pointer;
+                        clicked => { root.show-mapping = !root.show-mapping; }
+                        Text {
+                            text: show-mapping ? "Hide account mapping ▴" : "Advanced account mapping ▾";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                        }
+                    }
+
+                    if show-mapping : Text {
+                        text: "Mixed: mixed (#1) · Unmixed/Change: unmixed (#2) · Split limit: 20 outputs · Pure P2P mixpool.";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        // Live Mix Epoch 4-Step Visualizer
+        KobanCard {
+            VerticalLayout {
+                padding: 22px;
+                spacing: 18px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "Live Mix Epoch"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                    Text { text: epoch-label; color: Theme.text-muted; font-size: 13px; vertical-alignment: center; }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    // Step 1
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 28px; height: 28px; border-radius: 14px;
+                                background: Theme.accent-mint;
+                                Text { text: "✓"; color: #080B12; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        Text { text: "1. Queue"; color: Theme.text-primary; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
+                        Text { text: "Completed"; color: Theme.text-muted; font-size: 11px; horizontal-alignment: center; }
+                    }
+
+                    // Connector
+                    Rectangle { horizontal-stretch: 1; height: 2px; y: 13px; background: Theme.accent-mint; }
+
+                    // Step 2
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 28px; height: 28px; border-radius: 14px;
+                                background: Theme.accent-mint;
+                                Text { text: "✓"; color: #080B12; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        Text { text: "2. Pairings"; color: Theme.text-primary; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
+                        Text { text: "Completed"; color: Theme.text-muted; font-size: 11px; horizontal-alignment: center; }
+                    }
+
+                    // Connector
+                    Rectangle { horizontal-stretch: 1; height: 2px; y: 13px; background: Theme.accent-mint; }
+
+                    // Step 3 (Active)
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 28px; height: 28px; border-radius: 14px;
+                                background: mix-paused ? Theme.bg-elevated : Theme.accent-mint-soft;
+                                border-width: 2px;
+                                border-color: mix-paused ? Theme.border-strong : Theme.accent-mint;
+                                Rectangle {
+                                    x: 8px; y: 8px; width: 12px; height: 12px; border-radius: 6px;
+                                    background: mix-paused ? Theme.text-muted : Theme.accent-mint;
+                                }
+                            }
+                        }
+                        Text { text: "3. Mix Round"; color: Theme.text-primary; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
+                        Text { text: mix-paused ? "Paused" : "Active"; color: mix-paused ? Theme.text-muted : Theme.accent-mint; font-size: 11px; horizontal-alignment: center; }
+                    }
+
+                    // Connector
+                    Rectangle { horizontal-stretch: 1; height: 2px; y: 13px; background: Theme.border-subtle; }
+
+                    // Step 4
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 28px; height: 28px; border-radius: 14px;
+                                background: Theme.bg-elevated;
+                                border-width: 1px;
+                                border-color: Theme.border-strong;
+                            }
+                        }
+                        Text { text: "4. Broadcast"; color: Theme.text-secondary; font-size: 13px; font-weight: 500; horizontal-alignment: center; }
+                        Text { text: "Pending"; color: Theme.text-muted; font-size: 11px; horizontal-alignment: center; }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            width: 8px; height: 8px; border-radius: 4px;
+                            y: 12px;
+                            background: mix-paused ? Theme.text-muted : Theme.accent-mint;
+                        }
+                        Text { text: mixpool-status; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                    }
+                    KobanButton {
+                        label: mix-paused ? "Resume" : "Pause";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.toggle-pause(); }
+                    }
+                }
+            }
+        }
+
+        // Recent CoinJoin Mixes
+        KobanCard {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                Text { text: "Recent CoinJoin Mixes"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+
+                for tx in transactions : Rectangle {
+                    if tx.kind-code == 4 : Rectangle {
+                        height: 46px;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text { horizontal-stretch: 2; text: tx.timestamp; color: Theme.text-secondary; font-size: 13px; vertical-alignment: center; }
+                            HorizontalLayout {
+                                horizontal-stretch: 2;
+                                alignment: start;
+                                KobanPill { y: 11px; label: "CoinJoin Mix"; tone: 2; }
+                            }
+                            Text { horizontal-stretch: 2; text: tx.counterparty; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                            Text { horizontal-stretch: 2; text: tx.amount-label; color: Theme.text-primary; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                            Text { horizontal-stretch: 2; text: tx.short-txid; color: Theme.text-muted; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

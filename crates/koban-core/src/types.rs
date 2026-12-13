@@ -1,0 +1,560 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+//! Strongly typed domain models shared across Decred Koban crates.
+
+use std::fmt;
+
+/// Number of atoms in one Decred (`1 DCR = 100_000_000 atoms`).
+pub const ATOMS_PER_DCR: i64 = 100_000_000;
+
+/// Exact fixed-point Decred quantity represented in atoms (`10^-8 DCR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct Atoms(pub i64);
+
+impl Atoms {
+    /// Zero atoms.
+    pub const ZERO: Self = Self(0);
+
+    /// Constructs an [`Atoms`] value from whole DCR and fractional hundredths
+    /// (useful for deterministic fixtures and tests).
+    #[must_use]
+    pub const fn from_dcr_cents(whole_dcr: i64, cents: i64) -> Self {
+        Self(whole_dcr * ATOMS_PER_DCR + cents * (ATOMS_PER_DCR / 100))
+    }
+
+    /// Parses a decimal DCR string (e.g. `"25"`, `"25.5"`, `"0.00012"`) into
+    /// exact [`Atoms`] without floating-point rounding.
+    ///
+    /// # Errors
+    /// Returns an error message if the string is empty, negative, malformed,
+    /// has more than 8 decimal places, or overflows `i64`.
+    pub fn parse_dcr(input: &str) -> Result<Self, &'static str> {
+        let trimmed = input.trim().replace(',', "");
+        if trimmed.is_empty() {
+            return Err("amount is empty");
+        }
+        if trimmed.starts_with('-') {
+            return Err("amount must be non-negative");
+        }
+        let cleaned = trimmed.strip_prefix('+').unwrap_or(&trimmed);
+        let (whole_str, frac_str) = match cleaned.split_once('.') {
+            Some((w, f)) => (w, f),
+            None => (cleaned, ""),
+        };
+        if frac_str.len() > 8 {
+            return Err("amount has more than 8 decimal places");
+        }
+        if (whole_str.is_empty() && frac_str.is_empty())
+            || !whole_str.bytes().all(|b| b.is_ascii_digit())
+            || !frac_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err("invalid numeric amount");
+        }
+        let whole: i64 = if whole_str.is_empty() {
+            0
+        } else {
+            whole_str.parse().map_err(|_| "amount overflows range")?
+        };
+        let mut frac_padded = String::with_capacity(8);
+        frac_padded.push_str(frac_str);
+        while frac_padded.len() < 8 {
+            frac_padded.push('0');
+        }
+        let frac: i64 = frac_padded.parse().map_err(|_| "invalid fractional part")?;
+        let total = whole
+            .checked_mul(ATOMS_PER_DCR)
+            .and_then(|w| w.checked_add(frac))
+            .ok_or("amount overflows range")?;
+        Ok(Self(total))
+    }
+
+    /// Formats the quantity with thousands separators and two decimal places
+    /// (e.g. `"4,285.40"`), matching hero balance and summary cards.
+    #[must_use]
+    pub fn format_short(self) -> String {
+        let neg = self.0 < 0;
+        let abs = self.0.unsigned_abs();
+        let whole = abs / (ATOMS_PER_DCR as u64);
+        let rem = (abs % (ATOMS_PER_DCR as u64)) / 1_000_000;
+        let whole_sep = format_with_commas(whole);
+        if neg {
+            format!("-{whole_sep}.{rem:02}")
+        } else {
+            format!("{whole_sep}.{rem:02}")
+        }
+    }
+
+    /// Formats the quantity with up to 4 decimal places for ledger precision.
+    #[must_use]
+    pub fn format_ledger(self) -> String {
+        let neg = self.0 < 0;
+        let abs = self.0.unsigned_abs();
+        let whole = abs / (ATOMS_PER_DCR as u64);
+        let rem = (abs % (ATOMS_PER_DCR as u64)) / 10_000;
+        let whole_sep = format_with_commas(whole);
+        if neg {
+            format!("-{whole_sep}.{rem:04}")
+        } else {
+            format!("{whole_sep}.{rem:04}")
+        }
+    }
+
+    /// Approximate fiat string given a USD-per-DCR rate in whole cents.
+    #[must_use]
+    pub fn format_usd_approx(self, usd_cents_per_dcr: i64) -> String {
+        let total_cents =
+            (i128::from(self.0.unsigned_abs()) * i128::from(usd_cents_per_dcr.unsigned_abs()))
+                / i128::from(ATOMS_PER_DCR as u64);
+        let dollars = (total_cents / 100) as u64;
+        let cents = (total_cents % 100) as u64;
+        format!("${}.{cents:02} USD", format_with_commas(dollars))
+    }
+}
+
+impl fmt::Display for Atoms {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} DCR", self.format_short())
+    }
+}
+
+fn format_with_commas(value: u64) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Active theme palette for Decred Koban.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    /// Obsidian & Koban Gold dark theme (default).
+    ObsidianGold,
+    /// Washi & Ink warm light theme.
+    WashiInk,
+}
+
+/// Synchronization backend mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncBackendMode {
+    /// Embedded lightweight SPV peer sync (`purse-spv`, default).
+    Spv,
+    /// Managed local `dcroxide` full node via pipe IPC (`koban-node`).
+    ManagedDcroxide,
+    /// External `dcroxide` or `dcrd` node over TLS WebSocket JSON-RPC.
+    ExternalRpc,
+}
+
+/// Network privacy transport mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TorMode {
+    /// Direct network connections.
+    Direct,
+    /// Built-in pure-Rust Tor via Arti (`koban-tor`) with loopback SOCKS5 bridge.
+    BuiltInArti,
+    /// External SOCKS5 proxy (e.g. system `tor` on `127.0.0.1:9050`).
+    ExternalSocks5,
+}
+
+/// Portfolio balance breakdown in exact atoms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BalanceSummary {
+    /// Immediately spendable confirmed funds.
+    pub spendable: Atoms,
+    /// Funds locked in live or immature staking tickets.
+    pub staked: Atoms,
+    /// Funds currently immature or queued for StakeShuffle mixing.
+    pub mixing_immature: Atoms,
+    /// Portion of wallet funds residing in the mixed (private) account.
+    pub mixed: Atoms,
+    /// Portion of wallet funds residing in unmixed accounts.
+    pub unmixed: Atoms,
+}
+
+impl BalanceSummary {
+    /// Total wallet balance across spendable, staked, and immature buckets.
+    #[must_use]
+    pub const fn total(&self) -> Atoms {
+        Atoms(self.spendable.0 + self.staked.0 + self.mixing_immature.0)
+    }
+
+    /// Integer percentage (`0..=100`) of wallet funds that are StakeShuffle-mixed.
+    #[must_use]
+    pub fn privacy_percent(&self) -> u8 {
+        let denom = self.mixed.0.saturating_add(self.unmixed.0);
+        if denom <= 0 {
+            return 0;
+        }
+        let num = i128::from(self.mixed.0.max(0)) * 100 + i128::from(denom) / 2;
+        let pct = num / i128::from(denom);
+        pct.clamp(0, 100) as u8
+    }
+}
+
+/// Classification of a wallet transaction row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxKind {
+    /// Incoming regular transfer.
+    Received,
+    /// Outgoing regular transfer.
+    Sent,
+    /// Staking ticket purchase (`SSTx`).
+    TicketPurchase,
+    /// Staking ticket vote reward (`SSGen`).
+    TicketVote,
+    /// StakeShuffle CoinJoin privacy mix.
+    CoinJoinMix,
+    /// Internal account-to-account transfer.
+    SelfTransfer,
+}
+
+/// Single transaction entry displayed in the dashboard and history ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxRecord {
+    /// Transaction hash (display string).
+    pub txid: String,
+    /// Short truncated hash for compact rows.
+    pub short_txid: String,
+    /// Transaction category.
+    pub kind: TxKind,
+    /// Signed net amount change (`+` credit, `-` debit, `0` or mixed volume for CoinJoin).
+    pub amount: Atoms,
+    /// Transaction fee in atoms.
+    pub fee: Atoms,
+    /// Human-readable timestamp.
+    pub timestamp: String,
+    /// Associated account label (`Mixed`, `Unmixed`, `Staking`, `Default`).
+    pub account: String,
+    /// Confirmation count (`0` means unconfirmed/pending).
+    pub confirmations: u32,
+    /// Block height if mined.
+    pub block_height: Option<u32>,
+    /// Optional recipient or source summary.
+    pub counterparty: String,
+}
+
+/// Lifecycle status of a staking ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketStatus {
+    /// Ticket is live in the staking pool awaiting vote selection.
+    Live,
+    /// Ticket is mined and maturing (256 blocks on mainnet).
+    Immature,
+    /// Ticket was selected and voted.
+    Voted,
+    /// Ticket missed or expired and was revoked.
+    Revoked,
+}
+
+/// Single ticket entry in the Staking Hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketRecord {
+    /// Truncated ticket hash.
+    pub short_hash: String,
+    /// Full ticket hash.
+    pub full_hash: String,
+    /// Ticket lifecycle state.
+    pub status: TicketStatus,
+    /// Purchase price in atoms.
+    pub purchase_price: Atoms,
+    /// Assigned VSP hostname (or `"Solo"`).
+    pub vsp_host: String,
+    /// Whether VSP fee payment is confirmed.
+    pub fee_paid: bool,
+    /// Human-readable age (e.g. `"4d"`).
+    pub age: String,
+}
+
+/// Active StakeShuffle epoch stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MixEpochStage {
+    /// Waiting / collecting unmixed outputs into the queue.
+    Queue,
+    /// Pairing outputs with P2P peers in the mixpool.
+    Pairings,
+    /// Running the StakeShuffle cryptographic mix round (`sntrup` + `purse-mixsolver`).
+    MixRound,
+    /// Signing and broadcasting the CoinJoin transaction.
+    Broadcast,
+}
+
+/// Live StakeShuffle privacy mixer telemetry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MixStatus {
+    /// Whether automatic continuous mixing is enabled.
+    pub enabled: bool,
+    /// Whether mixing is temporarily paused.
+    pub paused: bool,
+    /// Current epoch number.
+    pub epoch_number: u64,
+    /// Current stage within the active epoch.
+    pub stage: MixEpochStage,
+    /// Number of peers participating in the active round.
+    pub active_peers: u32,
+    /// Countdown string until next epoch (e.g. `"02:14"`).
+    pub next_epoch_in: String,
+    /// Name of the mixed output account.
+    pub mixed_account: String,
+    /// Name of the unmixed receive/change account.
+    pub unmixed_account: String,
+    /// Whether ticket/send change is automatically remixed.
+    pub mix_change: bool,
+}
+
+/// Automated staking configuration and live metrics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StakingConfig {
+    /// Whether the automated ticket buyer is active.
+    pub auto_staking_enabled: bool,
+    /// Minimum spendable DCR reserve kept liquid.
+    pub liquid_reserve: Atoms,
+    /// Current ticket price on the network.
+    pub current_ticket_price: Atoms,
+    /// Countdown to next stake difficulty window.
+    pub next_window_in: String,
+    /// Cumulative staking rewards earned.
+    pub total_rewards: Atoms,
+    /// Estimated annual yield string (e.g. `"6.4%"`).
+    pub est_apy: String,
+    /// Auto-selected or user-pinned VSP host.
+    pub active_vsp_host: String,
+    /// VSP fee percentage string (e.g. `"1.5%"`).
+    pub active_vsp_fee: String,
+    /// VSP uptime string (e.g. `"99.98%"`).
+    pub active_vsp_uptime: String,
+    /// Whether Koban automatically chooses the healthiest low-fee VSP.
+    pub auto_vsp: bool,
+}
+
+/// Status of a Politeia governance proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalStatus {
+    /// Currently open for stakeholder ticket voting.
+    VotingActive,
+    /// Approved by stakeholders.
+    Approved,
+    /// Rejected by stakeholders.
+    Rejected,
+    /// Open for public discussion prior to vote start.
+    PreVote,
+}
+
+/// User vote choice on a proposal, agenda, or treasury spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoteChoice {
+    /// Not yet voted / abstain.
+    Abstain,
+    /// Approve / Yes.
+    Yes,
+    /// Reject / No.
+    No,
+}
+
+/// Politeia proposal model displayed in the Governance view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GovernanceProposal {
+    /// Short proposal token.
+    pub token: String,
+    /// Proposal title.
+    pub title: String,
+    /// Author handle.
+    pub author: String,
+    /// Requested budget label (e.g. `"$85,000"`).
+    pub budget: String,
+    /// Current proposal lifecycle status.
+    pub status: ProposalStatus,
+    /// Time remaining or completion label (e.g. `"4d left"`).
+    pub time_label: String,
+    /// Clean multi-paragraph summary.
+    pub summary: String,
+    /// Yes vote percentage in tenths of a percent (`784` = `78.4%`).
+    pub yes_tenths: u16,
+    /// Quorum turnout percentage in tenths of a percent (`342` = `34.2%`).
+    pub quorum_tenths: u16,
+    /// Required quorum threshold in tenths of a percent (`200` = `20.0%`).
+    pub quorum_required_tenths: u16,
+    /// Number of wallet tickets eligible to vote on this proposal.
+    pub eligible_tickets: u32,
+    /// User's cast vote choice (if voted).
+    pub user_vote: VoteChoice,
+}
+
+/// On-chain consensus rule upgrade agenda.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsensusAgenda {
+    /// Short agenda identifier (e.g. `"DCP0012"`).
+    pub id: String,
+    /// Human-readable title.
+    pub title: String,
+    /// Concise description of the consensus change.
+    pub description: String,
+    /// Agenda deployment status (`Active`, `Voting`, `Defined`).
+    pub status: String,
+    /// Wallet's configured vote preference.
+    pub choice: VoteChoice,
+}
+
+/// On-chain decentralized treasury spend (`tspend`) item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreasurySpend {
+    /// Truncated `tspend` transaction hash.
+    pub hash: String,
+    /// Human-readable label.
+    pub label: String,
+    /// Requested DCR amount.
+    pub amount: Atoms,
+    /// Remaining voting window.
+    pub expires_in: String,
+    /// Wallet's configured vote preference.
+    pub choice: VoteChoice,
+}
+
+/// Semantic role of a BIP0044 wallet account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountRole {
+    /// Mixed private spending & staking account.
+    Mixed,
+    /// Unmixed receiving & change-remixing account.
+    Unmixed,
+    /// Standard default or custom account.
+    Standard,
+}
+
+/// Wallet account card summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSummary {
+    /// BIP0044 account index.
+    pub index: u32,
+    /// Account display name.
+    pub name: String,
+    /// Semantic automation role.
+    pub role: AccountRole,
+    /// Total balance held in this account.
+    pub total: Atoms,
+    /// Immediately spendable balance.
+    pub spendable: Atoms,
+    /// Extended public key preview (`dpub...`).
+    pub xpub_preview: String,
+    /// Whether hidden from default balance views.
+    pub hidden: bool,
+}
+
+/// Network and privacy settings persisted across sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkPrivacyConfig {
+    /// Synchronization engine (`SPV`, managed `dcroxide`, or external RPC).
+    pub sync_mode: SyncBackendMode,
+    /// Network privacy transport (`Direct`, `BuiltInArti`, or `ExternalSocks5`).
+    pub tor_mode: TorMode,
+    /// Arti bootstrap progress percentage (`0..=100`).
+    pub arti_bootstrap_pct: u8,
+    /// External SOCKS5 proxy address (e.g. `"127.0.0.1:9050"`).
+    pub socks5_addr: String,
+    /// Enable per-connection Tor stream isolation credentials.
+    pub tor_isolation: bool,
+    /// Strict privacy mode: disables optional fiat rates & external explorers.
+    pub strict_privacy: bool,
+    /// Active network label (`Mainnet`, `Testnet3`, `Simnet`).
+    pub network_name: String,
+    /// Number of connected peers.
+    pub peer_count: u32,
+    /// Current synced block height.
+    pub block_height: u32,
+    /// Sync progress percentage (`0..=100`).
+    pub sync_pct: u8,
+    /// Human-readable live synchronization stage (e.g. `"Synced"`, `"Fetching headers"`).
+    pub sync_stage: String,
+    /// Whether the active wallet is watching-only (`dpub...`).
+    pub watch_only: bool,
+}
+
+/// Complete immutable snapshot of wallet state pushed to the UI layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletSnapshot {
+    /// Active wallet name.
+    pub wallet_name: String,
+    /// Whether wallet spending/mixing keys are locked.
+    pub locked: bool,
+    /// Whether balances are masked in the UI.
+    pub hide_balances: bool,
+    /// Active theme.
+    pub theme: ThemeMode,
+    /// Simulated or fetched USD price per DCR in cents (`1500` = `$15.00`).
+    pub usd_cents_per_dcr: i64,
+    /// Portfolio balance summary.
+    pub balances: BalanceSummary,
+    /// Active receive address.
+    pub receive_address: String,
+    /// StakeShuffle privacy status.
+    pub mix: MixStatus,
+    /// Automated staking configuration and telemetry.
+    pub staking: StakingConfig,
+    /// Network & Tor privacy status.
+    pub network: NetworkPrivacyConfig,
+    /// Transaction ledger (newest first).
+    pub transactions: Vec<TxRecord>,
+    /// Owned staking tickets.
+    pub tickets: Vec<TicketRecord>,
+    /// Politeia governance proposals.
+    pub proposals: Vec<GovernanceProposal>,
+    /// On-chain consensus agendas.
+    pub agendas: Vec<ConsensusAgenda>,
+    /// On-chain treasury spends.
+    pub tspends: Vec<TreasurySpend>,
+    /// Wallet accounts.
+    pub accounts: Vec<AccountSummary>,
+    /// Last verified `.redb` backup summary.
+    pub last_backup_label: String,
+}
+
+impl WalletSnapshot {
+    /// Number of active Politeia proposals where the user has eligible tickets
+    /// and has not yet cast a vote.
+    #[must_use]
+    pub fn proposals_needing_vote(&self) -> usize {
+        self.proposals
+            .iter()
+            .filter(|p| {
+                p.status == ProposalStatus::VotingActive
+                    && p.eligible_tickets > 0
+                    && p.user_vote == VoteChoice::Abstain
+            })
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atoms_parse_and_format_exact() {
+        assert_eq!(Atoms::parse_dcr("25").unwrap(), Atoms(2_500_000_000));
+        assert_eq!(Atoms::parse_dcr("25.5").unwrap(), Atoms(2_550_000_000));
+        assert_eq!(Atoms::parse_dcr("0.00012").unwrap(), Atoms(12_000));
+        assert_eq!(Atoms::parse_dcr("4,285.40").unwrap().format_short(), "4,285.40");
+        assert!(Atoms::parse_dcr("-1").is_err());
+        assert!(Atoms::parse_dcr("1.123456789").is_err());
+        assert!(Atoms::parse_dcr("").is_err());
+    }
+
+    #[test]
+    fn balance_privacy_percentage() {
+        let b = BalanceSummary {
+            spendable: Atoms::from_dcr_cents(1120, 40),
+            staked: Atoms::from_dcr_cents(3140, 0),
+            mixing_immature: Atoms::from_dcr_cents(25, 0),
+            mixed: Atoms::from_dcr_cents(4028, 20),
+            unmixed: Atoms::from_dcr_cents(257, 20),
+        };
+        assert_eq!(b.total(), Atoms::from_dcr_cents(4285, 40));
+        assert_eq!(b.privacy_percent(), 94);
+    }
+}

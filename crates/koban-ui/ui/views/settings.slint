@@ -1,0 +1,215 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../tokens.slint";
+import { KobanLogo } from "../icons.slint";
+import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, FilterChip } from "../components.slint";
+
+export component SettingsView inherits ScrollView {
+    /// 0 = SPV, 1 = Managed dcroxide, 2 = External RPC
+    in-out property <int> sync-mode: 0;
+    /// 0 = Direct, 1 = Built-in Tor (Arti), 2 = External SOCKS5
+    in-out property <int> tor-mode: 0;
+    in-out property <string> socks5-addr: "127.0.0.1:9050";
+    in-out property <bool> tor-isolation: true;
+    in-out property <bool> strict-privacy: false;
+
+    callback set-light-mode(bool);
+    callback set-sync-mode(int);
+    callback set-tor-mode(int);
+    callback toggle-strict-privacy();
+
+    content-width: self.width;
+
+    VerticalLayout {
+        padding: 28px;
+        spacing: 20px;
+        alignment: start;
+
+        // Appearance
+        KobanCard {
+            HorizontalLayout {
+                padding: 20px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Appearance"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
+                    Text { text: "Switch between Obsidian & Koban Gold dark mode and Washi & Ink light mode."; color: Theme.text-secondary; font-size: 12px; }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    FilterChip {
+                        label: "Obsidian & Gold (Dark)";
+                        active: !Theme.light-mode;
+                        clicked => { root.set-light-mode(false); }
+                    }
+                    FilterChip {
+                        label: "Washi & Ink (Light)";
+                        active: Theme.light-mode;
+                        clicked => { root.set-light-mode(true); }
+                    }
+                }
+            }
+        }
+
+        // Chain Sync Backend (SPV vs dcroxide)
+        KobanCard {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "Chain Synchronization"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
+                        Text {
+                            text: "SPV is recommended for instant startup and minimal disk usage; opt into a managed dcroxide full node anytime.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                        }
+                    }
+                    KobanPill {
+                        label: sync-mode == 0 ? "purse-spv" : (sync-mode == 1 ? "dcroxide (Managed)" : "External RPC");
+                        tone: 2;
+                        show-dot: true;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    FilterChip { label: "SPV (Default)"; active: sync-mode == 0; clicked => { root.set-sync-mode(0); } }
+                    FilterChip { label: "Managed dcroxide Full Node"; active: sync-mode == 1; clicked => { root.set-sync-mode(1); } }
+                    FilterChip { label: "External dcroxide / dcrd RPC"; active: sync-mode == 2; clicked => { root.set-sync-mode(2); } }
+                }
+            }
+        }
+
+        // Network Privacy: Built-in Tor (Arti) & External SOCKS5
+        KobanCard {
+            gold-accent: tor-mode != 0;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 16px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "Network Privacy & Tor"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
+                        Text {
+                            text: "Activate zero-install built-in Tor (Arti) or route through an external SOCKS5 proxy with stream isolation and fail-closed leak protection.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    KobanPill {
+                        label: tor-mode == 0 ? "Direct" : (tor-mode == 1 ? "Built-in Tor (Arti) · Ready" : "SOCKS5 Proxy");
+                        tone: tor-mode == 0 ? 0 : 2;
+                        show-dot: true;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    FilterChip { label: "Direct"; active: tor-mode == 0; clicked => { root.set-tor-mode(0); } }
+                    FilterChip { label: "Built-in Tor (Arti)"; active: tor-mode == 1; clicked => { root.set-tor-mode(1); } }
+                    FilterChip { label: "External SOCKS5 Proxy"; active: tor-mode == 2; clicked => { root.set-tor-mode(2); } }
+                }
+
+                if tor-mode == 1 : Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding: 14px;
+                        alignment: space-between;
+                        Text {
+                            text: "Embedded pure-Rust Arti client active · Authenticated loopback SOCKS5 bridge · Per-circuit stream isolation across SPV, VSPs, Politeia, and dcroxide.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if tor-mode == 2 : HorizontalLayout {
+                    spacing: 12px;
+                    KobanInput {
+                        width: 240px;
+                        height: 36px;
+                        text <=> root.socks5-addr;
+                        placeholder: "127.0.0.1:9050";
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "Tor Stream Isolation"; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                        KobanToggle {
+                            checked <=> root.tor-isolation;
+                            accent: 1;
+                            y: 6px;
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Strict Privacy Mode"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
+                        Text { text: "Disable optional fiat exchange rates and external block explorer links."; color: Theme.text-secondary; font-size: 12px; }
+                    }
+                    KobanToggle {
+                        checked <=> root.strict-privacy;
+                        accent: 1;
+                        toggled => { root.toggle-strict-privacy(); }
+                    }
+                }
+            }
+        }
+
+        // About & Licensing (pure Decred Koban ISC branding; Slint attribution in README.md)
+        KobanCard {
+            HorizontalLayout {
+                padding: 22px;
+                spacing: 16px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 16px;
+                    KobanLogo { y: 4px; }
+                    VerticalLayout {
+                        spacing: 5px;
+                        Text { text: "Decred Koban"; color: Theme.text-primary; font-size: 16px; font-weight: 700; }
+                        Text {
+                            text: "Version 0.1.0 (Milestone M0 Prototype) · Pure Rust · Powered by dcr-purse & dcroxide";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                        }
+                        Text {
+                            text: "ISC License · Copyright (c) 2026 The Decred Koban developers";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                        }
+                    }
+                }
+
+                KobanPill {
+                    y: 10px;
+                    label: "ISC Open Source";
+                    tone: 1;
+                }
+            }
+        }
+    }
+}

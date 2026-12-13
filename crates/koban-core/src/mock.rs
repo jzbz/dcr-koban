@@ -1,0 +1,717 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+//! Stateful deterministic mock wallet engine powering the Milestone M0
+//! interactive desktop prototype and headless UI test suites.
+//!
+//! Replaced in Milestone M1 by `PurseWalletEngine` backed directly by
+//! `dcr-purse` (`purse-wallet`, `purse-spv`, `purse-rpcsync`, `purse-mixclient`,
+//! `purse-vsp`, `purse-ticketbuyer`).
+
+use crate::types::{
+    AccountRole, AccountSummary, Atoms, BalanceSummary, ConsensusAgenda, GovernanceProposal,
+    MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus, StakingConfig,
+    SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TorMode, TreasurySpend, TxKind,
+    TxRecord, VoteChoice, WalletSnapshot,
+};
+
+const RECEIVE_ADDR_POOL: &[&str] = &[
+    "Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x",
+    "Dsb4n9K7vC2qH5wM8zY1fA6dE3rU7tX2qN9k",
+    "Dsh7m3P5xF9tB2cL6wQ4yV8nR1kG5jZ9eW2a",
+    "Dsk2r8V4nJ6pT9mC3xH7bW5fY2qL8dN4cS6v",
+];
+
+/// Interactive mock engine implementing every user action surfaced in the M0 UI.
+#[derive(Debug, Clone)]
+pub struct MockWalletEngine {
+    snapshot: WalletSnapshot,
+    addr_cursor: usize,
+    tx_counter: u32,
+}
+
+impl Default for MockWalletEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockWalletEngine {
+    /// Creates a new mock engine pre-populated with realistic Decred Koban data.
+    #[must_use]
+    pub fn new() -> Self {
+        let snapshot = WalletSnapshot {
+            wallet_name: "Main Wallet".to_string(),
+            locked: false,
+            hide_balances: false,
+            theme: ThemeMode::ObsidianGold,
+            usd_cents_per_dcr: 1500,
+            balances: BalanceSummary {
+                spendable: Atoms::from_dcr_cents(1120, 40),
+                staked: Atoms::from_dcr_cents(3140, 0),
+                mixing_immature: Atoms::from_dcr_cents(25, 0),
+                mixed: Atoms::from_dcr_cents(4028, 20),
+                unmixed: Atoms::from_dcr_cents(257, 20),
+            },
+            receive_address: RECEIVE_ADDR_POOL[0].to_string(),
+            mix: MixStatus {
+                enabled: true,
+                paused: false,
+                epoch_number: 492_014,
+                stage: MixEpochStage::MixRound,
+                active_peers: 18,
+                next_epoch_in: "02:14".to_string(),
+                mixed_account: "mixed".to_string(),
+                unmixed_account: "unmixed".to_string(),
+                mix_change: true,
+            },
+            staking: StakingConfig {
+                auto_staking_enabled: true,
+                liquid_reserve: Atoms::from_dcr_cents(500, 0),
+                current_ticket_price: Atoms::from_dcr_cents(224, 35),
+                next_window_in: "4h 12m".to_string(),
+                total_rewards: Atoms::from_dcr_cents(84, 62),
+                est_apy: "6.4%".to_string(),
+                active_vsp_host: "dcrvsp.com".to_string(),
+                active_vsp_fee: "1.5%".to_string(),
+                active_vsp_uptime: "99.98%".to_string(),
+                auto_vsp: true,
+            },
+            network: NetworkPrivacyConfig {
+                sync_mode: SyncBackendMode::Spv,
+                tor_mode: TorMode::Direct,
+                arti_bootstrap_pct: 100,
+                socks5_addr: "127.0.0.1:9050".to_string(),
+                tor_isolation: true,
+                strict_privacy: false,
+                network_name: "Mainnet".to_string(),
+                peer_count: 8,
+                block_height: 1_126_408,
+                sync_pct: 100,
+                sync_stage: "Synced".to_string(),
+                watch_only: false,
+            },
+            transactions: vec![
+                TxRecord {
+                    txid: "9a4f7c2b1e8d3a5f6c9b0e4d2a8c1f7e5b3d9a6c8e2f4b1a7d3c5e9f0b2a8f3a"
+                        .to_string(),
+                    short_txid: "9a4f...8f3a".to_string(),
+                    kind: TxKind::Received,
+                    amount: Atoms::from_dcr_cents(125, 0),
+                    fee: Atoms(11_400),
+                    timestamp: "Today, 14:22".to_string(),
+                    account: "Unmixed".to_string(),
+                    confirmations: 14,
+                    block_height: Some(1_126_394),
+                    counterparty: "Dsf8k2...9mP4x".to_string(),
+                },
+                TxRecord {
+                    txid: "3b71e4c92a5d8f0b1c4e7a2d9f6b3c8e5a1d4f7b9c2e6a8d0f3b5c7e1a4d0219"
+                        .to_string(),
+                    short_txid: "3b71...4d02".to_string(),
+                    kind: TxKind::TicketVote,
+                    amount: Atoms::from_dcr_cents(0, 48),
+                    fee: Atoms::ZERO,
+                    timestamp: "Today, 09:15".to_string(),
+                    account: "Staking".to_string(),
+                    confirmations: 62,
+                    block_height: Some(1_126_346),
+                    counterparty: "Block #1,126,346".to_string(),
+                },
+                TxRecord {
+                    txid: "7c19b5e24f8a0d3c6e9b2f5a8d1c4e7b0a3d6f9c2e5b8a1d4f7c0e3b6a9e52a1"
+                        .to_string(),
+                    short_txid: "7c19...e52a".to_string(),
+                    kind: TxKind::CoinJoinMix,
+                    amount: Atoms::from_dcr_cents(64, 0),
+                    fee: Atoms(18_200),
+                    timestamp: "Yesterday, 21:04".to_string(),
+                    account: "Mixed".to_string(),
+                    confirmations: 218,
+                    block_height: Some(1_126_190),
+                    counterparty: "4 outputs · 18 peers".to_string(),
+                },
+                TxRecord {
+                    txid: "5e80a3d69b2f5c8e1a4d7b0f3c6e9a2d5b8f1c4e7a0d3b6f9c2e5a8d1b4f1b94"
+                        .to_string(),
+                    short_txid: "5e80...b4f1".to_string(),
+                    kind: TxKind::TicketPurchase,
+                    amount: Atoms(-Atoms::from_dcr_cents(224, 30).0),
+                    fee: Atoms(32_000),
+                    timestamp: "Yesterday, 11:40".to_string(),
+                    account: "Mixed".to_string(),
+                    confirmations: 312,
+                    block_height: Some(1_126_096),
+                    counterparty: "VSP: dcrvsp.com".to_string(),
+                },
+                TxRecord {
+                    txid: "2d48c9f15a7e3b0d6f2c8a4e9b1d5f7c3a6e0b8d4f2c9a5e1b7d3f6c8a2e90c4"
+                        .to_string(),
+                    short_txid: "2d48...90c4".to_string(),
+                    kind: TxKind::Sent,
+                    amount: Atoms(-Atoms::from_dcr_cents(25, 0).0),
+                    fee: Atoms(12_000),
+                    timestamp: "Dec 10, 19:40".to_string(),
+                    account: "Mixed".to_string(),
+                    confirmations: 540,
+                    block_height: Some(1_125_868),
+                    counterparty: "Dsk9v4...3aQ8z".to_string(),
+                },
+            ],
+            tickets: vec![
+                TicketRecord {
+                    short_hash: "8f4b2c...91d0".to_string(),
+                    full_hash: "8f4b2c91d0a4e7f2b5c8d1e4a7f0b3c6d9e2f5a8b1c4d7e0f3a6b9c2d5e891d0"
+                        .to_string(),
+                    status: TicketStatus::Live,
+                    purchase_price: Atoms::from_dcr_cents(224, 30),
+                    vsp_host: "dcrvsp.com".to_string(),
+                    fee_paid: true,
+                    age: "4d".to_string(),
+                },
+                TicketRecord {
+                    short_hash: "3a9e1f...7b24".to_string(),
+                    full_hash: "3a9e1f7b24c8d1e4f7a0b3c6d9e2f5a8b1c4d7e0f3a6b9c2d5e8f1a4b7c07b24"
+                        .to_string(),
+                    status: TicketStatus::Live,
+                    purchase_price: Atoms::from_dcr_cents(224, 30),
+                    vsp_host: "stakey.net".to_string(),
+                    fee_paid: true,
+                    age: "12d".to_string(),
+                },
+                TicketRecord {
+                    short_hash: "c71d04...5e8a".to_string(),
+                    full_hash: "c71d045e8ab1c4d7e0f3a6b9c2d5e8f1a4b7c0d3e6f9a2b5c8d1e4f7a0b35e8a"
+                        .to_string(),
+                    status: TicketStatus::Immature,
+                    purchase_price: Atoms::from_dcr_cents(224, 35),
+                    vsp_host: "dcrvsp.com".to_string(),
+                    fee_paid: true,
+                    age: "1d".to_string(),
+                },
+                TicketRecord {
+                    short_hash: "5b20a8...3f19".to_string(),
+                    full_hash: "5b20a83f19d2e5f8a1b4c7d0e3f6a9b2c5d8e1f4a7b0c3d6e9f2a5b8c1d43f19"
+                        .to_string(),
+                    status: TicketStatus::Live,
+                    purchase_price: Atoms::from_dcr_cents(223, 85),
+                    vsp_host: "dcrpool.io".to_string(),
+                    fee_paid: true,
+                    age: "28d".to_string(),
+                },
+                TicketRecord {
+                    short_hash: "9e64d2...0a7c".to_string(),
+                    full_hash: "9e64d20a7cf3a6b9c2d5e8f1a4b7c0d3e6f9a2b5c8d1e4f7a0b3c6d9e2f50a7c"
+                        .to_string(),
+                    status: TicketStatus::Voted,
+                    purchase_price: Atoms::from_dcr_cents(221, 90),
+                    vsp_host: "stakey.net".to_string(),
+                    fee_paid: true,
+                    age: "35d".to_string(),
+                },
+            ],
+            proposals: vec![
+                GovernanceProposal {
+                    token: "7a9f...c21e".to_string(),
+                    title: "Rust Core Stack & Wallet Infrastructure Phase 2".to_string(),
+                    author: "decred-rust".to_string(),
+                    budget: "$85,000".to_string(),
+                    status: ProposalStatus::VotingActive,
+                    time_label: "Voting Active · 4d left".to_string(),
+                    summary: "Extends the pure-Rust Decred consensus, SPV, and StakeShuffle wallet stack with independent cryptographic audits, reproducible release infrastructure, and cross-platform native desktop wallet integration.\n\nAll deliverables are tracked with public milestone verification on testnet3 prior to mainnet activation.".to_string(),
+                    yes_tenths: 784,
+                    quorum_tenths: 342,
+                    quorum_required_tenths: 200,
+                    eligible_tickets: 14,
+                    user_vote: VoteChoice::Abstain,
+                },
+                GovernanceProposal {
+                    token: "4c12...9b80".to_string(),
+                    title: "Decred Research & Security Audits 2027".to_string(),
+                    author: "dcr-sec".to_string(),
+                    budget: "$62,000".to_string(),
+                    status: ProposalStatus::VotingActive,
+                    time_label: "Voting Active · 6d left".to_string(),
+                    summary: "Funds continuous formal verification, differential fuzzing campaigns, and external third-party security audits covering consensus rules, VSP protocols, and post-quantum mixing primitives.".to_string(),
+                    yes_tenths: 841,
+                    quorum_tenths: 295,
+                    quorum_required_tenths: 200,
+                    eligible_tickets: 14,
+                    user_vote: VoteChoice::Abstain,
+                },
+                GovernanceProposal {
+                    token: "1f88...3e41".to_string(),
+                    title: "StakeShuffle P2P Mixpool Scalability Upgrade".to_string(),
+                    author: "privacy-wg".to_string(),
+                    budget: "$48,000".to_string(),
+                    status: ProposalStatus::Approved,
+                    time_label: "Approved".to_string(),
+                    summary: "Optimizes P2P StakeShuffle epoch relay latency and root-solving throughput to increase anonymity set sizes on low-bandwidth SPV and Tor connections.".to_string(),
+                    yes_tenths: 912,
+                    quorum_tenths: 418,
+                    quorum_required_tenths: 200,
+                    eligible_tickets: 14,
+                    user_vote: VoteChoice::Yes,
+                },
+                GovernanceProposal {
+                    token: "9d03...a71c".to_string(),
+                    title: "Treasury Policy Automation Standards".to_string(),
+                    author: "gov-research".to_string(),
+                    budget: "$24,000".to_string(),
+                    status: ProposalStatus::PreVote,
+                    time_label: "In Discussion".to_string(),
+                    summary: "Defines standardized metadata and wallet UX guidelines for reviewing on-chain treasury spends (tspend) and Pi-key policy updates.".to_string(),
+                    yes_tenths: 0,
+                    quorum_tenths: 0,
+                    quorum_required_tenths: 200,
+                    eligible_tickets: 0,
+                    user_vote: VoteChoice::Abstain,
+                },
+            ],
+            agendas: vec![
+                ConsensusAgenda {
+                    id: "DCP0012".to_string(),
+                    title: "Revert Treasury Expenditure Policy".to_string(),
+                    description: "Updates treasury expenditure limits and approval windows according to DCP-0012 specification.".to_string(),
+                    status: "Active".to_string(),
+                    choice: VoteChoice::Yes,
+                },
+                ConsensusAgenda {
+                    id: "DCP0013".to_string(),
+                    title: "StakeShuffle Protocol Optimization".to_string(),
+                    description: "Signals stakeholder support for upgraded mixing commitment verification parameters.".to_string(),
+                    status: "Voting".to_string(),
+                    choice: VoteChoice::Abstain,
+                },
+            ],
+            tspends: vec![TreasurySpend {
+                hash: "4b81e2...90f4".to_string(),
+                label: "Q4 Core Engineering & Operations Treasury Spend".to_string(),
+                amount: Atoms::from_dcr_cents(14_250, 0),
+                expires_in: "9d left".to_string(),
+                choice: VoteChoice::Abstain,
+            }],
+            accounts: vec![
+                AccountSummary {
+                    index: 1,
+                    name: "mixed".to_string(),
+                    role: AccountRole::Mixed,
+                    total: Atoms::from_dcr_cents(4028, 20),
+                    spendable: Atoms::from_dcr_cents(888, 20),
+                    xpub_preview: "dpubZ9169KDAEU...8kR4mN".to_string(),
+                    hidden: false,
+                },
+                AccountSummary {
+                    index: 2,
+                    name: "unmixed".to_string(),
+                    role: AccountRole::Unmixed,
+                    total: Atoms::from_dcr_cents(257, 20),
+                    spendable: Atoms::from_dcr_cents(232, 20),
+                    xpub_preview: "dpubZ9169KDAEU...3vT9qP".to_string(),
+                    hidden: false,
+                },
+                AccountSummary {
+                    index: 0,
+                    name: "default".to_string(),
+                    role: AccountRole::Standard,
+                    total: Atoms::ZERO,
+                    spendable: Atoms::ZERO,
+                    xpub_preview: "dpubZ9169KDAEU...1aW7cK".to_string(),
+                    hidden: false,
+                },
+            ],
+            last_backup_label: "Verified today · BLAKE-256 OK".to_string(),
+        };
+
+        Self {
+            snapshot,
+            addr_cursor: 0,
+            tx_counter: 100,
+        }
+    }
+
+    /// Returns a read-only reference to the current wallet state snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> &WalletSnapshot {
+        &self.snapshot
+    }
+
+    /// Toggles the active theme between Obsidian & Koban Gold and Washi & Ink.
+    pub fn set_theme(&mut self, theme: ThemeMode) {
+        self.snapshot.theme = theme;
+    }
+
+    /// Toggles UI balance privacy masking.
+    pub fn toggle_hide_balances(&mut self) {
+        self.snapshot.hide_balances = !self.snapshot.hide_balances;
+    }
+
+    /// Toggles wallet lock state (pausing background mixing when locked).
+    pub fn toggle_lock(&mut self) -> &'static str {
+        self.snapshot.locked = !self.snapshot.locked;
+        if self.snapshot.locked {
+            self.snapshot.mix.paused = true;
+            "Wallet locked — mixing and auto-staking paused"
+        } else {
+            self.snapshot.mix.paused = false;
+            "Wallet unlocked — background automation resumed"
+        }
+    }
+
+    /// Generates the next fresh receive address.
+    pub fn next_receive_address(&mut self) -> String {
+        self.addr_cursor = (self.addr_cursor + 1) % RECEIVE_ADDR_POOL.len();
+        let addr = RECEIVE_ADDR_POOL[self.addr_cursor].to_string();
+        self.snapshot.receive_address.clone_from(&addr);
+        addr
+    }
+
+    /// Simulates sending DCR from the smart default source account.
+    ///
+    /// # Errors
+    /// Returns a user-facing validation error if the address or amount is
+    /// invalid, the wallet is locked, or funds are insufficient.
+    pub fn send_dcr(&mut self, recipient: &str, amount_str: &str) -> Result<String, String> {
+        if self.snapshot.locked {
+            return Err("Unlock wallet before sending DCR".to_string());
+        }
+        let recipient = recipient.trim();
+        if recipient.len() < 10 || !recipient.starts_with('D') {
+            return Err("Enter a valid Decred address starting with 'D'".to_string());
+        }
+        let amount = Atoms::parse_dcr(amount_str).map_err(str::to_string)?;
+        if amount.0 <= 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        let fee = Atoms(12_000);
+        let total_needed = amount.0.saturating_add(fee.0);
+        if total_needed > self.snapshot.balances.spendable.0 {
+            return Err("Insufficient spendable balance".to_string());
+        }
+
+        self.snapshot.balances.spendable.0 -= total_needed;
+        if self.snapshot.mix.enabled {
+            self.snapshot.balances.mixed.0 =
+                (self.snapshot.balances.mixed.0 - total_needed).max(0);
+        } else {
+            self.snapshot.balances.unmixed.0 =
+                (self.snapshot.balances.unmixed.0 - total_needed).max(0);
+        }
+        if let Some(acct) = self
+            .snapshot
+            .accounts
+            .iter_mut()
+            .find(|a| a.role == AccountRole::Mixed)
+        {
+            acct.spendable.0 = (acct.spendable.0 - total_needed).max(0);
+            acct.total.0 = (acct.total.0 - total_needed).max(0);
+        }
+
+        self.tx_counter += 1;
+        let short_recip = if recipient.len() > 12 {
+            format!("{}...{}", &recipient[..6], &recipient[recipient.len() - 5..])
+        } else {
+            recipient.to_string()
+        };
+        let short_txid = format!("a{:03x}...{:04x}", self.tx_counter, self.tx_counter * 17);
+        let account = if self.snapshot.mix.enabled {
+            "Mixed"
+        } else {
+            "Default"
+        };
+        self.snapshot.transactions.insert(
+            0,
+            TxRecord {
+                txid: format!("{short_txid}000000000000000000000000000000000000000000000000"),
+                short_txid: short_txid.clone(),
+                kind: TxKind::Sent,
+                amount: Atoms(-amount.0),
+                fee,
+                timestamp: "Just now".to_string(),
+                account: account.to_string(),
+                confirmations: 0,
+                block_height: None,
+                counterparty: short_recip,
+            },
+        );
+        Ok(format!(
+            "Broadcast {} DCR from {account} ({short_txid})",
+            amount.format_short()
+        ))
+    }
+
+    /// Toggles automatic StakeShuffle privacy mixing.
+    pub fn toggle_auto_mix(&mut self) -> &'static str {
+        self.snapshot.mix.enabled = !self.snapshot.mix.enabled;
+        if self.snapshot.mix.enabled {
+            self.snapshot.mix.paused = false;
+            "Automatic StakeShuffle privacy enabled"
+        } else {
+            self.snapshot.mix.paused = true;
+            "Automatic StakeShuffle privacy disabled"
+        }
+    }
+
+    /// Pauses or resumes the active StakeShuffle mix epoch.
+    pub fn toggle_mix_pause(&mut self) -> &'static str {
+        if !self.snapshot.mix.enabled {
+            self.snapshot.mix.enabled = true;
+            self.snapshot.mix.paused = false;
+            return "StakeShuffle mixing started";
+        }
+        self.snapshot.mix.paused = !self.snapshot.mix.paused;
+        if self.snapshot.mix.paused {
+            "StakeShuffle mixing paused"
+        } else {
+            "StakeShuffle mixing resumed"
+        }
+    }
+
+    /// Toggles automatic ticket buying.
+    pub fn toggle_auto_staking(&mut self) -> &'static str {
+        self.snapshot.staking.auto_staking_enabled = !self.snapshot.staking.auto_staking_enabled;
+        if self.snapshot.staking.auto_staking_enabled {
+            "Auto-Staking enabled with Auto-VSP"
+        } else {
+            "Auto-Staking paused"
+        }
+    }
+
+    /// Updates the liquid reserve kept spendable by Auto-Staking.
+    ///
+    /// # Errors
+    /// Returns an error message if the entered DCR value is invalid.
+    pub fn set_liquid_reserve(&mut self, value: &str) -> Result<String, String> {
+        let atoms = Atoms::parse_dcr(value).map_err(str::to_string)?;
+        self.snapshot.staking.liquid_reserve = atoms;
+        Ok(format!(
+            "Liquid reserve updated to {} DCR",
+            atoms.format_short()
+        ))
+    }
+
+    /// Simulates purchasing one staking ticket immediately.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet is locked or spendable balance is below
+    /// the current ticket price.
+    pub fn buy_ticket_now(&mut self) -> Result<String, String> {
+        if self.snapshot.locked {
+            return Err("Unlock wallet to purchase tickets".to_string());
+        }
+        let price = self.snapshot.staking.current_ticket_price;
+        if self.snapshot.balances.spendable.0 < price.0 {
+            return Err("Spendable balance is below current ticket price".to_string());
+        }
+        self.snapshot.balances.spendable.0 -= price.0;
+        self.snapshot.balances.staked.0 += price.0;
+        self.tx_counter += 1;
+        let short_hash = format!("f{:03x}a2...{:04x}", self.tx_counter, self.tx_counter * 13);
+        self.snapshot.tickets.insert(
+            0,
+            TicketRecord {
+                short_hash: short_hash.clone(),
+                full_hash: format!("{short_hash}0000000000000000000000000000000000000000000000"),
+                status: TicketStatus::Immature,
+                purchase_price: price,
+                vsp_host: self.snapshot.staking.active_vsp_host.clone(),
+                fee_paid: true,
+                age: "Just now".to_string(),
+            },
+        );
+        self.snapshot.transactions.insert(
+            0,
+            TxRecord {
+                txid: format!("{short_hash}0000000000000000000000000000000000000000000000"),
+                short_txid: short_hash.clone(),
+                kind: TxKind::TicketPurchase,
+                amount: Atoms(-price.0),
+                fee: Atoms(32_000),
+                timestamp: "Just now".to_string(),
+                account: "Mixed".to_string(),
+                confirmations: 0,
+                block_height: None,
+                counterparty: format!("VSP: {}", self.snapshot.staking.active_vsp_host),
+            },
+        );
+        Ok(format!(
+            "Ticket purchased for {} DCR via {}",
+            price.format_short(),
+            self.snapshot.staking.active_vsp_host
+        ))
+    }
+
+    /// Casts a vote across all eligible tickets for the selected Politeia proposal.
+    pub fn vote_proposal(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
+        let Some(prop) = self.snapshot.proposals.get_mut(index) else {
+            return Err("Proposal not found".to_string());
+        };
+        if prop.status != ProposalStatus::VotingActive {
+            return Err("Voting is not currently active for this proposal".to_string());
+        }
+        prop.user_vote = choice;
+        let label = match choice {
+            VoteChoice::Yes => "Yes",
+            VoteChoice::No => "No",
+            VoteChoice::Abstain => "Abstain",
+        };
+        Ok(format!(
+            "Cast {label} across {} eligible tickets on \"{}\"",
+            prop.eligible_tickets, prop.title
+        ))
+    }
+
+    /// Sets the wallet's consensus agenda vote choice.
+    pub fn vote_agenda(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
+        let Some(agenda) = self.snapshot.agendas.get_mut(index) else {
+            return Err("Consensus agenda not found".to_string());
+        };
+        agenda.choice = choice;
+        let label = match choice {
+            VoteChoice::Yes => "Yes",
+            VoteChoice::No => "No",
+            VoteChoice::Abstain => "Abstain",
+        };
+        Ok(format!(
+            "Agenda {} set to {label} and synced to active VSPs",
+            agenda.id
+        ))
+    }
+
+    /// Sets the wallet's treasury spend (`tspend`) vote choice.
+    pub fn vote_tspend(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
+        let Some(ts) = self.snapshot.tspends.get_mut(index) else {
+            return Err("Treasury spend not found".to_string());
+        };
+        ts.choice = choice;
+        let label = match choice {
+            VoteChoice::Yes => "Yes",
+            VoteChoice::No => "No",
+            VoteChoice::Abstain => "Abstain",
+        };
+        Ok(format!(
+            "Treasury spend {} set to {label}",
+            ts.hash
+        ))
+    }
+
+    /// Creates a new BIP0044 account.
+    ///
+    /// # Errors
+    /// Returns an error if the name is empty or already exists.
+    pub fn create_account(&mut self, name: &str) -> Result<String, String> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err("Account name cannot be empty".to_string());
+        }
+        if self
+            .snapshot
+            .accounts
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(clean))
+        {
+            return Err(format!("Account \"{clean}\" already exists"));
+        }
+        let next_idx = self
+            .snapshot
+            .accounts
+            .iter()
+            .map(|a| a.index)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.snapshot.accounts.push(AccountSummary {
+            index: next_idx,
+            name: clean.to_string(),
+            role: AccountRole::Standard,
+            total: Atoms::ZERO,
+            spendable: Atoms::ZERO,
+            xpub_preview: format!("dpubZ9169KDAEU...{next_idx}xK8pQ"),
+            hidden: false,
+        });
+        Ok(format!("Created account \"{clean}\" (#{next_idx})"))
+    }
+
+    /// Updates sync backend (`SPV`, `ManagedDcroxide`, or `ExternalRpc`).
+    pub fn set_sync_mode(&mut self, mode: SyncBackendMode) -> &'static str {
+        self.snapshot.network.sync_mode = mode;
+        match mode {
+            SyncBackendMode::Spv => {
+                self.snapshot.network.peer_count = 8;
+                "Switched to lightweight SPV sync (purse-spv)"
+            }
+            SyncBackendMode::ManagedDcroxide => {
+                self.snapshot.network.peer_count = 16;
+                "Switched to managed local dcroxide Full Node"
+            }
+            SyncBackendMode::ExternalRpc => {
+                self.snapshot.network.peer_count = 1;
+                "Switched to external dcroxide / dcrd RPC node"
+            }
+        }
+    }
+
+    /// Switches network privacy transport (`Direct`, `BuiltInArti`, or `ExternalSocks5`).
+    pub fn set_tor_mode(&mut self, mode: TorMode) -> &'static str {
+        self.snapshot.network.tor_mode = mode;
+        match mode {
+            TorMode::Direct => "Network routing set to Direct",
+            TorMode::BuiltInArti => {
+                self.snapshot.network.arti_bootstrap_pct = 100;
+                "Built-in Tor (Arti) active — all traffic stream-isolated"
+            }
+            TorMode::ExternalSocks5 => "Routing traffic via external SOCKS5 proxy",
+        }
+    }
+
+    /// Toggles Strict Privacy mode (disables fiat tickers and external explorers).
+    pub fn toggle_strict_privacy(&mut self) -> &'static str {
+        self.snapshot.network.strict_privacy = !self.snapshot.network.strict_privacy;
+        if self.snapshot.network.strict_privacy {
+            "Strict Privacy enabled — external price & explorer APIs off"
+        } else {
+            "Strict Privacy disabled — optional price ticker restored"
+        }
+    }
+
+    /// Runs a simulated atomic verified `.redb` snapshot backup.
+    pub fn run_verified_backup(&mut self) -> String {
+        self.snapshot.last_backup_label =
+            "Verified just now · BLAKE-256 digest OK".to_string();
+        "Atomic wallet.redb backup created and verified (BLAKE-256 OK)".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mock_send_and_governance_update_state() {
+        let mut engine = MockWalletEngine::new();
+        assert_eq!(engine.snapshot().proposals_needing_vote(), 2);
+
+        let initial_spendable = engine.snapshot().balances.spendable;
+        let msg = engine
+            .send_dcr("Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x", "10.00")
+            .unwrap();
+        assert!(msg.contains("10.00 DCR"));
+        assert!(engine.snapshot().balances.spendable < initial_spendable);
+
+        engine.vote_proposal(0, VoteChoice::Yes).unwrap();
+        assert_eq!(engine.snapshot().proposals_needing_vote(), 1);
+    }
+
+    #[test]
+    fn mock_buy_ticket_and_tor_switch() {
+        let mut engine = MockWalletEngine::new();
+        let before_tickets = engine.snapshot().tickets.len();
+        engine.buy_ticket_now().unwrap();
+        assert_eq!(engine.snapshot().tickets.len(), before_tickets + 1);
+
+        let tor_msg = engine.set_tor_mode(TorMode::BuiltInArti);
+        assert!(tor_msg.contains("Arti"));
+        assert_eq!(engine.snapshot().network.tor_mode, TorMode::BuiltInArti);
+    }
+}

@@ -1,0 +1,400 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+import { Theme } from "tokens.slint";
+
+/// Frosted glass card container with soft ambient elevation, specular top sheen,
+/// and optional burnished gold edge highlight.
+export component KobanCard inherits Rectangle {
+    in property <bool> gold-accent: false;
+    in property <bool> selected: false;
+
+    background: @linear-gradient(165deg, Theme.bg-surface-hi 0%, Theme.bg-surface 100%);
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: selected ? Theme.accent-gold : (gold-accent ? Theme.border-gold : Theme.border-subtle);
+    drop-shadow-blur: 22px;
+    drop-shadow-offset-y: 8px;
+    drop-shadow-color: selected ? Theme.shadow-glow-gold : Theme.shadow-card;
+    animate border-color { duration: 160ms; }
+
+    // Clipped inner glass specular sheen & gold rim
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        clip: true;
+
+        // Subtle glass specular top-edge shimmer
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: 1px;
+            background: @linear-gradient(90deg, transparent 0%, Theme.glass-sheen 25%, Theme.glass-sheen 75%, transparent 100%);
+        }
+
+        // Soft vertical glass reflection wash in upper quarter
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 52px;
+            background: @linear-gradient(180deg, Theme.glass-sheen-end 0%, transparent 100%);
+        }
+
+        if gold-accent : Rectangle {
+            x: 16px;
+            y: 0;
+            width: parent.width - 32px;
+            height: 2px;
+            border-radius: 1px;
+            background: @linear-gradient(90deg, transparent 0%, Theme.accent-gold 35%, Theme.accent-gold-hi 65%, transparent 100%);
+        }
+    }
+
+    @children
+}
+
+/// Glassy refined button: Primary Gold (0), Frosted Outline (1), Ghost (2), Danger (3).
+export component KobanButton inherits Rectangle {
+    in property <string> label;
+    /// 0 = Primary Gold, 1 = Frosted Secondary, 2 = Subtle Ghost, 3 = Danger Outline
+    in property <int> variant: 1;
+    in property <bool> compact: false;
+    callback clicked();
+
+    height: compact ? 32px : 38px;
+    border-radius: Theme.radius-md;
+    background: variant == 0
+        ? (ta.has-hover
+            ? @linear-gradient(180deg, Theme.accent-gold-hi 0%, Theme.accent-gold 100%)
+            : @linear-gradient(180deg, Theme.accent-gold 0%, Theme.accent-gold-lo 100%))
+        : (variant == 3
+            ? (ta.has-hover ? Theme.accent-danger-soft : Theme.bg-elevated)
+            : (ta.has-hover ? Theme.bg-hover : (variant == 1 ? Theme.bg-elevated : transparent)));
+    border-width: 1px;
+    border-color: variant == 0
+        ? #FFF1C455
+        : (variant == 3
+            ? Theme.accent-danger
+            : (variant == 2 ? transparent : Theme.border-strong));
+    drop-shadow-blur: variant == 0 ? 14px : 0px;
+    drop-shadow-offset-y: variant == 0 ? 4px : 0px;
+    drop-shadow-color: Theme.shadow-glow-gold;
+    animate border-color { duration: 140ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: compact ? 13px : 18px;
+        padding-right: compact ? 13px : 18px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: variant == 0
+                ? Theme.text-on-gold
+                : (variant == 3 ? Theme.accent-danger : Theme.text-primary);
+            font-size: compact ? 12px : 13px;
+            font-weight: variant == 0 ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+/// Compact frosted pill status badge (neutral, gold, mint, cobalt, or danger).
+export component KobanPill inherits Rectangle {
+    in property <string> label;
+    /// 0 = Neutral, 1 = Gold, 2 = Mint, 3 = Cobalt, 4 = Danger
+    in property <int> tone: 0;
+    in property <bool> show-dot: false;
+
+    height: 25px;
+    border-radius: Theme.radius-pill;
+    background: tone == 1 ? Theme.accent-gold-soft
+        : tone == 2 ? Theme.accent-mint-soft
+        : tone == 3 ? Theme.accent-cobalt-soft
+        : tone == 4 ? Theme.accent-danger-soft
+        : Theme.bg-elevated;
+    border-width: 1px;
+    border-color: tone == 1 ? Theme.border-gold
+        : tone == 2 ? #2ED6A14A
+        : tone == 3 ? #3B82F64A
+        : tone == 4 ? #EF5A6F4A
+        : Theme.border-subtle;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+
+        if show-dot : Rectangle {
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            y: (parent.height - self.height) / 2;
+            background: tone == 1 ? Theme.accent-gold
+                : tone == 2 ? Theme.accent-mint
+                : tone == 3 ? Theme.accent-cobalt
+                : tone == 4 ? Theme.accent-danger
+                : Theme.text-muted;
+        }
+
+        Text {
+            text: root.label;
+            color: tone == 1 ? Theme.accent-gold
+                : tone == 2 ? Theme.accent-mint
+                : tone == 3 ? Theme.accent-cobalt
+                : tone == 4 ? Theme.accent-danger
+                : Theme.text-secondary;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+/// Smooth Koban toggle switch with glassy thumb.
+export component KobanToggle inherits Rectangle {
+    in-out property <bool> checked: false;
+    /// 0 = Gold, 1 = Mint
+    in property <int> accent: 0;
+    callback toggled(bool);
+
+    width: 44px;
+    height: 24px;
+    border-radius: 12px;
+    background: checked
+        ? (accent == 1 ? Theme.accent-mint : Theme.accent-gold)
+        : Theme.bg-elevated;
+    border-width: 1px;
+    border-color: checked ? #FFFFFF44 : Theme.border-strong;
+    animate background { duration: 150ms; }
+
+    Rectangle {
+        x: checked ? parent.width - self.width - 3px : 3px;
+        y: 3px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: checked ? #0B0F18 : Theme.text-secondary;
+        drop-shadow-blur: 4px;
+        drop-shadow-color: #00000044;
+        animate x { duration: 140ms; easing: ease-out; }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+/// Frosted single-line input box with luminous gold focus ring.
+export component KobanInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> monospace: false;
+    in property <bool> password: false;
+    callback edited(string);
+    callback accepted(string);
+
+    height: 40px;
+    border-radius: Theme.radius-md;
+    background: Theme.bg-input;
+    border-width: 1px;
+    border-color: ti.has-focus ? Theme.accent-gold : Theme.border-strong;
+    animate border-color { duration: 140ms; }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: stretch;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            if root.text == "" : Text {
+                text: root.placeholder;
+                color: Theme.text-muted;
+                font-size: 13px;
+                vertical-alignment: center;
+                x: 0;
+                height: parent.height;
+            }
+
+            ti := TextInput {
+                text <=> root.text;
+                color: Theme.text-primary;
+                selection-background-color: Theme.accent-gold-soft;
+                selection-foreground-color: Theme.text-primary;
+                font-size: 13px;
+                input-type: root.password ? InputType.password : InputType.text;
+                vertical-alignment: center;
+                single-line: true;
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); }
+            }
+        }
+    }
+}
+
+/// Segmented horizontal allocation bar (Spendable / Staked / Mixing).
+export component AllocationBar inherits Rectangle {
+    in property <float> spendable-ratio: 0.26;
+    in property <float> staked-ratio: 0.73;
+
+    height: 8px;
+    border-radius: 4px;
+    background: Theme.accent-cobalt;
+    clip: true;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width * clamp(spendable-ratio, 0.0, 1.0);
+        height: parent.height;
+        background: Theme.accent-mint;
+        border-radius: 4px;
+    }
+
+    Rectangle {
+        x: parent.width * clamp(spendable-ratio, 0.0, 1.0) + 2px;
+        y: 0px;
+        width: max(0px, parent.width * clamp(staked-ratio, 0.0, 1.0) - 4px);
+        height: parent.height;
+        background: @linear-gradient(90deg, Theme.accent-gold 0%, Theme.accent-gold-hi 100%);
+        border-radius: 4px;
+    }
+}
+
+/// Frosted segmented tab / filter chip.
+export component FilterChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 31px;
+    border-radius: Theme.radius-pill;
+    background: active
+        ? (Theme.light-mode ? #141824 : Theme.accent-gold-soft)
+        : (ta.has-hover ? Theme.bg-hover : Theme.bg-elevated);
+    border-width: 1px;
+    border-color: active
+        ? (Theme.light-mode ? #141824 : Theme.border-gold)
+        : Theme.border-subtle;
+    animate background, border-color { duration: 140ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 13px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: active
+                ? (Theme.light-mode ? #FFFFFF : Theme.accent-gold)
+                : Theme.text-secondary;
+            font-size: 12px;
+            font-weight: active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+/// Frosted KPI metric card used across Staking and Dashboard sections.
+export component KpiCard inherits KobanCard {
+    in property <string> title;
+    in property <string> value;
+    in property <string> subtitle;
+    in property <bool> highlight-mint: false;
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 6px;
+
+        Text {
+            text: root.title;
+            color: Theme.text-secondary;
+            font-size: 12px;
+            font-weight: 500;
+        }
+
+        Text {
+            text: root.value;
+            color: Theme.text-primary;
+            font-size: 22px;
+            font-weight: 700;
+        }
+
+        Text {
+            text: root.subtitle;
+            color: highlight-mint ? Theme.accent-mint : Theme.text-muted;
+            font-size: 12px;
+        }
+    }
+}
+
+/// Decorative crisp QR pattern component for M0 prototype (replaced by exact
+/// `qrcode` matrix image buffer in M2).
+export component MockQrCode inherits Rectangle {
+    width: 148px;
+    height: 148px;
+    border-radius: 12px;
+    background: #FFFFFF;
+    border-width: 1px;
+    border-color: #E2DFD7;
+    drop-shadow-blur: 14px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: #00000018;
+
+    // Top-left finder
+    Rectangle { x: 14px; y: 14px; width: 34px; height: 34px; border-width: 5px; border-color: #11151E; border-radius: 3px; }
+    Rectangle { x: 24px; y: 24px; width: 14px; height: 14px; background: #11151E; border-radius: 1px; }
+
+    // Top-right finder
+    Rectangle { x: 100px; y: 14px; width: 34px; height: 34px; border-width: 5px; border-color: #11151E; border-radius: 3px; }
+    Rectangle { x: 110px; y: 24px; width: 14px; height: 14px; background: #11151E; border-radius: 1px; }
+
+    // Bottom-left finder
+    Rectangle { x: 14px; y: 100px; width: 34px; height: 34px; border-width: 5px; border-color: #11151E; border-radius: 3px; }
+    Rectangle { x: 24px; y: 110px; width: 14px; height: 14px; background: #11151E; border-radius: 1px; }
+
+    // Deterministic data modules
+    Rectangle { x: 58px; y: 18px; width: 8px; height: 8px; background: #11151E; }
+    Rectangle { x: 74px; y: 18px; width: 16px; height: 8px; background: #11151E; }
+    Rectangle { x: 58px; y: 34px; width: 16px; height: 8px; background: #11151E; }
+    Rectangle { x: 82px; y: 34px; width: 8px; height: 16px; background: #11151E; }
+
+    Rectangle { x: 18px; y: 58px; width: 16px; height: 8px; background: #11151E; }
+    Rectangle { x: 42px; y: 58px; width: 8px; height: 16px; background: #11151E; }
+    Rectangle { x: 58px; y: 58px; width: 32px; height: 8px; background: #11151E; }
+    Rectangle { x: 102px; y: 58px; width: 16px; height: 8px; background: #11151E; }
+    Rectangle { x: 126px; y: 58px; width: 8px; height: 24px; background: #11151E; }
+
+    Rectangle { x: 18px; y: 74px; width: 8px; height: 16px; background: #11151E; }
+    Rectangle { x: 58px; y: 74px; width: 16px; height: 16px; background: #11151E; }
+    Rectangle { x: 82px; y: 74px; width: 12px; height: 8px; background: #11151E; }
+    Rectangle { x: 102px; y: 74px; width: 16px; height: 16px; background: #11151E; }
+
+    Rectangle { x: 58px; y: 100px; width: 8px; height: 24px; background: #11151E; }
+    Rectangle { x: 74px; y: 100px; width: 24px; height: 8px; background: #11151E; }
+    Rectangle { x: 110px; y: 100px; width: 24px; height: 8px; background: #11151E; }
+    Rectangle { x: 74px; y: 116px; width: 12px; height: 18px; background: #11151E; }
+    Rectangle { x: 96px; y: 116px; width: 18px; height: 18px; background: #11151E; }
+    Rectangle { x: 122px; y: 118px; width: 12px; height: 16px; background: #11151E; }
+}

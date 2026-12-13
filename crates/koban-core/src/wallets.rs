@@ -1,0 +1,338 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+//! Multi-wallet directory registry, network selection, and OS-CSPRNG seed
+//! generation over `purse-seed`.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use dcroxide_chaincfg::{Params, mainnet_params, simnet_params, testnet3_params};
+use purse_seed::walletseed::{
+    RECOMMENDED_SEED_LEN, decode_user_input, encode_mnemonic, encode_mnemonic_slice,
+    generate_random_seed,
+};
+use purse_seed::{SecretBytes, SeedErrorExt};
+use purse_store::STORE_FILE_NAME;
+
+/// Supported Decred networks for Koban wallets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NetworkKind {
+    /// Decred Mainnet (`mainnet`).
+    Mainnet,
+    /// Decred Public Testnet3 (`testnet3`).
+    Testnet3,
+    /// Local developer simulation network (`simnet`).
+    Simnet,
+}
+
+impl NetworkKind {
+    /// Directory slug used under `<data_dir>/wallets/<network>/`.
+    #[must_use]
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Self::Mainnet => "mainnet",
+            Self::Testnet3 => "testnet3",
+            Self::Simnet => "simnet",
+        }
+    }
+
+    /// Human-readable display label.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Mainnet => "Mainnet",
+            Self::Testnet3 => "Testnet3",
+            Self::Simnet => "Simnet",
+        }
+    }
+
+    /// Integer code used by the Slint UI (`0 = Mainnet`, `1 = Testnet3`, `2 = Simnet`).
+    #[must_use]
+    pub const fn ui_code(self) -> i32 {
+        match self {
+            Self::Mainnet => 0,
+            Self::Testnet3 => 1,
+            Self::Simnet => 2,
+        }
+    }
+
+    /// Converts a Slint UI network code back into [`NetworkKind`].
+    #[must_use]
+    pub const fn from_ui_code(code: i32) -> Self {
+        match code {
+            1 => Self::Testnet3,
+            2 => Self::Simnet,
+            _ => Self::Mainnet,
+        }
+    }
+
+    /// Returns the consensus [`Params`] for this network.
+    #[must_use]
+    pub fn chain_params(self) -> Params {
+        match self {
+            Self::Mainnet => mainnet_params(),
+            Self::Testnet3 => testnet3_params(),
+            Self::Simnet => simnet_params(),
+        }
+    }
+}
+
+/// Discovered wallet entry shown in the Multi-Wallet Launcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletEntry {
+    /// Directory slug (`<network>/<slug>`).
+    pub slug: String,
+    /// Display name shown in the launcher and sidebar.
+    pub name: String,
+    /// Network this wallet belongs to.
+    pub network: NetworkKind,
+    /// Directory holding `wallet.redb`, `peers.json`, and `backups/`.
+    pub dir_path: PathBuf,
+    /// Whether this wallet is watching-only (`dpub...`).
+    pub watch_only: bool,
+}
+
+/// Freshly generated 256-bit seed + 33-word PGP mnemonic for wallet creation.
+///
+/// Underlying seed bytes are wiped on drop via [`SecretBytes`].
+pub struct GeneratedSeed {
+    /// Raw 32-byte CSPRNG seed (zeroized on drop).
+    pub bytes: SecretBytes,
+    /// Space-separated 33-word PGP mnemonic string.
+    pub mnemonic: String,
+    /// Individual 33 words for numbered grid display and verification quiz.
+    pub words: Vec<String>,
+    /// Two 1-based word indices selected for quick backup verification.
+    pub verify_indices: (usize, usize),
+}
+
+impl GeneratedSeed {
+    /// Generates a new cryptographically secure 32-byte (33-word) Decred seed
+    /// using the OS CSPRNG via `purse-seed`.
+    ///
+    /// # Errors
+    /// Returns an error string if the OS random source fails.
+    pub fn generate() -> Result<Self, String> {
+        let bytes = generate_random_seed(RECOMMENDED_SEED_LEN)
+            .map_err(|err| format!("failed to generate OS random seed: {err}"))?;
+        let mnemonic = encode_mnemonic(bytes.as_bytes()).as_str().to_string();
+        let words: Vec<String> = encode_mnemonic_slice(bytes.as_bytes())
+            .iter()
+            .map(str::to_string)
+            .collect();
+        // Pick two well-separated word positions (e.g. from first byte entropy)
+        // within 1..=33 for quick confirmation without exposing secret bytes.
+        let b0 = usize::from(bytes.as_bytes()[0]);
+        let b1 = usize::from(bytes.as_bytes()[1]);
+        let idx1 = (b0 % 16) + 1;
+        let idx2 = (b1 % 16) + 17;
+        Ok(Self {
+            bytes,
+            mnemonic,
+            words,
+            verify_indices: (idx1, idx2),
+        })
+    }
+}
+
+/// Validates and decodes a user-supplied 33-word PGP mnemonic or hex seed.
+///
+/// # Errors
+/// Returns a redacted/safe error string if the mnemonic or hex checksum fails.
+pub fn decode_seed_input(input: &str) -> Result<SecretBytes, String> {
+    decode_user_input(input).map_err(|err| {
+        let wiped = err.render_zeroizing(": ");
+        let msg = wiped.as_str().to_string();
+        if msg.contains("checksum mismatch") {
+            "Seed checksum mismatch — double-check every word".to_string()
+        } else if msg.contains("invalid seed length") {
+            "Invalid seed length — enter a 33-word Decred mnemonic or 64-char hex seed".to_string()
+        } else {
+            "Invalid seed phrase or hex format — check spelling and word count".to_string()
+        }
+    })
+}
+
+/// Manages the Decred Koban data directory and wallet discovery.
+#[derive(Debug, Clone)]
+pub struct WalletRegistry {
+    root_dir: PathBuf,
+}
+
+impl WalletRegistry {
+    /// Creates a registry rooted at `root_dir`.
+    #[must_use]
+    pub fn new(root_dir: PathBuf) -> Self {
+        Self { root_dir }
+    }
+
+    /// Resolves the default OS data directory for Decred Koban (honoring
+    /// `KOBAN_DATA_DIR` when set so tests and dev runs stay outside the repo).
+    #[must_use]
+    pub fn default_data_dir() -> PathBuf {
+        if let Ok(explicit) = env::var("KOBAN_DATA_DIR") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Ok(xdg) = env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("dcr-koban");
+        }
+        if let Ok(home) = env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("dcr-koban");
+        }
+        env::temp_dir().join("dcr-koban")
+    }
+
+    /// Returns the root data directory.
+    #[must_use]
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    /// Lists all existing wallets across Mainnet, Testnet3, and Simnet.
+    #[must_use]
+    pub fn list_wallets(&self) -> Vec<WalletEntry> {
+        let mut entries = Vec::new();
+        for net in [
+            NetworkKind::Mainnet,
+            NetworkKind::Testnet3,
+            NetworkKind::Simnet,
+        ] {
+            let net_dir = self.root_dir.join("wallets").join(net.dir_name());
+            let Ok(read_dir) = fs::read_dir(&net_dir) else {
+                continue;
+            };
+            for item in read_dir.flatten() {
+                let path = item.path();
+                if !path.is_dir() || !path.join(STORE_FILE_NAME).is_file() {
+                    continue;
+                }
+                let slug = item.file_name().to_string_lossy().to_string();
+                let (name, watch_only) = read_wallet_meta(&path, &slug);
+                entries.push(WalletEntry {
+                    slug,
+                    name,
+                    network: net,
+                    dir_path: path,
+                    watch_only,
+                });
+            }
+        }
+        entries.sort_by(|a, b| a.network.cmp(&b.network).then_with(|| a.name.cmp(&b.name)));
+        entries
+    }
+
+    /// Computes and validates the target directory for a newly created wallet.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet name is empty or a wallet with the same
+    /// slug already exists on `network`.
+    pub fn prepare_wallet_dir(
+        &self,
+        name: &str,
+        network: NetworkKind,
+    ) -> Result<(String, PathBuf), String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Enter a wallet name".to_string());
+        }
+        let slug = slugify(trimmed);
+        if slug.is_empty() {
+            return Err("Wallet name must contain letters or numbers".to_string());
+        }
+        let dir = self
+            .root_dir
+            .join("wallets")
+            .join(network.dir_name())
+            .join(&slug);
+        if dir.join(STORE_FILE_NAME).exists() {
+            return Err(format!(
+                "A wallet named \"{trimmed}\" already exists on {}",
+                network.display_name()
+            ));
+        }
+        Ok((slug, dir))
+    }
+
+    /// Writes lightweight display metadata (`wallet.meta`) beside `wallet.redb`.
+    ///
+    /// # Errors
+    /// Returns an I/O error message if writing fails.
+    pub fn write_wallet_meta(dir: &Path, name: &str, watch_only: bool) -> Result<(), String> {
+        let content = format!(
+            "name={}\nwatch_only={}\n",
+            name.trim().replace(['\n', '\r'], " "),
+            watch_only
+        );
+        fs::write(dir.join("wallet.meta"), content)
+            .map_err(|err| format!("failed to save wallet metadata: {err}"))
+    }
+}
+
+fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> (String, bool) {
+    let Ok(text) = fs::read_to_string(dir.join("wallet.meta")) else {
+        return (fallback_slug.to_string(), false);
+    };
+    let mut name = fallback_slug.to_string();
+    let mut watch_only = false;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("name=")
+            && !v.trim().is_empty()
+        {
+            name = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("watch_only=") {
+            watch_only = v.trim() == "true";
+        }
+    }
+    (name, watch_only)
+}
+
+fn slugify(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_seed_roundtrips_through_decoder() {
+        let seed = GeneratedSeed::generate().unwrap();
+        assert_eq!(seed.words.len(), 33);
+        let decoded = decode_seed_input(&seed.mnemonic).unwrap();
+        assert_eq!(decoded.as_bytes(), seed.bytes.as_bytes());
+    }
+
+    #[test]
+    fn slugify_sanitizes_wallet_names() {
+        assert_eq!(slugify("Main Wallet"), "main-wallet");
+        assert_eq!(slugify("  Testnet #3 !! "), "testnet-3");
+        assert_eq!(slugify("///"), "");
+    }
+}
