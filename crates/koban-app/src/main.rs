@@ -549,7 +549,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let st = Rc::clone(state);
         ui.on_pair_hardware_wallet(move |dev_idx, name, net_code| {
             let mut s = st.borrow_mut();
-            let Some(info) = s.hardware_devices.get(dev_idx as usize).cloned() else {
+            let Some(info) = usize::try_from(dev_idx)
+                .ok()
+                .and_then(|i| s.hardware_devices.get(i))
+                .cloned()
+            else {
                 if let Some(w) = ui_weak.upgrade() {
                     w.set_launcher_error(
                         "Connect a Trezor or Ledger device and click Scan USB first".into(),
