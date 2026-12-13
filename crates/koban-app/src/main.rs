@@ -761,7 +761,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Staking callbacks (M4 wires live VSP & ticketbuyer)
+    // Staking callbacks (live Auto-Staking, Auto-VSP registry, manual purchase, custom VSP)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -770,18 +770,22 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            match &mut s.backend {
-                ActiveBackend::Demo(mock) => {
-                    let msg = mock.toggle_auto_staking();
-                    if let Some(snap) = s.snapshot() {
-                        sync_ui(&w, &snap, &mut s);
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => Ok(mock.toggle_auto_staking().to_string()),
+                ActiveBackend::Live(live) => live.toggle_auto_staking(),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => {
+                    if err.contains("Unlock wallet") {
+                        w.set_show_unlock_modal(true);
                     }
-                    show_toast(&w, msg, false);
+                    show_toast(&w, &err, true);
                 }
-                ActiveBackend::Live(_) => {
-                    show_toast(&w, "Live Auto-Staking & VSP hub lands in Milestone M4", false);
-                }
-                ActiveBackend::None => {}
             }
         });
     }
@@ -793,15 +797,17 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            if let ActiveBackend::Demo(mock) = &mut s.backend {
-                let res = mock.set_liquid_reserve(val.as_str());
-                if let Some(snap) = s.snapshot() {
-                    sync_ui(&w, &snap, &mut s);
-                }
-                match res {
-                    Ok(msg) => show_toast(&w, &msg, false),
-                    Err(err) => show_toast(&w, &err, true),
-                }
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => mock.set_liquid_reserve(val.as_str()),
+                ActiveBackend::Live(live) => live.set_liquid_reserve(val.as_str()),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
             }
         });
     }
@@ -813,29 +819,68 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            match &mut s.backend {
-                ActiveBackend::Demo(mock) => {
-                    let res = mock.buy_ticket_now();
-                    if let Some(snap) = s.snapshot() {
-                        sync_ui(&w, &snap, &mut s);
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => mock.buy_ticket_now(),
+                ActiveBackend::Live(live) => live.buy_ticket_now(),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => {
+                    if err.contains("Unlock wallet") {
+                        w.set_show_unlock_modal(true);
                     }
-                    match res {
-                        Ok(msg) => show_toast(&w, &msg, false),
-                        Err(err) => show_toast(&w, &err, true),
-                    }
+                    show_toast(&w, &err, true);
                 }
-                ActiveBackend::Live(_) => {
-                    show_toast(&w, "Live ticket purchasing lands in Milestone M4", false);
-                }
-                ActiveBackend::None => {}
             }
         });
     }
     {
         let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
         ui.on_sync_vsps(move || {
-            if let Some(w) = ui_weak.upgrade() {
-                show_toast(&w, "VSP registry & ticket sync lands in Milestone M4", false);
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(_) => Ok(
+                    "Auto-VSP synced: dcrvsp.com (1.5% fee · 99.98% uptime)".to_string(),
+                ),
+                ActiveBackend::Live(live) => live.sync_vsps(),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_set_custom_vsp(move |url| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(_) => Ok(format!("Configured custom VSP {url}")),
+                ActiveBackend::Live(live) => live.set_custom_vsp(url.as_str()),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
             }
         });
     }

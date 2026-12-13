@@ -24,8 +24,11 @@ export component StakingView inherits ScrollView {
     callback apply-liquid-reserve(string);
     callback buy-ticket-now();
     callback sync-vsps();
+    callback set-custom-vsp(string);
 
     property <int> ticket-filter: 0; // 0=All, 1=Live, 2=Immature, 3=Voted, 4=Revoked
+    property <bool> show-custom-vsp: false;
+    in-out property <string> custom-vsp-input: "";
 
     content-width: self.width;
 
@@ -46,7 +49,12 @@ export component StakingView inherits ScrollView {
             HorizontalLayout {
                 spacing: 10px;
                 KobanButton {
-                    label: "Sync VSPs";
+                    label: show-custom-vsp ? "Hide Custom VSP" : "Custom VSP";
+                    variant: 2;
+                    clicked => { root.show-custom-vsp = !root.show-custom-vsp; }
+                }
+                KobanButton {
+                    label: "Auto-VSP Sync";
                     variant: 1;
                     clicked => { root.sync-vsps(); }
                 }
@@ -54,6 +62,37 @@ export component StakingView inherits ScrollView {
                     label: "Buy Ticket Now";
                     variant: 0;
                     clicked => { root.buy-ticket-now(); }
+                }
+            }
+        }
+
+        if show-custom-vsp : KobanCard {
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 12px;
+                alignment: space-between;
+
+                KobanInput {
+                    horizontal-stretch: 1;
+                    height: 36px;
+                    monospace: true;
+                    text <=> root.custom-vsp-input;
+                    placeholder: "https://your-vsp.example.org (queries /api/v3/vspinfo automatically)";
+                    accepted(u) => {
+                        root.set-custom-vsp(u);
+                        root.custom-vsp-input = "";
+                        root.show-custom-vsp = false;
+                    }
+                }
+                KobanButton {
+                    label: "Connect VSP";
+                    variant: 0;
+                    compact: true;
+                    clicked => {
+                        root.set-custom-vsp(root.custom-vsp-input);
+                        root.custom-vsp-input = "";
+                        root.show-custom-vsp = false;
+                    }
                 }
             }
         }

@@ -221,6 +221,7 @@ export component MainWindow inherits Window {
     callback apply-liquid-reserve(string);
     callback buy-ticket-now();
     callback sync-vsps();
+    callback set-custom-vsp(string);
     callback toggle-auto-mix();
     callback toggle-mix-pause();
     callback vote-proposal(int, int);
@@ -672,6 +673,7 @@ export component MainWindow inherits Window {
                     apply-liquid-reserve(v) => { root.apply-liquid-reserve(v); }
                     buy-ticket-now => { root.buy-ticket-now(); }
                     sync-vsps => { root.sync-vsps(); }
+                    set-custom-vsp(u) => { root.set-custom-vsp(u); }
                 }
 
                 if active-route == 4 : GovernanceView {
@@ -875,29 +877,40 @@ export component MainWindow inherits Window {
         }
     }
 
-    // FLOATING FROSTED TOAST OVERLAY (zero layout shift, auto-dismisses after 4s)
+    // FLOATING FROSTED TOAST OVERLAY (centered in main content pane, high-opacity frost, never overlaps rail)
     if toast-message != "" : Rectangle {
-        x: parent.width - self.width - 24px;
-        y: parent.height - self.height - 24px;
-        min-width: 280px;
-        max-width: 540px;
+        property <length> content-left: show-launcher ? 24px : Theme.rail-width + 24px;
+        property <length> content-width: max(220px, parent.width - content-left - 24px);
+        width: min(max(260px, toast-row.preferred-width), min(540px, content-width));
+        x: content-left + (content-width - self.width) / 2;
+        y: parent.height - self.height - 26px;
         height: 44px;
         border-radius: Theme.radius-md;
-        background: Theme.bg-surface-hi;
+        background: @linear-gradient(180deg, Theme.bg-toast-top 0%, Theme.bg-toast 100%);
         border-width: 1px;
         border-color: toast-is-error ? Theme.accent-danger : Theme.accent-mint;
-        drop-shadow-blur: 24px;
-        drop-shadow-offset-y: 8px;
-        drop-shadow-color: Theme.shadow-card;
+        drop-shadow-blur: 28px;
+        drop-shadow-offset-y: 10px;
+        drop-shadow-color: Theme.shadow-toast;
 
-        HorizontalLayout {
-            padding-left: 14px;
+        // Subtle frosted specular top edge
+        Rectangle {
+            x: 12px;
+            y: 1px;
+            width: parent.width - 24px;
+            height: 1px;
+            background: Theme.glass-sheen;
+        }
+
+        toast-row := HorizontalLayout {
+            padding-left: 16px;
             padding-right: 12px;
             spacing: 10px;
             alignment: space-between;
 
             HorizontalLayout {
                 spacing: 9px;
+                horizontal-stretch: 1;
                 Rectangle {
                     width: 8px;
                     height: 8px;
@@ -909,8 +922,9 @@ export component MainWindow inherits Window {
                     text: toast-message;
                     color: Theme.text-primary;
                     font-size: 12px;
-                    font-weight: 500;
+                    font-weight: 600;
                     overflow: elide;
+                    horizontal-stretch: 1;
                     vertical-alignment: center;
                 }
             }
@@ -921,7 +935,7 @@ export component MainWindow inherits Window {
                 clicked => { root.dismiss-toast(); }
                 Text {
                     text: "✕";
-                    color: Theme.text-muted;
+                    color: Theme.text-secondary;
                     font-size: 12px;
                     horizontal-alignment: center;
                     vertical-alignment: center;

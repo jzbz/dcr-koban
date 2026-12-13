@@ -1,0 +1,297 @@
+// Copyright (c) 2026 The Decred Koban developers
+// Use of this source code is governed by an ISC license that can be found in
+// the LICENSE file.
+
+//! Minimal pure-Rust synchronous HTTP/1.1 + TLS client over `rustls` and
+//! `dcroxide-tlscrypto`, supporting optional SOCKS5 / Arti [`DialFn`] routing,
+//! chunked transfer decoding, and gzip decompression.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::Duration;
+
+use flate2::read::GzDecoder;
+use purse_ctx::Ctx;
+use purse_wsrpc::DialFn;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+/// Default socket connect & read timeout for ecosystem API requests.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum HTTP response payload accepted (4 MiB).
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Performs an HTTP/1.1 `GET` request against an `https://` or `http://` URL
+/// and returns the response body bytes on `2xx`.
+///
+/// # Errors
+/// Returns a user-facing error on malformed URL, TLS failure, timeout, or
+/// non-`2xx` HTTP status.
+pub fn http_get(url: &str, dial: Option<&DialFn>) -> Result<Vec<u8>, String> {
+    http_request("GET", url, None, dial)
+}
+
+/// Performs an HTTP/1.1 `POST` with a JSON body against an `https://` or
+/// `http://` URL and returns the response body bytes on `2xx`.
+///
+/// # Errors
+/// Returns a user-facing error on malformed URL, TLS failure, timeout, or
+/// non-`2xx` HTTP status.
+pub fn http_post_json(url: &str, json_body: &[u8], dial: Option<&DialFn>) -> Result<Vec<u8>, String> {
+    http_request("POST", url, Some(json_body), dial)
+}
+
+fn http_request(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    dial: Option<&DialFn>,
+) -> Result<Vec<u8>, String> {
+    let (is_https, host, port, path) = parse_url(url)?;
+    let addr = format!("{host}:{port}");
+
+    let stream = if let Some(dial_fn) = dial {
+        let ctx = Ctx::background();
+        dial_fn(&ctx, &addr).map_err(|err| format!("proxy dial {addr} failed: {err}"))?
+    } else {
+        let sock = addr
+            .to_socket_addrs()
+            .map_err(|err| format!("DNS resolution for {host} failed: {err}"))?
+            .next()
+            .ok_or_else(|| format!("no IP addresses resolved for {host}"))?;
+        TcpStream::connect_timeout(&sock, DEFAULT_TIMEOUT)
+            .map_err(|err| format!("connect {addr} failed: {err}"))?
+    };
+
+    let _ = stream.set_read_timeout(Some(DEFAULT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DEFAULT_TIMEOUT));
+
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: {host}\r\n\
+         User-Agent: dcr-koban/0.1.0\r\n\
+         Accept: application/json\r\n\
+         Accept-Encoding: gzip\r\n\
+         Connection: close\r\n"
+    );
+    if let Some(b) = body {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+
+    if is_https {
+        let tls_cfg = build_tls_config()?;
+        let server_name = ServerName::try_from(host.clone())
+            .map_err(|_| format!("invalid TLS server name: {host}"))?;
+        let conn = ClientConnection::new(tls_cfg, server_name)
+            .map_err(|err| format!("TLS handshake init failed: {err}"))?;
+        let mut tls_stream = StreamOwned::new(conn, stream);
+        tls_stream
+            .write_all(req.as_bytes())
+            .map_err(|err| format!("write request failed: {err}"))?;
+        if let Some(b) = body {
+            tls_stream
+                .write_all(b)
+                .map_err(|err| format!("write body failed: {err}"))?;
+        }
+        tls_stream
+            .flush()
+            .map_err(|err| format!("flush failed: {err}"))?;
+        read_http_response(tls_stream)
+    } else {
+        let mut plain = stream;
+        plain
+            .write_all(req.as_bytes())
+            .map_err(|err| format!("write request failed: {err}"))?;
+        if let Some(b) = body {
+            plain
+                .write_all(b)
+                .map_err(|err| format!("write body failed: {err}"))?;
+        }
+        plain
+            .flush()
+            .map_err(|err| format!("flush failed: {err}"))?;
+        read_http_response(plain)
+    }
+}
+
+fn build_tls_config() -> Result<Arc<ClientConfig>, String> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(dcroxide_tlscrypto::default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|err| format!("TLS config failed: {err}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
+    let trimmed = url.trim();
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!("unsupported URL scheme: {trimmed}"));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    let default_port = if is_https { 443 } else { 80 };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.contains(']') => {
+            let parsed = p
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in URL: {trimmed}"))?;
+            (h.to_string(), parsed)
+        }
+        _ => (authority.to_string(), default_port),
+    };
+    if host.is_empty() {
+        return Err(format!("missing host in URL: {trimmed}"));
+    }
+    Ok((is_https, host, port, path))
+}
+
+fn read_http_response<R: Read>(reader: R) -> Result<Vec<u8>, String> {
+    let mut buf_reader = BufReader::new(reader);
+    let mut status_line = String::new();
+    buf_reader
+        .read_line(&mut status_line)
+        .map_err(|err| format!("failed to read HTTP status: {err}"))?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP status line: {}", status_line.trim()))?;
+
+    let mut chunked = false;
+    let mut is_gzip = false;
+    let mut content_len: Option<usize> = None;
+
+    loop {
+        let mut line = String::new();
+        buf_reader
+            .read_line(&mut line)
+            .map_err(|err| format!("failed to read HTTP header: {err}"))?;
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_ascii_lowercase();
+            if key == "transfer-encoding" && val.contains("chunked") {
+                chunked = true;
+            } else if key == "content-encoding" && val.contains("gzip") {
+                is_gzip = true;
+            } else if key == "content-length"
+                && let Ok(n) = val.parse::<usize>()
+            {
+                content_len = Some(n);
+            }
+        }
+    }
+
+    let raw_body = if chunked {
+        read_chunked_body(&mut buf_reader)?
+    } else if let Some(len) = content_len {
+        if len > MAX_BODY_BYTES {
+            return Err("HTTP response exceeds maximum allowed size".to_string());
+        }
+        let mut out = vec![0u8; len];
+        buf_reader
+            .read_exact(&mut out)
+            .map_err(|err| format!("failed to read HTTP body: {err}"))?;
+        out
+    } else {
+        let mut out = Vec::new();
+        buf_reader
+            .take((MAX_BODY_BYTES + 1) as u64)
+            .read_to_end(&mut out)
+            .map_err(|err| format!("failed to read HTTP body: {err}"))?;
+        if out.len() > MAX_BODY_BYTES {
+            return Err("HTTP response exceeds maximum allowed size".to_string());
+        }
+        out
+    };
+
+    let decoded = if is_gzip && !raw_body.is_empty() {
+        let gz = GzDecoder::new(&raw_body[..]);
+        let mut out = Vec::new();
+        gz.take((MAX_BODY_BYTES + 1) as u64)
+            .read_to_end(&mut out)
+            .map_err(|err| format!("failed to decompress gzip body: {err}"))?;
+        out
+    } else {
+        raw_body
+    };
+
+    if !(200..300).contains(&status_code) {
+        let snippet = String::from_utf8_lossy(&decoded);
+        return Err(format!(
+            "HTTP {status_code}: {}",
+            snippet.chars().take(160).collect::<String>()
+        ));
+    }
+    Ok(decoded)
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        reader
+            .read_line(&mut size_line)
+            .map_err(|err| format!("chunk size read failed: {err}"))?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("invalid chunk length: {hex_part}"))?;
+        if chunk_len == 0 {
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
+            return Err("chunked HTTP response exceeds maximum allowed size".to_string());
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .map_err(|err| format!("chunk data read failed: {err}"))?;
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_https_and_http_urls() {
+        let (https, host, port, path) = parse_url("https://api.decred.org/?c=vsp").unwrap();
+        assert!(https);
+        assert_eq!(host, "api.decred.org");
+        assert_eq!(port, 443);
+        assert_eq!(path, "/?c=vsp");
+
+        let (https2, host2, port2, path2) = parse_url("http://127.0.0.1:8080/api/v3/vspinfo").unwrap();
+        assert!(!https2);
+        assert_eq!(host2, "127.0.0.1");
+        assert_eq!(port2, 8080);
+        assert_eq!(path2, "/api/v3/vspinfo");
+    }
+
+    #[test]
+    fn decodes_chunked_transfer_body() {
+        let mut cursor = std::io::Cursor::new(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+        let body = read_chunked_body(&mut cursor).unwrap();
+        assert_eq!(body, b"hello world");
+    }
+}

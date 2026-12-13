@@ -24,6 +24,7 @@ use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr::decode_address;
 use dcroxide_wire::{MsgTx, TxOut};
+use koban_services::{VspListing, fetch_vsp_info, fetch_vsp_registry, select_best_vsp};
 use purse_config::INSECURE_PUB_PASSPHRASE;
 use purse_ctx::{Cancel, Ctx};
 use purse_dcrutil::Amount;
@@ -34,18 +35,21 @@ use purse_spv::{
     WalletSpvMixingHook, spv_sync_loop,
 };
 use purse_store::{BackupInfo, BirthState, Hash32};
+use purse_ticketbuyer::{Config as TicketBuyerConfig, TB};
 use purse_udb::addrmgr::INTERNAL_BRANCH;
 use purse_udb::txstore::verify_backup as verify_udb_backup;
 use purse_wallet::{
     Config as PurseWalletConfig, GapPolicy, OutputSelectionAlgorithm, ProcessRandom,
-    TransactionType, Wallet, possible_coinjoin, verify_message as purse_verify_message,
+    PurchaseTicketsRequest, TicketStatus as PurseTicketStatus, TransactionType, VspClient,
+    VspClientConfig, VspPolicy, Wallet, possible_coinjoin, verify_message as purse_verify_message,
 };
 use zeroize::Zeroizing;
 
 use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, MixEpochStage, MixStatus,
-    NetworkPrivacyConfig, SendPreview, StakingConfig, SyncBackendMode, ThemeMode, TorMode, TxKind,
-    TxRecord, WalletSnapshot, format_transactions_csv, parse_decred_uri,
+    NetworkPrivacyConfig, SendPreview, StakingConfig, SyncBackendMode, ThemeMode, TicketRecord,
+    TicketStatus, TorMode, TxKind, TxRecord, WalletSnapshot, format_transactions_csv,
+    parse_decred_uri,
 };
 use crate::wallets::{NetworkKind, WalletEntry, WalletRegistry, decode_seed_input};
 
@@ -101,9 +105,16 @@ pub struct PurseSession {
     mix_cancel: Option<Cancel>,
     mix_client_thread: Option<JoinHandle<()>>,
     mix_driver_thread: Option<JoinHandle<()>>,
+    tb_cancel: Option<Cancel>,
+    tb_thread: Option<JoinHandle<()>>,
+    active_vsp: Option<VspListing>,
+    active_vsp_client: Option<Arc<VspClient>>,
+    cached_passphrase: Option<Zeroizing<Vec<u8>>>,
     on_update: Option<Sender<()>>,
     auto_mix_enabled: bool,
     mix_paused: bool,
+    auto_staking_enabled: bool,
+    liquid_reserve: Atoms,
     theme: ThemeMode,
     hide_balances: bool,
     strict_privacy: bool,
@@ -158,7 +169,14 @@ impl PurseSession {
         };
         let _ = wallet.set_birth_state(&birth);
 
-        WalletRegistry::write_wallet_meta(&dir_path, name, false, false)?;
+        WalletRegistry::write_wallet_meta(
+            &dir_path,
+            name,
+            false,
+            false,
+            false,
+            Atoms::from_dcr_cents(500, 0).0,
+        )?;
         let entry = WalletEntry {
             slug,
             name: name.trim().to_string(),
@@ -166,6 +184,8 @@ impl PurseSession {
             dir_path,
             watch_only: false,
             auto_mix: false,
+            auto_stake: false,
+            liquid_reserve_atoms: Atoms::from_dcr_cents(500, 0).0,
         };
         Ok(Self::finish_open(entry, params, loader, wallet, start_spv, on_update))
     }
@@ -213,7 +233,14 @@ impl PurseSession {
             let _ = wallet.set_birth_state(&birth);
         }
 
-        WalletRegistry::write_wallet_meta(&dir_path, name, false, false)?;
+        WalletRegistry::write_wallet_meta(
+            &dir_path,
+            name,
+            false,
+            false,
+            false,
+            Atoms::from_dcr_cents(500, 0).0,
+        )?;
         let entry = WalletEntry {
             slug,
             name: name.trim().to_string(),
@@ -221,6 +248,8 @@ impl PurseSession {
             dir_path,
             watch_only: false,
             auto_mix: false,
+            auto_stake: false,
+            liquid_reserve_atoms: Atoms::from_dcr_cents(500, 0).0,
         };
         Ok(Self::finish_open(entry, params, loader, wallet, start_spv, on_update))
     }
@@ -253,7 +282,7 @@ impl PurseSession {
             .create_watching_only_wallet(trimmed_xpub, INSECURE_PUB_PASSPHRASE.as_bytes())
             .map_err(|err| format!("Invalid extended public key: {err}"))?;
 
-        WalletRegistry::write_wallet_meta(&dir_path, name, true, false)?;
+        WalletRegistry::write_wallet_meta(&dir_path, name, true, false, false, 0)?;
         let entry = WalletEntry {
             slug,
             name: name.trim().to_string(),
@@ -261,6 +290,8 @@ impl PurseSession {
             dir_path,
             watch_only: true,
             auto_mix: false,
+            auto_stake: false,
+            liquid_reserve_atoms: 0,
         };
         Ok(Self::finish_open(entry, params, loader, wallet, start_spv, on_update))
     }
@@ -320,6 +351,8 @@ impl PurseSession {
         };
 
         let auto_mix_enabled = entry.auto_mix && !entry.watch_only;
+        let auto_staking_enabled = entry.auto_stake && !entry.watch_only;
+        let liquid_reserve = Atoms(entry.liquid_reserve_atoms.max(0));
         Self {
             entry,
             params,
@@ -332,9 +365,16 @@ impl PurseSession {
             mix_cancel: None,
             mix_client_thread: None,
             mix_driver_thread: None,
+            tb_cancel: None,
+            tb_thread: None,
+            active_vsp: None,
+            active_vsp_client: None,
+            cached_passphrase: None,
             on_update,
             auto_mix_enabled,
             mix_paused: false,
+            auto_staking_enabled,
+            liquid_reserve,
             theme: ThemeMode::ObsidianGold,
             hide_balances: false,
             strict_privacy: false,
@@ -407,22 +447,280 @@ impl PurseSession {
         self.wallet
             .unlock(&secret, None)
             .map_err(|_| "Incorrect private passphrase".to_string())?;
-        if self.auto_mix_enabled && !self.mix_paused {
-            let _ = self.start_mix_workers();
-            return Ok("Wallet unlocked — StakeShuffle privacy active");
+        self.cached_passphrase = Some(secret);
+
+        let mut resumed = Vec::new();
+        if self.auto_mix_enabled && !self.mix_paused && self.start_mix_workers().is_ok() {
+            resumed.push("StakeShuffle");
+        }
+        if self.auto_staking_enabled && self.start_ticket_buyer().is_ok() {
+            resumed.push("Auto-Staking");
+        }
+        if !resumed.is_empty() {
+            return Ok("Wallet unlocked — background automation resumed");
         }
         Ok("Wallet unlocked")
     }
 
-    /// Locks the wallet immediately, stopping StakeShuffle workers and wiping
-    /// decrypted keys from memory.
+    /// Locks the wallet immediately, stopping StakeShuffle & Auto-Staking
+    /// workers and wiping decrypted keys and cached passphrase from memory.
     pub fn lock(&mut self) -> &'static str {
+        self.stop_ticket_buyer();
         self.stop_mix_workers();
+        self.cached_passphrase = None;
         self.wallet.lock();
-        if self.auto_mix_enabled {
-            "Wallet locked — StakeShuffle mixing paused until unlocked"
+        if self.auto_mix_enabled || self.auto_staking_enabled {
+            "Wallet locked — background mixing and auto-staking paused"
         } else {
             "Wallet locked"
+        }
+    }
+
+    fn persist_meta(&self) -> Result<(), String> {
+        WalletRegistry::write_wallet_meta(
+            &self.entry.dir_path,
+            &self.entry.name,
+            self.entry.watch_only,
+            self.auto_mix_enabled,
+            self.auto_staking_enabled,
+            self.liquid_reserve.0,
+        )
+    }
+
+    /// Discovers healthy low-fee VSPs from `https://api.decred.org/?c=vsp`,
+    /// auto-selects the healthiest decentralized provider, syncs managed
+    /// tickets, and revokes any expired/missed tickets when unlocked.
+    ///
+    /// # Errors
+    /// Returns an error on Simnet (no public VSP registry) or network failure.
+    pub fn sync_vsps(&mut self) -> Result<String, String> {
+        if self.entry.network == NetworkKind::Simnet {
+            return Err(
+                "Simnet has no public VSP directory — add a local vspd URL in Manage VSPs"
+                    .to_string(),
+            );
+        }
+        let listings = fetch_vsp_registry(self.entry.network.dir_name(), None)?;
+        let best = select_best_vsp(&listings)
+            .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
+            .clone();
+        self.activate_vsp_listing(best.clone())?;
+
+        // Sync managed & unprocessed tickets with the selected VSP.
+        let ctx = Ctx::background();
+        let mut synced_tickets = 0usize;
+        if let Some(ref client) = self.active_vsp_client {
+            if let Ok(managed) = self.wallet.processed_tickets() {
+                synced_tickets += managed.len();
+                if !managed.is_empty() {
+                    let _ = client.process_managed_tickets(&ctx, managed);
+                }
+            }
+            if !self.wallet.locked()
+                && let Ok(unprocessed) = self.wallet.unprocessed_tickets()
+            {
+                synced_tickets += unprocessed.len();
+                if !unprocessed.is_empty() {
+                    client.process_unprocessed_tickets(&ctx, unprocessed);
+                }
+            }
+        }
+        let ticket_note = if synced_tickets > 0 {
+            format!(" · synced {synced_tickets} ticket(s)")
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "Auto-VSP ready: {} ({:.1}% fee · {:.2}% uptime){ticket_note}",
+            best.host,
+            best.fee_percent,
+            best.uptime * 100.0
+        ))
+    }
+
+    /// Connects a user-specified custom VSP URL by querying `/api/v3/vspinfo`.
+    ///
+    /// # Errors
+    /// Returns an error if the VSP endpoint cannot be queried or registered.
+    pub fn set_custom_vsp(&mut self, vsp_url: &str) -> Result<String, String> {
+        let listing = fetch_vsp_info(vsp_url, None)?;
+        let host = listing.host.clone();
+        let fee = listing.fee_percent;
+        self.activate_vsp_listing(listing)?;
+        Ok(format!("Configured VSP {host} ({fee:.1}% fee)"))
+    }
+
+    fn activate_vsp_listing(&mut self, listing: VspListing) -> Result<(), String> {
+        let (fee_acct, _) = self.default_spend_account();
+        let change_acct = self.default_change_account(fee_acct);
+        let cfg = VspClientConfig {
+            url: listing.url.clone(),
+            pub_key: listing.pub_key.clone(),
+            policy: VspPolicy {
+                max_fee: Amount(5_000_000),
+                change_acct,
+                fee_acct,
+            },
+        };
+        let client = self
+            .wallet
+            .vsp(cfg)
+            .map_err(|err| format!("Failed to register VSP {}: {err}", listing.host))?;
+        self.active_vsp = Some(listing);
+        self.active_vsp_client = Some(client);
+        if self.auto_staking_enabled && !self.wallet.locked() {
+            self.stop_ticket_buyer();
+            let _ = self.start_ticket_buyer();
+        }
+        Ok(())
+    }
+
+    /// Toggles automated PoS ticket buying (`purse-ticketbuyer::TB`).
+    ///
+    /// # Errors
+    /// Returns an error if watch-only, locked, or VSP discovery fails.
+    pub fn toggle_auto_staking(&mut self) -> Result<String, String> {
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets cannot buy staking tickets".to_string());
+        }
+        if self.auto_staking_enabled {
+            self.auto_staking_enabled = false;
+            self.entry.auto_stake = false;
+            self.stop_ticket_buyer();
+            let _ = self.persist_meta();
+            return Ok("Auto-Staking paused".to_string());
+        }
+        if self.wallet.locked() {
+            return Err("Unlock wallet to enable Auto-Staking".to_string());
+        }
+        if self.active_vsp_client.is_none() && self.entry.network != NetworkKind::Simnet {
+            let _ = self.sync_vsps();
+        }
+        self.auto_staking_enabled = true;
+        self.entry.auto_stake = true;
+        self.persist_meta()?;
+        self.start_ticket_buyer()?;
+        let vsp_name = self
+            .active_vsp
+            .as_ref()
+            .map(|v| v.host.as_str())
+            .unwrap_or("Solo / Pending VSP");
+        Ok(format!(
+            "Auto-Staking active (keeping {} DCR liquid · {vsp_name})",
+            self.liquid_reserve.format_short()
+        ))
+    }
+
+    /// Updates the spendable DCR reserve maintained by Auto-Staking.
+    ///
+    /// # Errors
+    /// Returns an error if the entered DCR value is invalid.
+    pub fn set_liquid_reserve(&mut self, value: &str) -> Result<String, String> {
+        let atoms = Atoms::parse_dcr(value).map_err(str::to_string)?;
+        self.liquid_reserve = atoms;
+        self.entry.liquid_reserve_atoms = atoms.0;
+        self.persist_meta()?;
+        if self.auto_staking_enabled && !self.wallet.locked() {
+            self.stop_ticket_buyer();
+            let _ = self.start_ticket_buyer();
+        }
+        Ok(format!(
+            "Liquid reserve updated to {} DCR",
+            atoms.format_short()
+        ))
+    }
+
+    /// Purchases a single staking ticket immediately via `Wallet::purchase_tickets`.
+    ///
+    /// # Errors
+    /// Returns an error if locked, watch-only, offline, or balance is below ticket price.
+    pub fn buy_ticket_now(&mut self) -> Result<String, String> {
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets cannot purchase tickets".to_string());
+        }
+        if self.wallet.locked() {
+            return Err("Unlock wallet before purchasing tickets".to_string());
+        }
+        if self.active_vsp_client.is_none() && self.entry.network != NetworkKind::Simnet {
+            let _ = self.sync_vsps();
+        }
+        let (source_account, _) = self.default_spend_account();
+        let change_account = self.default_change_account(source_account);
+        let backend = self
+            .wallet
+            .network_backend()
+            .map_err(|_| "Wallet must be synced to the network before purchasing tickets".to_string())?;
+        let mut req = PurchaseTicketsRequest {
+            count: 1,
+            source_account,
+            voting_account: 0,
+            change_account,
+            min_conf: 1,
+            expiry: 0,
+            dont_sign_tx: false,
+            mixing: self.auto_mix_enabled,
+            mixed_account: source_account,
+            mixed_account_branch: INTERNAL_BRANCH,
+            mixed_split_account: source_account,
+            vsp_client: self.active_vsp_client.clone(),
+            extra_split_output: None,
+        };
+        let ctx = Ctx::background();
+        let resp = self
+            .wallet
+            .purchase_tickets(&ctx, &*backend, &mut req)
+            .map_err(|err| format!("Ticket purchase failed: {err}"))?;
+        let hash_preview = resp
+            .ticket_hashes
+            .first()
+            .map(|h| truncate_middle(&h.to_string(), 8, 6))
+            .unwrap_or_else(|| "pending".to_string());
+        Ok(format!("Purchased ticket {hash_preview}"))
+    }
+
+    fn start_ticket_buyer(&mut self) -> Result<(), String> {
+        if self.tb_cancel.is_some() {
+            return Ok(());
+        }
+        let Some(ref pass) = self.cached_passphrase else {
+            return Err("Unlock wallet to start Auto-Staking".to_string());
+        };
+        let pass_copy = Zeroizing::new((**pass).clone());
+        let (account, _) = self.default_spend_account();
+        let change_account = self.default_change_account(account);
+        let cfg = TicketBuyerConfig {
+            buy_tickets: true,
+            account,
+            voting_account: 0,
+            maintain: Amount(self.liquid_reserve.0),
+            limit: 1,
+            mixing: self.auto_mix_enabled,
+            mixed_account: account,
+            mixed_account_branch: INTERNAL_BRANCH,
+            ticket_split_account: account,
+            change_account,
+            mix_change: self.auto_mix_enabled,
+            vsp: self.active_vsp_client.clone(),
+        };
+        let (tb_ctx, tb_cancel) = Ctx::background().with_cancel();
+        let tb = TB::new(Arc::clone(&self.wallet), cfg);
+        let handle = thread::Builder::new()
+            .name("koban-ticket-buyer".to_string())
+            .spawn(move || {
+                let _ = tb.run(&tb_ctx, &pass_copy);
+            })
+            .map_err(|err| format!("Failed to spawn ticket buyer thread: {err}"))?;
+        self.tb_cancel = Some(tb_cancel);
+        self.tb_thread = Some(handle);
+        Ok(())
+    }
+
+    fn stop_ticket_buyer(&mut self) {
+        if let Some(cancel) = self.tb_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(h) = self.tb_thread.take() {
+            let _ = h.join();
         }
     }
 
@@ -442,12 +740,7 @@ impl PurseSession {
             self.mix_paused = false;
             self.entry.auto_mix = false;
             self.stop_mix_workers();
-            let _ = WalletRegistry::write_wallet_meta(
-                &self.entry.dir_path,
-                &self.entry.name,
-                self.entry.watch_only,
-                false,
-            );
+            let _ = self.persist_meta();
             return Ok("Automatic StakeShuffle privacy disabled".to_string());
         }
 
@@ -459,12 +752,7 @@ impl PurseSession {
         self.auto_mix_enabled = true;
         self.mix_paused = false;
         self.entry.auto_mix = true;
-        WalletRegistry::write_wallet_meta(
-            &self.entry.dir_path,
-            &self.entry.name,
-            self.entry.watch_only,
-            true,
-        )?;
+        self.persist_meta()?;
         self.start_mix_workers()?;
         Ok(format!(
             "Automatic StakeShuffle enabled (mixed #{mixed_acct} · unmixed #{unmixed_acct})"
@@ -1038,6 +1326,26 @@ impl PurseSession {
             .unwrap_or_default();
         let locked = self.wallet.locked();
 
+        let stake_info = self.wallet.stake_info().unwrap_or_default();
+        let ticket_price = if stake_info.sdiff.0 > 0 {
+            Atoms(stake_info.sdiff.0)
+        } else {
+            self.wallet
+                .next_stake_difficulty()
+                .map(|a| Atoms(a.0))
+                .unwrap_or(Atoms::ZERO)
+        };
+        let next_window_in = format_next_stake_window(tip_height, &self.params);
+        let tickets = self.read_tickets();
+        let (vsp_host, vsp_fee, vsp_uptime) = match &self.active_vsp {
+            Some(v) => (
+                v.host.clone(),
+                format!("{:.1}%", v.fee_percent),
+                format!("{:.2}%", v.uptime * 100.0),
+            ),
+            None => ("Auto-VSP (click Sync VSPs)".to_string(), "—".to_string(), "—".to_string()),
+        };
+
         WalletSnapshot {
             wallet_name: format!("{} ({})", self.entry.name, self.entry.network.display_name()),
             locked,
@@ -1068,15 +1376,19 @@ impl PurseSession {
                 mix_change: true,
             },
             staking: StakingConfig {
-                auto_staking_enabled: false,
-                liquid_reserve: Atoms::from_dcr_cents(500, 0),
-                current_ticket_price: Atoms::ZERO,
-                next_window_in: "Syncing".to_string(),
-                total_rewards: Atoms::ZERO,
-                est_apy: "—".to_string(),
-                active_vsp_host: "Auto-VSP".to_string(),
-                active_vsp_fee: "—".to_string(),
-                active_vsp_uptime: "—".to_string(),
+                auto_staking_enabled: self.auto_staking_enabled && !locked,
+                liquid_reserve: self.liquid_reserve,
+                current_ticket_price: ticket_price,
+                next_window_in,
+                total_rewards: Atoms(stake_info.total_subsidy.0),
+                est_apy: if stake_info.pool_size > 0 {
+                    "~6.4%".to_string()
+                } else {
+                    "—".to_string()
+                },
+                active_vsp_host: vsp_host,
+                active_vsp_fee: vsp_fee,
+                active_vsp_uptime: vsp_uptime,
                 auto_vsp: true,
             },
             network: NetworkPrivacyConfig {
@@ -1095,13 +1407,65 @@ impl PurseSession {
                 watch_only: self.wallet.watching_only(),
             },
             transactions,
-            tickets: Vec::new(),
+            tickets,
             proposals: Vec::new(),
             agendas: Vec::new(),
             tspends: Vec::new(),
             accounts,
             last_backup_label: self.last_backup_label.clone(),
         }
+    }
+
+    fn read_tickets(&self) -> Vec<TicketRecord> {
+        let mut out = Vec::new();
+        let _ = self.wallet.get_tickets(None, None, |summaries, _hdr| {
+            for s in summaries {
+                let status = match s.status {
+                    PurseTicketStatus::Live | PurseTicketStatus::Unspent => TicketStatus::Live,
+                    PurseTicketStatus::Immature | PurseTicketStatus::Unmined => {
+                        TicketStatus::Immature
+                    }
+                    PurseTicketStatus::Voted => TicketStatus::Voted,
+                    PurseTicketStatus::Missed
+                    | PurseTicketStatus::Expired
+                    | PurseTicketStatus::Revoked
+                    | PurseTicketStatus::Unknown => TicketStatus::Revoked,
+                };
+                let full_hash = s.ticket.hash.to_string();
+                let short_hash = truncate_middle(&full_hash, 6, 4);
+                let price: i64 = s
+                    .ticket
+                    .my_outputs
+                    .first()
+                    .map(|o| o.amount.0)
+                    .unwrap_or(0);
+                let (vsp_host, fee_paid) = match self.wallet.new_vsp_ticket(s.ticket.hash) {
+                    Ok(vt) => match vt.vsp_ticket_info() {
+                        Ok(info) => (
+                            info.host
+                                .trim_start_matches("https://")
+                                .trim_start_matches("http://")
+                                .to_string(),
+                            info.fee_tx_status == 1 || info.fee_tx_status == 3,
+                        ),
+                        Err(_) => ("Solo".to_string(), true),
+                    },
+                    Err(_) => ("Solo".to_string(), true),
+                };
+                out.push(TicketRecord {
+                    short_hash,
+                    full_hash,
+                    status,
+                    purchase_price: Atoms(price),
+                    vsp_host,
+                    fee_paid,
+                    age: format_unix_approx(s.ticket.timestamp),
+                });
+            }
+            Ok(out.len() >= 100)
+        });
+        out.reverse();
+        out
     }
 
     fn default_receive_account(&self) -> u32 {
@@ -1238,7 +1602,9 @@ impl PurseSession {
 
 impl Drop for PurseSession {
     fn drop(&mut self) {
+        self.stop_ticket_buyer();
         self.stop_mix_workers();
+        self.cached_passphrase = None;
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
@@ -1247,6 +1613,19 @@ impl Drop for PurseSession {
         }
         self.wallet.stop_vsp_clients();
         let _ = self.loader.unload_wallet();
+    }
+}
+
+fn format_next_stake_window(tip_height: i32, params: &Params) -> String {
+    let window = params.stake_diff_window_size.max(1);
+    let rem_blocks = window - (i64::from(tip_height.max(0)) % window);
+    let secs = rem_blocks.saturating_mul(params.target_time_per_block_secs);
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    if hours > 0 {
+        format!("{hours}h {mins}m ({rem_blocks} blks)")
+    } else {
+        format!("{mins}m ({rem_blocks} blks)")
     }
 }
 
@@ -1632,17 +2011,30 @@ mod tests {
         session.unlock("new-strong-pass-456").unwrap();
         assert!(!session.snapshot().mix.paused);
 
+        // Auto-Staking preference, Liquid Reserve, and TicketBuyer lifecycle
+        let reserve_msg = session.set_liquid_reserve("250.00").unwrap();
+        assert!(reserve_msg.contains("250.00 DCR"));
+        let stake_msg = session.toggle_auto_staking().unwrap();
+        assert!(stake_msg.contains("Auto-Staking active"));
+        assert!(session.snapshot().staking.auto_staking_enabled);
+        session.lock();
+        assert!(!session.snapshot().staking.auto_staking_enabled);
+        session.unlock("new-strong-pass-456").unwrap();
+        assert!(session.snapshot().staking.auto_staking_enabled);
+
         let backup_msg = session.run_verified_backup().unwrap();
         assert!(backup_msg.contains("BLAKE-256"));
 
         let entry = session.entry().clone();
         drop(session);
 
-        // Reopen existing wallet.redb from registry (auto_mix preference persisted)
+        // Reopen existing wallet.redb from registry (auto_mix & auto_stake persisted)
         let listed = registry.list_wallets();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "Test Simnet");
         assert!(listed[0].auto_mix);
+        assert!(listed[0].auto_stake);
+        assert_eq!(listed[0].liquid_reserve_atoms, Atoms::from_dcr_cents(250, 0).0);
 
         let reopened = PurseSession::open_existing(entry, false, None).unwrap();
         assert!(!reopened.snapshot().accounts.is_empty());

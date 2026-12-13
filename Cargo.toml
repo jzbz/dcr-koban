@@ -12,11 +12,13 @@ repository = "https://github.com/jzbz/dcr-koban"
 
 [workspace.dependencies]
 koban-core = { path = "crates/koban-core" }
+koban-services = { path = "crates/koban-services" }
 koban-ui = { path = "crates/koban-ui" }
 
 # Decred primitives (exact rev pinned by dcr-purse to avoid duplicate crates)
 dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
+dcroxide-tlscrypto = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "1587ca1917c120f18e9be40917b1ebc6f3b197fa" }
 
@@ -30,16 +32,23 @@ purse-p2p = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc
 purse-seed = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-spv = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-store = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-ticketbuyer = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-udb = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 purse-wallet = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
+purse-wsrpc = { git = "https://github.com/jzbz/dcr-purse", rev = "3d27e8c3a8508cfc41cb75be5b2ade08e2729550" }
 
 arboard = "3.7.0"
 base64 = "0.23.1"
 crossbeam-channel = "0.5"
+flate2 = "1"
 qrcode = "0.15.0"
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "custom-provider"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 slint = "1.19.1"
 slint-build = "1.19.1"
 webbrowser = "1.2.8"
+webpki-roots = "1"
 zeroize = "1.9"
 
 # Keep scrypt, argon2, redb, and secp256k1 fast in dev builds (mirrors dcr-purse).

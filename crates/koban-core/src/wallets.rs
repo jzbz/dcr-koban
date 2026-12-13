@@ -95,6 +95,10 @@ pub struct WalletEntry {
     pub watch_only: bool,
     /// Whether one-click automatic StakeShuffle privacy is enabled.
     pub auto_mix: bool,
+    /// Whether automatic PoS ticket buying is enabled.
+    pub auto_stake: bool,
+    /// Liquid spendable DCR reserve maintained by Auto-Staking (in atoms).
+    pub liquid_reserve_atoms: i64,
 }
 
 /// Freshly generated 256-bit seed + 33-word PGP mnemonic for wallet creation.
@@ -222,7 +226,8 @@ impl WalletRegistry {
                     continue;
                 }
                 let slug = item.file_name().to_string_lossy().to_string();
-                let (name, watch_only, auto_mix) = read_wallet_meta(&path, &slug);
+                let (name, watch_only, auto_mix, auto_stake, liquid_reserve_atoms) =
+                    read_wallet_meta(&path, &slug);
                 entries.push(WalletEntry {
                     slug,
                     name,
@@ -230,6 +235,8 @@ impl WalletRegistry {
                     dir_path: path,
                     watch_only,
                     auto_mix,
+                    auto_stake,
+                    liquid_reserve_atoms,
                 });
             }
         }
@@ -278,25 +285,39 @@ impl WalletRegistry {
         name: &str,
         watch_only: bool,
         auto_mix: bool,
+        auto_stake: bool,
+        liquid_reserve_atoms: i64,
     ) -> Result<(), String> {
         let content = format!(
-            "name={}\nwatch_only={}\nauto_mix={}\n",
+            "name={}\nwatch_only={}\nauto_mix={}\nauto_stake={}\nliquid_reserve={}\n",
             name.trim().replace(['\n', '\r'], " "),
             watch_only,
             auto_mix,
+            auto_stake,
+            liquid_reserve_atoms,
         );
         fs::write(dir.join("wallet.meta"), content)
             .map_err(|err| format!("failed to save wallet metadata: {err}"))
     }
 }
 
-fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> (String, bool, bool) {
+const DEFAULT_LIQUID_RESERVE_ATOMS: i64 = 50_000_000_000; // 500 DCR
+
+fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> (String, bool, bool, bool, i64) {
     let Ok(text) = fs::read_to_string(dir.join("wallet.meta")) else {
-        return (fallback_slug.to_string(), false, false);
+        return (
+            fallback_slug.to_string(),
+            false,
+            false,
+            false,
+            DEFAULT_LIQUID_RESERVE_ATOMS,
+        );
     };
     let mut name = fallback_slug.to_string();
     let mut watch_only = false;
     let mut auto_mix = false;
+    let mut auto_stake = false;
+    let mut liquid_reserve = DEFAULT_LIQUID_RESERVE_ATOMS;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("name=")
             && !v.trim().is_empty()
@@ -306,9 +327,15 @@ fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> (String, bool, bool) {
             watch_only = v.trim() == "true";
         } else if let Some(v) = line.strip_prefix("auto_mix=") {
             auto_mix = v.trim() == "true";
+        } else if let Some(v) = line.strip_prefix("auto_stake=") {
+            auto_stake = v.trim() == "true";
+        } else if let Some(v) = line.strip_prefix("liquid_reserve=")
+            && let Ok(parsed) = v.trim().parse::<i64>()
+        {
+            liquid_reserve = parsed.max(0);
         }
     }
-    (name, watch_only, auto_mix)
+    (name, watch_only, auto_mix, auto_stake, liquid_reserve)
 }
 
 fn slugify(name: &str) -> String {
