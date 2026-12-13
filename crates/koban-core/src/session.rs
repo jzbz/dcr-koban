@@ -58,9 +58,10 @@ use purse_ticketbuyer::{Config as TicketBuyerConfig, TB};
 use purse_udb::addrmgr::INTERNAL_BRANCH;
 use purse_udb::txstore::verify_backup as verify_udb_backup;
 use purse_wallet::{
-    Config as PurseWalletConfig, GapPolicy, OutputSelectionAlgorithm, ProcessRandom,
-    PurchaseTicketsRequest, TicketStatus as PurseTicketStatus, TransactionType, VspClient,
-    VspClientConfig, VspPolicy, Wallet, possible_coinjoin, verify_message as purse_verify_message,
+    BlockIdentifier, Config as PurseWalletConfig, GapPolicy, OutputSelectionAlgorithm,
+    ProcessRandom, PurchaseTicketsRequest, TicketStatus as PurseTicketStatus, TransactionType,
+    VspClient, VspClientConfig, VspPolicy, Wallet, possible_coinjoin,
+    verify_message as purse_verify_message,
 };
 use purse_wsrpc::DialFn;
 use zeroize::Zeroizing;
@@ -2722,48 +2723,54 @@ impl PurseSession {
 
     fn read_tickets(&self) -> Vec<TicketRecord> {
         let mut out = Vec::new();
-        let _ = self.wallet.get_tickets(None, None, |summaries, _hdr| {
-            for s in summaries {
-                let status = match s.status {
-                    PurseTicketStatus::Live | PurseTicketStatus::Unspent => TicketStatus::Live,
-                    PurseTicketStatus::Immature | PurseTicketStatus::Unmined => {
-                        TicketStatus::Immature
+        let _ = self.wallet.get_tickets(
+            Some(BlockIdentifier::from_height(-1)),
+            Some(BlockIdentifier::from_height(0)),
+            |summaries, _hdr| {
+                for s in summaries {
+                    if out.len() >= 100 {
+                        break;
                     }
-                    PurseTicketStatus::Voted => TicketStatus::Voted,
-                    PurseTicketStatus::Missed
-                    | PurseTicketStatus::Expired
-                    | PurseTicketStatus::Revoked
-                    | PurseTicketStatus::Unknown => TicketStatus::Revoked,
-                };
-                let full_hash = s.ticket.hash.to_string();
-                let short_hash = truncate_middle(&full_hash, 6, 4);
-                let price: i64 = s.ticket.my_outputs.first().map(|o| o.amount.0).unwrap_or(0);
-                let (vsp_host, fee_paid) = match self.wallet.new_vsp_ticket(s.ticket.hash) {
-                    Ok(vt) => match vt.vsp_ticket_info() {
-                        Ok(info) => (
-                            info.host
-                                .trim_start_matches("https://")
-                                .trim_start_matches("http://")
-                                .to_string(),
-                            info.fee_tx_status == 1 || info.fee_tx_status == 3,
-                        ),
+                    let status = match s.status {
+                        PurseTicketStatus::Live | PurseTicketStatus::Unspent => TicketStatus::Live,
+                        PurseTicketStatus::Immature | PurseTicketStatus::Unmined => {
+                            TicketStatus::Immature
+                        }
+                        PurseTicketStatus::Voted => TicketStatus::Voted,
+                        PurseTicketStatus::Missed
+                        | PurseTicketStatus::Expired
+                        | PurseTicketStatus::Revoked
+                        | PurseTicketStatus::Unknown => TicketStatus::Revoked,
+                    };
+                    let full_hash = s.ticket.hash.to_string();
+                    let short_hash = truncate_middle(&full_hash, 6, 4);
+                    let price: i64 = s.ticket.my_outputs.first().map(|o| o.amount.0).unwrap_or(0);
+                    let (vsp_host, fee_paid) = match self.wallet.new_vsp_ticket(s.ticket.hash) {
+                        Ok(vt) => match vt.vsp_ticket_info() {
+                            Ok(info) => (
+                                info.host
+                                    .trim_start_matches("https://")
+                                    .trim_start_matches("http://")
+                                    .to_string(),
+                                info.fee_tx_status == 1 || info.fee_tx_status == 3,
+                            ),
+                            Err(_) => ("Solo".to_string(), true),
+                        },
                         Err(_) => ("Solo".to_string(), true),
-                    },
-                    Err(_) => ("Solo".to_string(), true),
-                };
-                out.push(TicketRecord {
-                    short_hash,
-                    full_hash,
-                    status,
-                    purchase_price: Atoms(price),
-                    vsp_host,
-                    fee_paid,
-                    age: format_unix_approx(s.ticket.timestamp),
-                });
-            }
-            Ok(out.len() >= 100)
-        });
-        out.reverse();
+                    };
+                    out.push(TicketRecord {
+                        short_hash,
+                        full_hash,
+                        status,
+                        purchase_price: Atoms(price),
+                        vsp_host,
+                        fee_paid,
+                        age: format_unix_approx(s.ticket.timestamp),
+                    });
+                }
+                Ok(out.len() >= 100)
+            },
+        );
         out
     }
 
@@ -2809,93 +2816,99 @@ impl PurseSession {
         acct_names: &std::collections::HashMap<u32, String>,
     ) -> Vec<TxRecord> {
         let mut out = Vec::new();
-        let _ = self.wallet.get_transactions(None, None, |block| {
-            let block_height = block.header.as_ref().map(|h| h.height);
-            let confirmations = block_height.map_or(0, |h| {
-                let h_i32 = i32::try_from(h).unwrap_or(0);
-                if tip_height >= h_i32 {
-                    u32::try_from(tip_height - h_i32 + 1).unwrap_or(1)
-                } else {
-                    0
-                }
-            });
-
-            for tx in block.transactions {
-                let total_in: i64 = tx.my_inputs.iter().map(|i| i.previous_amount.0).sum();
-                let total_out: i64 = tx.my_outputs.iter().map(|o| o.amount.0).sum();
-                let net = total_out.saturating_sub(total_in);
-                let coinjoin_info = if tx.tx_type == TransactionType::Regular {
-                    MsgTx::from_bytes(&tx.transaction)
-                        .ok()
-                        .map(|(parsed, _)| possible_coinjoin(&parsed))
-                        .filter(|(is_cj, _, _)| *is_cj)
-                } else {
-                    None
-                };
-
-                let (kind, display_amount, counterparty) =
-                    if let Some((_, mix_amt, mix_cnt)) = coinjoin_info {
-                        let my_mixed: i64 = tx
-                            .my_outputs
-                            .iter()
-                            .filter(|o| o.amount.0 == mix_amt)
-                            .map(|o| o.amount.0)
-                            .sum();
-                        let vol = if my_mixed > 0 { my_mixed } else { mix_amt };
-                        (
-                            TxKind::CoinJoinMix,
-                            Atoms(vol),
-                            format!("{} mixed outputs", format_with_commas(mix_cnt as u64)),
-                        )
+        let _ = self.wallet.get_transactions(
+            Some(BlockIdentifier::from_height(-1)),
+            Some(BlockIdentifier::from_height(0)),
+            |block| {
+                let block_height = block.header.as_ref().map(|h| h.height);
+                let confirmations = block_height.map_or(0, |h| {
+                    let h_i32 = i32::try_from(h).unwrap_or(0);
+                    if tip_height >= h_i32 {
+                        u32::try_from(tip_height - h_i32 + 1).unwrap_or(1)
                     } else {
-                        let kind = match tx.tx_type {
-                            TransactionType::TicketPurchase => TxKind::TicketPurchase,
-                            TransactionType::Vote => TxKind::TicketVote,
-                            TransactionType::Revocation => TxKind::SelfTransfer,
-                            TransactionType::Regular | TransactionType::Coinbase => {
-                                if total_in == 0 {
-                                    TxKind::Received
-                                } else if net < 0 {
-                                    TxKind::Sent
-                                } else {
-                                    TxKind::SelfTransfer
-                                }
-                            }
-                        };
-                        let cp = block_height.map_or_else(
-                            || "Mempool".to_string(),
-                            |h| format!("Block #{}", format_with_commas(u64::from(h))),
-                        );
-                        (kind, Atoms(net), cp)
-                    };
-                let acct_idx = tx
-                    .my_outputs
-                    .first()
-                    .map(|o| o.account)
-                    .or_else(|| tx.my_inputs.first().map(|i| i.previous_account))
-                    .unwrap_or(0);
-                let account = acct_names
-                    .get(&acct_idx)
-                    .cloned()
-                    .unwrap_or_else(|| "default".to_string());
-                let txid = tx.hash.to_string();
-                let short_txid = truncate_middle(&txid, 6, 4);
-                out.push(TxRecord {
-                    txid,
-                    short_txid,
-                    kind,
-                    amount: display_amount,
-                    fee: Atoms(tx.fee.0),
-                    timestamp: format_unix_approx(tx.timestamp),
-                    account,
-                    confirmations,
-                    block_height,
-                    counterparty,
+                        0
+                    }
                 });
-            }
-            Ok(out.len() >= 100)
-        });
-        out.reverse();
+
+                for tx in block.transactions {
+                    if out.len() >= 100 {
+                        break;
+                    }
+                    let total_in: i64 = tx.my_inputs.iter().map(|i| i.previous_amount.0).sum();
+                    let total_out: i64 = tx.my_outputs.iter().map(|o| o.amount.0).sum();
+                    let net = total_out.saturating_sub(total_in);
+                    let coinjoin_info = if tx.tx_type == TransactionType::Regular {
+                        MsgTx::from_bytes(&tx.transaction)
+                            .ok()
+                            .map(|(parsed, _)| possible_coinjoin(&parsed))
+                            .filter(|(is_cj, _, _)| *is_cj)
+                    } else {
+                        None
+                    };
+
+                    let (kind, display_amount, counterparty) =
+                        if let Some((_, mix_amt, mix_cnt)) = coinjoin_info {
+                            let my_mixed: i64 = tx
+                                .my_outputs
+                                .iter()
+                                .filter(|o| o.amount.0 == mix_amt)
+                                .map(|o| o.amount.0)
+                                .sum();
+                            let vol = if my_mixed > 0 { my_mixed } else { mix_amt };
+                            (
+                                TxKind::CoinJoinMix,
+                                Atoms(vol),
+                                format!("{} mixed outputs", format_with_commas(mix_cnt as u64)),
+                            )
+                        } else {
+                            let kind = match tx.tx_type {
+                                TransactionType::TicketPurchase => TxKind::TicketPurchase,
+                                TransactionType::Vote => TxKind::TicketVote,
+                                TransactionType::Revocation => TxKind::SelfTransfer,
+                                TransactionType::Regular | TransactionType::Coinbase => {
+                                    if total_in == 0 {
+                                        TxKind::Received
+                                    } else if net < 0 {
+                                        TxKind::Sent
+                                    } else {
+                                        TxKind::SelfTransfer
+                                    }
+                                }
+                            };
+                            let cp = block_height.map_or_else(
+                                || "Mempool".to_string(),
+                                |h| format!("Block #{}", format_with_commas(u64::from(h))),
+                            );
+                            (kind, Atoms(net), cp)
+                        };
+                    let acct_idx = tx
+                        .my_outputs
+                        .first()
+                        .map(|o| o.account)
+                        .or_else(|| tx.my_inputs.first().map(|i| i.previous_account))
+                        .unwrap_or(0);
+                    let account = acct_names
+                        .get(&acct_idx)
+                        .cloned()
+                        .unwrap_or_else(|| "default".to_string());
+                    let txid = tx.hash.to_string();
+                    let short_txid = truncate_middle(&txid, 6, 4);
+                    out.push(TxRecord {
+                        txid,
+                        short_txid,
+                        kind,
+                        amount: display_amount,
+                        fee: Atoms(tx.fee.0),
+                        timestamp: format_unix_approx(tx.timestamp),
+                        account,
+                        confirmations,
+                        block_height,
+                        counterparty,
+                    });
+                }
+                Ok(out.len() >= 100)
+            },
+        );
         out
     }
 }
@@ -3586,6 +3599,115 @@ mod tests {
         assert!(!ca.is_empty());
         assert!(!insecure);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_transactions_returns_newest_100_not_oldest_100() {
+        use dcroxide_wire::{BlockHeader, OutPoint, TxIn};
+        use purse_store::HeaderBytes;
+        use purse_udb::txstore::TxRecord as UdbTxRecord;
+
+        let dir = std::env::temp_dir().join(format!("koban-rv013-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let session = PurseSession::create_new(
+            &registry,
+            "Recent Tx Order Test",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"pass1234",
+            false,
+            None,
+        )
+        .unwrap();
+
+        let (mut prev_hash, _) = session.wallet.main_chain_tip();
+        let mut newest_txid = String::new();
+        session
+            .wallet
+            .store()
+            .update(|wtx| {
+                for height in 1..=105u32 {
+                    let mut hdr = BlockHeader {
+                        version: 1,
+                        prev_block: prev_hash,
+                        merkle_root: Hash::from([0u8; 32]),
+                        stake_root: Hash::from([0u8; 32]),
+                        vote_bits: 1,
+                        final_state: [0u8; 6],
+                        voters: 0,
+                        fresh_stake: 0,
+                        revocations: 0,
+                        pool_size: 0,
+                        bits: 0x207f_ffff,
+                        sbits: 0,
+                        height,
+                        size: 180,
+                        timestamp: 1_700_000_000 + height * 60,
+                        nonce: height,
+                        extra_data: [0u8; 32],
+                        stake_version: 0,
+                    };
+                    hdr.nonce = height;
+                    let bh = hdr.block_hash();
+                    let raw = HeaderBytes(hdr.serialize());
+                    session
+                        .wallet
+                        .tx_store()
+                        .extend_main_chain(wtx, &raw, &Hash32(bh.0), Some(&[]))
+                        .unwrap();
+
+                    let msg = MsgTx {
+                        ser_type: dcroxide_wire::TxSerializeType::Full,
+                        version: 1,
+                        tx_in: vec![TxIn {
+                            value_in: 1_000_000,
+                            block_height: height,
+                            block_index: 0,
+                            previous_out_point: OutPoint {
+                                hash: Hash::from([height as u8; 32]),
+                                index: height,
+                                tree: 0,
+                            },
+                            sequence: u32::MAX,
+                            signature_script: Vec::new(),
+                        }],
+                        tx_out: vec![TxOut {
+                            value: 900_000,
+                            version: 0,
+                            pk_script: vec![0x51],
+                        }],
+                        lock_time: height,
+                        expiry: 0,
+                    };
+                    let rec = UdbTxRecord::from_msg_tx(msg, 1_700_000_000 + i64::from(height) * 60)
+                        .unwrap();
+                    if height == 105 {
+                        newest_txid = Hash::from(rec.hash().0).to_string();
+                    }
+                    session
+                        .wallet
+                        .tx_store()
+                        .insert_mined_tx(wtx, &rec, &Hash32(bh.0))
+                        .unwrap();
+                    prev_hash = bh;
+                }
+                Ok::<(), purse_store::Error>(())
+            })
+            .unwrap();
+
+        let txs = session.snapshot().transactions;
+        assert_eq!(txs.len(), 100);
+        assert_eq!(
+            txs[0].txid, newest_txid,
+            "newest transaction (block 105) must appear first instead of stopping at oldest 100"
+        );
+        assert_eq!(txs[0].block_height, Some(105));
+        assert_eq!(txs[99].block_height, Some(6));
+
+        drop(session);
         let _ = fs::remove_dir_all(&dir);
     }
 }
