@@ -539,6 +539,8 @@ fn hid_exchange_apdu(dev: &hidapi::HidDevice, apdu: &[u8]) -> Result<Vec<u8>, St
     unframe_hid_apdu(&packets)
 }
 
+const MAX_SPECULOS_APDU_BYTES: usize = 65_536;
+
 fn speculos_exchange_apdu(stream: &mut TcpStream, apdu: &[u8]) -> Result<Vec<u8>, String> {
     let len_hdr = (apdu.len() as u32).to_be_bytes();
     stream
@@ -550,8 +552,18 @@ fn speculos_exchange_apdu(stream: &mut TcpStream, apdu: &[u8]) -> Result<Vec<u8>
     stream
         .read_exact(&mut rlen_buf)
         .map_err(|e| format!("Ledger Speculos read header failed: {e}"))?;
-    let rlen = u32::from_be_bytes(rlen_buf) as usize;
-    let mut resp = vec![0u8; rlen + 2];
+    let rlen = usize::try_from(u32::from_be_bytes(rlen_buf)).map_err(|_| {
+        "Ledger Speculos response length exceeds platform address space".to_string()
+    })?;
+    if rlen > MAX_SPECULOS_APDU_BYTES {
+        return Err(format!(
+            "Ledger Speculos response length {rlen} exceeds {MAX_SPECULOS_APDU_BYTES}-byte safety limit"
+        ));
+    }
+    let total = rlen
+        .checked_add(2)
+        .ok_or_else(|| "Ledger Speculos response length overflow".to_string())?;
+    let mut resp = vec![0u8; total];
     stream
         .read_exact(&mut resp)
         .map_err(|e| format!("Ledger Speculos read body failed: {e}"))?;
@@ -569,6 +581,30 @@ mod tests {
         assert!(packets.len() >= 3);
         let decoded = unframe_hid_apdu(&packets).unwrap();
         assert_eq!(decoded, apdu);
+    }
+
+    #[test]
+    fn speculos_rejects_oversized_response_length_before_allocating() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hdr = [0u8; 4];
+            let _ = s.read_exact(&mut hdr);
+            let req_len = u32::from_be_bytes(hdr) as usize;
+            let mut body = vec![0u8; req_len];
+            let _ = s.read_exact(&mut body);
+            // Send 1 MiB response length (> 64 KiB cap) without body
+            let _ = s.write_all(&0x0010_0000u32.to_be_bytes());
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let err = speculos_exchange_apdu(&mut client, &[0xe0, 0x01, 0x00, 0x00, 0x00]).unwrap_err();
+        server.join().unwrap();
+        assert!(
+            err.contains("exceeds") && err.contains("limit"),
+            "expected pre-allocation length-limit rejection, got: {err}"
+        );
     }
 
     #[test]
