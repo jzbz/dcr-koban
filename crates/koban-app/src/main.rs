@@ -22,15 +22,16 @@ use koban_core::{
     MixEpochStage, MockWalletEngine, NetworkKind, ProposalStatus, PurseSession, SeedFormat,
     SendPreview, SyncBackendMode, ThemeMode, TicketStatus, TimestampRecord, TimestampStatus,
     TorMode, TxKind, UtxoConsolidationMode, VoteChoice, WalletEntry, WalletRegistry,
-    WalletSnapshot, enumerate_devices, format_byte_size, format_transactions_csv,
-    format_with_commas, normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
-    resolve_target_digest, short_hex_id,
+    WalletSnapshot, build_receive_payment_uri, enumerate_devices, format_byte_size,
+    format_transactions_csv, format_with_commas, normalize_sha256_hex, open_device,
+    parse_birthday_input, parse_decred_uri, resolve_target_digest, short_hex_id,
 };
 use koban_ui::{
-    AccountRow, AgendaRow, HardwareDeviceItem, MainWindow, ProposalRow, RewardChartSeries,
-    SeedWordItem, TSpendRow, Theme, TicketRow, TimestampRow, TxRow, VspRow, WalletListItem,
+    AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
+    ProposalRow, RewardChartSeries, SeedWordItem, TSpendRow, Theme, TicketRow, TimestampRow, TxRow,
+    VspRow, WalletListItem,
 };
-use qrcode::{Color as QrColor, QrCode};
+use qrcode::{Color as QrColor, EcLevel, QrCode};
 use slint::{
     ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel,
 };
@@ -43,6 +44,359 @@ enum ActiveBackend {
     Live(Box<PurseSession>),
 }
 
+#[derive(Debug, Clone)]
+enum CommandPaletteAction {
+    PrefillSendUri(String),
+    SearchTx(String),
+    VerifyDigest(String),
+    OpenTxSubMode(i32),
+    CopyFreshReceive,
+    BuyTicket,
+    ToggleMask,
+    ToggleLock,
+    RunBackup,
+    ToggleRail,
+    SwitchTheme,
+    OpenLauncher,
+    GoRoute(i32),
+}
+
+struct CommandEntry {
+    item: CommandItem,
+    keywords: &'static str,
+    action: CommandPaletteAction,
+}
+
+fn looks_like_decred_address_or_uri(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.len() >= 8
+        && t.as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"decred:"))
+    {
+        return true;
+    }
+    (26..=42).contains(&t.len())
+        && matches!(t.as_bytes().first(), Some(b'D' | b'T' | b'S'))
+        && t.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn build_command_palette_entries(
+    query: &str,
+    snap: Option<&WalletSnapshot>,
+    rail_collapsed: bool,
+    light_mode: bool,
+) -> Vec<(CommandItem, CommandPaletteAction)> {
+    let trimmed = query.trim();
+    let mut dynamic: Vec<(CommandItem, CommandPaletteAction)> = Vec::new();
+
+    if looks_like_decred_address_or_uri(trimmed) {
+        let parsed = parse_decred_uri(trimmed);
+        let subtitle = match &parsed.amount {
+            Some(amt) => format!("To {} · {amt} DCR", parsed.address),
+            None => format!("Prefill Send DCR composer → {}", parsed.address),
+        };
+        dynamic.push((
+            CommandItem {
+                id: "uri-send".into(),
+                title: "Send DCR to Pasted Address / Payment URI".into(),
+                subtitle: subtitle.into(),
+                shortcut: "↵".into(),
+                tone: 1,
+            },
+            CommandPaletteAction::PrefillSendUri(trimmed.to_string()),
+        ));
+    } else if let Some(digest) = normalize_sha256_hex(trimmed) {
+        let short = short_hex_id(&digest);
+        dynamic.push((
+            CommandItem {
+                id: "hash-tx".into(),
+                title: "Search Transaction History for Hash".into(),
+                subtitle: format!("Filter Activity ledger by {short}").into(),
+                shortcut: "↵".into(),
+                tone: 1,
+            },
+            CommandPaletteAction::SearchTx(digest.clone()),
+        ));
+        dynamic.push((
+            CommandItem {
+                id: "hash-dcrtime".into(),
+                title: "Verify SHA-256 Digest on dcrtime".into(),
+                subtitle: format!("Check blockchain timestamp proof for {short}").into(),
+                shortcut: SharedString::new(),
+                tone: 3,
+            },
+            CommandPaletteAction::VerifyDigest(digest),
+        ));
+    }
+
+    let ticket_sub = snap.map_or_else(
+        || "Purchase 1 PoS staking ticket".to_string(),
+        |s| {
+            if s.hide_balances {
+                "Purchase 1 PoS staking ticket".to_string()
+            } else {
+                format!(
+                    "Staking · {} DCR ticket price",
+                    s.staking.current_ticket_price.format_short()
+                )
+            }
+        },
+    );
+    let recv_sub = snap.map_or_else(
+        || "Generate & copy a fresh deposit address".to_string(),
+        |s| format!("Current: {}", s.receive_address),
+    );
+    let locked = snap.is_some_and(|s| s.locked);
+
+    let catalog = [
+        CommandEntry {
+            item: CommandItem {
+                id: "send".into(),
+                title: "Send DCR".into(),
+                subtitle: "Open focused Send DCR composer".into(),
+                shortcut: "^2".into(),
+                tone: 1,
+            },
+            keywords: "send pay transfer composer uri op_return",
+            action: CommandPaletteAction::OpenTxSubMode(1),
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "receive".into(),
+                title: "Receive DCR & Branded QR".into(),
+                subtitle: "Open Receive QR medallion & payment request URI builder".into(),
+                shortcut: SharedString::new(),
+                tone: 2,
+            },
+            keywords: "receive qr address deposit request uri",
+            action: CommandPaletteAction::OpenTxSubMode(2),
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "buy-ticket".into(),
+                title: "Buy Staking Ticket Now".into(),
+                subtitle: ticket_sub.into(),
+                shortcut: SharedString::new(),
+                tone: 1,
+            },
+            keywords: "stake ticket pos vsp vote buy",
+            action: CommandPaletteAction::BuyTicket,
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "copy-fresh-addr".into(),
+                title: "Copy Fresh Receive Address".into(),
+                subtitle: recv_sub.into(),
+                shortcut: SharedString::new(),
+                tone: 2,
+            },
+            keywords: "copy fresh new receive address clipboard",
+            action: CommandPaletteAction::CopyFreshReceive,
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "mask".into(),
+                title: "Toggle Hide Balances & Ticket Counts".into(),
+                subtitle: "Mask or reveal all DCR figures and ticket counts".into(),
+                shortcut: "^H".into(),
+                tone: 0,
+            },
+            keywords: "hide mask eye privacy balances tickets",
+            action: CommandPaletteAction::ToggleMask,
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "backup".into(),
+                title: "Run Live Verified Database Backup".into(),
+                subtitle: "Compacted wallet.redb snapshot · BLAKE-256 verification".into(),
+                shortcut: SharedString::new(),
+                tone: 2,
+            },
+            keywords: "backup snapshot database redb blake verify",
+            action: CommandPaletteAction::RunBackup,
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "rail".into(),
+                title: if rail_collapsed {
+                    "Expand Floating Navigation Sidebar".into()
+                } else {
+                    "Collapse Sidebar to Icon-Only Rail".into()
+                },
+                subtitle: "Toggle 68px compact frosted-glass icon rail".into(),
+                shortcut: "^B".into(),
+                tone: 0,
+            },
+            keywords: "collapse expand sidebar rail compact icon",
+            action: CommandPaletteAction::ToggleRail,
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "lock".into(),
+                title: if locked {
+                    "Unlock Wallet".into()
+                } else {
+                    "Lock Wallet".into()
+                },
+                subtitle: "Manage spending & mixing passphrase in memory".into(),
+                shortcut: "^L".into(),
+                tone: 0,
+            },
+            keywords: "lock unlock passphrase security",
+            action: CommandPaletteAction::ToggleLock,
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "theme".into(),
+                title: if light_mode {
+                    "Switch to Obsidian & Gold (Dark Mode)".into()
+                } else {
+                    "Switch to Washi & Ink (Light Mode)".into()
+                },
+                subtitle: "Toggle global appearance theme".into(),
+                shortcut: SharedString::new(),
+                tone: 1,
+            },
+            keywords: "theme dark light appearance obsidian washi",
+            action: CommandPaletteAction::SwitchTheme,
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "launcher".into(),
+                title: "Switch Wallet / Open Launcher".into(),
+                subtitle: "Open, create, restore, or pair a hardware wallet".into(),
+                shortcut: SharedString::new(),
+                tone: 0,
+            },
+            keywords: "switch wallet launcher restore trezor ledger",
+            action: CommandPaletteAction::OpenLauncher,
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "route-0".into(),
+                title: "Go to Overview".into(),
+                subtitle: "Portfolio summary, automation strip & staking chart".into(),
+                shortcut: "^1".into(),
+                tone: 1,
+            },
+            keywords: "overview dashboard home balance chart",
+            action: CommandPaletteAction::GoRoute(0),
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "route-1".into(),
+                title: "Go to Transactions · Activity".into(),
+                subtitle: "Full transaction history ledger & CSV export".into(),
+                shortcut: "^2".into(),
+                tone: 0,
+            },
+            keywords: "transactions history activity ledger csv",
+            action: CommandPaletteAction::OpenTxSubMode(0),
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "route-2".into(),
+                title: "Go to Privacy · StakeShuffle".into(),
+                subtitle: "CoinJoin mixer, routing pipeline & live epoch tracker".into(),
+                shortcut: "^3".into(),
+                tone: 2,
+            },
+            keywords: "privacy stakeshuffle coinjoin mix mixed unmixed",
+            action: CommandPaletteAction::GoRoute(2),
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "route-3".into(),
+                title: "Go to Staking".into(),
+                subtitle: "Auto-staking, Decred VSP directory & ticket ledger".into(),
+                shortcut: "^4".into(),
+                tone: 1,
+            },
+            keywords: "staking tickets vsp pos rewards",
+            action: CommandPaletteAction::GoRoute(3),
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "route-4".into(),
+                title: "Go to Governance".into(),
+                subtitle: "Politeia proposals, consensus agendas & treasury spends".into(),
+                shortcut: "^5".into(),
+                tone: 3,
+            },
+            keywords: "governance politeia proposals agendas treasury vote",
+            action: CommandPaletteAction::GoRoute(4),
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "route-5".into(),
+                title: "Go to Accounts".into(),
+                subtitle: "BIP-44 wallet accounts & extended public keys".into(),
+                shortcut: "^6".into(),
+                tone: 0,
+            },
+            keywords: "accounts bip44 xpub rename",
+            action: CommandPaletteAction::GoRoute(5),
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "route-6".into(),
+                title: "Go to Timestamps · dcrtime".into(),
+                subtitle: "Anchor & verify local SHA-256 file proofs on-chain".into(),
+                shortcut: "^7".into(),
+                tone: 3,
+            },
+            keywords: "timestamps dcrtime sha256 proof anchor verify",
+            action: CommandPaletteAction::GoRoute(6),
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "route-7".into(),
+                title: "Go to Security & Tools".into(),
+                subtitle: "Verified backups, UTXO optimizer, message signing & logs".into(),
+                shortcut: "^8".into(),
+                tone: 0,
+            },
+            keywords: "tools security utxo consolidate sign message logs diagnostics",
+            action: CommandPaletteAction::GoRoute(7),
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "route-8".into(),
+                title: "Go to Settings".into(),
+                subtitle: "SPV / dcroxide sync, Built-in Tor (Arti) & explorer".into(),
+                shortcut: "^9".into(),
+                tone: 0,
+            },
+            keywords: "settings tor arti socks5 dcroxide spv rpc explorer",
+            action: CommandPaletteAction::GoRoute(8),
+        },
+    ];
+
+    let tokens: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+
+    for entry in catalog {
+        if tokens.is_empty() {
+            dynamic.push((entry.item, entry.action));
+        } else {
+            let haystack = format!(
+                "{} {} {}",
+                entry.item.title.as_str().to_ascii_lowercase(),
+                entry.item.subtitle.as_str().to_ascii_lowercase(),
+                entry.keywords
+            );
+            if tokens.iter().all(|tok| haystack.contains(tok)) {
+                dynamic.push((entry.item, entry.action));
+            }
+        }
+    }
+
+    dynamic
+}
+
 struct AppState {
     registry: WalletRegistry,
     settings: AppSettings,
@@ -53,8 +407,10 @@ struct AppState {
     pending_send: Option<(SendPreview, String)>,
     pending_payment_uri: Option<String>,
     tx_search_query: String,
+    receive_request_amount: String,
     last_qr_text: String,
     last_gauge_key: Option<(u8, bool)>,
+    command_actions: Vec<CommandPaletteAction>,
     backend: ActiveBackend,
     spv_notify_tx: Sender<()>,
 }
@@ -78,8 +434,10 @@ impl AppState {
             pending_send: None,
             pending_payment_uri,
             tx_search_query: String::new(),
+            receive_request_amount: String::new(),
             last_qr_text: String::new(),
             last_gauge_key: None,
+            command_actions: Vec::new(),
             backend: ActiveBackend::None,
             spv_notify_tx,
         }
@@ -119,6 +477,7 @@ fn apply_pending_payment_uri(ui: &MainWindow, state: &mut AppState) -> bool {
     ui.set_send_recipient_input(parsed.address.into());
     ui.set_send_amount_input(parsed.amount.unwrap_or_default().into());
     ui.set_send_op_return_input(parsed.op_return_hex.unwrap_or_default().into());
+    ui.set_tx_sub_mode(1);
     ui.set_active_route(1);
     show_toast(
         ui,
@@ -260,30 +619,61 @@ fn render_qr_image(payload: &str) -> Image {
     if payload.trim().is_empty() {
         return Image::default();
     }
-    let Ok(code) = QrCode::new(payload.as_bytes()) else {
+    let Ok(code) = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::H)
+        .or_else(|_| QrCode::new(payload.as_bytes()))
+    else {
         return Image::default();
     };
     let width = code.width();
     let quiet = 2usize;
-    let total = width + quiet * 2;
+    let modules = width + quiet * 2;
+    let scale = 6usize;
+    let total = modules * scale;
     let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(total as u32, total as u32);
     let pixels = buf.make_mut_slice();
-    for y in 0..total {
-        for x in 0..total {
-            let dark = if x >= quiet && y >= quiet && x < width + quiet && y < width + quiet {
-                matches!(code[(x - quiet, y - quiet)], QrColor::Dark)
+    for py in 0..total {
+        let my = py / scale;
+        for px in 0..total {
+            let mx = px / scale;
+            let dark = if mx >= quiet && my >= quiet && mx < width + quiet && my < width + quiet {
+                matches!(code[(mx - quiet, my - quiet)], QrColor::Dark)
             } else {
                 false
             };
-            let px = if dark {
+            pixels[py * total + px] = if dark {
                 Rgb8Pixel::new(17, 21, 30)
             } else {
                 Rgb8Pixel::new(255, 255, 255)
             };
-            pixels[y * total + x] = px;
         }
     }
     Image::from_rgb8(buf)
+}
+
+fn refresh_receive_qr_and_uri(ui: &MainWindow, receive_address: &str, state: &mut AppState) {
+    let uri = build_receive_payment_uri(receive_address, &state.receive_request_amount);
+    ui.set_receive_payment_uri(uri.clone().into());
+    if state.last_qr_text != uri {
+        state.last_qr_text.clone_from(&uri);
+        ui.set_receive_qr(render_qr_image(&uri));
+    }
+}
+
+fn refresh_command_palette(ui: &MainWindow, state: &mut AppState, query: &str) {
+    let snap = state.snapshot();
+    let entries = build_command_palette_entries(
+        query,
+        snap.as_ref(),
+        ui.get_rail_collapsed(),
+        ui.global::<Theme>().get_light_mode(),
+    );
+    let mut items = Vec::with_capacity(entries.len());
+    state.command_actions.clear();
+    for (item, action) in entries {
+        items.push(item);
+        state.command_actions.push(action);
+    }
+    ui.set_command_items(ModelRc::new(VecModel::from(items)));
 }
 
 /// Generates a scalable vector radial ring gauge rasterized by Slint's built-in
@@ -1794,6 +2184,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     w.set_timestamp_preview_size(rec.file_size_label.clone().into());
                     w.set_timestamp_preview_digest(rec.digest.clone().into());
                     w.set_selected_timestamp_index(0);
+                    let is_err = rec.status == TimestampStatus::InvalidProof;
                     let msg = match rec.status {
                         TimestampStatus::Anchored => format!(
                             "Already anchored on Decred ({}) · Merkle proof verified",
@@ -1803,9 +2194,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             "Timestamped {} · queued for next hourly Decred anchor",
                             rec.label
                         ),
-                        _ => format!("Recorded {}", rec.label),
+                        TimestampStatus::InvalidProof => rec.status_detail.clone(),
+                        TimestampStatus::NotFound => format!("Recorded {}", rec.label),
                     };
-                    show_toast(&w, &msg, false);
+                    show_toast(&w, &msg, is_err);
                 }
                 Err(err) => show_toast(&w, &err, true),
             }
@@ -2342,6 +2734,120 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             }
         });
     }
+
+    // Live Receive Request Amount -> updates ?amount= Payment URI & Branded QR (#9A)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_receive_amount_changed(move |amt_input| {
+            let mut s = st.borrow_mut();
+            s.receive_request_amount = amt_input.trim().to_string();
+            if let Some(w) = ui_weak.upgrade() {
+                let addr = w.get_receive_address().to_string();
+                refresh_receive_qr_and_uri(&w, &addr, &mut s);
+            }
+        });
+    }
+
+    // Ctrl+K Floating Frosted-Glass Command Palette (#5)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_open_command_palette(move || {
+            let mut s = st.borrow_mut();
+            if let Some(w) = ui_weak.upgrade() {
+                refresh_command_palette(&w, &mut s, "");
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_command_query_changed(move |q| {
+            let mut s = st.borrow_mut();
+            if let Some(w) = ui_weak.upgrade() {
+                refresh_command_palette(&w, &mut s, q.as_str());
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_execute_command(move |idx| {
+            let action = {
+                let s = st.borrow();
+                usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| s.command_actions.get(i).cloned())
+            };
+            let Some(action) = action else {
+                return;
+            };
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            match action {
+                CommandPaletteAction::PrefillSendUri(raw) => {
+                    let parsed = parse_decred_uri(&raw);
+                    w.set_send_recipient_input(parsed.address.into());
+                    if let Some(amt) = parsed.amount {
+                        w.set_send_amount_input(amt.into());
+                    }
+                    if let Some(op_hex) = parsed.op_return_hex {
+                        w.set_send_op_return_input(op_hex.into());
+                    }
+                    w.set_tx_sub_mode(1);
+                    w.set_active_route(1);
+                    show_toast(&w, "Loaded payment details into Send DCR composer", false);
+                }
+                CommandPaletteAction::SearchTx(hash) => {
+                    w.invoke_search_changed(hash.into());
+                    w.set_tx_sub_mode(0);
+                    w.set_active_route(1);
+                }
+                CommandPaletteAction::VerifyDigest(digest) => {
+                    w.set_verify_input(digest.clone().into());
+                    w.set_active_route(6);
+                    w.invoke_submit_verify(digest.into());
+                }
+                CommandPaletteAction::OpenTxSubMode(mode) => {
+                    w.set_tx_sub_mode(mode);
+                    w.set_active_route(1);
+                }
+                CommandPaletteAction::CopyFreshReceive => {
+                    w.invoke_new_receive_address();
+                    w.invoke_copy_address();
+                }
+                CommandPaletteAction::BuyTicket => {
+                    w.set_active_route(3);
+                    w.invoke_buy_ticket_now();
+                }
+                CommandPaletteAction::ToggleMask => {
+                    w.invoke_toggle_hide_balances();
+                }
+                CommandPaletteAction::ToggleLock => {
+                    w.invoke_toggle_lock();
+                }
+                CommandPaletteAction::RunBackup => {
+                    w.invoke_run_verified_backup();
+                }
+                CommandPaletteAction::ToggleRail => {
+                    w.set_rail_collapsed(!w.get_rail_collapsed());
+                }
+                CommandPaletteAction::SwitchTheme => {
+                    let next_light = !w.global::<Theme>().get_light_mode();
+                    w.invoke_set_light_mode(next_light);
+                }
+                CommandPaletteAction::OpenLauncher => {
+                    w.invoke_regenerate_seed();
+                    w.set_show_launcher(true);
+                }
+                CommandPaletteAction::GoRoute(route) => {
+                    w.set_active_route(route);
+                }
+            }
+        });
+    }
 }
 
 fn sync_launcher(ui: &MainWindow, state: &AppState) {
@@ -2448,15 +2954,27 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
 
     let total = snap.balances.total();
     ui.set_total_balance(format!("{} DCR", total.format_short()).into());
+    let (tot_w, tot_f) = total.format_split_precise();
+    ui.set_total_whole(tot_w.into());
+    ui.set_total_frac(tot_f.into());
     if snap.usd_cents_per_dcr == 0 || snap.network.strict_privacy {
         ui.set_fiat_balance("Fiat rate hidden".into());
     } else {
         ui.set_fiat_balance(total.format_usd_approx(snap.usd_cents_per_dcr).into());
     }
     ui.set_spendable_balance(format!("{} DCR", snap.balances.spendable.format_short()).into());
+    let (sp_w, sp_f) = snap.balances.spendable.format_split_short();
+    ui.set_spendable_whole(sp_w.into());
+    ui.set_spendable_frac(sp_f.into());
     ui.set_spendable_short(snap.balances.spendable.format_short().into());
     ui.set_staked_balance(format!("{} DCR", snap.balances.staked.format_short()).into());
+    let (st_w, st_f) = snap.balances.staked.format_split_short();
+    ui.set_staked_whole(st_w.into());
+    ui.set_staked_frac(st_f.into());
     ui.set_mixing_balance(format!("{} DCR", snap.balances.mixing_immature.format_short()).into());
+    let (mx_w, mx_f) = snap.balances.mixing_immature.format_split_short();
+    ui.set_mixing_whole(mx_w.into());
+    ui.set_mixing_frac(mx_f.into());
 
     if total.0 <= 0 {
         ui.set_spendable_ratio(0.0);
@@ -2518,7 +3036,13 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         ui.set_mini_privacy_gauge_image(render_ring_gauge_image(privacy_pct, light_mode, 15.5));
     }
     ui.set_mixed_balance(format!("{} DCR", snap.balances.mixed.format_short()).into());
+    let (pm_w, pm_f) = snap.balances.mixed.format_split_short();
+    ui.set_mixed_whole(pm_w.into());
+    ui.set_mixed_frac(pm_f.into());
     ui.set_unmixed_balance(format!("{} DCR", snap.balances.unmixed.format_short()).into());
+    let (pu_w, pu_f) = snap.balances.unmixed.format_split_short();
+    ui.set_unmixed_whole(pu_w.into());
+    ui.set_unmixed_frac(pu_f.into());
     ui.set_epoch_label(format!("Epoch #{}", format_with_commas(snap.mix.epoch_number)).into());
     ui.set_mixpool_status(
         format!(
@@ -2582,6 +3106,17 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         format!("+{} DCR", snap.staking.total_rewards.format_short()).into(),
     );
     let r = &snap.staking.reward_series.ranges;
+    let to_hover_model = |pts: &[koban_core::StakingHoverSample; 13]| -> ModelRc<ChartHoverPoint> {
+        let rows: Vec<ChartHoverPoint> = pts
+            .iter()
+            .map(|pt| ChartHoverPoint {
+                date_label: pt.date_label.clone().into(),
+                value_label: format!("+{} DCR", pt.earned.format_short()).into(),
+                y_norm: f32::from(pt.y_tenths) / 1200.0,
+            })
+            .collect();
+        ModelRc::new(VecModel::from(rows))
+    };
     ui.set_reward_chart(RewardChartSeries {
         label_30d: format!("+{} DCR", r[0].earned.format_short()).into(),
         label_90d: format!("+{} DCR", r[1].earned.format_short()).into(),
@@ -2598,24 +3133,17 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         end_y_90d: f32::from(r[1].end_y_tenths) / 1200.0,
         end_y_1y: f32::from(r[2].end_y_tenths) / 1200.0,
         end_y_all: f32::from(r[3].end_y_tenths) / 1200.0,
+        points_30d: to_hover_model(&r[0].hover_points),
+        points_90d: to_hover_model(&r[1].hover_points),
+        points_1y: to_hover_model(&r[2].hover_points),
+        points_all: to_hover_model(&r[3].hover_points),
     });
     ui.set_est_apy_label(format!("Est. {} APY", snap.staking.est_apy).into());
     ui.set_vsp_fee_summary(format!("{live_count_label} / {live_count_label} Paid").into());
 
-    // Receive address + live QR code generation (only re-rendered when address changes)
+    // Receive address + live QR code & optional ?amount= URI generation
     ui.set_receive_address(snap.receive_address.clone().into());
-    if state.last_qr_text != snap.receive_address {
-        state.last_qr_text.clone_from(&snap.receive_address);
-        let qr_payload = if snap.receive_address.starts_with('D')
-            || snap.receive_address.starts_with('T')
-            || snap.receive_address.starts_with('S')
-        {
-            format!("decred:{}", snap.receive_address)
-        } else {
-            snap.receive_address.clone()
-        };
-        ui.set_receive_qr(render_qr_image(&qr_payload));
-    }
+    refresh_receive_qr_and_uri(ui, &snap.receive_address, state);
 
     // Governance & Settings
     ui.set_open_proposals(snap.proposals_needing_vote() as i32);
@@ -3392,5 +3920,82 @@ mod tests {
                 && !toast_section.contains("overflow: elide;"),
             "Toast overlay must wrap multi-clause error messages instead of eliding"
         );
+    }
+
+    #[test]
+    fn streamlined_nine_ui_upgrades_and_command_palette_work() {
+        // #1, #5, #8: Floating collapsible rail, borderless header (no top-right light/dark pill),
+        // route-reactive ambient glow, and Ctrl+K Command Palette
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        assert!(
+            app.contains("in-out property <bool> rail-collapsed")
+                && app.contains("in-out property <bool> show-command-palette")
+                && app.contains("aura-mint")
+                && app.contains("aura-cobalt")
+                && app.contains("aura-gold")
+                && !app.contains("Theme quick toggle pill"),
+            "MainWindow must wire collapsible floating rail, Ctrl+K palette, route-reactive ambient glow, and omit top-right theme pill"
+        );
+
+        // #6 & #7: SplitBalanceText, KobanWatermark, and KobanSegmentedBar
+        let components = include_str!("../../koban-ui/ui/components.slint");
+        assert!(
+            components.contains("export component KobanSegmentedBar")
+                && components.contains("export component SplitBalanceText"),
+            "components.slint must define KobanSegmentedBar and SplitBalanceText"
+        );
+        let overview = include_str!("../../koban-ui/ui/views/overview.slint");
+        assert!(
+            overview.contains("KobanWatermark")
+                && overview.contains("SplitBalanceText")
+                && overview.contains("has-scrub"),
+            "OverviewView must render KobanWatermark, SplitBalanceText, and interactive chart hover scrubbing"
+        );
+
+        // #2 & #9A: Focused Transactions modes + branded Koban QR medallion & request URI builder
+        let txs = include_str!("../../koban-ui/ui/views/transactions.slint");
+        assert!(
+            txs.contains("options: [\"Activity\", \"Send DCR\", \"Receive DCR\"]")
+                && txs.contains("request-amount-changed")
+                && txs.contains("Copy Payment URI")
+                && txs.contains("KobanLogo"),
+            "TransactionsView must wire Activity/Send/Receive modes, center Koban QR medallion, and request URI builder"
+        );
+        let qr_img =
+            super::render_qr_image("decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=25.00");
+        assert!(qr_img.size().width >= 150 && qr_img.size().height >= 150);
+
+        // #3 & #4: Horizontal CoinJoin routing pipeline & sub-tabbed Tools
+        let privacy = include_str!("../../koban-ui/ui/views/privacy.slint");
+        assert!(
+            privacy.contains("LIVE COINJOIN ROUTING PIPELINE") && privacy.contains("Unmixed #2"),
+            "PrivacyView must render the horizontal CoinJoin routing pipeline"
+        );
+        let tools = include_str!("../../koban-ui/ui/views/tools.slint");
+        assert!(
+            tools.contains("\"Maintenance & Backup\", \"Message Signing\", \"Diagnostics & Logs\""),
+            "ToolsView must organize utilities into three zero-scroll sub-tabs"
+        );
+
+        // #5: Command Palette filtering, URI detection, and SHA-256 detection
+        let all_cmds = super::build_command_palette_entries("", None, false, false);
+        assert!(all_cmds.len() >= 15);
+        let ticket_cmds = super::build_command_palette_entries("ticket buy", None, false, false);
+        assert_eq!(ticket_cmds[0].0.id.as_str(), "buy-ticket");
+        let uri_cmds = super::build_command_palette_entries(
+            "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=12.5",
+            None,
+            false,
+            false,
+        );
+        assert_eq!(uri_cmds[0].0.id.as_str(), "uri-send");
+        let hash_cmds = super::build_command_palette_entries(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            None,
+            false,
+            false,
+        );
+        assert_eq!(hash_cmds[0].0.id.as_str(), "hash-tx");
+        assert_eq!(hash_cmds[1].0.id.as_str(), "hash-dcrtime");
     }
 }

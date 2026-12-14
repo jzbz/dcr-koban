@@ -6,7 +6,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TxRow } from "../types.slint";
 import { SmoothCircle, SmoothRing, IconCheck } from "../icons.slint";
-import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanRingGauge, PulsingDot } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanRingGauge, PulsingDot, SplitBalanceText } from "../components.slint";
 
 export component PrivacyView inherits ScrollView {
     in-out property <bool> auto-mix-enabled: true;
@@ -16,7 +16,11 @@ export component PrivacyView inherits ScrollView {
     in property <int> privacy-pct: 94;
     in property <image> privacy-gauge-image;
     in property <string> mixed-balance: "4,028.20 DCR";
+    in property <string> mixed-whole: "4,028";
+    in property <string> mixed-frac: ".20";
     in property <string> unmixed-balance: "257.20 DCR";
+    in property <string> unmixed-whole: "257";
+    in property <string> unmixed-frac: ".20";
     in property <bool> hide-balances: false;
     in property <string> epoch-label: "Epoch #492,014";
     in property <string> mixpool-status: "P2P Mixpool Connected · 18 peers in current round · Next epoch in 02:14";
@@ -32,164 +36,270 @@ export component PrivacyView inherits ScrollView {
     content-width: self.visible-width;
 
     VerticalLayout {
-        padding: 28px;
-        spacing: 20px;
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 12px;
+        padding-bottom: 24px;
+        spacing: 18px;
         alignment: start;
 
-        // Top master control bar
-        HorizontalLayout {
-            alignment: space-between;
-            spacing: 16px;
-            Text {
-                horizontal-stretch: 1;
-                text: "One-click CoinJoin privacy powered by pure-Rust StakeShuffle (sntrup4591761 + purse-mixsolver).";
-                color: Theme.text-secondary;
-                font-size: 13px;
-                wrap: word-wrap;
-                vertical-alignment: center;
-            }
-            HorizontalLayout {
-                spacing: 10px;
-                KobanPill {
-                    label: (auto-mix-enabled && !mix-paused) ? "Auto-Mix: Active" : "Auto-Mix: Paused";
-                    tone: (auto-mix-enabled && !mix-paused) ? 2 : 0;
-                    show-dot: true;
-                    pulse-dot: auto-mix-enabled && !mix-paused;
-                    y: 4px;
-                }
-                KobanToggle {
-                    checked <=> root.auto-mix-enabled;
-                    accent: 1;
-                    y: 4px;
-                    toggled => { root.toggle-auto-mix(); }
-                }
-            }
-        }
-
-        // One-Click Privacy activation card when not yet enabled
-        if !auto-mix-enabled : KobanCard {
-            gold-accent: true;
-
-            HorizontalLayout {
-                padding: 20px;
-                spacing: 16px;
-                alignment: space-between;
-
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 4px;
-                    Text { text: "One-Click Automatic Privacy"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
-                    Text {
-                        text: "Automatically creates mixed & unmixed accounts, routes incoming DCR to unmixed, mixes continuously in P2P epochs, and spends strictly from mixed.";
-                        color: Theme.text-secondary;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                    }
-                }
-
-                KobanButton {
-                    label: "Enable Automatic Privacy";
-                    variant: 0;
-                    clicked => { root.toggle-auto-mix(); }
-                }
-            }
-        }
-
-        // Hero Privacy Ring + Automatic Routing Card
+        // Unified Hero Privacy Ring + Folded Master Toggle + Horizontal CoinJoin Routing Pipeline (#3 & #6)
         KobanCard {
-            HorizontalLayout {
+            gold-accent: !root.auto-mix-enabled;
+
+            VerticalLayout {
                 padding: 24px;
-                spacing: 28px;
+                spacing: 18px;
 
-                // Left: Radial Progress Ring + Mixed/Unmixed figures
+                // Folded Hero Header with integrated Auto-Mix pill & toggle
                 HorizontalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 24px;
-                    alignment: start;
+                    alignment: space-between;
+                    spacing: 16px;
 
-                    KobanRingGauge {
-                        percent: root.privacy-pct;
-                        gauge-image: root.privacy-gauge-image;
-                        ring-size: 136px;
-                        ring-stroke: 9.5px;
-
-                        VerticalLayout {
-                            alignment: center;
-                            Text {
-                                text: privacy-pct + "%";
-                                color: Theme.text-primary;
-                                font-size: 28px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                            }
-                            Text {
-                                text: "Private Balance";
-                                color: Theme.text-secondary;
-                                font-size: 11px;
-                                horizontal-alignment: center;
-                            }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        Text {
+                            text: "Automatic StakeShuffle Privacy";
+                            color: Theme.text-primary;
+                            font-size: 16px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "Quantum-resistant P2P CoinJoin (sntrup4591761 + purse-mixsolver) with automatic account routing.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
                         }
                     }
 
                     VerticalLayout {
                         alignment: center;
-                        spacing: 14px;
-
                         HorizontalLayout {
                             spacing: 10px;
-                            SmoothCircle { width: 10px; height: 10px; y: 6px; fill-color: Theme.accent-mint; }
-                            Text { text: hide-balances ? "•••• DCR" : mixed-balance; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
-                            Text { text: "Mixed"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
-                        }
+                            alignment: end;
 
-                        HorizontalLayout {
-                            spacing: 10px;
-                            SmoothCircle { width: 10px; height: 10px; y: 6px; fill-color: Theme.accent-gold; }
-                            Text { text: hide-balances ? "•••• DCR" : unmixed-balance; color: Theme.text-primary; font-size: 18px; font-weight: 700; }
-                            Text { text: "Unmixed"; color: Theme.text-secondary; font-size: 14px; vertical-alignment: center; }
+                            if !root.auto-mix-enabled : KobanButton {
+                                label: "Enable Automatic Privacy";
+                                variant: 0;
+                                compact: true;
+                                clicked => { root.toggle-auto-mix(); }
+                            }
+
+                            KobanPill {
+                                y: (parent.height - self.height) / 2;
+                                label: (auto-mix-enabled && !mix-paused) ? "Auto-Mix: Active" : (auto-mix-enabled ? "Auto-Mix: Paused" : "Auto-Mix: Off");
+                                tone: (auto-mix-enabled && !mix-paused) ? 2 : 0;
+                                show-dot: true;
+                                pulse-dot: auto-mix-enabled && !mix-paused;
+                            }
+
+                            KobanToggle {
+                                checked <=> root.auto-mix-enabled;
+                                accent: 1;
+                                y: (parent.height - self.height) / 2;
+                                toggled => { root.toggle-auto-mix(); }
+                            }
                         }
                     }
                 }
 
-                Rectangle { width: 1px; background: Theme.border-subtle; }
+                Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                // Right: Automatic Routing summary
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 10px;
-                    alignment: center;
+                HorizontalLayout {
+                    spacing: 24px;
 
-                    Text { text: "Automatic Routing"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
-
+                    // Left: Radial Progress Ring + Split-Decimal Mixed/Unmixed figures
                     HorizontalLayout {
-                        spacing: 8px;
-                        KobanPill { label: "Receive → Unmixed Account"; tone: 0; }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        KobanPill { label: "Spend & Stake → Mixed Account"; tone: 2; }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        KobanPill { label: "Change → Auto-Remix"; tone: 0; }
-                    }
+                        horizontal-stretch: 46;
+                        spacing: 22px;
+                        alignment: start;
 
-                    TouchArea {
-                        height: 22px;
-                        mouse-cursor: pointer;
-                        clicked => { root.show-mapping = !root.show-mapping; }
-                        Text {
-                            text: show-mapping ? "Hide account mapping ▴" : "Advanced account mapping ▾";
-                            color: Theme.text-secondary;
-                            font-size: 12px;
+                        KobanRingGauge {
+                            percent: root.privacy-pct;
+                            gauge-image: root.privacy-gauge-image;
+                            ring-size: 132px;
+                            ring-stroke: 9.5px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: privacy-pct + "%";
+                                    color: Theme.text-primary;
+                                    font-size: 27px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "Private Balance";
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 14px;
+
+                            VerticalLayout {
+                                spacing: 3px;
+                                HorizontalLayout {
+                                    spacing: 7px;
+                                    SmoothCircle { width: 8px; height: 8px; y: 4px; fill-color: Theme.accent-mint; }
+                                    Text { text: "Mixed"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                }
+                                SplitBalanceText {
+                                    whole-part: root.mixed-whole;
+                                    frac-part: root.mixed-frac;
+                                    unit: "DCR";
+                                    masked: root.hide-balances;
+                                    masked-label: "••••";
+                                    whole-size: 19px;
+                                    frac-size: 14px;
+                                    unit-size: 12px;
+                                    unit-color: Theme.accent-mint;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 3px;
+                                HorizontalLayout {
+                                    spacing: 7px;
+                                    SmoothCircle { width: 8px; height: 8px; y: 4px; fill-color: Theme.accent-gold; }
+                                    Text { text: "Unmixed Queue"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                }
+                                SplitBalanceText {
+                                    whole-part: root.unmixed-whole;
+                                    frac-part: root.unmixed-frac;
+                                    unit: "DCR";
+                                    masked: root.hide-balances;
+                                    masked-label: "••••";
+                                    whole-size: 19px;
+                                    frac-size: 14px;
+                                    unit-size: 12px;
+                                }
+                            }
                         }
                     }
 
-                    if show-mapping : Text {
-                        text: "Mixed: mixed (#1) · Unmixed/Change: unmixed (#2) · Split limit: 20 outputs · Pure P2P mixpool.";
-                        color: Theme.text-muted;
-                        font-size: 11px;
-                        wrap: word-wrap;
+                    Rectangle { width: 1px; background: Theme.border-subtle; }
+
+                    // Right: Horizontal CoinJoin Routing Pipeline Diagram
+                    VerticalLayout {
+                        horizontal-stretch: 54;
+                        spacing: 12px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "LIVE COINJOIN ROUTING PIPELINE";
+                                color: Theme.text-muted;
+                                font-size: 10px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                width: 144px;
+                                height: 18px;
+                                mouse-cursor: pointer;
+                                clicked => { root.show-mapping = !root.show-mapping; }
+                                Text {
+                                    text: show-mapping ? "Hide mapping ▴" : "Account mapping ▾";
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: stretch;
+
+                            // Stage 1: Incoming
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 54px;
+                                border-radius: Theme.radius-md;
+                                background: Theme.bg-elevated;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: "Incoming"; color: Theme.text-primary; font-size: 12px; font-weight: 600; horizontal-alignment: center; }
+                                    Text { text: "Fresh Addr"; color: Theme.text-muted; font-size: 10px; horizontal-alignment: center; }
+                                }
+                            }
+
+                            Text { text: "→"; color: Theme.accent-gold; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+
+                            // Stage 2: Unmixed #2
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 54px;
+                                border-radius: Theme.radius-md;
+                                background: Theme.accent-gold-soft;
+                                border-width: 1px;
+                                border-color: Theme.border-gold;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: "Unmixed #2"; color: Theme.accent-gold; font-size: 12px; font-weight: 600; horizontal-alignment: center; }
+                                    Text { text: "+ Change"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; }
+                                }
+                            }
+
+                            Text { text: "→"; color: Theme.accent-mint; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+
+                            // Stage 3: StakeShuffle P2P
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 54px;
+                                border-radius: Theme.radius-md;
+                                background: Theme.accent-mint-soft;
+                                border-width: 1px;
+                                border-color: Theme.border-mint;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: "StakeShuffle"; color: Theme.accent-mint; font-size: 12px; font-weight: 600; horizontal-alignment: center; }
+                                    Text { text: "P2P Epoch"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; }
+                                }
+                            }
+
+                            Text { text: "→"; color: Theme.accent-mint; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+
+                            // Stage 4: Mixed #1
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 54px;
+                                border-radius: Theme.radius-md;
+                                background: Theme.accent-mint-soft;
+                                border-width: 1px;
+                                border-color: Theme.accent-mint;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: "Mixed #1"; color: Theme.accent-mint; font-size: 12px; font-weight: 700; horizontal-alignment: center; }
+                                    Text { text: "Spend & Stake"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; }
+                                }
+                            }
+                        }
+
+                        if show-mapping : Text {
+                            text: "Mixed: mixed (#1) · Unmixed/Change: unmixed (#2) · Default (#0) auto-drains into StakeShuffle · Split limit: 20 outputs.";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
                     }
                 }
             }
@@ -248,7 +358,6 @@ export component PrivacyView inherits ScrollView {
                         }
                     }
 
-                    // Translucent glass connector tube
                     Rectangle {
                         horizontal-stretch: 1; height: 3px; y: 14px; border-radius: 2px;
                         background: (!mix-paused && mix-stage >= 1) ? Theme.bar-mint : Theme.glass-track;
@@ -292,7 +401,6 @@ export component PrivacyView inherits ScrollView {
                         }
                     }
 
-                    // Translucent glass connector tube
                     Rectangle {
                         horizontal-stretch: 1; height: 3px; y: 14px; border-radius: 2px;
                         background: (!mix-paused && mix-stage >= 2) ? Theme.bar-mint : Theme.glass-track;
@@ -336,7 +444,6 @@ export component PrivacyView inherits ScrollView {
                         }
                     }
 
-                    // Translucent glass connector tube
                     Rectangle {
                         horizontal-stretch: 1; height: 3px; y: 14px; border-radius: 2px;
                         background: (!mix-paused && mix-stage >= 3) ? Theme.bar-mint : Theme.glass-track;

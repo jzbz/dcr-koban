@@ -165,6 +165,28 @@ impl Atoms {
         }
     }
 
+    /// Formats the quantity with thousands separators and two decimal places,
+    /// returning `(whole_with_commas, ".XX")` for split-decimal UI typography.
+    #[must_use]
+    pub fn format_split_short(self) -> (String, String) {
+        let s = self.format_short();
+        match s.split_once('.') {
+            Some((w, f)) => (w.to_string(), format!(".{f}")),
+            None => (s, String::new()),
+        }
+    }
+
+    /// Formats the quantity with thousands separators and 4–8 decimal places,
+    /// returning `(whole_with_commas, ".XXXX...")` for split-decimal UI typography.
+    #[must_use]
+    pub fn format_split_precise(self) -> (String, String) {
+        let s = self.format_precise();
+        match s.split_once('.') {
+            Some((w, f)) => (w.to_string(), format!(".{f}")),
+            None => (s, String::new()),
+        }
+    }
+
     /// Approximate fiat string given a USD-per-DCR rate in whole cents.
     #[must_use]
     pub fn format_usd_approx(self, usd_cents_per_dcr: i64) -> String {
@@ -375,6 +397,17 @@ pub struct MixStatus {
     pub mix_change: bool,
 }
 
+/// Single hoverable sample point (`0..=12`) along a [`StakingRangeChart`] curve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StakingHoverSample {
+    /// Short UTC date label at this sample point (e.g. `"Nov 28"` or `"Nov 28, 2026"`).
+    pub date_label: String,
+    /// Cumulative staking rewards earned up to this sample point within the timeframe.
+    pub earned: Atoms,
+    /// Vertical position in tenths of a `120`-unit viewbox (`120..=1080`).
+    pub y_tenths: u16,
+}
+
 /// Pre-rendered cumulative staking reward summary and SVG curves for one chart timeframe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StakingRangeChart {
@@ -386,6 +419,8 @@ pub struct StakingRangeChart {
     pub area_svg: String,
     /// Endpoint vertical position in tenths of a viewbox unit (`120..=1080`, i.e. `12.0..=108.0`).
     pub end_y_tenths: u16,
+    /// Thirteen evenly spaced hover-scrubbing samples (`step = 0..=12`) matching the Bezier knots.
+    pub hover_points: [StakingHoverSample; 13],
 }
 
 /// Real historical staking reward curves across `30D`, `90D`, `1Y`, and `ALL` windows.
@@ -447,27 +482,53 @@ impl StakingRewardSeries {
                 .collect();
             filtered.sort_unstable_by_key(|(ts, _)| *ts);
 
+            let span = (now - start_ts).max(1);
+            let include_year = idx >= 2;
             let earned_atoms = filtered
                 .iter()
                 .map(|(_, a)| *a)
                 .fold(0i64, i64::saturating_add);
             if earned_atoms <= 0 {
+                let hover_points = std::array::from_fn(|step| {
+                    let cutoff = if step == 0 {
+                        start_ts
+                    } else if step == 12 {
+                        now
+                    } else {
+                        start_ts + (span.saturating_mul(step as i64)) / 12
+                    };
+                    StakingHoverSample {
+                        date_label: format_short_utc_date(cutoff, include_year),
+                        earned: Atoms::ZERO,
+                        y_tenths: 1080,
+                    }
+                });
                 return StakingRangeChart {
                     earned: Atoms::ZERO,
                     line_svg: "M 0.0 108.0 L 294.0 108.0".to_string(),
                     area_svg: "M 0.0 108.0 L 294.0 108.0 L 294.0 120.0 L 0.0 120.0 Z".to_string(),
                     end_y_tenths: 1080,
+                    hover_points,
                 };
             }
 
-            let span = (now - start_ts).max(1);
             let mut line_svg = String::from("M 0.0 108.0");
             let mut prev_y = 108.0f64;
+            let mut samples: Vec<StakingHoverSample> = Vec::with_capacity(13);
+            samples.push(StakingHoverSample {
+                date_label: format_short_utc_date(start_ts, include_year),
+                earned: Atoms::ZERO,
+                y_tenths: 1080,
+            });
             for step in 1..=12usize {
+                let cutoff = if step == 12 {
+                    now
+                } else {
+                    start_ts + (span.saturating_mul(step as i64)) / 12
+                };
                 let cum = if step == 12 {
                     earned_atoms
                 } else {
-                    let cutoff = start_ts + (span.saturating_mul(step as i64)) / 12;
                     filtered
                         .iter()
                         .take_while(|(ts, _)| *ts <= cutoff)
@@ -483,13 +544,22 @@ impl StakingRewardSeries {
                     " C {mid_x:.1} {prev_y:.1}, {mid_x:.1} {curr_y:.1}, {curr_x:.1} {curr_y:.1}"
                 ));
                 prev_y = curr_y;
+                samples.push(StakingHoverSample {
+                    date_label: format_short_utc_date(cutoff, include_year),
+                    earned: Atoms(cum),
+                    y_tenths: (curr_y * 10.0).round().clamp(120.0, 1080.0) as u16,
+                });
             }
+            let hover_points: [StakingHoverSample; 13] = samples
+                .try_into()
+                .expect("exactly 13 staking chart hover points");
             let area_svg = format!("{line_svg} L 294.0 120.0 L 0.0 120.0 Z");
             StakingRangeChart {
                 earned: Atoms(earned_atoms),
                 line_svg,
                 area_svg,
                 end_y_tenths: 120,
+                hover_points,
             }
         });
 
@@ -1249,6 +1319,67 @@ pub fn format_utc_timestamp(unix_secs: i64) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
+/// Formats a UNIX timestamp (seconds) as a compact UTC calendar label for chart
+/// tooltips (`"Nov 28"` when `include_year` is false, `"Nov 28, 2026"` when true).
+#[must_use]
+pub fn format_short_utc_date(unix_secs: i64, include_year: bool) -> String {
+    if unix_secs <= 0 {
+        return "—".to_string();
+    }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = unix_secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    let mon = MONTHS[(month as usize).saturating_sub(1).min(11)];
+    if include_year {
+        format!("{mon} {day}, {year:04}")
+    } else {
+        format!("{mon} {day}")
+    }
+}
+
+/// Builds a canonical `decred:<address>` or `decred:<address>?amount=<dcr>`
+/// payment request URI for QR rendering and clipboard sharing.
+#[must_use]
+pub fn build_receive_payment_uri(address: &str, request_amount_input: &str) -> String {
+    let addr = address.trim();
+    if addr.is_empty() {
+        return String::new();
+    }
+    let base = if addr
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"decred:"))
+    {
+        addr.to_string()
+    } else if addr.starts_with('D') || addr.starts_with('T') || addr.starts_with('S') {
+        format!("decred:{addr}")
+    } else {
+        return addr.to_string();
+    };
+
+    let amt_trimmed = request_amount_input.trim();
+    if !amt_trimmed.is_empty()
+        && let Ok(atoms) = Atoms::parse_dcr(amt_trimmed)
+        && atoms.0 > 0
+    {
+        return format!("{base}?amount={}", atoms.format_input());
+    }
+    base
+}
+
 /// Complete immutable snapshot of wallet state pushed to the UI layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalletSnapshot {
@@ -1437,7 +1568,41 @@ mod tests {
             assert!(range.line_svg.starts_with("M 0.0 108.0"));
             assert!(range.line_svg.ends_with("294.0 12.0"));
             assert!(range.area_svg.ends_with("L 294.0 120.0 L 0.0 120.0 Z"));
+            assert_eq!(range.hover_points.len(), 13);
+            assert_eq!(range.hover_points[0].earned, Atoms::ZERO);
+            assert_eq!(range.hover_points[0].y_tenths, 1080);
+            assert_eq!(range.hover_points[12].earned, range.earned);
+            assert_eq!(range.hover_points[12].y_tenths, 120);
+            assert!(!range.hover_points[6].date_label.is_empty());
         }
+
+        // Split-decimal balance formatting and payment request URI builder
+        assert_eq!(
+            Atoms::parse_dcr("4285.4").unwrap().format_split_short(),
+            ("4,285".to_string(), ".40".to_string())
+        );
+        assert_eq!(
+            Atoms::parse_dcr("4285.4").unwrap().format_split_precise(),
+            ("4,285".to_string(), ".4000".to_string())
+        );
+        assert_eq!(
+            Atoms::parse_dcr("0.12345678")
+                .unwrap()
+                .format_split_precise(),
+            ("0".to_string(), ".12345678".to_string())
+        );
+        let built_uri = build_receive_payment_uri("Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx", "25");
+        assert_eq!(
+            built_uri,
+            "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=25.00"
+        );
+        let reparsed = parse_decred_uri(&built_uri);
+        assert_eq!(reparsed.address, "Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx");
+        assert_eq!(reparsed.amount.as_deref(), Some("25.00"));
+        assert_eq!(
+            build_receive_payment_uri("Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx", ""),
+            "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx"
+        );
     }
 
     #[test]

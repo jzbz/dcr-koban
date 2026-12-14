@@ -295,6 +295,10 @@ export component KobanInput inherits Rectangle {
     callback edited(string);
     callback accepted(string);
 
+    public function focus-input() {
+        ti.focus();
+    }
+
     height: 40px;
     border-radius: Theme.radius-md;
     background: Theme.bg-input;
@@ -557,6 +561,138 @@ export component FilterChip inherits Rectangle {
             font-weight: active ? 600 : 500;
             vertical-alignment: center;
             animate color { duration: 180ms; easing: ease-out; }
+        }
+    }
+}
+
+/// Unified recessed smoked-glass capsule track with an animated sliding burnished-gold thumb.
+export component KobanSegmentedBar inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> active-index: 0;
+    in property <length> item-width: 112px;
+    in property <bool> compact: false;
+    callback selected(int);
+
+    property <int> count: max(1, root.options.length);
+    property <int> clamped-idx: clamp(root.active-index, 0, max(0, root.options.length - 1));
+    property <length> cell-w: max(24px, (self.width - 6px) / self.count);
+
+    width: self.count * root.item-width + 6px;
+    height: compact ? 30px : 34px;
+    border-radius: Theme.radius-pill;
+    background: Theme.glass-track;
+    border-width: 1px;
+    border-color: Theme.glass-track-border;
+
+    // Sliding frosted-gold pill thumb
+    Rectangle {
+        x: 3px + root.clamped-idx * root.cell-w;
+        y: 3px;
+        width: root.cell-w;
+        height: parent.height - 6px;
+        border-radius: Theme.radius-pill;
+        background: @linear-gradient(180deg, Theme.bar-gold-hi 0%, Theme.bar-gold 100%);
+        border-width: 1px;
+        border-color: #FFF4D266;
+        drop-shadow-blur: 10px;
+        drop-shadow-offset-y: 2px;
+        drop-shadow-color: Theme.shadow-glow-gold;
+        animate x { duration: 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+        Rectangle {
+            x: 8px;
+            y: 1px;
+            width: max(0px, parent.width - 16px);
+            height: 1px;
+            background: #FFF9E666;
+        }
+    }
+
+    for opt[idx] in root.options : Rectangle {
+        height: parent.height - 6px;
+        x: 3px + idx * root.cell-w;
+        y: 3px;
+        width: root.cell-w;
+        border-radius: Theme.radius-pill;
+        background: (idx != root.clamped-idx && seg-ta.has-hover) ? Theme.bg-hover : transparent;
+        animate background { duration: 140ms; easing: ease-out; }
+
+        seg-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.active-index = idx;
+                root.selected(idx);
+            }
+        }
+
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: opt;
+            color: idx == root.clamped-idx ? Theme.text-on-gold : Theme.text-secondary;
+            font-size: root.compact ? 11px : 12px;
+            font-weight: idx == root.clamped-idx ? 700 : 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+            animate color { duration: 170ms; easing: ease-out; }
+        }
+    }
+}
+
+/// Split-decimal balance display: high-contrast bold whole DCR + softer smaller fractional digits + unit label.
+export component SplitBalanceText inherits HorizontalLayout {
+    in property <string> whole-part: "0";
+    in property <string> frac-part: ".0000";
+    in property <string> unit: "DCR";
+    in property <bool> masked: false;
+    in property <string> masked-label: "••••••";
+    in property <length> whole-size: 34px;
+    in property <length> frac-size: 20px;
+    in property <length> unit-size: 16px;
+    in property <color> whole-color: Theme.text-primary;
+    in property <color> frac-color: Theme.text-muted;
+    in property <color> unit-color: Theme.accent-gold;
+
+    alignment: start;
+    spacing: 0px;
+
+    if root.masked : Text {
+        text: root.masked-label + (root.unit != "" ? (" " + root.unit) : "");
+        color: root.whole-color;
+        font-size: root.whole-size;
+        font-weight: 700;
+        vertical-alignment: bottom;
+    }
+
+    if !root.masked : Text {
+        text: root.whole-part;
+        color: root.whole-color;
+        font-size: root.whole-size;
+        font-weight: 700;
+        vertical-alignment: bottom;
+    }
+
+    if !root.masked && root.frac-part != "" : VerticalLayout {
+        alignment: end;
+        padding-bottom: max(1px, (root.whole-size - root.frac-size) * 0.16);
+        Text {
+            text: root.frac-part;
+            color: root.frac-color;
+            font-size: root.frac-size;
+            font-weight: 500;
+        }
+    }
+
+    if !root.masked && root.unit != "" : VerticalLayout {
+        alignment: end;
+        padding-left: max(4px, root.unit-size * 0.34);
+        padding-bottom: max(1px, (root.whole-size - root.unit-size) * 0.18);
+        Text {
+            text: root.unit;
+            color: root.unit-color;
+            font-size: root.unit-size;
+            font-weight: 600;
         }
     }
 }

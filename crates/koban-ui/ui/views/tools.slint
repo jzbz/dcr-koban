@@ -4,7 +4,7 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
-import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip, KobanToggle } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput, KobanToggle, KobanSegmentedBar } from "../components.slint";
 
 export component ToolsView inherits ScrollView {
     in property <string> last-backup-label: "Verified today · BLAKE-256 OK";
@@ -21,6 +21,8 @@ export component ToolsView inherits ScrollView {
     callback refresh-logs();
     callback copy-logs();
 
+    /// Sub-tab: 0 = Maintenance & Backup, 1 = Message Signing, 2 = Diagnostics & Logs
+    in-out property <int> sub-tab: 0;
     in-out property <int> consolidation-mode: 0;
     in-out property <bool> confirm-link-addresses: false;
 
@@ -38,25 +40,46 @@ export component ToolsView inherits ScrollView {
     content-width: self.visible-width;
 
     VerticalLayout {
-        padding: 28px;
-        spacing: 20px;
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 12px;
+        padding-bottom: 24px;
+        spacing: 18px;
         alignment: start;
 
-        // Verified Live Backup Card
-        KobanCard {
+        // Sub-Tab Switcher Bar (#4 & #7)
+        HorizontalLayout {
+            alignment: start;
+
+            KobanSegmentedBar {
+                options: ["Maintenance & Backup", "Message Signing", "Diagnostics & Logs"];
+                active-index <=> root.sub-tab;
+                item-width: 172px;
+                selected(idx) => {
+                    if idx == 2 {
+                        root.refresh-logs();
+                    }
+                }
+            }
+        }
+
+        // ==================== TAB 0: MAINTENANCE & BACKUP ====================
+        if root.sub-tab == 0 : KobanCard {
             gold-accent: true;
 
             HorizontalLayout {
                 padding: 22px;
-                spacing: 16px;
+                spacing: 20px;
                 alignment: space-between;
 
                 VerticalLayout {
                     horizontal-stretch: 1;
                     spacing: 6px;
+                    alignment: center;
                     HorizontalLayout {
                         spacing: 10px;
-                        Text { text: "Live Verified Database Backup"; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                        alignment: start;
+                        Text { text: "Live Verified Database Backup"; color: Theme.text-primary; font-size: 16px; font-weight: 700; vertical-alignment: center; }
                         KobanPill { label: root.last-backup-label; tone: 2; show-dot: true; }
                     }
                     Text {
@@ -67,116 +90,149 @@ export component ToolsView inherits ScrollView {
                     }
                 }
 
-                KobanButton {
-                    label: "Backup & Verify Now";
-                    variant: 0;
-                    clicked => { root.run-verified-backup(); }
+                VerticalLayout {
+                    alignment: center;
+                    KobanButton {
+                        label: "Backup & Verify Now";
+                        variant: 0;
+                        clicked => { root.run-verified-backup(); }
+                    }
                 }
             }
         }
 
-        // 2-column utilities grid: Validate Address + UTXO Optimizer
-        HorizontalLayout {
+        if root.sub-tab == 0 : HorizontalLayout {
             spacing: 16px;
 
+            // Left column: Validate Address & Change Private Passphrase
             KobanCard {
                 horizontal-stretch: 1;
                 VerticalLayout {
                     padding: 20px;
-                    spacing: 12px;
-                    Text { text: "Validate Address"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
-                    Text {
-                        text: "Check Decred address checksum, active network match, and wallet ownership.";
-                        color: Theme.text-secondary;
-                        font-size: 12px;
-                        wrap: word-wrap;
+                    spacing: 14px;
+
+                    VerticalLayout {
+                        spacing: 8px;
+                        Text { text: "Validate Address"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                        Text {
+                            text: "Check Decred address checksum, active network match, and wallet ownership.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            KobanInput {
+                                horizontal-stretch: 1;
+                                text <=> root.validate-input;
+                                monospace: true;
+                                placeholder: "Ds... / Ts... / Ss...";
+                                accepted(a) => { root.validate-address(a); }
+                            }
+                            KobanButton {
+                                label: "Validate";
+                                variant: 1;
+                                clicked => { root.validate-address(root.validate-input); }
+                            }
+                        }
                     }
-                    KobanInput {
-                        text <=> root.validate-input;
-                        placeholder: "Ds... / Ts... / Ss...";
-                    }
-                    KobanButton {
-                        label: "Validate";
-                        variant: 1;
-                        clicked => { root.validate-address(root.validate-input); }
+
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    VerticalLayout {
+                        spacing: 8px;
+                        Text { text: "Change Private Passphrase"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                        Text {
+                            text: "Re-encrypts private keys in wallet.redb with scrypt; passphrases are zeroized immediately.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        KobanInput { text <=> root.old-pass-input; placeholder: "Current passphrase"; password: true; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            KobanInput { horizontal-stretch: 1; text <=> root.new-pass-input; placeholder: "New passphrase"; password: true; }
+                            KobanInput { horizontal-stretch: 1; text <=> root.confirm-pass-input; placeholder: "Confirm new"; password: true; }
+                        }
+                        KobanButton {
+                            label: "Update Passphrase";
+                            variant: 1;
+                            clicked => {
+                                root.change-passphrase(root.old-pass-input, root.new-pass-input, root.confirm-pass-input);
+                                root.old-pass-input = "";
+                                root.new-pass-input = "";
+                                root.confirm-pass-input = "";
+                            }
+                        }
                     }
                 }
             }
 
+            // Right column: Privacy-Aware UTXO Optimizer
             KobanCard {
                 horizontal-stretch: 1;
                 VerticalLayout {
                     padding: 20px;
-                    spacing: 12px;
-                    HorizontalLayout {
-                        spacing: 10px;
-                        alignment: space-between;
+                    spacing: 14px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: space-between;
+                            Text {
+                                text: "UTXO Optimizer";
+                                color: Theme.text-primary;
+                                font-size: 15px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            KobanPill {
+                                label: "Mixed Protected";
+                                tone: 2;
+                                show-dot: true;
+                            }
+                        }
+
+                        KobanSegmentedBar {
+                            options: ["Same-Address", "Unmixable Dust", "All Non-Mixed"];
+                            active-index <=> root.consolidation-mode;
+                            item-width: 122px;
+                            compact: true;
+                            selected => {
+                                root.confirm-link-addresses = false;
+                            }
+                        }
+
                         Text {
-                            text: "UTXO Optimizer";
-                            color: Theme.text-primary;
-                            font-size: 15px;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-                        KobanPill {
-                            label: "Mixed Protected";
-                            tone: 2;
-                            show-dot: true;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        alignment: start;
-                        FilterChip {
-                            label: "Same-Address";
-                            active: root.consolidation-mode == 0;
-                            clicked => {
-                                root.consolidation-mode = 0;
-                                root.confirm-link-addresses = false;
-                            }
-                        }
-                        FilterChip {
-                            label: "Unmixable Dust";
-                            active: root.consolidation-mode == 1;
-                            clicked => {
-                                root.consolidation-mode = 1;
-                                root.confirm-link-addresses = false;
-                            }
-                        }
-                        FilterChip {
-                            label: "All Non-Mixed";
-                            active: root.consolidation-mode == 2;
-                            clicked => {
-                                root.consolidation-mode = 2;
-                                root.confirm-link-addresses = false;
-                            }
-                        }
-                    }
-                    Text {
-                        text: root.consolidation-mode == 0
-                            ? "Merges only confirmed UTXOs sharing the exact same receive address in non-mixed accounts — zero new on-chain address linkage. Mixed StakeShuffle denominations are never touched."
-                            : (root.consolidation-mode == 1
-                                ? "Sweeps only sub-denomination dust (< 0.00265 DCR) in unmixed/default accounts so stranded dust can enter StakeShuffle CoinJoin. Mixed outputs are never touched."
-                                : "Warning: Sweeps up to 50 UTXOs across distinct addresses in an unmixed/default account, publicly linking those deposit addresses via Common-Input-Ownership. Mixed coins remain excluded.");
-                        color: root.consolidation-mode == 2 ? Theme.accent-gold : Theme.text-secondary;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                    }
-                    if root.consolidation-mode == 2 : HorizontalLayout {
-                        spacing: 10px;
-                        alignment: start;
-                        KobanToggle {
-                            checked <=> root.confirm-link-addresses;
-                            accent: 0;
-                        }
-                        Text {
-                            text: "Allow linking non-mixed addresses on-chain";
-                            color: Theme.text-primary;
+                            text: root.consolidation-mode == 0
+                                ? "Merges only confirmed UTXOs sharing the exact same receive address in non-mixed accounts — zero new on-chain address linkage. Mixed StakeShuffle denominations are never touched."
+                                : (root.consolidation-mode == 1
+                                    ? "Sweeps only sub-denomination dust (< 0.00265 DCR) in unmixed/default accounts so stranded dust can enter StakeShuffle CoinJoin. Mixed outputs are never touched."
+                                    : "Warning: Sweeps up to 50 UTXOs across distinct addresses in an unmixed/default account, publicly linking those deposit addresses via Common-Input-Ownership. Mixed coins remain excluded.");
+                            color: root.consolidation-mode == 2 ? Theme.accent-gold : Theme.text-secondary;
                             font-size: 12px;
-                            vertical-alignment: center;
                             wrap: word-wrap;
                         }
+
+                        if root.consolidation-mode == 2 : HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            KobanToggle {
+                                checked <=> root.confirm-link-addresses;
+                                accent: 0;
+                            }
+                            Text {
+                                text: "Allow linking non-mixed addresses on-chain";
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
+
                     KobanButton {
                         label: root.consolidation-mode == 0
                             ? "Consolidate Same-Address UTXOs"
@@ -197,28 +253,29 @@ export component ToolsView inherits ScrollView {
             }
         }
 
-        // Sign & Verify Message (2-column split)
-        HorizontalLayout {
+        // ==================== TAB 1: MESSAGE SIGNING ====================
+        if root.sub-tab == 1 : HorizontalLayout {
             spacing: 16px;
 
             KobanCard {
                 horizontal-stretch: 1;
+                gold-accent: true;
                 VerticalLayout {
-                    padding: 20px;
-                    spacing: 12px;
-                    Text { text: "Sign Message"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                    padding: 22px;
+                    spacing: 14px;
+                    Text { text: "Sign Message"; color: Theme.text-primary; font-size: 16px; font-weight: 700; }
                     Text {
                         text: "Sign any message with a wallet address (Base64 ECDSA compatible with Decrediton & dcrctl).";
                         color: Theme.text-secondary;
                         font-size: 12px;
                         wrap: word-wrap;
                     }
-                    KobanInput { text <=> root.sign-addr-input; placeholder: "Wallet address (Ds... / Ts...)"; }
+                    KobanInput { text <=> root.sign-addr-input; monospace: true; placeholder: "Wallet address (Ds... / Ts...)"; }
                     KobanInput { text <=> root.sign-msg-input; placeholder: "Message to sign..."; }
                     HorizontalLayout {
                         spacing: 8px;
                         KobanButton {
-                            label: "Sign";
+                            label: "Sign Message";
                             variant: 0;
                             compact: true;
                             clicked => { root.sign-message(root.sign-addr-input, root.sign-msg-input); }
@@ -230,12 +287,21 @@ export component ToolsView inherits ScrollView {
                             clicked => { root.copy-text(root.last-signature, "Signature copied to clipboard"); }
                         }
                     }
-                    if root.last-signature != "" : Text {
-                        text: root.last-signature;
-                        color: Theme.accent-mint;
-                        font-family: Theme.font-mono;
-                        font-size: 11px;
-                        overflow: elide;
+                    if root.last-signature != "" : Rectangle {
+                        border-radius: Theme.radius-sm;
+                        background: Theme.bg-input;
+                        border-width: 1px;
+                        border-color: Theme.border-mint;
+                        VerticalLayout {
+                            padding: 10px;
+                            Text {
+                                text: root.last-signature;
+                                color: Theme.accent-mint;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                wrap: char-wrap;
+                            }
+                        }
                     }
                 }
             }
@@ -243,18 +309,18 @@ export component ToolsView inherits ScrollView {
             KobanCard {
                 horizontal-stretch: 1;
                 VerticalLayout {
-                    padding: 20px;
-                    spacing: 12px;
-                    Text { text: "Verify Message"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                    padding: 22px;
+                    spacing: 14px;
+                    Text { text: "Verify Message"; color: Theme.text-primary; font-size: 16px; font-weight: 700; }
                     Text {
                         text: "Cryptographically verify a Base64 message signature against any Decred address.";
                         color: Theme.text-secondary;
                         font-size: 12px;
                         wrap: word-wrap;
                     }
-                    KobanInput { text <=> root.verify-addr-input; placeholder: "Signer address (Ds... / Ts...)"; }
+                    KobanInput { text <=> root.verify-addr-input; monospace: true; placeholder: "Signer address (Ds... / Ts...)"; }
                     KobanInput { text <=> root.verify-msg-input; placeholder: "Original message..."; }
-                    KobanInput { text <=> root.verify-sig-input; placeholder: "Base64 signature..."; }
+                    KobanInput { text <=> root.verify-sig-input; monospace: true; placeholder: "Base64 signature..."; }
                     KobanButton {
                         label: "Verify Signature";
                         variant: 1;
@@ -271,52 +337,27 @@ export component ToolsView inherits ScrollView {
             }
         }
 
-        // Change Private Passphrase Card
-        KobanCard {
+        // ==================== TAB 2: DIAGNOSTICS & LOGS ====================
+        if root.sub-tab == 2 : KobanCard {
+            gold-accent: true;
+
             VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
-
-                Text { text: "Change Private Passphrase"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
-                Text {
-                    text: "Re-encrypts private keys in wallet.redb with scrypt; passphrases are zeroized immediately after use.";
-                    color: Theme.text-secondary;
-                    font-size: 12px;
-                }
-
-                HorizontalLayout {
-                    spacing: 10px;
-                    KobanInput { horizontal-stretch: 1; text <=> root.old-pass-input; placeholder: "Current passphrase"; password: true; }
-                    KobanInput { horizontal-stretch: 1; text <=> root.new-pass-input; placeholder: "New passphrase"; password: true; }
-                    KobanInput { horizontal-stretch: 1; text <=> root.confirm-pass-input; placeholder: "Confirm new passphrase"; password: true; }
-                    KobanButton {
-                        label: "Update";
-                        variant: 1;
-                        clicked => {
-                            root.change-passphrase(root.old-pass-input, root.new-pass-input, root.confirm-pass-input);
-                            root.old-pass-input = "";
-                            root.new-pass-input = "";
-                            root.confirm-pass-input = "";
-                        }
-                    }
-                }
-            }
-        }
-
-        // Live Node, Tor (Arti) & SPV Diagnostics Viewer
-        KobanCard {
-            VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
+                padding: 22px;
+                spacing: 14px;
 
                 HorizontalLayout {
                     alignment: space-between;
                     spacing: 16px;
                     VerticalLayout {
                         horizontal-stretch: 1;
-                        spacing: 2px;
-                        Text { text: "Network & Node Diagnostics"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
-                        Text { text: "Live status and recent log lines from SPV, embedded Arti Tor, and managed dcroxide."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                        spacing: 3px;
+                        Text { text: "Network & Node Diagnostics"; color: Theme.text-primary; font-size: 16px; font-weight: 700; }
+                        Text {
+                            text: "Live status and rotating persistent log tail (logs/dcr-koban.log) across SPV, StakeShuffle, VSP, Arti Tor, and managed dcroxide.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
                     }
                     HorizontalLayout {
                         spacing: 8px;
@@ -340,10 +381,10 @@ export component ToolsView inherits ScrollView {
                     background: Theme.bg-input;
                     border-width: 1px;
                     border-color: Theme.border-subtle;
-                    min-height: 92px;
+                    min-height: 320px;
 
                     VerticalLayout {
-                        padding: 12px;
+                        padding: 14px;
                         Text {
                             text: root.diagnostic-logs;
                             color: Theme.text-secondary;

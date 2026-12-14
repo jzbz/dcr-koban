@@ -117,6 +117,12 @@ export struct SeedWordItem {
     word: string,
 }
 
+export struct ChartHoverPoint {
+    date-label: string,
+    value-label: string,
+    y-norm: float,
+}
+
 export struct RewardChartSeries {
     label-30d: string,
     label-90d: string,
@@ -133,6 +139,19 @@ export struct RewardChartSeries {
     end-y-90d: float,
     end-y-1y: float,
     end-y-all: float,
+    points-30d: [ChartHoverPoint],
+    points-90d: [ChartHoverPoint],
+    points-1y: [ChartHoverPoint],
+    points-all: [ChartHoverPoint],
+}
+
+export struct CommandItem {
+    id: string,
+    title: string,
+    subtitle: string,
+    shortcut: string,
+    /// 0 = Neutral, 1 = Gold, 2 = Mint, 3 = Cobalt
+    tone: int,
 }
 
 export struct TimestampRow {

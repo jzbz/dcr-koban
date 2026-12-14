@@ -5,7 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { WalletListItem, HardwareDeviceItem, SeedWordItem } from "../types.slint";
-import { KobanLogo, IconSun, IconMoon, SmoothCircle } from "../icons.slint";
+import { KobanLogo, SmoothCircle } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip } from "../components.slint";
 
 export component LauncherView inherits ScrollView {
@@ -34,7 +34,6 @@ export component LauncherView inherits ScrollView {
     callback scan-hardware();
     /// (device_index, name, network_code)
     callback pair-hardware-wallet(int, string, int);
-    callback set-light-mode(bool);
     callback return-to-wallet();
 
     /// 0 = My Wallets, 1 = Create New, 2 = Restore Seed, 3 = Watch-Only, 4 = Hardware
@@ -94,39 +93,14 @@ export component LauncherView inherits ScrollView {
                 }
             }
 
-            HorizontalLayout {
+            if has-active-wallet : HorizontalLayout {
                 spacing: 10px;
-                if has-active-wallet : KobanButton {
+                KobanButton {
                     label: "← Back to Wallet";
                     variant: 1;
                     compact: true;
                     y: 7px;
                     clicked => { root.return-to-wallet(); }
-                }
-                Rectangle {
-                    height: 34px;
-                    y: 6px;
-                    border-radius: Theme.radius-md;
-                    background: theme-ta.has-hover ? Theme.bg-hover : Theme.bg-surface;
-                    border-width: 1px;
-                    border-color: Theme.border-subtle;
-                    animate background, border-color { duration: 160ms; easing: ease-out; }
-                    theme-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.set-light-mode(!Theme.light-mode); }
-                    }
-                    HorizontalLayout {
-                        padding-left: 11px; padding-right: 11px; spacing: 6px;
-                        if Theme.light-mode : IconMoon { y: 8px; width: 16px; height: 16px; icon-color: Theme.text-secondary; }
-                        if !Theme.light-mode : IconSun { y: 8px; width: 16px; height: 16px; icon-color: Theme.accent-gold; }
-                        Text {
-                            text: Theme.light-mode ? "Dark" : "Light";
-                            color: Theme.text-secondary;
-                            font-size: 12px;
-                            font-weight: 500;
-                            vertical-alignment: center;
-                        }
-                    }
                 }
             }
         }

@@ -5,11 +5,17 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TxRow, AccountRow } from "../types.slint";
-import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip } from "../components.slint";
+import { KobanLogo } from "../icons.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip, KobanSegmentedBar } from "../components.slint";
 
 export component TransactionsView inherits ScrollView {
+    /// Focused sub-mode: 0 = Activity, 1 = Send DCR, 2 = Receive DCR
+    in-out property <int> sub-mode: 0;
+
     in property <string> receive-address;
     in property <image> receive-qr;
+    in-out property <string> request-amount-input: "";
+    in property <string> receive-payment-uri: "";
     in property <string> spendable-short;
     in property <[AccountRow]> send-accounts;
     in-out property <int> selected-send-account: -1;
@@ -28,6 +34,7 @@ export component TransactionsView inherits ScrollView {
     callback fill-max-send(string, string);
     callback new-receive-address();
     callback copy-address();
+    callback request-amount-changed(string);
     callback verify-receive-on-device();
     callback copy-text(string, string);
     callback open-in-explorer(string);
@@ -47,217 +54,321 @@ export component TransactionsView inherits ScrollView {
     content-width: self.visible-width;
 
     VerticalLayout {
-        padding: 28px;
-        spacing: 20px;
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 12px;
+        padding-bottom: 24px;
+        spacing: 18px;
         alignment: start;
 
-        // Top 2-column Send (60%) / Receive (40%) split
+        // Top Segmented Mode Bar (Activity · Send DCR · Receive DCR) + Contextual Controls
         HorizontalLayout {
-            spacing: 16px;
+            alignment: space-between;
+            spacing: 14px;
 
-            // Send DCR Card
-            KobanCard {
-                horizontal-stretch: 6;
+            KobanSegmentedBar {
+                options: ["Activity", "Send DCR", "Receive DCR"];
+                active-index <=> root.sub-mode;
+                item-width: 118px;
+            }
 
-                VerticalLayout {
-                    padding: 22px;
-                    spacing: 14px;
-
-                    HorizontalLayout {
-                        alignment: space-between;
-                        Text { text: "Send DCR"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
-                        KobanPill {
-                            label: send-account-is-mixed ? "Private Spend (Mixed)" : ("Account: " + send-account-name);
-                            tone: send-account-is-mixed ? 2 : (auto-mix-active ? 1 : 0);
-                            show-dot: true;
-                        }
-                    }
-
-                    if send-accounts.length > 1 : VerticalLayout {
-                        spacing: 6px;
-                        Text { text: "From Account"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
-                        Flickable {
-                            height: 33px;
-                            acct-chips := HorizontalLayout {
-                                alignment: start;
-                                spacing: 8px;
-                                for acct in root.send-accounts : FilterChip {
-                                    label: root.hide-balances ? acct.name : (acct.name + " · " + acct.spendable-label);
-                                    active: acct.index == root.selected-send-account;
-                                    clicked => { root.select-send-account(acct.index); }
-                                }
-                            }
-                        }
-                    }
-
-                    VerticalLayout {
-                        spacing: 6px;
-                        Text { text: "Recipient Address or Payment URI"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
-                        KobanInput {
-                            text <=> root.recipient-input;
-                            monospace: true;
-                            placeholder: "Ds... / Ts... or decred:<addr>?amount=...&op_return=...";
-                        }
-                    }
-
-                    VerticalLayout {
-                        spacing: 6px;
-                        HorizontalLayout {
-                            alignment: space-between;
-                            Text { text: "Amount (DCR)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
-                            Text {
-                                text: hide-balances
-                                    ? "Available: ••••"
-                                    : ("Available (" + send-account-name + "): " + send-account-spendable + " DCR");
-                                color: Theme.text-muted;
-                                font-size: 12px;
-                            }
-                        }
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            KobanInput {
-                                horizontal-stretch: 1;
-                                text <=> root.amount-input;
-                                placeholder: "0.00";
-                            }
-                            KobanButton {
-                                label: "Max";
-                                variant: 1;
-                                clicked => { root.fill-max-send(root.recipient-input, root.op-return-input); }
-                            }
-                        }
-                    }
-
-                    // Smart routing strip + Advanced disclosure
-                    Rectangle {
-                        border-radius: Theme.radius-md;
-                        background: Theme.bg-elevated;
-                        border-width: 1px;
-                        border-color: Theme.border-subtle;
-
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 8px;
-
-                            HorizontalLayout {
-                                alignment: space-between;
-                                spacing: 12px;
-                                Text {
-                                    horizontal-stretch: 1;
-                                    text: send-account-is-mixed
-                                        ? "Spending from Mixed (Private) · Live fee preview before broadcast"
-                                        : ("Spending from " + send-account-name + " · Live fee preview before broadcast");
-                                    color: Theme.text-secondary;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                    vertical-alignment: center;
-                                }
-                                TouchArea {
-                                    width: 92px;
-                                    height: 22px;
-                                    mouse-cursor: pointer;
-                                    clicked => { root.show-advanced = !root.show-advanced; }
-                                    Text {
-                                        text: show-advanced ? "Advanced ▴" : "Advanced ▾";
-                                        color: Theme.accent-gold;
-                                        font-size: 12px;
-                                        font-weight: 500;
-                                        horizontal-alignment: right;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-
-                            if show-advanced || root.op-return-input != "" : VerticalLayout {
-                                spacing: 6px;
-                                Text {
-                                    text: "OP_RETURN Data (optional hex, ≤ 256 bytes)";
-                                    color: Theme.text-secondary;
-                                    font-size: 11px;
-                                    font-weight: 500;
-                                }
-                                KobanInput {
-                                    text <=> root.op-return-input;
-                                    monospace: true;
-                                    placeholder: "Optional hex payload (auto-filled from ?op_return=...)";
-                                }
-                            }
-
-                            if show-advanced : Text {
-                                text: "Supports decred: payment URIs (auto-parses ?amount= and ?op_return=), automatic change routing to Unmixed when Privacy is enabled, and exact pre-sign fee estimation.";
-                                color: Theme.text-muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
-
-                    KobanButton {
-                        label: "Review & Send";
-                        variant: 0;
-                        clicked => {
-                            root.preview-send(root.recipient-input, root.amount-input, root.op-return-input);
-                        }
-                    }
+            if root.sub-mode == 0 : HorizontalLayout {
+                spacing: 8px;
+                KobanInput {
+                    width: 220px;
+                    height: 34px;
+                    text <=> root.search-query;
+                    placeholder: "Search txid or account...";
+                    edited(q) => { root.search-changed(q); }
+                }
+                KobanButton {
+                    label: "Export CSV";
+                    variant: 1;
+                    compact: true;
+                    clicked => { root.export-csv(); }
                 }
             }
 
-            // Receive DCR Card (real live QR code rendered from receive-address)
-            KobanCard {
-                horizontal-stretch: 4;
+            if root.sub-mode == 1 : HorizontalLayout {
+                alignment: end;
+                KobanPill {
+                    y: 4px;
+                    label: send-account-is-mixed ? "Private Spend (Mixed)" : ("Account: " + send-account-name);
+                    tone: send-account-is-mixed ? 2 : (auto-mix-active ? 1 : 0);
+                    show-dot: true;
+                }
+            }
+
+            if root.sub-mode == 2 : HorizontalLayout {
+                alignment: end;
+                KobanPill {
+                    y: 4px;
+                    label: auto-mix-active ? "Auto-Routing → Unmixed (StakeShuffle)" : "Routing → Default Account";
+                    tone: auto-mix-active ? 2 : 0;
+                    show-dot: true;
+                }
+            }
+        }
+
+        // ==================== MODE 1: FOCUSED SEND DCR COMPOSER ====================
+        if root.sub-mode == 1 : KobanCard {
+            gold-accent: true;
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 16px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 2px;
+                        Text { text: "Send DCR"; color: Theme.text-primary; font-size: 17px; font-weight: 700; }
+                        Text {
+                            text: "Exact pre-sign fee estimation · Automatic StakeShuffle change protection";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                        }
+                    }
+                    KobanButton {
+                        label: "View History →";
+                        variant: 2;
+                        compact: true;
+                        clicked => { root.sub-mode = 0; }
+                    }
+                }
+
+                if send-accounts.length > 1 : VerticalLayout {
+                    spacing: 6px;
+                    Text { text: "From Account"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                    Flickable {
+                        height: 33px;
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            for acct in root.send-accounts : FilterChip {
+                                label: root.hide-balances ? acct.name : (acct.name + " · " + acct.spendable-label);
+                                active: acct.index == root.selected-send-account;
+                                clicked => { root.select-send-account(acct.index); }
+                            }
+                        }
+                    }
+                }
 
                 VerticalLayout {
-                    padding: 22px;
-                    spacing: 14px;
-                    alignment: space-between;
+                    spacing: 6px;
+                    Text { text: "Recipient Address or Payment URI"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                    KobanInput {
+                        text <=> root.recipient-input;
+                        monospace: true;
+                        placeholder: "Ds... / Ts... or decred:<addr>?amount=...&op_return=...";
+                    }
+                }
 
-                    Text { text: "Receive DCR"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
+                VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text { text: "Amount (DCR)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                        Text {
+                            text: hide-balances
+                                ? "Available: ••••"
+                                : ("Available (" + send-account-name + "): " + send-account-spendable + " DCR");
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                        }
+                    }
 
                     HorizontalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 172px;
-                            height: 172px;
-                            border-radius: 16px;
-                            background: Theme.bg-elevated;
-                            border-width: 1px;
-                            border-color: Theme.border-strong;
-                            drop-shadow-blur: 16px;
-                            drop-shadow-offset-y: 5px;
-                            drop-shadow-color: Theme.shadow-card;
+                        spacing: 8px;
+                        KobanInput {
+                            horizontal-stretch: 1;
+                            text <=> root.amount-input;
+                            placeholder: "0.00";
+                        }
+                        KobanButton {
+                            label: "Max";
+                            variant: 1;
+                            clicked => { root.fill-max-send(root.recipient-input, root.op-return-input); }
+                        }
+                    }
+                }
 
-                            Rectangle {
+                // Smart routing strip + Advanced disclosure
+                Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 12px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: send-account-is-mixed
+                                    ? "Spending from Mixed (Private) · Live fee preview before broadcast"
+                                    : ("Spending from " + send-account-name + " · Live fee preview before broadcast");
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                width: 92px;
+                                height: 22px;
+                                mouse-cursor: pointer;
+                                clicked => { root.show-advanced = !root.show-advanced; }
+                                Text {
+                                    text: show-advanced ? "Advanced ▴" : "Advanced ▾";
+                                    color: Theme.accent-gold;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        if show-advanced || root.op-return-input != "" : VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "OP_RETURN Data (optional hex, ≤ 256 bytes)";
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                                font-weight: 500;
+                            }
+                            KobanInput {
+                                text <=> root.op-return-input;
+                                monospace: true;
+                                placeholder: "Optional hex payload (auto-filled from ?op_return=...)";
+                            }
+                        }
+
+                        if show-advanced : Text {
+                            text: "Supports decred: payment URIs (auto-parses ?amount= and ?op_return=), automatic change routing to Unmixed when Privacy is enabled, and exact pre-sign fee estimation.";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                KobanButton {
+                    label: "Review & Send";
+                    variant: 0;
+                    clicked => {
+                        root.preview-send(root.recipient-input, root.amount-input, root.op-return-input);
+                    }
+                }
+            }
+        }
+
+        // ==================== MODE 2: BRANDED KOBAN QR MEDALLION & REQUEST URI BUILDER (#9A) ====================
+        if root.sub-mode == 2 : KobanCard {
+            gold-accent: true;
+
+            HorizontalLayout {
+                padding: 26px;
+                spacing: 28px;
+
+                // Left: High-Contrast QR Tile with Center Minted Koban Coin Medallion (QR EcLevel::H)
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+
+                    Rectangle {
+                        width: 214px;
+                        height: 214px;
+                        border-radius: 18px;
+                        background: Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: Theme.border-gold;
+                        drop-shadow-blur: 20px;
+                        drop-shadow-offset-y: 6px;
+                        drop-shadow-color: Theme.shadow-glow-gold;
+
+                        Rectangle {
+                            x: 11px;
+                            y: 11px;
+                            width: 192px;
+                            height: 192px;
+                            border-radius: 13px;
+                            background: #FFFFFF;
+                            border-width: 1px;
+                            border-color: #E5DFD0;
+
+                            Image {
                                 x: 10px;
                                 y: 10px;
-                                width: 152px;
-                                height: 152px;
-                                border-radius: 11px;
-                                background: #FFFFFF;
-                                border-width: 1px;
-                                border-color: #E2DFD7;
+                                width: 172px;
+                                height: 172px;
+                                source: root.receive-qr;
+                                image-fit: contain;
+                                image-rendering: pixelated;
+                            }
 
-                                Image {
-                                    x: 8px;
-                                    y: 8px;
-                                    width: 136px;
-                                    height: 136px;
-                                    source: root.receive-qr;
-                                    image-fit: contain;
-                                    image-rendering: pixelated;
+                            // Center Minted Gold Koban Medallion Badge (within EcLevel::H 30% Reed-Solomon budget)
+                            Rectangle {
+                                width: 38px;
+                                height: 44px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 19px;
+                                background: #FFFFFF;
+                                border-width: 1.5px;
+                                border-color: #EAC065;
+                                drop-shadow-blur: 6px;
+                                drop-shadow-color: #00000033;
+
+                                KobanLogo {
+                                    logo-height: 34px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
                                 }
                             }
                         }
                     }
 
+                    Text {
+                        text: root.request-amount-input != "" ? "Payment URI QR (Amount Embedded)" : "Standard Decred Address QR";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                // Right: Address, Optional Request Amount & Live Payment URI Builder
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 14px;
+                    alignment: center;
+
                     VerticalLayout {
-                        spacing: 10px;
+                        spacing: 3px;
+                        Text { text: "Receive DCR"; color: Theme.text-primary; font-size: 17px; font-weight: 700; }
+                        Text {
+                            text: auto-mix-active
+                                ? "Fresh deposit address · Incoming DCR enters Unmixed for automatic StakeShuffle mixing."
+                                : "Fresh deposit address · Incoming DCR routes to your Default account.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text { text: "Receive Address"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                         Rectangle {
-                            height: 36px;
+                            height: 38px;
                             border-radius: Theme.radius-md;
-                            background: Theme.bg-elevated;
+                            background: Theme.bg-input;
                             border-width: 1px;
-                            border-color: Theme.border-subtle;
+                            border-color: Theme.border-strong;
 
                             HorizontalLayout {
                                 padding-left: 12px;
@@ -272,48 +383,102 @@ export component TransactionsView inherits ScrollView {
                                 }
                             }
                         }
+                    }
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Request Amount (Optional DCR)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                            if root.request-amount-input != "" : TouchArea {
+                                width: 48px;
+                                height: 18px;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.request-amount-input = "";
+                                    root.request-amount-changed("");
+                                }
+                                Text {
+                                    text: "Clear";
+                                    color: Theme.accent-gold;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                        }
+                        KobanInput {
+                            text <=> root.request-amount-input;
+                            placeholder: "0.00 (embeds ?amount= directly into QR & URI)";
+                            edited(v) => { root.request-amount-changed(v); }
+                        }
+                    }
+
+                    // Live Generated decred: Payment URI Preview Pill
+                    Rectangle {
+                        height: 36px;
+                        border-radius: Theme.radius-md;
+                        background: Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: root.request-amount-input != "" ? Theme.border-gold : Theme.border-subtle;
 
                         HorizontalLayout {
-                            spacing: 8px;
-                            KobanButton {
-                                horizontal-stretch: 1;
-                                label: "Copy Address";
-                                variant: 1;
-                                compact: true;
-                                clicked => { root.copy-address(); }
-                            }
-                            KobanButton {
-                                horizontal-stretch: 1;
-                                label: "New Address";
-                                variant: 1;
-                                compact: true;
-                                clicked => { root.new-receive-address(); }
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            Text {
+                                text: root.receive-payment-uri != ""
+                                    ? root.receive-payment-uri
+                                    : ("decred:" + root.receive-address);
+                                color: Theme.accent-gold;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                overflow: elide;
+                                vertical-alignment: center;
                             }
                         }
+                    }
 
-                        if hardware-device != "" : KobanButton {
-                            label: "Verify Address on " + hardware-device;
-                            variant: 2;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        KobanButton {
+                            horizontal-stretch: 1;
+                            label: "Copy Payment URI";
+                            variant: 0;
                             compact: true;
-                            clicked => { root.verify-receive-on-device(); }
+                            clicked => {
+                                root.copy-text(
+                                    root.receive-payment-uri != "" ? root.receive-payment-uri : ("decred:" + root.receive-address),
+                                    "Payment URI copied to clipboard"
+                                );
+                            }
                         }
+                        KobanButton {
+                            horizontal-stretch: 1;
+                            label: "Copy Address";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.copy-address(); }
+                        }
+                        KobanButton {
+                            label: "New Address";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.new-receive-address(); }
+                        }
+                    }
 
-                        Text {
-                            text: auto-mix-active
-                                ? "Routing to Unmixed account for automatic StakeShuffle mixing"
-                                : "Routing to Default account";
-                            color: Theme.text-muted;
-                            font-size: 11px;
-                            horizontal-alignment: center;
-                            wrap: word-wrap;
-                        }
+                    if hardware-device != "" : KobanButton {
+                        label: "Verify Address on " + hardware-device;
+                        variant: 2;
+                        compact: true;
+                        clicked => { root.verify-receive-on-device(); }
                     }
                 }
             }
         }
 
-        // Expandable Transaction Detail Drawer when a row is selected
-        if root.selected-tx-index >= 0 && root.selected-tx-index < root.transactions.length : KobanCard {
+        // ==================== MODE 0: FULL-HEIGHT BREATHING ACTIVITY LEDGER ====================
+        if root.sub-mode == 0 && root.selected-tx-index >= 0 && root.selected-tx-index < root.transactions.length : KobanCard {
             property <TxRow> tx: root.transactions[root.selected-tx-index];
             gold-accent: true;
 
@@ -404,8 +569,7 @@ export component TransactionsView inherits ScrollView {
             }
         }
 
-        // Unified History Ledger
-        KobanCard {
+        if root.sub-mode == 0 : KobanCard {
             VerticalLayout {
                 padding: 20px;
                 spacing: 14px;
@@ -414,35 +578,13 @@ export component TransactionsView inherits ScrollView {
                     spacing: 12px;
                     alignment: space-between;
 
-                    HorizontalLayout {
-                        spacing: 12px;
-                        Text { text: "History"; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                    Text { text: "Transaction History"; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
 
-                        HorizontalLayout {
-                            spacing: 6px;
-                            FilterChip { label: "All"; active: active-filter == 0; clicked => { active-filter = 0; } }
-                            FilterChip { label: "Sent"; active: active-filter == 1; clicked => { active-filter = 1; } }
-                            FilterChip { label: "Received"; active: active-filter == 2; clicked => { active-filter = 2; } }
-                            FilterChip { label: "Staking"; active: active-filter == 3; clicked => { active-filter = 3; } }
-                            FilterChip { label: "Mixes"; active: active-filter == 4; clicked => { active-filter = 4; } }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        spacing: 8px;
-                        KobanInput {
-                            width: 196px;
-                            height: 32px;
-                            text <=> root.search-query;
-                            placeholder: "Search txid or account...";
-                            edited(q) => { root.search-changed(q); }
-                        }
-                        KobanButton {
-                            label: "Export CSV";
-                            variant: 1;
-                            compact: true;
-                            clicked => { root.export-csv(); }
-                        }
+                    KobanSegmentedBar {
+                        options: ["All", "Sent", "Received", "Staking", "Mixes"];
+                        active-index <=> root.active-filter;
+                        item-width: 74px;
+                        compact: true;
                     }
                 }
 
@@ -460,7 +602,7 @@ export component TransactionsView inherits ScrollView {
                 Rectangle { height: 1px; background: Theme.border-subtle; }
 
                 if transactions.length == 0 : Rectangle {
-                    height: 72px;
+                    height: 92px;
                     Text {
                         text: "No matching transactions yet.";
                         color: Theme.text-muted;

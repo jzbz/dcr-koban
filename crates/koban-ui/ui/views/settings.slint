@@ -5,7 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { KobanLogo } from "../icons.slint";
-import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, KobanProgressBar, FilterChip } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, KobanProgressBar, KobanSegmentedBar } from "../components.slint";
 
 export component SettingsView inherits ScrollView {
     /// 0 = SPV, 1 = Managed dcroxide, 2 = External RPC
@@ -37,8 +37,11 @@ export component SettingsView inherits ScrollView {
     content-width: self.visible-width;
 
     VerticalLayout {
-        padding: 28px;
-        spacing: 20px;
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 12px;
+        padding-bottom: 24px;
+        spacing: 18px;
         alignment: start;
 
         // Appearance
@@ -55,17 +58,13 @@ export component SettingsView inherits ScrollView {
                     Text { text: "Switch between Obsidian & Koban Gold dark mode and Washi & Ink light mode."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                 }
 
-                HorizontalLayout {
-                    spacing: 8px;
-                    FilterChip {
-                        label: "Obsidian & Gold (Dark)";
-                        active: !Theme.light-mode;
-                        clicked => { root.set-light-mode(false); }
-                    }
-                    FilterChip {
-                        label: "Washi & Ink (Light)";
-                        active: Theme.light-mode;
-                        clicked => { root.set-light-mode(true); }
+                VerticalLayout {
+                    alignment: center;
+                    KobanSegmentedBar {
+                        options: ["Obsidian & Gold (Dark)", "Washi & Ink (Light)"];
+                        active-index: Theme.light-mode ? 1 : 0;
+                        item-width: 168px;
+                        selected(idx) => { root.set-light-mode(idx == 1); }
                     }
                 }
             }
@@ -99,10 +98,13 @@ export component SettingsView inherits ScrollView {
                 }
 
                 HorizontalLayout {
-                    spacing: 8px;
-                    FilterChip { label: "SPV (Default)"; active: sync-mode == 0; clicked => { root.set-sync-mode(0); } }
-                    FilterChip { label: "Managed dcroxide Full Node"; active: sync-mode == 1; clicked => { root.set-sync-mode(1); } }
-                    FilterChip { label: "External dcroxide / dcrd RPC"; active: sync-mode == 2; clicked => { root.set-sync-mode(2); } }
+                    alignment: start;
+                    KobanSegmentedBar {
+                        options: ["SPV (Default)", "Managed dcroxide", "External RPC"];
+                        active-index: root.sync-mode;
+                        item-width: 156px;
+                        selected(idx) => { root.set-sync-mode(idx); }
+                    }
                 }
 
                 if sync-mode == 2 : Rectangle {
@@ -180,10 +182,13 @@ export component SettingsView inherits ScrollView {
                 }
 
                 HorizontalLayout {
-                    spacing: 8px;
-                    FilterChip { label: "Direct"; active: tor-mode == 0; clicked => { root.set-tor-mode(0); } }
-                    FilterChip { label: "Built-in Tor (Arti)"; active: tor-mode == 1; clicked => { root.set-tor-mode(1); } }
-                    FilterChip { label: "External SOCKS5 Proxy"; active: tor-mode == 2; clicked => { root.set-tor-mode(2); } }
+                    alignment: start;
+                    KobanSegmentedBar {
+                        options: ["Direct", "Built-in Tor (Arti)", "External SOCKS5"];
+                        active-index: root.tor-mode;
+                        item-width: 156px;
+                        selected(idx) => { root.set-tor-mode(idx); }
+                    }
                 }
 
                 if tor-mode == 1 : Rectangle {
@@ -253,11 +258,13 @@ export component SettingsView inherits ScrollView {
                             wrap: word-wrap;
                         }
                     }
-                    KobanToggle {
-                        checked <=> root.tor-isolation;
-                        accent: 1;
-                        y: 6px;
-                        toggled => { root.toggle-tor-isolation(); }
+                    VerticalLayout {
+                        alignment: center;
+                        KobanToggle {
+                            checked <=> root.tor-isolation;
+                            accent: 1;
+                            toggled => { root.toggle-tor-isolation(); }
+                        }
                     }
                 }
 
@@ -272,10 +279,15 @@ export component SettingsView inherits ScrollView {
                         Text { text: "External Block Explorer"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
                         Text { text: "Used for transaction links in the detail drawer (disabled automatically in Strict Privacy Mode)."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                     }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        FilterChip { label: "data.dcr.pw (Default)"; active: block-explorer == 0; clicked => { root.set-block-explorer(0); } }
-                        FilterChip { label: "dcrdata.org"; active: block-explorer == 1; clicked => { root.set-block-explorer(1); } }
+                    VerticalLayout {
+                        alignment: center;
+                        KobanSegmentedBar {
+                            options: ["data.dcr.pw (Default)", "dcrdata.org"];
+                            active-index: root.block-explorer;
+                            item-width: 154px;
+                            compact: true;
+                            selected(idx) => { root.set-block-explorer(idx); }
+                        }
                     }
                 }
 
@@ -290,19 +302,22 @@ export component SettingsView inherits ScrollView {
                         Text { text: "Strict Privacy Mode"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
                         Text { text: "Disable optional fiat exchange rates, Politeia sync, and external block explorer links."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                     }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        if !strict-privacy : KobanButton {
-                            label: "Refresh DCR/USD";
-                            variant: 1;
-                            compact: true;
-                            clicked => { root.refresh-rate(); }
-                        }
-                        KobanToggle {
-                            checked <=> root.strict-privacy;
-                            accent: 1;
-                            y: 4px;
-                            toggled => { root.toggle-strict-privacy(); }
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            if !strict-privacy : KobanButton {
+                                label: "Refresh DCR/USD";
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.refresh-rate(); }
+                            }
+                            KobanToggle {
+                                checked <=> root.strict-privacy;
+                                accent: 1;
+                                y: (parent.height - self.height) / 2;
+                                toggled => { root.toggle-strict-privacy(); }
+                            }
                         }
                     }
                 }
@@ -335,10 +350,12 @@ export component SettingsView inherits ScrollView {
                     }
                 }
 
-                KobanPill {
-                    y: 10px;
-                    label: "ISC Open Source";
-                    tone: 1;
+                VerticalLayout {
+                    alignment: center;
+                    KobanPill {
+                        label: "ISC Open Source";
+                        tone: 1;
+                    }
                 }
             }
         }

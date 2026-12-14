@@ -217,6 +217,22 @@ struct VerifyBatchReply {
     digests: Vec<DcrtimeVerifyDigest>,
 }
 
+#[derive(Debug, Serialize)]
+struct VerifyBatchProofExport<'a> {
+    id: &'a str,
+    digests: [&'a DcrtimeVerifyDigest; 1],
+    timestamps: [&'a (); 0],
+}
+
+/// Returns `true` when `raw` is a 64-character all-zero hexadecimal sentinel
+/// (`"0000...0000"`), which Go's `dcrtimed` (`chainhash.Hash{}.String()` and
+/// `hex.EncodeToString([32]byte{}[:])`) emits for unanchored/unflushed digests.
+#[must_use]
+pub fn is_zero_sha256_hex(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b == b'0')
+}
+
 /// Validates and lowercases a 64-character hexadecimal SHA-256 digest string.
 #[must_use]
 pub fn normalize_sha256_hex(raw: &str) -> Option<String> {
@@ -567,10 +583,40 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
     let digest = normalize_sha256_hex(&vd.digest)
         .ok_or_else(|| "dcrtime reply contained an invalid SHA-256 digest".to_string())?;
     let digest_bytes = decode_sha256_hex(&digest)?;
-    let proof_json = serde_json::to_string_pretty(vd).unwrap_or_default();
     let ci = &vd.chain_information;
-    let txid = ci.transaction.trim().to_string();
-    let merkle_root = ci.merkle_root.trim().to_ascii_lowercase();
+    let raw_txid = ci.transaction.trim();
+    let txid = if raw_txid.is_empty() || is_zero_sha256_hex(raw_txid) {
+        String::new()
+    } else if let Some(valid_txid) = normalize_sha256_hex(raw_txid) {
+        valid_txid
+    } else {
+        return Ok(DcrtimeDigestReport {
+            digest,
+            state: DcrtimeAnchorState::InvalidProof(
+                "invalid anchor transaction hash in chain information".to_string(),
+            ),
+            server_timestamp: vd.server_timestamp,
+            flush_timestamp: vd.flush_timestamp,
+            chain_timestamp: ci.chain_timestamp,
+            transaction: String::new(),
+            merkle_root: String::new(),
+            merkle_verified: false,
+            num_leaves: ci.merkle_path.num_leaves,
+            proof_json: String::new(),
+        });
+    };
+
+    let raw_merkle_root = ci.merkle_root.trim();
+    let merkle_root = if raw_merkle_root.is_empty()
+        || (txid.is_empty()
+            && ci.chain_timestamp <= 0
+            && vd.flush_timestamp <= 0
+            && is_zero_sha256_hex(raw_merkle_root))
+    {
+        String::new()
+    } else {
+        raw_merkle_root.to_ascii_lowercase()
+    };
     let num_leaves = ci.merkle_path.num_leaves;
 
     if vd.result == RESULT_DOESNT_EXIST {
@@ -584,7 +630,7 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
             merkle_root: String::new(),
             merkle_verified: false,
             num_leaves: 0,
-            proof_json,
+            proof_json: String::new(),
         });
     }
 
@@ -601,12 +647,14 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
             merkle_root,
             merkle_verified: false,
             num_leaves,
-            proof_json,
+            proof_json: String::new(),
         });
     }
 
-    let has_chain_claim =
-        ci.chain_timestamp > 0 || !txid.is_empty() || !merkle_root.is_empty() || num_leaves > 0;
+    let has_chain_claim = ci.chain_timestamp > 0
+        || !txid.is_empty()
+        || !merkle_root.is_empty()
+        || vd.flush_timestamp > 0;
 
     if !has_chain_claim {
         let state = if vd.result == RESULT_OK || vd.result == RESULT_EXISTS {
@@ -624,7 +672,24 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
             merkle_root: String::new(),
             merkle_verified: false,
             num_leaves: 0,
-            proof_json,
+            proof_json: String::new(),
+        });
+    }
+
+    if ci.chain_timestamp > 0 && txid.is_empty() {
+        return Ok(DcrtimeDigestReport {
+            digest,
+            state: DcrtimeAnchorState::InvalidProof(
+                "missing anchor transaction hash for confirmed timestamp".to_string(),
+            ),
+            server_timestamp: vd.server_timestamp,
+            flush_timestamp: vd.flush_timestamp,
+            chain_timestamp: ci.chain_timestamp,
+            transaction: String::new(),
+            merkle_root,
+            merkle_verified: false,
+            num_leaves,
+            proof_json: String::new(),
         });
     }
 
@@ -645,6 +710,26 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
             } else {
                 DcrtimeAnchorState::PendingServerFlush
             };
+            let canonical_vd = DcrtimeVerifyDigest {
+                digest: digest.clone(),
+                server_timestamp: vd.server_timestamp,
+                flush_timestamp: vd.flush_timestamp,
+                result: vd.result,
+                chain_information: DcrtimeChainInfo {
+                    chain_timestamp: ci.chain_timestamp,
+                    confirmations: ci.confirmations,
+                    min_confirmations: ci.min_confirmations,
+                    transaction: txid.clone(),
+                    merkle_root: merkle_root.clone(),
+                    merkle_path: ci.merkle_path.clone(),
+                },
+            };
+            let proof_json = serde_json::to_string_pretty(&VerifyBatchProofExport {
+                id: DCRTIME_CLIENT_ID,
+                digests: [&canonical_vd],
+                timestamps: [],
+            })
+            .unwrap_or_default();
             Ok(DcrtimeDigestReport {
                 digest,
                 state,
@@ -668,33 +753,119 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
             merkle_root,
             merkle_verified: false,
             num_leaves,
-            proof_json,
+            proof_json: String::new(),
         }),
     }
 }
 
+fn value_is_verify_digest_obj(val: &serde_json::Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let has_valid_digest = obj
+        .get("digest")
+        .and_then(serde_json::Value::as_str)
+        .and_then(normalize_sha256_hex)
+        .is_some();
+    has_valid_digest
+        && obj
+            .get("chaininformation")
+            .is_some_and(serde_json::Value::is_object)
+}
+
 /// Parses and cryptographically verifies a standalone `dcrtime` JSON proof
-/// (either a single `VerifyDigest` object or a `VerifyBatchReply` containing `digests`)
-/// completely offline.
+/// (either a `VerifyBatchReply` exported by `dcrtime_checker` / `timestamp.decred.org` /
+/// Decred Koban, or a single `VerifyDigest` object) completely offline.
 ///
 /// # Errors
 /// Returns an error if the JSON cannot be parsed as a `dcrtime` proof document.
 pub fn parse_and_verify_proof_json(raw_json: &str) -> Result<DcrtimeDigestReport, String> {
     let trimmed = raw_json.trim();
-    if let Ok(vd) = serde_json::from_str::<DcrtimeVerifyDigest>(trimmed)
-        && !vd.digest.is_empty()
+    let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| {
+        "Invalid dcrtime proof JSON — expected a VerifyDigest or VerifyBatchReply object"
+            .to_string()
+    })?;
+
+    if value_is_verify_digest_obj(&val)
+        && let Ok(vd) = serde_json::from_value::<DcrtimeVerifyDigest>(val.clone())
     {
         return evaluate_verify_digest(&vd);
     }
-    if let Ok(batch) = serde_json::from_str::<VerifyBatchReply>(trimmed)
-        && let Some(first) = batch.digests.first()
+
+    if let Some(arr) = val.get("digests").and_then(serde_json::Value::as_array)
+        && !arr.is_empty()
+        && arr.iter().all(value_is_verify_digest_obj)
+        && let Ok(batch) = serde_json::from_value::<VerifyBatchReply>(val)
     {
-        return evaluate_verify_digest(first);
+        let mut first_report: Option<DcrtimeDigestReport> = None;
+        for item in &batch.digests {
+            let report = evaluate_verify_digest(item)?;
+            if matches!(report.state, DcrtimeAnchorState::InvalidProof(_)) {
+                return Ok(report);
+            }
+            if first_report.is_none() {
+                first_report = Some(report);
+            }
+        }
+        if let Some(report) = first_report {
+            return Ok(report);
+        }
     }
+
     Err(
         "Invalid dcrtime proof JSON — expected a VerifyDigest or VerifyBatchReply object"
             .to_string(),
     )
+}
+
+/// Checks whether user verification input is either an inline JSON proof (`{...}`)
+/// or a path to an exported `.dcrtime.json` / `timestamp.decred.org` `.json` proof
+/// file, verifying it locally without network access when matched.
+///
+/// Regular non-proof `.json` user documents return `None` so callers hash the file
+/// itself with SHA-256 and query `dcrtime` normally.
+#[must_use]
+pub fn try_read_proof_json_input(input: &str) -> Option<Result<DcrtimeDigestReport, String>> {
+    let trimmed = input.trim();
+    if trimmed.starts_with('{') {
+        return Some(parse_and_verify_proof_json(trimmed));
+    }
+
+    let candidate = unescape_file_uri(trimmed);
+    let lower = candidate.to_ascii_lowercase();
+    if !lower.ends_with(".json") {
+        return None;
+    }
+    let is_explicit_dcrtime_ext = lower.ends_with(".dcrtime.json");
+    let path = Path::new(&candidate);
+    let Ok(meta) = std::fs::metadata(path) else {
+        return None;
+    };
+    if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+        return if is_explicit_dcrtime_ext {
+            Some(Err(
+                "dcrtime proof JSON file exceeds the 4 MiB safety limit".to_string(),
+            ))
+        } else {
+            None
+        };
+    }
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return if is_explicit_dcrtime_ext {
+            Some(Err(format!(
+                "Failed to read dcrtime proof file: {}",
+                path.display()
+            )))
+        } else {
+            None
+        };
+    };
+
+    match parse_and_verify_proof_json(&contents) {
+        Ok(report) => Some(Ok(report)),
+        Err(err) if is_explicit_dcrtime_ext => Some(Err(err)),
+        Err(_) => None,
+    }
 }
 
 /// Submits one or more SHA-256 digests to `POST {server_url}/v2/timestamp/batch`.
@@ -976,6 +1147,61 @@ mod tests {
 
     #[test]
     fn deserializes_pending_null_merkle_fields_and_not_found() {
+        // Authentic Mainnet /v2/verify/batch payload for a newly submitted (unflushed) digest:
+        // Go's dcrtimed serializes zero-value chainhash.Hash and [32]byte MerkleRoot as 64 zeros
+        // alongside servertimestamp: 0, flushtimestamp: 0, and NumLeaves: 0.
+        let mainnet_pending_json = r#"{
+            "digest":"173aac3281c56ca3e9b904e00637efe7fa7c8c422ab3fb9cbf08165641773865",
+            "servertimestamp":0,
+            "flushtimestamp":0,
+            "result":1,
+            "chaininformation":{
+                "chaintimestamp":0,
+                "transaction":"0000000000000000000000000000000000000000000000000000000000000000",
+                "merkleroot":"0000000000000000000000000000000000000000000000000000000000000000",
+                "merklepath":{"NumLeaves":0,"Hashes":null,"Flags":null}
+            }
+        }"#;
+        let mainnet_pending =
+            parse_and_verify_proof_json(mainnet_pending_json).expect("parse mainnet pending json");
+        assert_eq!(
+            mainnet_pending.state,
+            DcrtimeAnchorState::PendingServerFlush
+        );
+        assert!(!mainnet_pending.merkle_verified);
+        assert!(mainnet_pending.transaction.is_empty());
+        assert!(mainnet_pending.merkle_root.is_empty());
+        assert!(mainnet_pending.proof_json.is_empty());
+        assert_eq!(mainnet_pending.num_leaves, 0);
+
+        // Authentic Mainnet /v2/last-digests payload for an unflushed hourly bucket where
+        // dcrtimed populates a provisional merklepath alongside 64-zero transaction/merkleroot.
+        let mainnet_unflushed_last_digests_json = r#"{
+            "digest":"173aac3281c56ca3e9b904e00637efe7fa7c8c422ab3fb9cbf08165641773865",
+            "servertimestamp":1797285600,
+            "flushtimestamp":0,
+            "result":1,
+            "chaininformation":{
+                "chaintimestamp":0,
+                "transaction":"0000000000000000000000000000000000000000000000000000000000000000",
+                "merkleroot":"0000000000000000000000000000000000000000000000000000000000000000",
+                "merklepath":{
+                    "NumLeaves":3,
+                    "Hashes":[[32,104,101,181,191,52,206,85,117,127,203,89,10,209,96,191,26,219,131,161,115,163,202,147,60,11,80,30,129,23,199,93]],
+                    "Flags":"AA=="
+                }
+            }
+        }"#;
+        let unflushed_bucket = parse_and_verify_proof_json(mainnet_unflushed_last_digests_json)
+            .expect("parse unflushed last-digests json");
+        assert_eq!(
+            unflushed_bucket.state,
+            DcrtimeAnchorState::PendingServerFlush
+        );
+        assert!(!unflushed_bucket.merkle_verified);
+        assert!(unflushed_bucket.transaction.is_empty());
+        assert!(unflushed_bucket.merkle_root.is_empty());
+
         let pending_json = r#"{
             "digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "servertimestamp":1797145200,
@@ -993,20 +1219,53 @@ mod tests {
         assert!(!pending.merkle_verified);
         assert_eq!(pending.server_timestamp, 1_797_145_200);
 
+        // Authentic Mainnet /v2/verify/batch payload for a non-existent digest (result: 3 with 64-zero hashes).
         let missing_json = r#"{
-            "digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "digest":"deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
             "servertimestamp":0,
             "flushtimestamp":0,
             "result":3,
             "chaininformation":{
                 "chaintimestamp":0,
-                "transaction":"",
-                "merkleroot":"",
+                "transaction":"0000000000000000000000000000000000000000000000000000000000000000",
+                "merkleroot":"0000000000000000000000000000000000000000000000000000000000000000",
                 "merklepath":{"NumLeaves":0,"Hashes":null,"Flags":null}
             }
         }"#;
         let missing = parse_and_verify_proof_json(missing_json).expect("parse missing json");
         assert_eq!(missing.state, DcrtimeAnchorState::NotFound);
+        assert!(missing.transaction.is_empty());
+        assert!(missing.merkle_root.is_empty());
+
+        // Authentic Mainnet 2-leaf anchored proof from time.decred.org:49152 (Flags: "BQ==").
+        let mainnet_two_leaf_json = r#"{
+            "id":"test",
+            "digests":[{
+                "digest":"8f58ac902c7df7d89cd1676aea48510534114d36c1d0509b938dc3db14cbd793",
+                "servertimestamp":1797256800,
+                "flushtimestamp":1797260410,
+                "result":1,
+                "chaininformation":{
+                    "chaintimestamp":1797260441,
+                    "transaction":"4a34e0e2e4d0c047169f74138287c20a273306d3f19e0d24a37091d6f07554db",
+                    "merkleroot":"0390bdfb6c11dc08b1a63dbd3a347f0ff87804000b1cf15fdf6dc2d2c6c08aa4",
+                    "merklepath":{
+                        "NumLeaves":2,
+                        "Hashes":[
+                            [75,109,132,152,171,188,164,12,244,124,183,2,95,57,32,119,201,55,250,164,175,94,19,63,246,21,32,138,204,141,189,10],
+                            [143,88,172,144,44,125,247,216,156,209,103,106,234,72,81,5,52,17,77,54,193,208,80,155,147,141,195,219,20,203,215,147]
+                        ],
+                        "Flags":"BQ=="
+                    }
+                }
+            }],
+            "timestamps":[]
+        }"#;
+        let two_leaf =
+            parse_and_verify_proof_json(mainnet_two_leaf_json).expect("verify 2-leaf mainnet");
+        assert_eq!(two_leaf.state, DcrtimeAnchorState::Anchored);
+        assert!(two_leaf.merkle_verified);
+        assert_eq!(two_leaf.num_leaves, 2);
     }
 
     #[test]
@@ -1062,5 +1321,50 @@ mod tests {
         assert_eq!(report.state, DcrtimeAnchorState::Anchored);
         assert!(report.merkle_verified);
         assert_eq!(report.num_leaves, 1);
+
+        // Exported report.proof_json must wrap in canonical v2.VerifyBatchReply
+        // ("digests": [...]) for dcrtime_checker / timestamp.decred.org compatibility
+        // and verify cleanly both inline and from a .dcrtime.json or .json file path.
+        assert!(report.proof_json.contains("\"digests\""));
+        let re_verified =
+            parse_and_verify_proof_json(&report.proof_json).expect("re-verify exported batch json");
+        assert_eq!(re_verified.state, DcrtimeAnchorState::Anchored);
+        assert!(re_verified.merkle_verified);
+
+        let proof_file =
+            std::env::temp_dir().join(format!("koban-proof-{}.dcrtime.json", std::process::id()));
+        std::fs::write(&proof_file, &report.proof_json).expect("write proof file");
+        let file_verdict = try_read_proof_json_input(&proof_file.display().to_string())
+            .expect("recognize .dcrtime.json proof path")
+            .expect("verify .dcrtime.json offline");
+        assert_eq!(file_verdict.state, DcrtimeAnchorState::Anchored);
+        let _ = std::fs::remove_file(&proof_file);
+
+        // Regular non-proof .json user files must return None so they hash via SHA-256.
+        let doc_file =
+            std::env::temp_dir().join(format!("koban-regular-doc-{}.json", std::process::id()));
+        std::fs::write(&doc_file, r#"{"name":"example","version":"1.0.0"}"#)
+            .expect("write regular json");
+        assert!(try_read_proof_json_input(&doc_file.display().to_string()).is_none());
+        let _ = std::fs::remove_file(&doc_file);
+    }
+
+    #[test]
+    #[ignore = "queries live Mainnet https://time.decred.org:49152 over TLS 1.2 fallback"]
+    fn verifies_against_live_mainnet_dcrtime_endpoint() {
+        let digests = vec![
+            "8f58ac902c7df7d89cd1676aea48510534114d36c1d0509b938dc3db14cbd793".to_string(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string(),
+        ];
+        let reports =
+            verify_digests(DCRTIME_MAINNET_URL, &digests, None).expect("live Mainnet verify_batch");
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0].state, DcrtimeAnchorState::Anchored);
+        assert!(reports[0].merkle_verified);
+        assert_eq!(reports[0].num_leaves, 2);
+        assert_eq!(reports[1].state, DcrtimeAnchorState::Anchored);
+        assert!(reports[1].merkle_verified);
+        assert_eq!(reports[2].state, DcrtimeAnchorState::NotFound);
     }
 }

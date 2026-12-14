@@ -6,7 +6,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { ProposalRow, AgendaRow, TSpendRow } from "../types.slint";
 import { SmoothCircle, IconCheck } from "../icons.slint";
-import { KobanCard, KobanButton, KobanPill, KobanProgressBar, FilterChip } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanProgressBar, KobanSegmentedBar } from "../components.slint";
 
 export component GovernanceView inherits ScrollView {
     in property <[ProposalRow]> proposals;
@@ -26,11 +26,14 @@ export component GovernanceView inherits ScrollView {
     content-width: self.visible-width;
 
     VerticalLayout {
-        padding: 28px;
-        spacing: 20px;
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 12px;
+        padding-bottom: 24px;
+        spacing: 18px;
         alignment: start;
 
-        // Subtitle + clean segmented sub-tabs toolbar on the next line
+        // Subtitle + clean sliding-glass segmented sub-tabs toolbar on the next line
         VerticalLayout {
             spacing: 12px;
             Text {
@@ -42,11 +45,10 @@ export component GovernanceView inherits ScrollView {
             HorizontalLayout {
                 alignment: space-between;
                 spacing: 12px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    FilterChip { label: "Politeia Proposals"; active: sub-tab == 0; clicked => { sub-tab = 0; } }
-                    FilterChip { label: "Consensus Agendas"; active: sub-tab == 1; clicked => { sub-tab = 1; } }
-                    FilterChip { label: "Treasury Spends"; active: sub-tab == 2; clicked => { sub-tab = 2; } }
+                KobanSegmentedBar {
+                    options: ["Politeia Proposals", "Consensus Agendas", "Treasury Spends"];
+                    active-index <=> root.sub-tab;
+                    item-width: 158px;
                 }
                 KobanButton {
                     label: "Sync Politeia";
@@ -327,12 +329,15 @@ export component GovernanceView inherits ScrollView {
                         Text { text: a.description; color: Theme.text-secondary; font-size: 13px; wrap: word-wrap; }
                     }
 
-                    HorizontalLayout {
-                        spacing: 6px;
-                        alignment: end;
-                        FilterChip { label: "Abstain"; active: a.choice == 0; clicked => { root.vote-agenda(idx, 0); } }
-                        FilterChip { label: "Yes"; active: a.choice == 1; clicked => { root.vote-agenda(idx, 1); } }
-                        FilterChip { label: "No"; active: a.choice == 2; clicked => { root.vote-agenda(idx, 2); } }
+                    VerticalLayout {
+                        alignment: center;
+                        KobanSegmentedBar {
+                            options: ["Abstain", "Yes", "No"];
+                            active-index: a.choice;
+                            item-width: 78px;
+                            compact: true;
+                            selected(c) => { root.vote-agenda(idx, c); }
+                        }
                     }
                 }
             }
@@ -369,11 +374,15 @@ export component GovernanceView inherits ScrollView {
                         Text { text: "Requested spend: " + ts.amount-label; color: Theme.text-secondary; font-size: 13px; }
                     }
 
-                    HorizontalLayout {
-                        spacing: 6px;
-                        FilterChip { label: "Abstain"; active: ts.choice == 0; clicked => { root.vote-tspend(idx, 0); } }
-                        FilterChip { label: "Approve"; active: ts.choice == 1; clicked => { root.vote-tspend(idx, 1); } }
-                        FilterChip { label: "Reject"; active: ts.choice == 2; clicked => { root.vote-tspend(idx, 2); } }
+                    VerticalLayout {
+                        alignment: center;
+                        KobanSegmentedBar {
+                            options: ["Abstain", "Approve", "Reject"];
+                            active-index: ts.choice;
+                            item-width: 82px;
+                            compact: true;
+                            selected(c) => { root.vote-tspend(idx, c); }
+                        }
                     }
                 }
             }

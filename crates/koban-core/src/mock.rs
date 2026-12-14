@@ -15,6 +15,7 @@ use koban_services::dcrtime::{
     DCRTIME_MAINNET_HOST, DcrtimeAnchorState, DcrtimeChainInfo, DcrtimeDigestReport,
     DcrtimeVerifyDigest, RESULT_OK, build_single_leaf_branch, decode_sha256_hex,
     evaluate_verify_digest, parse_and_verify_proof_json, resolve_target_digest, short_hex_id,
+    try_read_proof_json_input,
 };
 
 use crate::types::{
@@ -1303,8 +1304,8 @@ impl MockWalletEngine {
     /// Returns an error in Strict Privacy Mode (for non-JSON lookups) or on invalid input.
     pub fn verify_target(&mut self, input: &str) -> Result<TimestampRecord, String> {
         let trimmed = input.trim();
-        if trimmed.starts_with('{') {
-            let report = parse_and_verify_proof_json(trimmed)?;
+        if let Some(proof_res) = try_read_proof_json_input(trimmed) {
+            let report = proof_res?;
             let label = format!("Proof JSON · {}", short_hex_id(&report.digest));
             return Ok(TimestampRecord::from_report(
                 label,

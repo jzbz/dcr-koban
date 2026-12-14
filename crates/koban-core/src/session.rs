@@ -36,8 +36,8 @@ use koban_hw::{
 use koban_node::{ManagedNodeConfig, ManagedNodeSupervisor};
 use koban_services::dcrtime::{
     DCRTIME_MAINNET_HOST, DCRTIME_MAINNET_URL, DCRTIME_TESTNET_HOST, DCRTIME_TESTNET_URL,
-    DcrtimeAnchorState, DcrtimeDigestReport, parse_and_verify_proof_json, resolve_target_digest,
-    short_hex_id, timestamp_digests, verify_digests,
+    DcrtimeAnchorState, DcrtimeDigestReport, is_zero_sha256_hex, resolve_target_digest,
+    short_hex_id, timestamp_digests, try_read_proof_json_input, verify_digests,
 };
 use koban_services::politeia::{
     PoliteiaCastVote, PoliteiaVoteStatus, cast_ballot, fetch_proposals, fetch_vote_details,
@@ -3732,7 +3732,27 @@ impl PurseSession {
         let Ok(raw) = fs::read_to_string(path) else {
             return Vec::new();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut list: Vec<TimestampRecord> = serde_json::from_str(&raw).unwrap_or_default();
+        for rec in &mut list {
+            if is_zero_sha256_hex(&rec.txid) {
+                rec.txid.clear();
+                rec.short_txid = "—".to_string();
+                if is_zero_sha256_hex(&rec.merkle_root) {
+                    rec.merkle_root.clear();
+                }
+                rec.proof_json.clear();
+                rec.merkle_verified = false;
+                rec.num_leaves = 0;
+                if rec.status == TimestampStatus::InvalidProof {
+                    rec.status = TimestampStatus::PendingAnchor;
+                    rec.chain_timestamp_label = "Awaiting hourly anchor".to_string();
+                    rec.status_detail =
+                        "Received by dcrtime · click Refresh Pending to check Decred chain anchor"
+                            .to_string();
+                }
+            }
+        }
+        list
     }
 
     fn save_timestamps(&self) -> Result<(), String> {
@@ -3777,6 +3797,9 @@ impl PurseSession {
             {
                 record.file_size_label = existing.file_size_label;
             }
+            if record.server_timestamp_label == "—" && existing.server_timestamp_label != "—" {
+                record.server_timestamp_label = existing.server_timestamp_label;
+            }
         }
         self.timestamps.insert(0, record);
     }
@@ -3810,10 +3833,14 @@ impl PurseSession {
             server_url,
             std::slice::from_ref(&target.digest),
             dial.as_ref(),
-        ) && let Some(report) = reports.first()
-            && report.state != DcrtimeAnchorState::NotFound
+        ) && let Some(first) = reports.first()
+            && first.state != DcrtimeAnchorState::NotFound
         {
-            TimestampRecord::from_report(target.label, target.file_size, server_host, report)
+            let mut merged = first.clone();
+            if merged.server_timestamp <= 0 && server_ts > 0 {
+                merged.server_timestamp = server_ts;
+            }
+            TimestampRecord::from_report(target.label, target.file_size, server_host, &merged)
         } else {
             let synthetic = DcrtimeDigestReport {
                 digest: target.digest,
@@ -3847,8 +3874,8 @@ impl PurseSession {
     /// while Strict Privacy Mode is enabled or on Simnet.
     pub fn verify_target(&mut self, input: &str) -> Result<TimestampRecord, String> {
         let trimmed = input.trim();
-        if trimmed.starts_with('{') {
-            let report = parse_and_verify_proof_json(trimmed)?;
+        if let Some(proof_res) = try_read_proof_json_input(trimmed) {
+            let report = proof_res?;
             let label = format!("Proof JSON · {}", short_hex_id(&report.digest));
             let record = TimestampRecord::from_report(
                 label,
@@ -3929,8 +3956,12 @@ impl PurseSession {
                     report,
                 );
                 let preserved_size = existing.file_size_label.clone();
+                let preserved_server_ts = existing.server_timestamp_label.clone();
                 *existing = updated;
                 existing.file_size_label = preserved_size;
+                if existing.server_timestamp_label == "—" && preserved_server_ts != "—" {
+                    existing.server_timestamp_label = preserved_server_ts;
+                }
                 match existing.status {
                     TimestampStatus::Anchored => anchored += 1,
                     TimestampStatus::PendingAnchor => pending += 1,

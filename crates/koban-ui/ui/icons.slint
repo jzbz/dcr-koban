@@ -112,6 +112,35 @@ export component IconClose inherits SvgIcon {
     source: @image-url("../assets/icons/close.svg");
 }
 
+export component IconSearch inherits SvgIcon {
+    source: @image-url("../assets/icons/search.svg");
+}
+
+export component IconChevronsLeft inherits SvgIcon {
+    source: @image-url("../assets/icons/chevrons-left.svg");
+}
+
+export component IconChevronsRight inherits SvgIcon {
+    source: @image-url("../assets/icons/chevrons-right.svg");
+}
+
+/// Subtle geometric Edo Koban guilloche coin watermark etched into hero glass surfaces.
+export component KobanWatermark inherits Rectangle {
+    in property <color> tint-color: Theme.accent-gold;
+    width: 210px;
+    height: 252px;
+    background: transparent;
+
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: @image-url("../assets/icons/koban-watermark.svg");
+        image-fit: contain;
+        colorize: root.tint-color;
+        transform-rotation: 14deg;
+    }
+}
+
 /// Crisp HiDPI filled circle rasterized via Slint's resvg/tiny-skia engine.
 export component SmoothCircle inherits Image {
     in property <color> fill-color: Theme.accent-mint;

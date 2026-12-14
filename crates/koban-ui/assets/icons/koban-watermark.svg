@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="288" viewBox="0 0 120 144" fill="none">
+  <!-- Outer Edo Koban oval contour -->
+  <rect x="6" y="4" width="108" height="136" rx="54" ry="54" stroke="#FFFFFF" stroke-width="1.8"/>
+  <!-- Fine guilloche concentric oval rings -->
+  <rect x="12" y="10" width="96" height="124" rx="48" ry="48" stroke="#FFFFFF" stroke-width="0.9" stroke-dasharray="2.5 2.5"/>
+  <rect x="18" y="16" width="84" height="112" rx="42" ry="42" stroke="#FFFFFF" stroke-width="1.2"/>
+  <rect x="24" y="22" width="72" height="100" rx="36" ry="36" stroke="#FFFFFF" stroke-width="0.75" stroke-dasharray="4 2"/>
+
+  <!-- Traditional hammered Edo horizontal era ribs -->
+  <line x1="38" y1="31" x2="82" y2="31" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round"/>
+  <line x1="33" y1="36" x2="87" y2="36" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round"/>
+  <line x1="30" y1="41" x2="90" y2="41" stroke="#FFFFFF" stroke-width="0.7" stroke-linecap="round" stroke-dasharray="2 2"/>
+
+  <line x1="30" y1="103" x2="90" y2="103" stroke="#FFFFFF" stroke-width="0.7" stroke-linecap="round" stroke-dasharray="2 2"/>
+  <line x1="33" y1="108" x2="87" y2="108" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round"/>
+  <line x1="38" y1="113" x2="82" y2="113" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round"/>
+
+  <!-- Center guilloche medallion ring -->
+  <circle cx="60" cy="72" r="25" stroke="#FFFFFF" stroke-width="0.9" stroke-dasharray="2 2"/>
+
+  <!-- Canonical Decred emblem etched in crisp linework -->
+  <g transform="translate(32.5, 47.5) scale(0.195) translate(-144, -142)" stroke="#FFFFFF" stroke-width="9" fill="#FFFFFF" fill-opacity="0.18">
+    <path d="M202.75,200.75,144,142h63.45l94,94H238a47,47,0,0,0,0,94h23.5l47,47H238a94,94,0,0,1-94-94C144,244.88,162.8,214.15,202.75,200.75Z"/>
+    <path d="M367.25,318.25,426,377H362.55l-94-94H332a47,47,0,0,0,0-94H308.5l-47-47H332a94,94,0,0,1,94,94C426,274.12,407.2,304.85,367.25,318.25Z"/>
+  </g>
+</svg>

@@ -4,16 +4,24 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
-import { TxRow, RewardChartSeries } from "../types.slint";
-import { IconReceived, IconSent, IconShuffle, IconTicket, SmoothCircle } from "../icons.slint";
-import { KobanCard, KobanButton, KobanPill, AllocationBar, KobanRingGauge, FilterChip } from "../components.slint";
+import { TxRow, ChartHoverPoint, RewardChartSeries } from "../types.slint";
+import { IconReceived, IconSent, IconShuffle, IconTicket, KobanWatermark, SmoothCircle } from "../icons.slint";
+import { KobanCard, KobanButton, KobanPill, AllocationBar, KobanRingGauge, KobanSegmentedBar, SplitBalanceText } from "../components.slint";
 
 export component OverviewView inherits ScrollView {
     in property <string> total-balance;
+    in property <string> total-whole: "0";
+    in property <string> total-frac: ".0000";
     in property <string> fiat-balance;
     in property <string> spendable-balance;
+    in property <string> spendable-whole: "0";
+    in property <string> spendable-frac: ".00";
     in property <string> staked-balance;
+    in property <string> staked-whole: "0";
+    in property <string> staked-frac: ".00";
     in property <string> mixing-balance;
+    in property <string> mixing-whole: "0";
+    in property <string> mixing-frac: ".00";
     in property <float> spendable-ratio: 0.0;
     in property <float> staked-ratio: 0.0;
     in property <float> mixing-ratio: 0.0;
@@ -43,27 +51,52 @@ export component OverviewView inherits ScrollView {
         end-y-90d: 0.9,
         end-y-1y: 0.9,
         end-y-all: 0.9,
+        points-30d: [],
+        points-90d: [],
+        points-1y: [],
+        points-all: [],
     };
     in property <int> open-proposals: 2;
 
     in property <[TxRow]> recent-txs;
 
     callback navigate-to(int);
+    callback open-tx-mode(int);
     callback buy-ticket-now();
 
-    property <int> chart-range: 0; // 0=30D, 1=90D, 2=1Y, 3=ALL
+    in-out property <int> chart-range: 1; // 0=30D, 1=90D (default), 2=1Y, 3=ALL
 
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
 
     VerticalLayout {
-        padding: 28px;
-        spacing: 20px;
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 12px;
+        padding-bottom: 24px;
+        spacing: 18px;
         alignment: start;
 
-        // Hero Balance Card
+        // Hero Balance Card with Split-Decimal Typography & Subtle Edo Koban Guilloche Watermark
         KobanCard {
             gold-accent: true;
+
+            // Clipped watermark layer inside the frosted glass card
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                border-radius: Theme.radius-lg;
+                clip: true;
+
+                KobanWatermark {
+                    x: parent.width - 216px;
+                    y: -34px;
+                    width: 210px;
+                    height: 252px;
+                    tint-color: Theme.accent-gold;
+                    opacity: Theme.light-mode ? 0.085 : 0.062;
+                }
+            }
 
             VerticalLayout {
                 padding: 24px;
@@ -71,6 +104,7 @@ export component OverviewView inherits ScrollView {
 
                 HorizontalLayout {
                     alignment: space-between;
+                    spacing: 16px;
 
                     VerticalLayout {
                         spacing: 4px;
@@ -80,11 +114,14 @@ export component OverviewView inherits ScrollView {
                             font-size: 13px;
                             font-weight: 500;
                         }
-                        Text {
-                            text: hide-balances ? "•••••• DCR" : total-balance;
-                            color: Theme.text-primary;
-                            font-size: 34px;
-                            font-weight: 700;
+                        SplitBalanceText {
+                            whole-part: root.total-whole;
+                            frac-part: root.total-frac;
+                            unit: "DCR";
+                            masked: root.hide-balances;
+                            whole-size: 36px;
+                            frac-size: 21px;
+                            unit-size: 16px;
                         }
                         if !strict-privacy : Text {
                             text: hide-balances ? "≈ $•••••• USD" : ("≈ " + fiat-balance);
@@ -101,13 +138,13 @@ export component OverviewView inherits ScrollView {
                             label: "Send";
                             variant: 0;
                             y: 12px;
-                            clicked => { root.navigate-to(1); }
+                            clicked => { root.open-tx-mode(1); }
                         }
                         KobanButton {
                             label: "Receive";
                             variant: 1;
                             y: 12px;
-                            clicked => { root.navigate-to(1); }
+                            clicked => { root.open-tx-mode(2); }
                         }
                         KobanButton {
                             label: "Buy Tickets";
@@ -125,10 +162,10 @@ export component OverviewView inherits ScrollView {
                 }
 
                 HorizontalLayout {
-                    spacing: 28px;
+                    spacing: 32px;
                     alignment: start;
 
-                    // Spendable legend
+                    // Spendable legend (split-decimal hierarchy)
                     HorizontalLayout {
                         spacing: 8px;
                         SmoothCircle {
@@ -138,9 +175,15 @@ export component OverviewView inherits ScrollView {
                         VerticalLayout {
                             spacing: 2px;
                             Text { text: "Spendable"; color: Theme.text-secondary; font-size: 12px; }
-                            Text {
-                                text: hide-balances ? "••••" : spendable-balance;
-                                color: Theme.text-primary; font-size: 14px; font-weight: 600;
+                            SplitBalanceText {
+                                whole-part: root.spendable-whole;
+                                frac-part: root.spendable-frac;
+                                unit: "DCR";
+                                masked: root.hide-balances;
+                                masked-label: "••••";
+                                whole-size: 15px;
+                                frac-size: 12px;
+                                unit-size: 11px;
                             }
                         }
                     }
@@ -155,9 +198,15 @@ export component OverviewView inherits ScrollView {
                         VerticalLayout {
                             spacing: 2px;
                             Text { text: "Staked"; color: Theme.text-secondary; font-size: 12px; }
-                            Text {
-                                text: hide-balances ? "••••" : staked-balance;
-                                color: Theme.text-primary; font-size: 14px; font-weight: 600;
+                            SplitBalanceText {
+                                whole-part: root.staked-whole;
+                                frac-part: root.staked-frac;
+                                unit: "DCR";
+                                masked: root.hide-balances;
+                                masked-label: "••••";
+                                whole-size: 15px;
+                                frac-size: 12px;
+                                unit-size: 11px;
                             }
                         }
                     }
@@ -172,9 +221,15 @@ export component OverviewView inherits ScrollView {
                         VerticalLayout {
                             spacing: 2px;
                             Text { text: "Mixing / Immature"; color: Theme.text-secondary; font-size: 12px; }
-                            Text {
-                                text: hide-balances ? "••••" : mixing-balance;
-                                color: Theme.text-primary; font-size: 14px; font-weight: 600;
+                            SplitBalanceText {
+                                whole-part: root.mixing-whole;
+                                frac-part: root.mixing-frac;
+                                unit: "DCR";
+                                masked: root.hide-balances;
+                                masked-label: "••••";
+                                whole-size: 15px;
+                                frac-size: 12px;
+                                unit-size: 11px;
                             }
                         }
                     }
@@ -227,7 +282,6 @@ export component OverviewView inherits ScrollView {
                             }
                         }
 
-                        // Dynamic translucent frosted-glass radial ring gauge
                         KobanRingGauge {
                             percent: root.privacy-pct;
                             gauge-image: root.mini-privacy-gauge-image;
@@ -317,12 +371,12 @@ export component OverviewView inherits ScrollView {
             }
         }
 
-        // Bottom 2-column grid: Recent Activity (60%) + Staking Rewards Chart (40%)
+        // Bottom 2-column grid: Recent Activity (58%) + Staking Rewards Chart (42%)
         HorizontalLayout {
             spacing: 16px;
 
             KobanCard {
-                horizontal-stretch: 6;
+                horizontal-stretch: 58;
 
                 VerticalLayout {
                     padding: 20px;
@@ -335,7 +389,7 @@ export component OverviewView inherits ScrollView {
                             label: "View All";
                             variant: 2;
                             compact: true;
-                            clicked => { root.navigate-to(1); }
+                            clicked => { root.open-tx-mode(0); }
                         }
                     }
 
@@ -384,7 +438,7 @@ export component OverviewView inherits ScrollView {
 
                                 row-ta := TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => { root.navigate-to(1); }
+                                    clicked => { root.open-tx-mode(0); }
                                 }
 
                                 HorizontalLayout {
@@ -451,23 +505,24 @@ export component OverviewView inherits ScrollView {
                 }
             }
 
+            // Staking Rewards Card with Sliding Frosted-Gold Capsule (#7) & Interactive Hover Crosshair (#9B)
             KobanCard {
-                horizontal-stretch: 4;
+                horizontal-stretch: 42;
 
                 VerticalLayout {
                     padding: 20px;
-                    spacing: 14px;
+                    spacing: 12px;
 
                     HorizontalLayout {
                         alignment: space-between;
+                        spacing: 8px;
                         Text { text: "Staking Rewards"; color: Theme.text-primary; font-size: 15px; font-weight: 600; vertical-alignment: center; }
 
-                        HorizontalLayout {
-                            spacing: 4px;
-                            FilterChip { label: "30D"; active: chart-range == 0; clicked => { chart-range = 0; } }
-                            FilterChip { label: "90D"; active: chart-range == 1; clicked => { chart-range = 1; } }
-                            FilterChip { label: "1Y"; active: chart-range == 2; clicked => { chart-range = 2; } }
-                            FilterChip { label: "ALL"; active: chart-range == 3; clicked => { chart-range = 3; } }
+                        KobanSegmentedBar {
+                            options: ["30D", "90D", "1Y", "ALL"];
+                            active-index <=> root.chart-range;
+                            item-width: 42px;
+                            compact: true;
                         }
                     }
 
@@ -485,8 +540,8 @@ export component OverviewView inherits ScrollView {
                         font-weight: 700;
                     }
 
-                    // Crisp live vector area chart in Koban Gold
-                    Rectangle {
+                    // Crisp live vector area chart in Koban Gold with interactive hover scrubbing
+                    chart-box := Rectangle {
                         property <float> active-end-y: clamp(
                             chart-range == 0 ? reward-chart.end-y-30d
                             : chart-range == 1 ? reward-chart.end-y-90d
@@ -505,14 +560,34 @@ export component OverviewView inherits ScrollView {
                             : chart-range == 1 ? reward-chart.area-90d
                             : chart-range == 2 ? reward-chart.area-1y
                             : reward-chart.area-all;
+                        property <[ChartHoverPoint]> active-points:
+                            chart-range == 0 ? reward-chart.points-30d
+                            : chart-range == 1 ? reward-chart.points-90d
+                            : chart-range == 2 ? reward-chart.points-1y
+                            : reward-chart.points-all;
+                        property <bool> has-scrub: chart-ta.has-hover && self.active-points.length >= 13;
+                        property <int> hover-step: clamp(
+                            Math.round((chart-ta.mouse-x / max(1px, self.width * 0.98)) * 12.0),
+                            0,
+                            12
+                        );
+                        property <ChartHoverPoint> hover-pt: self.active-points.length > self.hover-step
+                            ? self.active-points[self.hover-step]
+                            : { date-label: "Now", value-label: "+0.00 DCR", y-norm: self.active-end-y };
+                        property <length> dot-x: self.has-scrub
+                            ? (self.width * 0.98) * (self.hover-step / 12.0)
+                            : self.width * 0.98;
+                        property <length> dot-y: self.height * (self.has-scrub
+                            ? clamp(self.hover-pt.y-norm, 0.08, 0.92)
+                            : self.active-end-y);
 
-                        height: 148px;
+                        height: 152px;
                         background: transparent;
 
                         // Subtle horizontal gridlines
-                        Rectangle { y: 24px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.45; }
-                        Rectangle { y: 68px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.45; }
-                        Rectangle { y: 112px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.45; }
+                        Rectangle { y: 26px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.45; }
+                        Rectangle { y: 72px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.45; }
+                        Rectangle { y: 116px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.45; }
 
                         Path {
                             width: parent.width;
@@ -521,8 +596,8 @@ export component OverviewView inherits ScrollView {
                             fit: fill;
                             fill: @linear-gradient(180deg, #E6BA6138 0%, #E6BA6103 100%);
                             stroke: transparent;
-                            commands: parent.active-area != ""
-                                ? parent.active-area
+                            commands: chart-box.active-area != ""
+                                ? chart-box.active-area
                                 : "M 0.0 108.0 L 294.0 108.0 L 294.0 120.0 L 0.0 120.0 Z";
                         }
 
@@ -534,19 +609,30 @@ export component OverviewView inherits ScrollView {
                             fill: transparent;
                             stroke: Theme.bar-gold-hi;
                             stroke-width: 2.2px;
-                            commands: parent.active-line != ""
-                                ? parent.active-line
+                            commands: chart-box.active-line != ""
+                                ? chart-box.active-line
                                 : "M 0.0 108.0 L 294.0 108.0";
                         }
 
-                        // Luminous Koban Gold endpoint halo & dot anchored to live curve tip
+                        // Vertical crosshair hairline while scrubbing
+                        if chart-box.has-scrub : Rectangle {
+                            x: chart-box.dot-x;
+                            y: 8px;
+                            width: 1px;
+                            height: parent.height - 16px;
+                            background: @linear-gradient(180deg, transparent 0%, Theme.accent-gold 30%, Theme.accent-gold 75%, transparent 100%);
+                            opacity: 0.65;
+                        }
+
+                        // Luminous Koban Gold bead (tracks mouse hover or rests at live curve tip)
                         Rectangle {
-                            x: parent.width * 0.98 - 9px;
-                            y: parent.height * parent.active-end-y - 9px;
+                            x: chart-box.dot-x - 9px;
+                            y: chart-box.dot-y - 9px;
                             width: 18px;
                             height: 18px;
-                            background: @radial-gradient(circle, #E6BA6155 0%, transparent 72%);
-                            animate y { duration: 240ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                            background: @radial-gradient(circle, #E6BA6166 0%, transparent 72%);
+                            animate x { duration: 90ms; easing: ease-out; }
+                            animate y { duration: 140ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
                             SmoothCircle {
                                 x: 5px;
@@ -556,12 +642,59 @@ export component OverviewView inherits ScrollView {
                                 fill-color: Theme.accent-gold-hi;
                             }
                         }
+
+                        // Floating frosted-glass tooltip pill on hover
+                        if chart-box.has-scrub : Rectangle {
+                            width: tip-row.preferred-width;
+                            height: 26px;
+                            x: clamp(chart-box.dot-x - self.width / 2, 2px, max(2px, parent.width - self.width - 2px));
+                            y: chart-box.dot-y > 46px ? max(2px, chart-box.dot-y - 36px) : min(parent.height - 28px, chart-box.dot-y + 14px);
+                            border-radius: Theme.radius-sm;
+                            background: Theme.bg-toast-top;
+                            border-width: 1px;
+                            border-color: Theme.border-gold;
+                            drop-shadow-blur: 14px;
+                            drop-shadow-offset-y: 4px;
+                            drop-shadow-color: Theme.shadow-card;
+
+                            tip-row := HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                spacing: 6px;
+                                Text {
+                                    text: chart-box.hover-pt.date-label;
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "·";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: root.hide-balances ? "+•••• DCR" : chart-box.hover-pt.value-label;
+                                    color: Theme.accent-gold;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        chart-ta := TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            mouse-cursor: crosshair;
+                        }
                     }
 
                     HorizontalLayout {
                         alignment: space-between;
                         Text { text: chart-range == 0 ? "30d ago" : chart-range == 1 ? "90d ago" : chart-range == 2 ? "1y ago" : "Genesis"; color: Theme.text-muted; font-size: 11px; }
-                        Text { text: "Midpoint"; color: Theme.text-muted; font-size: 11px; }
+                        Text { text: "Hover curve to inspect"; color: Theme.text-muted; font-size: 11px; }
                         Text { text: "Now"; color: Theme.text-muted; font-size: 11px; }
                     }
                 }
