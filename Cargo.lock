@@ -690,9 +690,9 @@ dependencies = [
 
 [[package]]
 name = "autocfg"
-version = "1.5.1"
+version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "base16ct"
@@ -1637,7 +1637,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 [[package]]
 name = "dcroxide-addrmgr"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "dcroxide-crypto",
  "dcroxide-dcrjson",
@@ -1650,7 +1650,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-base58"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "dcroxide-crypto",
 ]
@@ -1658,7 +1658,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-certgen"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "dcroxide-dcrec",
  "dcroxide-tlscrypto",
@@ -1672,7 +1672,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-chaincfg"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "dcroxide-chainhash",
  "dcroxide-crypto",
@@ -1684,7 +1684,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-chainhash"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "dcroxide-crypto",
 ]
@@ -1692,7 +1692,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-connmgr"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "dcroxide-addrmgr",
  "dcroxide-containers",
@@ -1705,7 +1705,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-containers"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "siphasher",
 ]
@@ -1713,7 +1713,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-crypto"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "chacha20",
  "getrandom 0.4.4",
@@ -1723,7 +1723,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-dcrec"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "curve25519-dalek",
  "dcroxide-crypto",
@@ -1738,7 +1738,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-dcrjson"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "dcroxide-chainhash",
 ]
@@ -1746,7 +1746,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-gcs"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "dcroxide-chainhash",
  "dcroxide-stake",
@@ -1758,7 +1758,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-gotls"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "dcroxide-tlscrypto",
  "rustls",
@@ -1769,7 +1769,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-mixing"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "chacha20",
  "dcroxide-chaincfg",
@@ -1784,17 +1784,17 @@ dependencies = [
 [[package]]
 name = "dcroxide-ratelimit"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 
 [[package]]
 name = "dcroxide-secp256k1-vartime"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 
 [[package]]
 name = "dcroxide-stake"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "dcroxide-chainhash",
  "dcroxide-txscript",
@@ -1805,7 +1805,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-standalone"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "dcroxide-chainhash",
  "dcroxide-wire",
@@ -1815,7 +1815,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-tlscrypto"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -1839,7 +1839,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-txscript"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "dcroxide-base58",
  "dcroxide-chaincfg",
@@ -1854,12 +1854,12 @@ dependencies = [
 [[package]]
 name = "dcroxide-uint256"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 
 [[package]]
 name = "dcroxide-winsvc"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "windows-service",
  "windows-sys 0.61.2",
@@ -1868,7 +1868,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-wire"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=1587ca1917c120f18e9be40917b1ebc6f3b197fa#1587ca1917c120f18e9be40917b1ebc6f3b197fa"
+source = "git+https://github.com/jzbz/dcroxide?rev=309da9b90c62f978957f2e75382f3f04ad31acc2#309da9b90c62f978957f2e75382f3f04ad31acc2"
 dependencies = [
  "blake3",
  "dcroxide-chainhash",
@@ -2911,9 +2911,9 @@ dependencies = [
 
 [[package]]
 name = "getset"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cf442baaabe4213ce7d1239afc26c039180b6456da2cededa316ae2c8a77a77"
+checksum = "f44bc5025378c345a2ac9b9522255226fa256ddf005b2670cac0e4304ea4dda7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5925,7 +5925,7 @@ dependencies = [
 [[package]]
 name = "purse-chain"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-chaincfg",
  "dcroxide-chainhash",
@@ -5939,7 +5939,7 @@ dependencies = [
 [[package]]
 name = "purse-config"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-certgen",
  "dcroxide-chaincfg",
@@ -5955,7 +5955,7 @@ dependencies = [
 [[package]]
 name = "purse-ctx"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "crossbeam-channel",
  "purse-errors",
@@ -5964,7 +5964,7 @@ dependencies = [
 [[package]]
 name = "purse-dcrd-client"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-chainhash",
  "dcroxide-gcs",
@@ -5981,7 +5981,7 @@ dependencies = [
 [[package]]
 name = "purse-dcrutil"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "curve25519-dalek",
  "dcroxide-chainhash",
@@ -5994,12 +5994,12 @@ dependencies = [
 [[package]]
 name = "purse-errors"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 
 [[package]]
 name = "purse-hdkeychain"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-chaincfg",
  "dcroxide-crypto",
@@ -6012,7 +6012,7 @@ dependencies = [
 [[package]]
 name = "purse-loader"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-chaincfg",
  "dcroxide-wire",
@@ -6034,7 +6034,7 @@ dependencies = [
 [[package]]
 name = "purse-logging"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-winsvc",
  "flate2",
@@ -6044,7 +6044,7 @@ dependencies = [
 [[package]]
 name = "purse-mixclient"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "crossbeam-channel",
  "dcroxide-chaincfg",
@@ -6067,7 +6067,7 @@ dependencies = [
 [[package]]
 name = "purse-mixsolver"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-crypto",
 ]
@@ -6075,7 +6075,7 @@ dependencies = [
 [[package]]
 name = "purse-p2p"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "crossbeam-channel",
  "dcroxide-addrmgr",
@@ -6099,7 +6099,7 @@ dependencies = [
 [[package]]
 name = "purse-prompt"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-chaincfg",
  "purse-errors",
@@ -6113,7 +6113,7 @@ dependencies = [
 [[package]]
 name = "purse-rpcsync"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "crossbeam-channel",
  "dcroxide-chainhash",
@@ -6136,7 +6136,7 @@ dependencies = [
 [[package]]
 name = "purse-seed"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "getrandom 0.4.4",
  "purse-errors",
@@ -6147,7 +6147,7 @@ dependencies = [
 [[package]]
 name = "purse-snacl"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "argon2",
  "blake2",
@@ -6166,7 +6166,7 @@ dependencies = [
 [[package]]
 name = "purse-spv"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "crossbeam-channel",
  "dcroxide-addrmgr",
@@ -6192,7 +6192,7 @@ dependencies = [
 [[package]]
 name = "purse-store"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-crypto",
  "libc",
@@ -6204,7 +6204,7 @@ dependencies = [
 [[package]]
 name = "purse-ticketbuyer"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-wire",
  "purse-ctx",
@@ -6217,7 +6217,7 @@ dependencies = [
 [[package]]
 name = "purse-txauthor"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-chaincfg",
  "dcroxide-crypto",
@@ -6233,7 +6233,7 @@ dependencies = [
 [[package]]
 name = "purse-txrules"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-chaincfg",
  "dcroxide-standalone",
@@ -6247,7 +6247,7 @@ dependencies = [
 [[package]]
 name = "purse-udb"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-chaincfg",
  "dcroxide-chainhash",
@@ -6274,7 +6274,7 @@ dependencies = [
 [[package]]
 name = "purse-vsp"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "dcroxide-certgen",
  "dcroxide-dcrjson",
@@ -6293,7 +6293,7 @@ dependencies = [
 [[package]]
 name = "purse-wallet"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "crossbeam-channel",
  "dcroxide-chaincfg",
@@ -6326,7 +6326,7 @@ dependencies = [
 [[package]]
 name = "purse-wsrpc"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "crossbeam-channel",
  "dcroxide-gotls",
@@ -7584,7 +7584,7 @@ dependencies = [
 [[package]]
 name = "sntrup4591761"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcr-purse?rev=3d27e8c3a8508cfc41cb75be5b2ade08e2729550#3d27e8c3a8508cfc41cb75be5b2ade08e2729550"
+source = "git+https://github.com/jzbz/dcr-purse?rev=fbe867735b01da8a563c719c67af8d81a1cc6a78#fbe867735b01da8a563c719c67af8d81a1cc6a78"
 dependencies = [
  "sha2 0.11.3",
  "subtle",

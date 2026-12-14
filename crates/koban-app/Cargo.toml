@@ -26,4 +26,4 @@ slint.workspace = true
 webbrowser.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
-winresource = "0.1"
+winresource = "0.1.34"

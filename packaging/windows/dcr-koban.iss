@@ -1,4 +1,4 @@
-; Decred Koban's Windows installer: a per-user Inno Setup 7.1.0 script wrapping
+; Decred Koban's Windows installer: a per-user Inno Setup 7.1.1 script wrapping
 ; the self-contained dcr-koban.exe release binary.
 ;
 ; Manual compilation from the repository root:

@@ -54,7 +54,7 @@ cargo build --profile dist -p koban-app
 
 - **Linux:** Nix flake (`flake.nix` / `flake.lock`), Flatpak manifest (`packaging/pw.dcr.Koban.yml`) + offline `packaging/cargo-sources.py`, Arch AUR (`packaging/aur/PKGBUILD`), desktop entry (`packaging/linux/pw.dcr.Koban.desktop`), AppStream metainfo (`packaging/linux/pw.dcr.Koban.metainfo.xml`), and rendered icon set (`packaging/icons.sh` / `packaging/icons/`).
 - **macOS:** Universal `.app` bundle builder (`packaging/macos-bundle.sh`), offline Developer ID signing/notarization (`packaging/macos-sign.sh`), and Homebrew cask (`packaging/homebrew/`).
-- **Windows:** Static-CRT standalone `.exe` + per-user Inno Setup 7.1.0 installer (`packaging/windows/dcr-koban.iss`, `packaging/windows-imports.ps1`) and winget manifests (`packaging/winget/manifest/`).
+- **Windows:** Static-CRT standalone `.exe` + per-user Inno Setup 7.1.1 installer (`packaging/windows/dcr-koban.iss`, `packaging/windows-imports.ps1`) and winget manifests (`packaging/winget/manifest/`).
 - **CI & Releases:** Multi-platform CI (`.github/workflows/ci.yml`), draft release builder (`.github/workflows/release.yml`), and unified checksum generator (`.github/workflows/checksums.yml`).
 
 ## Privacy & Network Security

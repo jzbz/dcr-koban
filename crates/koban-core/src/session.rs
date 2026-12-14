@@ -3035,8 +3035,6 @@ impl PurseSession {
     pub fn run_verified_backup(&mut self) -> Result<String, String> {
         let backups_dir = self.entry.dir_path.join("backups");
         let scratch_dir = self.entry.dir_path.join(".verify-scratch");
-        fs::create_dir_all(&scratch_dir)
-            .map_err(|err| format!("Failed to create verify scratch dir: {err}"))?;
 
         let now_nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
