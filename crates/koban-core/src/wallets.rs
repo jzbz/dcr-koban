@@ -451,6 +451,12 @@ impl WalletRegistry {
                 return PathBuf::from(trimmed);
             }
         }
+        #[cfg(windows)]
+        if let Ok(appdata) = env::var("APPDATA")
+            && !appdata.trim().is_empty()
+        {
+            return PathBuf::from(appdata).join("dcr-koban");
+        }
         if let Ok(xdg) = env::var("XDG_DATA_HOME")
             && !xdg.trim().is_empty()
         {

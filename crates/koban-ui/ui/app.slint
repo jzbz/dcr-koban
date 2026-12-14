@@ -217,6 +217,11 @@ export component MainWindow inherits Window {
     in property <string> fiat-balance: "$0.00 USD";
     in property <string> spendable-balance: "0.00 DCR";
     in property <string> spendable-short: "0.00";
+    in property <[AccountRow]> send-accounts: [];
+    in-out property <int> send-source-account: -1;
+    in property <string> send-account-name: "default";
+    in property <string> send-account-spendable: "0.0000";
+    in property <bool> send-account-is-mixed: false;
     in property <string> staked-balance: "0.00 DCR";
     in property <string> mixing-balance: "0.00 DCR";
     in property <float> spendable-ratio: 0.0;
@@ -311,6 +316,8 @@ export component MainWindow inherits Window {
     callback toggle-lock();
     callback set-light-mode(bool);
     callback preview-send(string, string, string);
+    callback select-send-account(int);
+    callback fill-max-send(string, string);
     callback confirm-send();
     callback new-receive-address();
     callback copy-address();
@@ -918,6 +925,11 @@ export component MainWindow inherits Window {
                         receive-address: root.receive-address;
                         receive-qr: root.receive-qr;
                         spendable-short: root.spendable-short;
+                        send-accounts: root.send-accounts;
+                        selected-send-account <=> root.send-source-account;
+                        send-account-name: root.send-account-name;
+                        send-account-spendable: root.send-account-spendable;
+                        send-account-is-mixed: root.send-account-is-mixed;
                         auto-mix-active: root.auto-mix-enabled;
                         hide-balances: root.hide-balances;
                         strict-privacy: root.strict-privacy;
@@ -929,6 +941,8 @@ export component MainWindow inherits Window {
                         op-return-input <=> root.send-op-return-input;
                         transactions: root.transactions;
                         preview-send(addr, amt, op-ret) => { root.preview-send(addr, amt, op-ret); }
+                        select-send-account(idx) => { root.select-send-account(idx); }
+                        fill-max-send(addr, op-ret) => { root.fill-max-send(addr, op-ret); }
                         new-receive-address => { root.new-receive-address(); }
                         copy-address => { root.copy-address(); }
                         verify-receive-on-device => { root.verify-receive-on-device(); }
@@ -1066,6 +1080,7 @@ export component MainWindow inherits Window {
                         change-passphrase(o, n1, n2) => { root.change-passphrase(o, n1, n2); }
                         optimize-utxos(mode) => { root.optimize-utxos(mode); }
                         refresh-logs => { root.refresh-logs(); }
+                        copy-logs => { root.copy-text(root.diagnostic-logs, "Copied diagnostic logs to clipboard"); }
                     }
                 }
 
@@ -1282,12 +1297,12 @@ export component MainWindow inherits Window {
     Rectangle {
         property <length> content-left: show-launcher ? 24px : Theme.rail-width + 24px;
         property <length> content-width: max(220px, parent.width - content-left - 24px);
-        width: min(max(260px, toast-row.preferred-width), min(540px, content-width));
+        width: min(max(280px, toast-row.preferred-width), min(640px, content-width));
         x: content-left + (content-width - self.width) / 2;
         y: toast-visible
             ? parent.height - self.height - 26px
             : parent.height - self.height - 12px;
-        height: 46px;
+        height: max(46px, toast-row.preferred-height);
         opacity: toast-visible ? 1.0 : 0.0;
         visible: self.opacity > 0.01;
         border-radius: Theme.radius-md;
@@ -1338,7 +1353,8 @@ export component MainWindow inherits Window {
         toast-row := HorizontalLayout {
             padding-left: 16px;
             padding-right: 12px;
-            padding-bottom: 2px;
+            padding-top: 11px;
+            padding-bottom: 13px;
             spacing: 10px;
             alignment: space-between;
 
@@ -1356,7 +1372,7 @@ export component MainWindow inherits Window {
                     color: Theme.text-primary;
                     font-size: 12px;
                     font-weight: 600;
-                    overflow: elide;
+                    wrap: word-wrap;
                     horizontal-stretch: 1;
                     vertical-alignment: center;
                 }

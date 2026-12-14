@@ -12,9 +12,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -49,11 +49,12 @@ use purse_config::INSECURE_PUB_PASSPHRASE;
 use purse_config::socks::{SocksProxy, build_dial_fn};
 use purse_ctx::{Cancel, Ctx};
 use purse_dcrutil::Amount;
+use purse_errors::{AnyError as PurseAnyError, Kind as PurseErrorKind};
 use purse_loader::Loader;
 use purse_p2p::AddrBook;
 use purse_rpcsync::{
-    Callbacks as RpcCallbacks, DEFAULT_RECONNECT_DELAY as DEFAULT_RPC_RECONNECT_DELAY, RpcOptions,
-    Syncer as RpcSyncer, rpc_sync_loop,
+    Callbacks as RpcCallbacks, DEFAULT_RECONNECT_DELAY as DEFAULT_RPC_RECONNECT_DELAY,
+    MixingHook as RpcMixingHook, RpcOptions, Syncer as RpcSyncer, WalletMixingHook, rpc_sync_loop,
 };
 use purse_spv::{
     DEFAULT_SPV_RESTART_DELAY, Notifications, SpvLoopOptions, SpvMixingHook, Syncer,
@@ -61,6 +62,7 @@ use purse_spv::{
 };
 use purse_store::{BackupInfo, BirthState, Hash32};
 use purse_ticketbuyer::{Config as TicketBuyerConfig, TB};
+use purse_txauthor::{AuthoredTx, ChangeSource};
 use purse_udb::addrmgr::{IMPORTED_ADDR_ACCOUNT, INTERNAL_BRANCH};
 use purse_udb::txstore::verify_backup as verify_udb_backup;
 use purse_wallet::{
@@ -125,6 +127,70 @@ impl Default for LiveMixState {
             rounds_completed: 0,
         }
     }
+}
+
+/// Read-only static `ChangeSource` for fee previews, 1-output sweeps
+/// (`OutputSelectionAlgorithm::All`), and hardware change scripts without
+/// advancing internal address cursors during previews.
+struct StaticScriptChangeSource {
+    script: Vec<u8>,
+    version: u16,
+}
+
+impl StaticScriptChangeSource {
+    fn new(script: Vec<u8>, version: u16) -> Self {
+        Self { script, version }
+    }
+
+    fn p2pkh_placeholder() -> Self {
+        let mut script = Vec::with_capacity(25);
+        script.extend_from_slice(&[0x76, 0xa9, 0x14]);
+        script.extend_from_slice(&[0u8; 20]);
+        script.extend_from_slice(&[0x88, 0xac]);
+        Self { script, version: 0 }
+    }
+}
+
+impl ChangeSource for StaticScriptChangeSource {
+    fn script(&mut self) -> Result<(Vec<u8>, u16), PurseAnyError> {
+        Ok((self.script.clone(), self.version))
+    }
+
+    fn script_size(&self) -> i64 {
+        self.script.len() as i64
+    }
+}
+
+static PERSISTENT_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Returns the rotating log file path under `data_dir` (`<data_dir>/logs/dcr-koban.log`).
+#[must_use]
+pub fn log_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs").join("dcr-koban.log")
+}
+
+/// Initializes process-wide rotating gzipped wallet logging at
+/// `<data_dir>/logs/dcr-koban.log` (10 MiB rotation, `0700` directory
+/// permissions on Unix). Subsequent calls are idempotent and return the active
+/// log file path.
+///
+/// # Errors
+/// Returns an error if the rotating log file cannot be created or opened.
+pub fn init_persistent_logging(data_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(existing) = PERSISTENT_LOG_PATH.get() {
+        return Ok(existing.clone());
+    }
+    let path = log_file_path(data_dir);
+    purse_logging::global()
+        .init_log_rotator(&path, 10 * 1024)
+        .map_err(|err| {
+            format!(
+                "Failed to initialize log rotator ({}): {err}",
+                path.display()
+            )
+        })?;
+    let _ = PERSISTENT_LOG_PATH.set(path.clone());
+    Ok(path)
 }
 
 /// Active in-process `dcr-purse` wallet session with live SPV sync and
@@ -504,6 +570,11 @@ impl PurseSession {
         start_spv: bool,
         on_update: Option<Sender<()>>,
     ) -> Self {
+        let logs = Arc::clone(purse_logging::global());
+        wallet.set_wallet_logger(Some(logs.logger("WLLT")));
+        wallet.set_mixc_logger(logs.logger("MIXC"));
+        wallet.set_vsp_logger(Some(logs.logger("VSPC")));
+
         let (_, tip_height) = wallet.main_chain_tip();
         let sync_state = Arc::new(Mutex::new(LiveSyncState {
             synced: false,
@@ -894,10 +965,16 @@ impl PurseSession {
         ))
     }
 
-    /// Returns recent diagnostic log lines from the managed `dcroxide` node and
-    /// embedded Arti Tor bridge for display in Tools.
+    /// Returns recent diagnostic log lines from the wallet log file, managed
+    /// `dcroxide` node, and embedded Arti Tor bridge for display in Tools.
     pub fn diagnostic_logs(&mut self) -> Vec<String> {
         let mut lines = Vec::new();
+        let app_root = self.app_root_dir();
+        let wallet_log = PERSISTENT_LOG_PATH
+            .get()
+            .cloned()
+            .unwrap_or_else(|| log_file_path(&app_root));
+        lines.push(format!("[log] {}", wallet_log.display()));
         if let Some(ref bridge) = self.arti_bridge {
             let st = bridge.status();
             lines.push(format!(
@@ -909,6 +986,14 @@ impl PurseSession {
         }
         if let Some(ref mut node) = self.managed_node {
             let st = node.status();
+            let net = self.entry.network.dir_name();
+            let node_log = app_root
+                .join("dcroxide")
+                .join(net)
+                .join("logs")
+                .join(net)
+                .join("dcroxide.log");
+            lines.push(format!("[node-log] {}", node_log.display()));
             lines.push(format!(
                 "[node] {} (rpc {} · running={})",
                 st.stage, st.rpc_addr, st.running
@@ -916,8 +1001,7 @@ impl PurseSession {
             for l in st.recent_logs.iter().rev().take(24).rev() {
                 lines.push(l.clone());
             }
-        }
-        if lines.is_empty() {
+        } else {
             let sync = self
                 .sync_state
                 .lock()
@@ -929,6 +1013,17 @@ impl PurseSession {
                 format_with_commas(u64::from(sync.peer_count)),
                 format_with_commas(u64::from(sync.block_height))
             ));
+        }
+        if let Ok(raw) = fs::read_to_string(&wallet_log) {
+            let tail: Vec<&str> = raw
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .rev()
+                .take(24)
+                .collect();
+            for line in tail.into_iter().rev() {
+                lines.push(line.to_string());
+            }
         }
         lines
     }
@@ -1336,7 +1431,7 @@ impl PurseSession {
     }
 
     fn activate_vsp_listing(&mut self, listing: VspListing) -> Result<(), String> {
-        let (fee_acct, _) = self.default_spend_account();
+        let (fee_acct, _) = self.default_staking_account();
         let change_acct = self.default_change_account(fee_acct);
         let cfg = VspClientConfig {
             url: listing.url.clone(),
@@ -1429,7 +1524,7 @@ impl PurseSession {
         if self.active_vsp_client.is_none() && self.entry.network != NetworkKind::Simnet {
             let _ = self.sync_vsps();
         }
-        let (source_account, _) = self.default_spend_account();
+        let (source_account, _) = self.default_staking_account();
         let change_account = self.default_change_account(source_account);
         let backend = self.wallet.network_backend().map_err(|_| {
             "Wallet must be synced to the network before purchasing tickets".to_string()
@@ -1470,7 +1565,7 @@ impl PurseSession {
             return Err("Unlock wallet to start Auto-Staking".to_string());
         };
         let pass_copy = Zeroizing::new((**pass).clone());
-        let (account, _) = self.default_spend_account();
+        let (account, _) = self.default_staking_account();
         let change_account = self.default_change_account(account);
         let cfg = TicketBuyerConfig {
             buy_tickets: true,
@@ -2009,17 +2104,27 @@ impl PurseSession {
         let (mixed_acct, unmixed_acct) = self.ensure_privacy_accounts()?;
         let (mix_ctx, mix_cancel) = Ctx::background().with_cancel();
 
-        // Worker 1: `Wallet::run` StakeShuffle epoch coordinator & solver.
-        let w_client = Arc::clone(&self.wallet);
-        let ctx_client = mix_ctx.clone();
-        let client_handle = thread::Builder::new()
-            .name("koban-mix-client".to_string())
-            .spawn(move || {
-                let _ = w_client.run(&ctx_client);
-            })
-            .map_err(|err| format!("Failed to spawn mix client thread: {err}"))?;
+        // When live SPV or RPC sync is active, `purse-spv` / `purse-rpcsync`
+        // owns `Wallet::run` via its mixing hook. Spawning a second competing
+        // `Wallet::run` thread would overwrite `wallet.mix_client` and cause
+        // `MixClientClearGuard::drop` to clear it when either loop restarts.
+        let client_handle = if !self.start_sync_enabled {
+            let w_client = Arc::clone(&self.wallet);
+            let ctx_client = mix_ctx.clone();
+            Some(
+                thread::Builder::new()
+                    .name("koban-mix-client".to_string())
+                    .spawn(move || {
+                        let _ = w_client.run(&ctx_client);
+                    })
+                    .map_err(|err| format!("Failed to spawn mix client thread: {err}"))?,
+            )
+        } else {
+            None
+        };
 
-        // Worker 2: Continuous account mixer feeding eligible unmixed UTXOs into `mixed/1`.
+        // Continuous account mixer feeding eligible `unmixed` (and pre-existing
+        // `default`) UTXOs into `mixed/1`.
         let w_driver = Arc::clone(&self.wallet);
         let ctx_driver = mix_ctx;
         let mix_state = Arc::clone(&self.mix_state);
@@ -2041,7 +2146,7 @@ impl PurseSession {
             .map_err(|err| format!("Failed to spawn mix driver thread: {err}"))?;
 
         self.mix_cancel = Some(mix_cancel);
-        self.mix_client_thread = Some(client_handle);
+        self.mix_client_thread = client_handle;
         self.mix_driver_thread = Some(driver_handle);
         Ok(())
     }
@@ -2122,6 +2227,61 @@ impl PurseSession {
             .map_err(|err| format!("Failed to read account xpub: {err}"))
     }
 
+    /// Computes the exact maximum spendable DCR amount (and corresponding
+    /// 1-output sweep network fee) from `source_account` (or the smart default
+    /// spend account when `None`), accounting for an optional recipient script
+    /// and `OP_RETURN` payload without mutating any wallet address cursors.
+    ///
+    /// # Errors
+    /// Returns an actionable error if watch-only, the recipient/`OP_RETURN` is
+    /// invalid, or the source account has no confirmed spendable outputs above
+    /// fee + dust.
+    pub fn max_sendable_amount(
+        &self,
+        source_account: Option<u32>,
+        recipient_raw: &str,
+        op_return_raw: &str,
+    ) -> Result<(Atoms, Atoms, String), String> {
+        if self.wallet.watching_only() && !self.is_hardware_wallet() {
+            return Err("Watch-only wallets cannot sign or send transactions".to_string());
+        }
+        let (acct_idx, acct_name) = self.resolve_spend_account(source_account)?;
+        let parsed = parse_decred_uri(recipient_raw);
+        let (dest_version, dest_script) = if parsed.address.trim().is_empty() {
+            let ph = StaticScriptChangeSource::p2pkh_placeholder();
+            (ph.version, ph.script)
+        } else {
+            let addr = decode_address(&parsed.address, &self.params)
+                .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
+            addr.payment_script()
+        };
+        let op_return_bytes =
+            resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
+        let mut fixed_outputs = Vec::new();
+        if let Some(ref data) = op_return_bytes {
+            let op_script = build_op_return_script(data)?;
+            fixed_outputs.push(TxOut {
+                value: 0,
+                version: 0,
+                pk_script: op_script,
+            });
+        }
+        match self.try_author_sweep(acct_idx, dest_version, dest_script, &fixed_outputs) {
+            Ok((authored, max_val)) if max_val > 0 => {
+                let fee = authored.total_input.0.saturating_sub(max_val).max(0);
+                Ok((Atoms(max_val), Atoms(fee), acct_name))
+            }
+            Ok(_) => Err(self.diagnose_insufficient_balance(acct_idx, &acct_name, None, None)),
+            Err(err) if err.is_kind(PurseErrorKind::InsufficientBalance) => {
+                Err(self.diagnose_insufficient_balance(acct_idx, &acct_name, None, None))
+            }
+            Err(err) => Err(format!(
+                "Cannot calculate max sendable amount: {}",
+                sanitize_wallet_error(&err.to_string())
+            )),
+        }
+    }
+
     /// Authors an unsigned preview transaction via `Wallet::new_unsigned_transaction`
     /// to verify inputs and calculate the exact fee before user confirmation.
     ///
@@ -2135,7 +2295,7 @@ impl PurseSession {
         recipient_raw: &str,
         amount_str: &str,
     ) -> Result<SendPreview, String> {
-        self.preview_send_with_op_return(recipient_raw, amount_str, "")
+        self.preview_send_from_account(recipient_raw, amount_str, "", None)
     }
 
     /// Authors an unsigned preview transaction with an optional `OP_RETURN` hex
@@ -2150,6 +2310,24 @@ impl PurseSession {
         amount_str: &str,
         op_return_raw: &str,
     ) -> Result<SendPreview, String> {
+        self.preview_send_from_account(recipient_raw, amount_str, op_return_raw, None)
+    }
+
+    /// Authors an unsigned preview transaction from a specific BIP-44
+    /// `source_account` (or the smart default spend account when `None`) without
+    /// mutating wallet address cursors, seamlessly supporting both regular
+    /// change-bearing sends and exact 1-output sweeps.
+    ///
+    /// # Errors
+    /// Returns an actionable error if locked, watch-only, invalid, or spendable
+    /// funds are insufficient.
+    pub fn preview_send_from_account(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        source_account: Option<u32>,
+    ) -> Result<SendPreview, String> {
         if self.wallet.watching_only() && !self.is_hardware_wallet() {
             return Err("Watch-only wallets cannot sign or send transactions".to_string());
         }
@@ -2163,42 +2341,84 @@ impl PurseSession {
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
+        let relay_fee = self.wallet.relay_fee();
+        let (version, pk_script) = addr.payment_script();
+        if is_dust_p2pkh_like(amount.0, pk_script.len(), relay_fee) {
+            return Err("Amount is below the Decred network dust threshold".to_string());
+        }
         let op_return_bytes =
             resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
 
-        let (version, pk_script) = addr.payment_script();
         let mut outputs = vec![TxOut {
             value: amount.0,
             version,
-            pk_script,
+            pk_script: pk_script.clone(),
         }];
+        let mut op_return_only = Vec::new();
         let op_return_hex = if let Some(ref data) = op_return_bytes {
             let op_script = build_op_return_script(data)?;
-            outputs.push(TxOut {
+            let op_out = TxOut {
                 value: 0,
                 version: 0,
                 pk_script: op_script,
-            });
+            };
+            outputs.push(op_out.clone());
+            op_return_only.push(op_out);
             Some(encode_hex_lower(data))
         } else {
             None
         };
-        let (acct_idx, acct_name) = self.default_spend_account();
-        let relay_fee = self.wallet.relay_fee();
+        let (acct_idx, acct_name) = self.resolve_spend_account(source_account)?;
         let mut rng = ProcessRandom;
-        let authored = self
-            .wallet
-            .new_unsigned_transaction(
-                &outputs,
-                relay_fee,
-                acct_idx,
-                1,
-                OutputSelectionAlgorithm::Default,
-                None,
-                None,
-                &mut rng,
-            )
-            .map_err(|err| format!("Cannot build transaction: {err}"))?;
+        let mut placeholder_change = StaticScriptChangeSource::p2pkh_placeholder();
+        let authored = match self.wallet.new_unsigned_transaction(
+            &outputs,
+            relay_fee,
+            acct_idx,
+            1,
+            OutputSelectionAlgorithm::Default,
+            Some(&mut placeholder_change),
+            None,
+            &mut rng,
+        ) {
+            Ok(a) => a,
+            Err(err) if err.is_kind(PurseErrorKind::InsufficientBalance) => {
+                match self.try_author_sweep(acct_idx, version, pk_script, &op_return_only) {
+                    Ok((mut sweep, max_val)) if max_val > 0 && amount.0 <= max_val => {
+                        Self::finalize_sweep_amount(&mut sweep, amount.0);
+                        sweep
+                    }
+                    Ok((sweep, max_val)) => {
+                        let sweep_info = (max_val > 0).then(|| {
+                            (
+                                Atoms(max_val),
+                                Atoms(sweep.total_input.0.saturating_sub(max_val).max(0)),
+                            )
+                        });
+                        return Err(self.diagnose_insufficient_balance(
+                            acct_idx,
+                            &acct_name,
+                            Some(amount),
+                            sweep_info,
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(self.diagnose_insufficient_balance(
+                            acct_idx,
+                            &acct_name,
+                            Some(amount),
+                            None,
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Cannot build transaction: {}",
+                    sanitize_wallet_error(&err.to_string())
+                ));
+            }
+        };
 
         let total_out: i64 = authored.tx.tx_out.iter().map(|o| o.value).sum();
         let fee = authored.total_input.0.saturating_sub(total_out).max(0);
@@ -2219,7 +2439,7 @@ impl PurseSession {
     /// # Errors
     /// Returns an error if locked, offline, invalid address/amount/`OP_RETURN`, or broadcast fails.
     pub fn send_dcr(&self, recipient_raw: &str, amount_str: &str) -> Result<String, String> {
-        self.send_dcr_with_op_return(recipient_raw, amount_str, "")
+        self.send_dcr_from_account(recipient_raw, amount_str, "", None)
     }
 
     /// Signs, records, and broadcasts a DCR transfer with an optional 0-DCR
@@ -2232,6 +2452,23 @@ impl PurseSession {
         recipient_raw: &str,
         amount_str: &str,
         op_return_raw: &str,
+    ) -> Result<String, String> {
+        self.send_dcr_from_account(recipient_raw, amount_str, op_return_raw, None)
+    }
+
+    /// Signs, records, and broadcasts a DCR transfer from `source_account` (or
+    /// the smart default spend account when `None`), automatically using a
+    /// 1-output sweep transaction when sending the full account balance minus
+    /// the exact relay fee.
+    ///
+    /// # Errors
+    /// Returns an actionable error if locked, offline, invalid, or broadcast fails.
+    pub fn send_dcr_from_account(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        source_account: Option<u32>,
     ) -> Result<String, String> {
         if self.wallet.watching_only() {
             return Err("Watch-only wallets cannot send transactions".to_string());
@@ -2246,39 +2483,150 @@ impl PurseSession {
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
+        let relay_fee = self.wallet.relay_fee();
+        let (version, pk_script) = addr.payment_script();
+        if is_dust_p2pkh_like(amount.0, pk_script.len(), relay_fee) {
+            return Err("Amount is below the Decred network dust threshold".to_string());
+        }
         let op_return_bytes =
             resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
-        let (version, pk_script) = addr.payment_script();
         let mut outputs = vec![TxOut {
             value: amount.0,
             version,
-            pk_script,
+            pk_script: pk_script.clone(),
         }];
+        let mut op_return_only = Vec::new();
         if let Some(ref data) = op_return_bytes {
             let op_script = build_op_return_script(data)?;
-            outputs.push(TxOut {
+            let op_out = TxOut {
                 value: 0,
                 version: 0,
                 pk_script: op_script,
-            });
+            };
+            outputs.push(op_out.clone());
+            op_return_only.push(op_out);
         }
-        let (acct_idx, acct_name) = self.default_spend_account();
+        let (acct_idx, acct_name) = self.resolve_spend_account(source_account)?;
         let change_acct = self.default_change_account(acct_idx);
         let ctx = Ctx::background();
-        let hash = self
-            .wallet
-            .send_outputs(&ctx, &outputs, acct_idx, change_acct, 1)
-            .map_err(|err| format!("Send failed: {err}"))?;
+        let mut rng = ProcessRandom;
+        let mut placeholder_change = StaticScriptChangeSource::p2pkh_placeholder();
+        let hash = match self.wallet.new_unsigned_transaction(
+            &outputs,
+            relay_fee,
+            acct_idx,
+            1,
+            OutputSelectionAlgorithm::Default,
+            Some(&mut placeholder_change),
+            None,
+            &mut rng,
+        ) {
+            Ok(_) => self
+                .wallet
+                .send_outputs(&ctx, &outputs, acct_idx, change_acct, 1)
+                .map_err(|err| {
+                    if err.is_kind(PurseErrorKind::InsufficientBalance) {
+                        self.diagnose_insufficient_balance(acct_idx, &acct_name, Some(amount), None)
+                    } else {
+                        format!("Send failed: {}", sanitize_wallet_error(&err.to_string()))
+                    }
+                })?,
+            Err(err) if err.is_kind(PurseErrorKind::InsufficientBalance) => {
+                match self.try_author_sweep(acct_idx, version, pk_script, &op_return_only) {
+                    Ok((mut sweep, max_val)) if max_val > 0 && amount.0 <= max_val => {
+                        Self::finalize_sweep_amount(&mut sweep, amount.0);
+                        let mut prev_scripts: PrevScripts =
+                            HashMap::with_capacity(sweep.tx.tx_in.len());
+                        for (tx_in, prev_script) in
+                            sweep.tx.tx_in.iter().zip(sweep.prev_scripts.iter())
+                        {
+                            prev_scripts.insert(
+                                outpoint_key(&tx_in.previous_out_point),
+                                prev_script.clone(),
+                            );
+                        }
+                        let empty_keys = BTreeMap::new();
+                        let empty_scripts = HashMap::new();
+                        let (sig_errs, sign_res) = self.wallet.sign_transaction(
+                            &mut sweep.tx,
+                            SIG_HASH_ALL,
+                            &prev_scripts,
+                            &empty_keys,
+                            &empty_scripts,
+                        );
+                        sign_res.map_err(|e| {
+                            format!(
+                                "Failed to sign transaction: {}",
+                                sanitize_wallet_error(&e.to_string())
+                            )
+                        })?;
+                        if let Some(first) = sig_errs.first() {
+                            return Err(format!(
+                                "Failed to sign input #{}: {}",
+                                first.input_index, first.error
+                            ));
+                        }
+                        self.wallet
+                            .check_high_fees(sweep.total_input, &sweep.tx)
+                            .map_err(|e| {
+                                format!(
+                                    "Send aborted (high fee safety check): {}",
+                                    sanitize_wallet_error(&e.to_string())
+                                )
+                            })?;
+                        let backend = self.wallet.network_backend().map_err(|e| {
+                            format!(
+                                "Network offline — cannot broadcast transaction: {}",
+                                sanitize_wallet_error(&e.to_string())
+                            )
+                        })?;
+                        self.wallet
+                            .publish_transaction(&ctx, &sweep.tx, &*backend)
+                            .map_err(|e| {
+                                format!("Send failed: {}", sanitize_wallet_error(&e.to_string()))
+                            })?
+                    }
+                    Ok((sweep, max_val)) => {
+                        let sweep_info = (max_val > 0).then(|| {
+                            (
+                                Atoms(max_val),
+                                Atoms(sweep.total_input.0.saturating_sub(max_val).max(0)),
+                            )
+                        });
+                        return Err(self.diagnose_insufficient_balance(
+                            acct_idx,
+                            &acct_name,
+                            Some(amount),
+                            sweep_info,
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(self.diagnose_insufficient_balance(
+                            acct_idx,
+                            &acct_name,
+                            Some(amount),
+                            None,
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Cannot build transaction: {}",
+                    sanitize_wallet_error(&err.to_string())
+                ));
+            }
+        };
         let short = truncate_middle(&hash.to_string(), 8, 6);
         if op_return_bytes.is_some() {
             Ok(format!(
                 "Broadcast {} DCR with OP_RETURN from {acct_name} ({short})",
-                amount.format_short()
+                amount.format_precise()
             ))
         } else {
             Ok(format!(
                 "Broadcast {} DCR from {acct_name} ({short})",
-                amount.format_short()
+                amount.format_precise()
             ))
         }
     }
@@ -2395,6 +2743,29 @@ impl PurseSession {
         amount_str: &str,
         op_return_raw: &str,
     ) -> Result<(MsgTx, HardwareSignTxRequest, String, Atoms), String> {
+        self.build_hardware_sign_request_from_account(
+            recipient_raw,
+            amount_str,
+            op_return_raw,
+            None,
+        )
+    }
+
+    /// Builds an unsigned `MsgTx` and matching [`HardwareSignTxRequest`] from
+    /// `source_account` (or the smart default spend account when `None`),
+    /// supporting both standard change-bearing transactions and exact 1-output
+    /// sweeps (`change_index = -1` so the device displays the recipient address).
+    ///
+    /// # Errors
+    /// Returns an actionable error if the address/amount/`OP_RETURN` is invalid,
+    /// funds are insufficient, or input derivation paths cannot be resolved.
+    pub fn build_hardware_sign_request_from_account(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        source_account: Option<u32>,
+    ) -> Result<(MsgTx, HardwareSignTxRequest, String, Atoms), String> {
         let parsed = parse_decred_uri(recipient_raw);
         let addr = decode_address(&parsed.address, &self.params)
             .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
@@ -2402,38 +2773,115 @@ impl PurseSession {
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
+        let relay_fee = self.wallet.relay_fee();
+        let (version, pk_script) = addr.payment_script();
+        if is_dust_p2pkh_like(amount.0, pk_script.len(), relay_fee) {
+            return Err("Amount is below the Decred network dust threshold".to_string());
+        }
         let op_return_bytes =
             resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
-        let (version, pk_script) = addr.payment_script();
         let mut outputs = vec![TxOut {
             value: amount.0,
             version,
-            pk_script,
+            pk_script: pk_script.clone(),
         }];
+        let mut op_return_only = Vec::new();
         if let Some(ref data) = op_return_bytes {
             let op_script = build_op_return_script(data)?;
-            outputs.push(TxOut {
+            let op_out = TxOut {
                 value: 0,
                 version: 0,
                 pk_script: op_script,
-            });
+            };
+            outputs.push(op_out.clone());
+            op_return_only.push(op_out);
         }
-        let (acct_idx, acct_name) = self.default_spend_account();
-        let relay_fee = self.wallet.relay_fee();
+        let (acct_idx, acct_name) = self.resolve_spend_account(source_account)?;
+        let change_acct = self.default_change_account(acct_idx);
+        let ctx = Ctx::background();
         let mut rng = ProcessRandom;
-        let authored = self
-            .wallet
-            .new_unsigned_transaction(
-                &outputs,
-                relay_fee,
-                acct_idx,
-                1,
-                OutputSelectionAlgorithm::Default,
-                None,
-                None,
-                &mut rng,
-            )
-            .map_err(|err| format!("Cannot build unsigned transaction: {err}"))?;
+        let mut placeholder_change = StaticScriptChangeSource::p2pkh_placeholder();
+        let authored = match self.wallet.new_unsigned_transaction(
+            &outputs,
+            relay_fee,
+            acct_idx,
+            1,
+            OutputSelectionAlgorithm::Default,
+            Some(&mut placeholder_change),
+            None,
+            &mut rng,
+        ) {
+            Ok(dry) => {
+                if dry.change_index >= 0 {
+                    let change_addr =
+                        self.wallet
+                            .new_change_address(&ctx, change_acct)
+                            .map_err(|err| {
+                                format!(
+                                    "Failed to derive change address: {}",
+                                    sanitize_wallet_error(&err.to_string())
+                                )
+                            })?;
+                    let (chg_ver, chg_script) = change_addr.payment_script();
+                    let mut real_change = StaticScriptChangeSource::new(chg_script, chg_ver);
+                    self.wallet
+                        .new_unsigned_transaction(
+                            &outputs,
+                            relay_fee,
+                            acct_idx,
+                            1,
+                            OutputSelectionAlgorithm::Default,
+                            Some(&mut real_change),
+                            None,
+                            &mut rng,
+                        )
+                        .map_err(|err| {
+                            format!(
+                                "Cannot build unsigned transaction: {}",
+                                sanitize_wallet_error(&err.to_string())
+                            )
+                        })?
+                } else {
+                    dry
+                }
+            }
+            Err(err) if err.is_kind(PurseErrorKind::InsufficientBalance) => {
+                match self.try_author_sweep(acct_idx, version, pk_script, &op_return_only) {
+                    Ok((mut sweep, max_val)) if max_val > 0 && amount.0 <= max_val => {
+                        Self::finalize_sweep_amount(&mut sweep, amount.0);
+                        sweep
+                    }
+                    Ok((sweep, max_val)) => {
+                        let sweep_info = (max_val > 0).then(|| {
+                            (
+                                Atoms(max_val),
+                                Atoms(sweep.total_input.0.saturating_sub(max_val).max(0)),
+                            )
+                        });
+                        return Err(self.diagnose_insufficient_balance(
+                            acct_idx,
+                            &acct_name,
+                            Some(amount),
+                            sweep_info,
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(self.diagnose_insufficient_balance(
+                            acct_idx,
+                            &acct_name,
+                            Some(amount),
+                            None,
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Cannot build unsigned transaction: {}",
+                    sanitize_wallet_error(&err.to_string())
+                ));
+            }
+        };
 
         let prev_hashes: Vec<Hash> = authored
             .tx
@@ -2556,10 +3004,29 @@ impl PurseSession {
         op_return_raw: &str,
         device: &dyn HardwareSigner,
     ) -> Result<String, String> {
-        let (mut tx, req, acct_name, amount) = self.build_hardware_sign_request_with_op_return(
+        self.send_dcr_hardware_from_account(recipient_raw, amount_str, op_return_raw, None, device)
+    }
+
+    /// Authors an unsigned transaction from `source_account` (or the smart
+    /// default spend account when `None`), signs every input on the connected
+    /// Trezor/Ledger hardware device, and broadcasts the signed transaction.
+    ///
+    /// # Errors
+    /// Returns an error if transaction authoring, on-device confirmation/signing,
+    /// or network broadcast fails.
+    pub fn send_dcr_hardware_from_account(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        source_account: Option<u32>,
+        device: &dyn HardwareSigner,
+    ) -> Result<String, String> {
+        let (mut tx, req, acct_name, amount) = self.build_hardware_sign_request_from_account(
             recipient_raw,
             amount_str,
             op_return_raw,
+            source_account,
         )?;
         let has_op_return = req.outputs.iter().any(|o| o.op_return_data.is_some());
         let signed = device.sign_transaction(&req)?;
@@ -2569,29 +3036,212 @@ impl PurseSession {
         for (tx_in, script_sig) in tx.tx_in.iter_mut().zip(signed.script_sigs) {
             tx_in.signature_script = script_sig;
         }
-        let backend = self
-            .wallet
-            .network_backend()
-            .map_err(|err| format!("Network offline — cannot broadcast signed tx: {err}"))?;
+        let backend = self.wallet.network_backend().map_err(|err| {
+            format!(
+                "Network offline — cannot broadcast signed tx: {}",
+                sanitize_wallet_error(&err.to_string())
+            )
+        })?;
         let ctx = Ctx::background();
         let hash = self
             .wallet
             .publish_transaction(&ctx, &tx, &*backend)
-            .map_err(|err| format!("Broadcast of hardware-signed transaction failed: {err}"))?;
+            .map_err(|err| {
+                format!(
+                    "Broadcast of hardware-signed transaction failed: {}",
+                    sanitize_wallet_error(&err.to_string())
+                )
+            })?;
         let short = truncate_middle(&hash.to_string(), 8, 6);
         if has_op_return {
             Ok(format!(
                 "Signed on {} & broadcast {} DCR with OP_RETURN from {acct_name} ({short})",
                 device.device_info().model,
-                amount.format_short()
+                amount.format_precise()
             ))
         } else {
             Ok(format!(
                 "Signed on {} & broadcast {} DCR from {acct_name} ({short})",
                 device.device_info().model,
-                amount.format_short()
+                amount.format_precise()
             ))
         }
+    }
+
+    fn try_author_sweep(
+        &self,
+        account: u32,
+        dest_version: u16,
+        dest_script: Vec<u8>,
+        fixed_outputs: &[TxOut],
+    ) -> Result<(AuthoredTx, i64), PurseAnyError> {
+        let relay_fee = self.wallet.relay_fee();
+        let mut rng = ProcessRandom;
+        let mut dest_change = StaticScriptChangeSource::new(dest_script, dest_version);
+        let authored = self.wallet.new_unsigned_transaction(
+            fixed_outputs,
+            relay_fee,
+            account,
+            1,
+            OutputSelectionAlgorithm::All,
+            Some(&mut dest_change),
+            None,
+            &mut rng,
+        )?;
+        let max_val = usize::try_from(authored.change_index)
+            .ok()
+            .and_then(|idx| authored.tx.tx_out.get(idx))
+            .map_or(0, |out| out.value);
+        Ok((authored, max_val))
+    }
+
+    /// Sets the exact recipient output amount on a 1-output sweep transaction,
+    /// places the recipient output first (ahead of any `OP_RETURN` output), and
+    /// clears `change_index` so hardware signers treat it as an external output.
+    fn finalize_sweep_amount(authored: &mut AuthoredTx, amount_atoms: i64) {
+        if let Ok(sweep_idx) = usize::try_from(authored.change_index)
+            && let Some(out) = authored.tx.tx_out.get_mut(sweep_idx)
+        {
+            out.value = amount_atoms;
+            if sweep_idx > 0 {
+                authored.tx.tx_out.swap(0, sweep_idx);
+            }
+        }
+        authored.change_index = -1;
+    }
+
+    fn diagnose_insufficient_balance(
+        &self,
+        acct_idx: u32,
+        acct_name: &str,
+        requested: Option<Atoms>,
+        sweep_max_and_fee: Option<(Atoms, Atoms)>,
+    ) -> String {
+        let balances = self.wallet.account_balances(1).unwrap_or_default();
+        let acct_names: HashMap<u32, String> = self
+            .wallet
+            .accounts()
+            .ok()
+            .map(|ar| {
+                ar.accounts
+                    .into_iter()
+                    .map(|a| {
+                        (
+                            a.properties.account_number,
+                            String::from_utf8_lossy(&a.properties.account_name).into_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let bal = balances
+            .iter()
+            .find(|b| b.account == acct_idx)
+            .copied()
+            .unwrap_or_default();
+        let spendable = bal.spendable.0;
+        let unconfirmed = bal.unconfirmed.0;
+        let immature = bal
+            .immature_coinbase_rewards
+            .0
+            .saturating_add(bal.immature_stake_generation.0);
+        let unlocked_sum: i64 = self
+            .unlocked_eligible_inputs(acct_idx, 1)
+            .map(|inputs| {
+                inputs
+                    .iter()
+                    .map(|i| i.prev_out.value)
+                    .fold(0i64, i64::saturating_add)
+            })
+            .unwrap_or(spendable);
+
+        let best_other: Option<(String, Atoms)> = balances
+            .iter()
+            .filter(|b| b.account != acct_idx && b.spendable.0 > 0)
+            .filter_map(|b| {
+                let name = acct_names
+                    .get(&b.account)
+                    .cloned()
+                    .unwrap_or_else(|| format!("account #{}", b.account));
+                if name.eq_ignore_ascii_case("voting") {
+                    None
+                } else {
+                    Some((name, Atoms(b.spendable.0)))
+                }
+            })
+            .max_by_key(|(_, amt)| amt.0);
+
+        if let Some((max_send, fee)) = sweep_max_and_fee
+            && max_send.0 > 0
+        {
+            if let Some(req) = requested {
+                if req.0 <= spendable {
+                    return format!(
+                        "Insufficient balance in \"{acct_name}\" after {} DCR network fee — max sendable is {} DCR (click Max)",
+                        fee.format_precise(),
+                        max_send.format_precise()
+                    );
+                }
+                if unconfirmed > 0 && spendable.saturating_add(unconfirmed) >= req.0 {
+                    return format!(
+                        "Incoming funds in \"{acct_name}\" ({} DCR unconfirmed, {} DCR confirmed) need 1 block confirmation before sending",
+                        Atoms(unconfirmed).format_precise(),
+                        Atoms(spendable).format_precise()
+                    );
+                }
+                if spendable > unlocked_sum && spendable >= req.0 {
+                    return format!(
+                        "{} DCR in \"{acct_name}\" is locked in an active StakeShuffle round — pause mixing or wait for the round to finish",
+                        Atoms(spendable.saturating_sub(unlocked_sum)).format_precise()
+                    );
+                }
+                if let Some((other_name, other_amt)) = best_other {
+                    return format!(
+                        "Insufficient balance in \"{acct_name}\" (max {} DCR after fee) — \"{other_name}\" also has {} DCR available",
+                        max_send.format_precise(),
+                        other_amt.format_precise()
+                    );
+                }
+            }
+            return format!(
+                "Insufficient spendable balance in \"{acct_name}\" — max sendable is {} DCR after {} DCR network fee",
+                max_send.format_precise(),
+                fee.format_precise()
+            );
+        }
+
+        if spendable > unlocked_sum && spendable > 0 {
+            return format!(
+                "Funds in \"{acct_name}\" ({} DCR) are locked in an active StakeShuffle round — pause mixing or wait for the round to finish",
+                Atoms(spendable.saturating_sub(unlocked_sum)).format_precise()
+            );
+        }
+        if unconfirmed > 0 {
+            return format!(
+                "Incoming funds in \"{acct_name}\" ({} DCR) are unconfirmed — wait for 1 block confirmation before sending",
+                Atoms(unconfirmed).format_precise()
+            );
+        }
+        if let Some((other_name, other_amt)) = best_other {
+            return format!(
+                "Account \"{acct_name}\" has 0.0000 DCR spendable — select \"{other_name}\" ({} DCR available) under From Account",
+                other_amt.format_precise()
+            );
+        }
+        if immature > 0 {
+            return format!(
+                "Funds in \"{acct_name}\" ({} DCR) are still maturing and not yet spendable",
+                Atoms(immature).format_precise()
+            );
+        }
+        if spendable > 0 {
+            return format!(
+                "Remaining UTXOs in \"{acct_name}\" ({} DCR) are too small to cover the network relay fee without dust",
+                Atoms(spendable).format_precise()
+            );
+        }
+        format!("Account \"{acct_name}\" has no confirmed spendable funds (0.0000 DCR available)")
     }
 
     /// Signs a message using the connected Trezor/Ledger hardware wallet.
@@ -2834,16 +3484,24 @@ impl PurseSession {
         (ordered, has_mixed)
     }
 
-    fn eligible_account_inputs(&self, account: u32) -> Result<Vec<PurseInput>, String> {
+    fn unlocked_eligible_inputs(
+        &self,
+        account: u32,
+        min_conf: i32,
+    ) -> Result<Vec<PurseInput>, String> {
         let held = self.wallet.hold_outpoints();
         let res = self.wallet.store().view(|rtx| {
             let mut r = rtx;
             let (_, tip) = self.wallet.tx_store().main_chain_tip(&mut r)?;
             self.wallet
-                .find_eligible_outputs(&mut r, &held, account, CONSOLIDATION_MIN_CONF, tip)
+                .find_eligible_outputs(&mut r, &held, account, min_conf, tip)
         });
         drop(held);
         res.map_err(|err| format!("Failed to read eligible UTXOs: {err}"))
+    }
+
+    fn eligible_account_inputs(&self, account: u32) -> Result<Vec<PurseInput>, String> {
+        self.unlocked_eligible_inputs(account, CONSOLIDATION_MIN_CONF)
     }
 
     fn consolidate_input_subset(
@@ -3417,7 +4075,9 @@ impl PurseSession {
                             spendable: Atoms(bal.spendable.0),
                             xpub_preview,
                             xpub_full,
-                            hidden: false,
+                            hidden: acct_num == IMPORTED_ADDR_ACCOUNT
+                                && bal.total.0 == 0
+                                && bal.spendable.0 == 0,
                         }
                     })
                     .collect()
@@ -3650,6 +4310,7 @@ impl PurseSession {
             timestamps: self.timestamps.clone(),
             dcrtime_server: self.dcrtime_server_host().to_string(),
             last_backup_label: self.last_backup_label.clone(),
+            default_send_account: self.default_spend_account().0,
         }
     }
 
@@ -3736,8 +4397,9 @@ impl PurseSession {
             .unwrap_or(0)
     }
 
-    fn default_spend_account(&self) -> (u32, String) {
-        if let Ok(ar) = self.wallet.accounts()
+    fn default_staking_account(&self) -> (u32, String) {
+        if self.auto_mix_enabled
+            && let Ok(ar) = self.wallet.accounts()
             && let Some(mixed) = ar
                 .accounts
                 .iter()
@@ -3745,7 +4407,142 @@ impl PurseSession {
         {
             return (mixed.properties.account_number, "mixed".to_string());
         }
+        self.default_spend_account()
+    }
+
+    fn default_spend_account(&self) -> (u32, String) {
+        let Ok(ar) = self.wallet.accounts() else {
+            return (0, "default".to_string());
+        };
+        let balances = self.wallet.account_balances(1).unwrap_or_default();
+
+        struct Candidate {
+            num: u32,
+            name: String,
+            rank: u8,
+            unlocked: i64,
+            spendable: i64,
+            total: i64,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for a in &ar.accounts {
+            let num = a.properties.account_number;
+            let name_bytes = &a.properties.account_name;
+            if name_bytes.eq_ignore_ascii_case(b"voting") {
+                continue;
+            }
+            let bal = balances
+                .iter()
+                .find(|b| b.account == num)
+                .copied()
+                .unwrap_or_default();
+            if num == IMPORTED_ADDR_ACCOUNT && bal.spendable.0 <= 0 && bal.total.0 <= 0 {
+                continue;
+            }
+            let name = String::from_utf8_lossy(name_bytes).into_owned();
+            let rank = if num == IMPORTED_ADDR_ACCOUNT {
+                4
+            } else if self.auto_mix_enabled {
+                if name_bytes.eq_ignore_ascii_case(b"mixed") {
+                    0
+                } else if name_bytes.eq_ignore_ascii_case(b"unmixed") {
+                    1
+                } else if num == 0 || name_bytes.eq_ignore_ascii_case(b"default") {
+                    2
+                } else {
+                    3
+                }
+            } else if num == 0 || name_bytes.eq_ignore_ascii_case(b"default") {
+                0
+            } else if name_bytes.eq_ignore_ascii_case(b"unmixed") {
+                1
+            } else if name_bytes.eq_ignore_ascii_case(b"mixed") {
+                2
+            } else {
+                3
+            };
+            let unlocked = if bal.spendable.0 > 0 {
+                self.unlocked_eligible_inputs(num, 1)
+                    .map(|inputs| {
+                        inputs
+                            .iter()
+                            .map(|i| i.prev_out.value)
+                            .fold(0i64, i64::saturating_add)
+                    })
+                    .unwrap_or(bal.spendable.0)
+            } else {
+                0
+            };
+            candidates.push(Candidate {
+                num,
+                name,
+                rank,
+                unlocked,
+                spendable: bal.spendable.0,
+                total: bal.total.0,
+            });
+        }
+
+        if let Some(best) = candidates.iter().filter(|c| c.unlocked > 0).min_by(|a, b| {
+            a.rank
+                .cmp(&b.rank)
+                .then_with(|| b.unlocked.cmp(&a.unlocked))
+                .then_with(|| a.num.cmp(&b.num))
+        }) {
+            return (best.num, best.name.clone());
+        }
+        if let Some(best) = candidates
+            .iter()
+            .filter(|c| c.spendable > 0)
+            .min_by(|a, b| {
+                a.rank
+                    .cmp(&b.rank)
+                    .then_with(|| b.spendable.cmp(&a.spendable))
+                    .then_with(|| a.num.cmp(&b.num))
+            })
+        {
+            return (best.num, best.name.clone());
+        }
+        if let Some(best) = candidates.iter().filter(|c| c.total > 0).min_by(|a, b| {
+            a.rank
+                .cmp(&b.rank)
+                .then_with(|| b.total.cmp(&a.total))
+                .then_with(|| a.num.cmp(&b.num))
+        }) {
+            return (best.num, best.name.clone());
+        }
+        if let Some(best) = candidates
+            .iter()
+            .min_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.num.cmp(&b.num)))
+        {
+            return (best.num, best.name.clone());
+        }
         (0, "default".to_string())
+    }
+
+    fn resolve_spend_account(&self, requested: Option<u32>) -> Result<(u32, String), String> {
+        let Some(acct_num) = requested else {
+            return Ok(self.default_spend_account());
+        };
+        let ar = self
+            .wallet
+            .accounts()
+            .map_err(|err| format!("Failed to read wallet accounts: {err}"))?;
+        let Some(acct) = ar
+            .accounts
+            .iter()
+            .find(|a| a.properties.account_number == acct_num)
+        else {
+            return Err(format!("Account #{acct_num} does not exist"));
+        };
+        if acct.properties.account_name.eq_ignore_ascii_case(b"voting") {
+            return Err("Voting-only accounts cannot spend funds".to_string());
+        }
+        Ok((
+            acct_num,
+            String::from_utf8_lossy(&acct.properties.account_name).into_owned(),
+        ))
     }
 
     fn default_change_account(&self, spend_acct: u32) -> u32 {
@@ -3927,6 +4724,56 @@ fn current_mix_epoch(epoch_secs: i64) -> (u64, String) {
     (epoch, format!("{mins:02}:{secs:02}"))
 }
 
+fn mix_source_accounts(wallet: &Wallet, unmixed_acct: u32, mixed_acct: u32) -> Vec<u32> {
+    let mut accounts = vec![unmixed_acct];
+    if unmixed_acct != 0
+        && mixed_acct != 0
+        && let Ok(ar) = wallet.accounts()
+        && let Some(acct0) = ar
+            .accounts
+            .iter()
+            .find(|a| a.properties.account_number == 0)
+        && !acct0.properties.account_name.eq_ignore_ascii_case(b"mixed")
+        && !acct0
+            .properties
+            .account_name
+            .eq_ignore_ascii_case(b"voting")
+    {
+        accounts.push(0);
+    }
+    accounts
+}
+
+fn count_eligible_mix_outputs(wallet: &Wallet, accounts: &[u32]) -> usize {
+    const OP_SSTXCHANGE_BYTE: u8 = 0xbd;
+    let min_mix = smallest_mix_change(wallet.relay_fee()).0;
+    let held = wallet.hold_outpoints();
+    let count = wallet
+        .store()
+        .view(|rtx| {
+            let mut r = rtx;
+            let (_, tip) = wallet.tx_store().main_chain_tip(&mut r)?;
+            let mut total = 0usize;
+            for &acct in accounts {
+                let inputs = wallet.find_eligible_outputs(&mut r, &held, acct, 2, tip)?;
+                total = total.saturating_add(
+                    inputs
+                        .iter()
+                        .filter(|inp| {
+                            inp.prev_out.value >= min_mix
+                                && inp.prev_out.pk_script.first().copied()
+                                    != Some(OP_SSTXCHANGE_BYTE)
+                        })
+                        .count(),
+                );
+            }
+            Ok::<usize, PurseAnyError>(total)
+        })
+        .unwrap_or(0);
+    drop(held);
+    count
+}
+
 fn run_mix_driver(
     ctx: Ctx,
     wallet: Arc<Wallet>,
@@ -3950,7 +4797,7 @@ fn run_mix_driver(
                 g.status_note = if wallet.locked() {
                     "Locked — unlock to mix".to_string()
                 } else {
-                    "Waiting for SPV sync".to_string()
+                    "Waiting for chain sync".to_string()
                 };
             }
             ping();
@@ -3960,15 +4807,31 @@ fn run_mix_driver(
             continue;
         }
 
-        let unmixed_spendable = wallet
-            .account_balance(unmixed_acct, 1)
-            .map(|b| b.spendable.0)
-            .unwrap_or(0);
-
-        if unmixed_spendable <= 0 {
+        let src_accts = mix_source_accounts(&wallet, unmixed_acct, mixed_acct);
+        let eligible_count = count_eligible_mix_outputs(&wallet, &src_accts);
+        if eligible_count == 0 {
+            let balances_0 = wallet.account_balances(0).unwrap_or_default();
+            let balances_2 = wallet.account_balances(2).unwrap_or_default();
+            let total_0: i64 = src_accts
+                .iter()
+                .filter_map(|&a| balances_0.iter().find(|b| b.account == a))
+                .map(|b| b.total.0)
+                .fold(0i64, i64::saturating_add);
+            let spendable_2: i64 = src_accts
+                .iter()
+                .filter_map(|&a| balances_2.iter().find(|b| b.account == a))
+                .map(|b| b.spendable.0)
+                .fold(0i64, i64::saturating_add);
             if let Ok(mut g) = mix_state.lock() {
                 g.stage = MixEpochStage::Queue;
-                g.status_note = "Watching unmixed account".to_string();
+                g.status_note = if total_0 > spendable_2 && total_0 > 0 {
+                    "Waiting for 2 block confirmations to mix".to_string()
+                } else if spendable_2 > 0 {
+                    let min_dcr = Atoms(smallest_mix_change(wallet.relay_fee()).0).format_precise();
+                    format!("Unmixed UTXOs below min CoinJoin size ({min_dcr} DCR)")
+                } else {
+                    "Watching unmixed & default accounts".to_string()
+                };
             }
             ping();
             if sleep_cancelable(&ctx, Duration::from_secs(5)) {
@@ -3977,29 +4840,76 @@ fn run_mix_driver(
             continue;
         }
 
+        let mixed_before = wallet
+            .account_balance(mixed_acct, 0)
+            .map(|b| b.total.0)
+            .unwrap_or(0);
+
         if let Ok(mut g) = mix_state.lock() {
             g.stage = MixEpochStage::MixRound;
-            g.status_note = "Mixing eligible outputs".to_string();
+            g.status_note = format!("Mixing {eligible_count} eligible UTXO(s) in current epoch");
         }
         ping();
 
-        match wallet.mix_account(&ctx, unmixed_acct, mixed_acct, INTERNAL_BRANCH) {
-            Ok(()) => {
-                if let Ok(mut g) = mix_state.lock() {
-                    g.stage = MixEpochStage::Broadcast;
-                    g.rounds_completed = g.rounds_completed.saturating_add(1);
-                    g.status_note = "Mix round broadcast".to_string();
-                }
-                ping();
+        let active_accts: Vec<u32> = src_accts
+            .into_iter()
+            .filter(|&acct| count_eligible_mix_outputs(&wallet, &[acct]) > 0)
+            .collect();
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        thread::scope(|scope| {
+            for acct in active_accts {
+                let w = Arc::clone(&wallet);
+                let c = ctx.clone();
+                let err_slot = &first_err;
+                let _ = thread::Builder::new()
+                    .name(format!("koban-mix-acct-{acct}"))
+                    .spawn_scoped(scope, move || {
+                        if let Err(err) = w.mix_account(&c, acct, mixed_acct, INTERNAL_BRANCH)
+                            && !c.is_done()
+                            && let Ok(mut slot) = err_slot.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(err.to_string());
+                        }
+                    });
             }
-            Err(_) if ctx.is_done() => return,
-            Err(_) => {
-                if let Ok(mut g) = mix_state.lock() {
-                    g.stage = MixEpochStage::Pairings;
-                    g.status_note = "Awaiting peers in next epoch".to_string();
-                }
-                ping();
+        });
+
+        if ctx.is_done() {
+            return;
+        }
+
+        let mixed_after = wallet
+            .account_balance(mixed_acct, 0)
+            .map(|b| b.total.0)
+            .unwrap_or(0);
+        let err_msg = first_err.into_inner().ok().flatten();
+
+        if mixed_after > mixed_before {
+            if let Ok(mut g) = mix_state.lock() {
+                g.stage = MixEpochStage::Broadcast;
+                g.rounds_completed = g.rounds_completed.saturating_add(1);
+                g.status_note = "Mix round broadcast".to_string();
             }
+            ping();
+        } else if let Some(es) = err_msg {
+            if let Ok(mut g) = mix_state.lock() {
+                g.stage = MixEpochStage::Pairings;
+                g.status_note = if es.contains("no connected peers") || es.contains("unreachable") {
+                    "Waiting for mixing-capable peers...".to_string()
+                } else if es.contains("mixing client is not running") {
+                    "Starting StakeShuffle client...".to_string()
+                } else {
+                    "Awaiting peer pairings in next 15m epoch".to_string()
+                };
+            }
+            ping();
+        } else {
+            if let Ok(mut g) = mix_state.lock() {
+                g.stage = MixEpochStage::Pairings;
+                g.status_note = "Awaiting peer pairings in next 15m epoch".to_string();
+            }
+            ping();
         }
 
         if sleep_cancelable(&ctx, Duration::from_secs(10)) {
@@ -4090,11 +5000,14 @@ where
     thread::Builder::new()
         .name("koban-rpc-sync".to_string())
         .spawn(move || {
+            let mixing_hook: Arc<dyn RpcMixingHook> =
+                Arc::new(WalletMixingHook::new(Arc::clone(&wallet)));
             rpc_sync_loop(
                 &ctx,
                 wallet,
                 make_opts,
                 move |syncer: &Arc<RpcSyncer>| {
+                    syncer.set_mixing_hook(Some(Arc::clone(&mixing_hook)));
                     syncer.set_callbacks(Some(build_rpc_callbacks(
                         Arc::clone(&sync_state),
                         on_update.clone(),
@@ -4370,6 +5283,34 @@ fn resolve_external_rpc_tls(rpc_addr: &str, cert_path: &str) -> Result<(Vec<u8>,
         return Err(format!("External RPC certificate file is empty: {trimmed}"));
     }
     Ok((ca, false))
+}
+
+fn sanitize_wallet_error(raw: &str) -> String {
+    let single_line: String = raw
+        .replace(":\n\t", ": ")
+        .replace("\n\t", ": ")
+        .replace(['\r', '\n'], " ");
+    let collapsed = single_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = collapsed.as_str();
+    for prefix in [
+        "wallet.NewUnsignedTransaction: ",
+        "wallet.SendOutputs: ",
+        "wallet.PublishTransaction: ",
+        "txauthor.NewUnsignedTransaction: ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+        }
+    }
+    for suffix in [
+        ": txauthor.NewUnsignedTransaction",
+        " txauthor.NewUnsignedTransaction",
+    ] {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            s = rest;
+        }
+    }
+    s.trim().to_string()
 }
 
 fn find_unmixed_account(ar: &AccountsResult) -> Option<u32> {
@@ -5055,6 +5996,181 @@ mod tests {
         assert_eq!(
             spent, expected,
             "FullNonMixed mode must sweep unmixed outputs only while leaving mixed outputs untouched"
+        );
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_spend_account_and_mix_sources_include_funded_default_account() {
+        let (dir, mut session, backend, mixed_acct, unmixed_acct) =
+            setup_consolidation_test_wallet("default-fallback");
+        // Mine funds exclusively into "default" (#0) while "mixed" (#1) and "unmixed" (#2) are empty.
+        let _ops = mine_test_credits(&session, &[(0, 0, 100_000_000)]);
+        // Advance 1 more empty block so account #0's output reaches 2 confirmations for mixing.
+        let _extra = mine_test_credits(&session, &[(0, 1, 50_000_000)]);
+
+        // StakeShuffle mix source accounts must include both `unmixed` and `default` (#0).
+        let mix_accts = mix_source_accounts(&session.wallet, unmixed_acct, mixed_acct);
+        assert!(mix_accts.contains(&unmixed_acct));
+        assert!(mix_accts.contains(&0));
+        assert!(
+            count_eligible_mix_outputs(&session.wallet, &mix_accts) >= 1,
+            "funded default (#0) outputs must be detected as eligible for StakeShuffle mixing"
+        );
+
+        // Even when auto_mix_enabled is true and "mixed" exists with 0 DCR,
+        // default_spend_account must fall back to funded "default" (#0).
+        session.auto_mix_enabled = true;
+        let (acct_idx, acct_name) = session.default_spend_account();
+        assert_eq!(acct_idx, 0);
+        assert_eq!(acct_name, "default");
+        assert_eq!(session.snapshot().default_send_account, 0);
+
+        let recip = session
+            .wallet
+            .address_at_idx(0, 0, 5)
+            .expect("derive recipient")
+            .to_string();
+        let preview = session
+            .preview_send(&recip, "0.25")
+            .expect("preview_send should spend from funded default account");
+        assert_eq!(preview.source_account, 0);
+        assert_eq!(preview.source_account_name, "default");
+
+        let sent = session
+            .send_dcr(&recip, "0.25")
+            .expect("send_dcr should succeed from funded default account");
+        assert!(sent.contains("from default"));
+        assert_eq!(backend.published().len(), 1);
+
+        // Once "mixed" holds confirmed spendable funds while auto_mix_enabled is true,
+        // default_spend_account prefers "mixed".
+        let _mixed_ops = mine_test_credits(&session, &[(mixed_acct, 0, 67_108_864)]);
+        let (pref_idx, pref_name) = session.default_spend_account();
+        assert_eq!(pref_idx, mixed_acct);
+        assert_eq!(pref_name, "mixed");
+
+        // Turning auto_mix_enabled off prefers "default" (#0) again.
+        session.auto_mix_enabled = false;
+        let (off_idx, off_name) = session.default_spend_account();
+        assert_eq!(off_idx, 0);
+        assert_eq!(off_name, "default");
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_sendable_and_sweep_send_spend_full_balance_minus_exact_fee() {
+        let (dir, session, backend, _mixed_acct, unmixed_acct) =
+            setup_consolidation_test_wallet("max-sweep");
+        let funded_atoms = 100_000_000i64; // 1.00000000 DCR
+        let _ops = mine_test_credits(&session, &[(unmixed_acct, 0, funded_atoms)]);
+
+        let recip = session
+            .wallet
+            .address_at_idx(0, 0, 6)
+            .expect("derive recipient")
+            .to_string();
+
+        // 1. Exact max sendable with no OP_RETURN.
+        let (max_atoms, fee_atoms, acct_name) = session
+            .max_sendable_amount(Some(unmixed_acct), &recip, "")
+            .expect("max_sendable_amount should succeed");
+        assert_eq!(acct_name, "unmixed");
+        assert!(fee_atoms.0 > 0);
+        assert_eq!(
+            max_atoms.0 + fee_atoms.0,
+            funded_atoms,
+            "1-output sweep max + exact fee must equal total funded atoms"
+        );
+
+        // 2. Preview and hardware sign request for exact max sweep must succeed
+        // and mark change_derivation = None so hardware screens verify the recipient.
+        let max_input = max_atoms.format_input();
+        let preview = session
+            .preview_send_from_account(&recip, &max_input, "", Some(unmixed_acct))
+            .expect("preview of exact max sweep should succeed");
+        assert_eq!(preview.amount, max_atoms);
+        assert_eq!(preview.estimated_fee, fee_atoms);
+
+        let (_hw_tx, hw_req, hw_acct, hw_amt) = session
+            .build_hardware_sign_request_from_account(&recip, &max_input, "", Some(unmixed_acct))
+            .expect("hardware sweep build should succeed");
+        assert_eq!(hw_acct, "unmixed");
+        assert_eq!(hw_amt, max_atoms);
+        assert_eq!(hw_req.outputs.len(), 1);
+        assert!(
+            hw_req.outputs[0].change_derivation.is_none(),
+            "swept recipient output must never be tagged as internal wallet change"
+        );
+
+        // 3. Exact max sendable with OP_RETURN reserves the extra OP_RETURN bytes and broadcasts cleanly.
+        let op_hex = "6b6f62616e2d7377656570";
+        let (max_op, fee_op, _) = session
+            .max_sendable_amount(Some(unmixed_acct), &recip, op_hex)
+            .expect("max_sendable_amount with OP_RETURN should succeed");
+        assert!(fee_op.0 > fee_atoms.0);
+        assert_eq!(max_op.0 + fee_op.0, funded_atoms);
+
+        let msg = session
+            .send_dcr_from_account(&recip, &max_op.format_input(), op_hex, Some(unmixed_acct))
+            .expect("exact max sweep send with OP_RETURN should broadcast");
+        assert!(msg.contains("with OP_RETURN from unmixed"));
+        let published = backend.published();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0][0].tx_out.len(), 2);
+        assert_eq!(published[0][0].tx_out[0].value, max_op.0);
+        assert_eq!(published[0][0].tx_out[1].value, 0);
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insufficient_balance_diagnostics_and_log_paths_are_clear() {
+        let (dir, mut session, _backend, mixed_acct, unmixed_acct) =
+            setup_consolidation_test_wallet("send-diag");
+        let _ops = mine_test_credits(&session, &[(unmixed_acct, 0, 100_000_000)]);
+
+        let recip = session
+            .wallet
+            .address_at_idx(0, 0, 7)
+            .expect("derive recipient")
+            .to_string();
+
+        // Trying to send full 1.00 DCR without subtracting fee suggests clicking Max.
+        let full_err = session
+            .preview_send_from_account(&recip, "1.0", "", Some(unmixed_acct))
+            .unwrap_err();
+        assert!(
+            full_err.contains("network fee") && full_err.contains("click Max"),
+            "unexpected full-balance error: {full_err}"
+        );
+        assert!(
+            !full_err.contains('\n') && !full_err.contains("NewUnsignedTransaction"),
+            "error must be single-line and sanitized: {full_err}"
+        );
+
+        // Explicitly choosing empty "mixed" account points to funded "unmixed" account.
+        let empty_err = session
+            .preview_send_from_account(&recip, "0.5", "", Some(mixed_acct))
+            .unwrap_err();
+        assert!(
+            empty_err.contains("unmixed") && empty_err.contains("From Account"),
+            "unexpected empty-account error: {empty_err}"
+        );
+        assert!(!empty_err.contains('\n'));
+
+        // Log file path helper and diagnostic_logs expose the rotating log location.
+        let expected_log = log_file_path(&dir);
+        assert!(expected_log.ends_with(Path::new("logs").join("dcr-koban.log")));
+        let diag = session.diagnostic_logs();
+        assert!(
+            diag.iter().any(|l| l.starts_with("[log] ")),
+            "diagnostic_logs must report persistent log path: {diag:?}"
         );
 
         drop(session);

@@ -19,6 +19,7 @@ export component ToolsView inherits ScrollView {
     callback change-passphrase(string, string, string);
     callback optimize-utxos(int);
     callback refresh-logs();
+    callback copy-logs();
 
     in-out property <int> consolidation-mode: 0;
     in-out property <bool> confirm-link-addresses: false;
@@ -317,11 +318,20 @@ export component ToolsView inherits ScrollView {
                         Text { text: "Network & Node Diagnostics"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
                         Text { text: "Live status and recent log lines from SPV, embedded Arti Tor, and managed dcroxide."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                     }
-                    KobanButton {
-                        label: "Refresh Logs";
-                        variant: 1;
-                        compact: true;
-                        clicked => { root.refresh-logs(); }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        KobanButton {
+                            label: "Copy Logs";
+                            variant: 2;
+                            compact: true;
+                            clicked => { root.copy-logs(); }
+                        }
+                        KobanButton {
+                            label: "Refresh Logs";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.refresh-logs(); }
+                        }
                     }
                 }
 

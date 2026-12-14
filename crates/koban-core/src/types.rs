@@ -119,6 +119,29 @@ impl Atoms {
         }
     }
 
+    /// Formats the exact DCR quantity for numeric input boxes without thousands
+    /// separators, trimming trailing fractional zeros while keeping at least 2
+    /// decimal places (lossless round-trip with [`Atoms::parse_dcr`]).
+    #[must_use]
+    pub fn format_input(self) -> String {
+        let neg = self.0 < 0;
+        let abs = self.0.unsigned_abs();
+        let whole = abs / (ATOMS_PER_DCR as u64);
+        let frac = abs % (ATOMS_PER_DCR as u64);
+        let full_frac = format!("{frac:08}");
+        let trimmed = full_frac.trim_end_matches('0');
+        let frac_str = if trimmed.len() <= 2 {
+            &full_frac[..2]
+        } else {
+            trimmed
+        };
+        if neg {
+            format!("-{whole}.{frac_str}")
+        } else {
+            format!("{whole}.{frac_str}")
+        }
+    }
+
     /// Formats the quantity with thousands separators and at least 4 decimal
     /// places, preserving all non-zero digits down to the 8th decimal place.
     #[must_use]
@@ -1267,6 +1290,8 @@ pub struct WalletSnapshot {
     pub dcrtime_server: String,
     /// Last verified `.redb` backup summary.
     pub last_backup_label: String,
+    /// Recommended default BIP-44 source account index for spending.
+    pub default_send_account: u32,
 }
 
 impl WalletSnapshot {
@@ -1315,6 +1340,21 @@ mod tests {
         assert_eq!(Atoms(123_456_789).format_precise(), "1.23456789");
         assert_eq!(Atoms(2_540).format_precise(), "0.0000254");
         assert_eq!(Atoms(125_000_000_000).format_precise(), "1,250.0000");
+
+        for (atoms, expected) in [
+            (0, "0.00"),
+            (500, "0.000005"),
+            (2_540, "0.0000254"),
+            (49_997_470, "0.4999747"),
+            (100_000_000, "1.00"),
+            (125_000_000_000, "1250.00"),
+        ] {
+            let a = Atoms(atoms);
+            let formatted = a.format_input();
+            assert_eq!(formatted, expected);
+            assert!(!formatted.contains(','));
+            assert_eq!(Atoms::parse_dcr(&formatted).unwrap(), a);
+        }
     }
 
     #[test]

@@ -4,13 +4,18 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
-import { TxRow } from "../types.slint";
+import { TxRow, AccountRow } from "../types.slint";
 import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip } from "../components.slint";
 
 export component TransactionsView inherits ScrollView {
     in property <string> receive-address;
     in property <image> receive-qr;
     in property <string> spendable-short;
+    in property <[AccountRow]> send-accounts;
+    in-out property <int> selected-send-account: -1;
+    in property <string> send-account-name: "default";
+    in property <string> send-account-spendable: "0.0000";
+    in property <bool> send-account-is-mixed: false;
     in property <bool> auto-mix-active: true;
     in property <bool> hide-balances: false;
     in property <bool> strict-privacy: false;
@@ -19,6 +24,8 @@ export component TransactionsView inherits ScrollView {
     in property <[TxRow]> transactions;
 
     callback preview-send(string, string, string);
+    callback select-send-account(int);
+    callback fill-max-send(string, string);
     callback new-receive-address();
     callback copy-address();
     callback verify-receive-on-device();
@@ -60,9 +67,26 @@ export component TransactionsView inherits ScrollView {
                         alignment: space-between;
                         Text { text: "Send DCR"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
                         KobanPill {
-                            label: auto-mix-active ? "Private Spend (Mixed)" : "Default Account";
-                            tone: auto-mix-active ? 2 : 0;
+                            label: send-account-is-mixed ? "Private Spend (Mixed)" : ("Account: " + send-account-name);
+                            tone: send-account-is-mixed ? 2 : (auto-mix-active ? 1 : 0);
                             show-dot: true;
+                        }
+                    }
+
+                    if send-accounts.length > 1 : VerticalLayout {
+                        spacing: 6px;
+                        Text { text: "From Account"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                        Flickable {
+                            height: 33px;
+                            acct-chips := HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                for acct in root.send-accounts : FilterChip {
+                                    label: root.hide-balances ? acct.name : (acct.name + " · " + acct.spendable-label);
+                                    active: acct.index == root.selected-send-account;
+                                    clicked => { root.select-send-account(acct.index); }
+                                }
+                            }
                         }
                     }
 
@@ -82,7 +106,9 @@ export component TransactionsView inherits ScrollView {
                             alignment: space-between;
                             Text { text: "Amount (DCR)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                             Text {
-                                text: hide-balances ? "Available: ••••" : ("Available: " + spendable-short + " DCR");
+                                text: hide-balances
+                                    ? "Available: ••••"
+                                    : ("Available (" + send-account-name + "): " + send-account-spendable + " DCR");
                                 color: Theme.text-muted;
                                 font-size: 12px;
                             }
@@ -98,7 +124,7 @@ export component TransactionsView inherits ScrollView {
                             KobanButton {
                                 label: "Max";
                                 variant: 1;
-                                clicked => { root.amount-input = root.spendable-short; }
+                                clicked => { root.fill-max-send(root.recipient-input, root.op-return-input); }
                             }
                         }
                     }
@@ -119,9 +145,9 @@ export component TransactionsView inherits ScrollView {
                                 spacing: 12px;
                                 Text {
                                     horizontal-stretch: 1;
-                                    text: auto-mix-active
+                                    text: send-account-is-mixed
                                         ? "Spending from Mixed (Private) · Live fee preview before broadcast"
-                                        : "Spending from Default · Live fee preview before broadcast";
+                                        : ("Spending from " + send-account-name + " · Live fee preview before broadcast");
                                     color: Theme.text-secondary;
                                     font-size: 12px;
                                     wrap: word-wrap;

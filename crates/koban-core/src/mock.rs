@@ -420,6 +420,7 @@ impl MockWalletEngine {
             timestamps: Self::seed_demo_timestamps(),
             dcrtime_server: DCRTIME_MAINNET_HOST.to_string(),
             last_backup_label: "Verified today · BLAKE-256 OK".to_string(),
+            default_send_account: 1,
         };
 
         Self {
@@ -485,6 +486,83 @@ impl MockWalletEngine {
         amount_str: &str,
         op_return_raw: &str,
     ) -> Result<String, String> {
+        self.send_dcr_from_account(recipient, amount_str, op_return_raw, None)
+    }
+
+    fn resolve_demo_spend_account(
+        &self,
+        source_account: Option<u32>,
+    ) -> Result<(u32, String, Atoms), String> {
+        if let Some(idx) = source_account {
+            let Some(acct) = self.snapshot.accounts.iter().find(|a| a.index == idx) else {
+                return Err(format!("Account #{idx} does not exist"));
+            };
+            return Ok((acct.index, acct.name.clone(), acct.spendable));
+        }
+        let pref = if self.snapshot.mix.enabled {
+            self.snapshot
+                .accounts
+                .iter()
+                .find(|a| a.role == AccountRole::Mixed && a.spendable.0 > 0)
+        } else {
+            self.snapshot
+                .accounts
+                .iter()
+                .find(|a| a.index == 0 && a.spendable.0 > 0)
+                .or_else(|| {
+                    self.snapshot
+                        .accounts
+                        .iter()
+                        .find(|a| a.role == AccountRole::Unmixed && a.spendable.0 > 0)
+                })
+        }
+        .or_else(|| self.snapshot.accounts.iter().find(|a| a.spendable.0 > 0))
+        .or_else(|| self.snapshot.accounts.first());
+        match pref {
+            Some(a) => Ok((a.index, a.name.clone(), a.spendable)),
+            None => Ok((0, "default".to_string(), self.snapshot.balances.spendable)),
+        }
+    }
+
+    /// Computes the exact maximum spendable DCR amount after network fee in Demo Mode.
+    ///
+    /// # Errors
+    /// Returns an error if the `OP_RETURN` hex is invalid or the chosen account
+    /// has insufficient spendable funds to cover the network fee.
+    pub fn max_sendable_amount(
+        &self,
+        source_account: Option<u32>,
+        recipient_raw: &str,
+        op_return_raw: &str,
+    ) -> Result<(Atoms, Atoms, String), String> {
+        let parsed = crate::parse_decred_uri(recipient_raw);
+        let op_return =
+            crate::resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
+        let extra_fee = op_return
+            .as_ref()
+            .map_or(0, |d| ((12 + d.len()) as i64) * 10);
+        let fee = Atoms(12_000 + extra_fee);
+        let (_, acct_name, spendable) = self.resolve_demo_spend_account(source_account)?;
+        let max_val = spendable.0.saturating_sub(fee.0);
+        if max_val <= 0 {
+            return Err(format!(
+                "Account \"{acct_name}\" has no confirmed spendable funds above the network fee"
+            ));
+        }
+        Ok((Atoms(max_val), fee, acct_name))
+    }
+
+    /// Simulates sending DCR from a specific source account with an optional `OP_RETURN`.
+    ///
+    /// # Errors
+    /// Returns a user-facing validation error if locked, invalid, or insufficient balance.
+    pub fn send_dcr_from_account(
+        &mut self,
+        recipient: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        source_account: Option<u32>,
+    ) -> Result<String, String> {
         if self.snapshot.locked {
             return Err("Unlock wallet before sending DCR".to_string());
         }
@@ -507,13 +585,27 @@ impl MockWalletEngine {
             .as_ref()
             .map_or(0, |d| ((12 + d.len()) as i64) * 10);
         let fee = Atoms(12_000 + extra_fee);
+        let (acct_idx, acct_name, acct_spendable) =
+            self.resolve_demo_spend_account(source_account)?;
         let total_needed = amount.0.saturating_add(fee.0);
-        if total_needed > self.snapshot.balances.spendable.0 {
-            return Err("Insufficient spendable balance".to_string());
+        if total_needed > acct_spendable.0 {
+            let max_send = acct_spendable.0.saturating_sub(fee.0);
+            if max_send > 0 && amount.0 <= acct_spendable.0 {
+                return Err(format!(
+                    "Insufficient balance in \"{acct_name}\" after {} DCR network fee — max sendable is {} DCR (click Max)",
+                    fee.format_precise(),
+                    Atoms(max_send).format_precise()
+                ));
+            }
+            return Err(format!(
+                "Insufficient spendable balance in \"{acct_name}\" ({} DCR available)",
+                acct_spendable.format_precise()
+            ));
         }
 
-        self.snapshot.balances.spendable.0 -= total_needed;
-        if self.snapshot.mix.enabled {
+        self.snapshot.balances.spendable.0 =
+            (self.snapshot.balances.spendable.0 - total_needed).max(0);
+        if acct_name.eq_ignore_ascii_case("mixed") {
             self.snapshot.balances.mixed.0 = (self.snapshot.balances.mixed.0 - total_needed).max(0);
         } else {
             self.snapshot.balances.unmixed.0 =
@@ -523,7 +615,7 @@ impl MockWalletEngine {
             .snapshot
             .accounts
             .iter_mut()
-            .find(|a| a.role == AccountRole::Mixed)
+            .find(|a| a.index == acct_idx)
         {
             acct.spendable.0 = (acct.spendable.0 - total_needed).max(0);
             acct.total.0 = (acct.total.0 - total_needed).max(0);
@@ -549,11 +641,6 @@ impl MockWalletEngine {
             None => short_recip,
         };
         let short_txid = format!("a{:03x}...{:04x}", self.tx_counter, self.tx_counter * 17);
-        let account = if self.snapshot.mix.enabled {
-            "Mixed"
-        } else {
-            "Default"
-        };
         self.snapshot.transactions.insert(
             0,
             TxRecord {
@@ -563,7 +650,7 @@ impl MockWalletEngine {
                 amount: Atoms(-amount.0),
                 fee,
                 timestamp: "Just now".to_string(),
-                account: account.to_string(),
+                account: acct_name.clone(),
                 confirmations: 0,
                 block_height: None,
                 counterparty,
@@ -571,13 +658,13 @@ impl MockWalletEngine {
         );
         if op_return.is_some() {
             Ok(format!(
-                "Broadcast {} DCR with OP_RETURN from {account} ({short_txid})",
-                amount.format_short()
+                "Broadcast {} DCR with OP_RETURN from {acct_name} ({short_txid})",
+                amount.format_input()
             ))
         } else {
             Ok(format!(
-                "Broadcast {} DCR from {account} ({short_txid})",
-                amount.format_short()
+                "Broadcast {} DCR from {acct_name} ({short_txid})",
+                amount.format_input()
             ))
         }
     }
@@ -585,6 +672,9 @@ impl MockWalletEngine {
     /// Toggles automatic StakeShuffle privacy mixing.
     pub fn toggle_auto_mix(&mut self) -> &'static str {
         self.snapshot.mix.enabled = !self.snapshot.mix.enabled;
+        if let Ok((acct_idx, _, _)) = self.resolve_demo_spend_account(None) {
+            self.snapshot.default_send_account = acct_idx;
+        }
         if self.snapshot.mix.enabled {
             self.snapshot.mix.paused = false;
             "Automatic StakeShuffle privacy enabled"
@@ -958,6 +1048,20 @@ impl MockWalletEngine {
         amount_str: &str,
         op_return_raw: &str,
     ) -> Result<crate::SendPreview, String> {
+        self.preview_send_from_account(recipient, amount_str, op_return_raw, None)
+    }
+
+    /// Builds a send preview from `source_account` (or smart default when `None`).
+    ///
+    /// # Errors
+    /// Returns a validation error if locked, address/`OP_RETURN` invalid, or insufficient balance.
+    pub fn preview_send_from_account(
+        &self,
+        recipient: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        source_account: Option<u32>,
+    ) -> Result<crate::SendPreview, String> {
         if self.snapshot.locked {
             return Err("Unlock wallet before sending DCR".to_string());
         }
@@ -979,14 +1083,22 @@ impl MockWalletEngine {
             .as_ref()
             .map_or(0, |d| ((12 + d.len()) as i64) * 10);
         let fee = Atoms(12_000 + extra_fee);
-        if amount.0.saturating_add(fee.0) > self.snapshot.balances.spendable.0 {
-            return Err("Insufficient spendable balance".to_string());
+        let (source_account, source_account_name, acct_spendable) =
+            self.resolve_demo_spend_account(source_account)?;
+        if amount.0.saturating_add(fee.0) > acct_spendable.0 {
+            let max_send = acct_spendable.0.saturating_sub(fee.0);
+            if max_send > 0 && amount.0 <= acct_spendable.0 {
+                return Err(format!(
+                    "Insufficient balance in \"{source_account_name}\" after {} DCR network fee — max sendable is {} DCR (click Max)",
+                    fee.format_precise(),
+                    Atoms(max_send).format_precise()
+                ));
+            }
+            return Err(format!(
+                "Insufficient spendable balance in \"{source_account_name}\" ({} DCR available)",
+                acct_spendable.format_precise()
+            ));
         }
-        let (source_account, source_account_name) = if self.snapshot.mix.enabled {
-            (1, "mixed".to_string())
-        } else {
-            (0, "default".to_string())
-        };
         Ok(crate::SendPreview {
             recipient: parsed.address,
             amount,

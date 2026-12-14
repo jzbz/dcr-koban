@@ -62,6 +62,7 @@ struct AppState {
 impl AppState {
     fn new(spv_notify_tx: Sender<()>, pending_payment_uri: Option<String>) -> Self {
         let data_dir = WalletRegistry::default_data_dir();
+        let _ = koban_core::init_persistent_logging(&data_dir);
         let settings = AppSettings::load(&data_dir);
         let registry = WalletRegistry::new(data_dir);
         let wallets = registry.list_wallets();
@@ -340,6 +341,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 }
                 w.set_has_active_wallet(true);
                 w.set_launcher_error(SharedString::new());
+                w.set_send_source_account(-1);
                 w.set_show_launcher(false);
                 if !apply_pending_payment_uri(&w, &mut s) {
                     show_toast(&w, "Interactive Demo loaded (mock data)", false);
@@ -376,6 +378,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         }
                         w.set_has_active_wallet(true);
                         w.set_launcher_error(SharedString::new());
+                        w.set_send_source_account(-1);
                         w.set_show_launcher(false);
                         let loaded_uri = apply_pending_payment_uri(&w, &mut s);
                         if let Some(err) = start_err {
@@ -513,7 +516,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             }
                             w.set_has_active_wallet(true);
                             w.set_launcher_error(SharedString::new());
-                            w.set_show_launcher(false);
+                            w.set_send_source_account(-1);
+                w.set_show_launcher(false);
                             let loaded_uri = apply_pending_payment_uri(&w, &mut s);
                             if let Some(err) = start_err {
                                 show_toast(
@@ -601,6 +605,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             }
                             w.set_has_active_wallet(true);
                             w.set_launcher_error(SharedString::new());
+                            w.set_send_source_account(-1);
                             w.set_show_launcher(false);
                             let loaded_uri = apply_pending_payment_uri(&w, &mut s);
                             if let Some(err) = start_err {
@@ -658,7 +663,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         }
                         w.set_has_active_wallet(true);
                         w.set_launcher_error(SharedString::new());
-                        w.set_show_launcher(false);
+                        w.set_send_source_account(-1);
+                w.set_show_launcher(false);
                         if let Some(err) = start_err {
                             show_toast(
                                 &w,
@@ -768,6 +774,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         }
                         w.set_has_active_wallet(true);
                         w.set_launcher_error(SharedString::new());
+                        w.set_send_source_account(-1);
                         w.set_show_launcher(false);
                         let loaded_uri = apply_pending_payment_uri(&w, &mut s);
                         if let Some(err) = start_err {
@@ -924,6 +931,62 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
+    // Select Source Account for Send DCR
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_select_send_account(move |acct_idx| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            w.set_send_source_account(acct_idx);
+            if let Some(snap) = s.snapshot() {
+                sync_ui(&w, &snap, &mut s);
+            }
+        });
+    }
+
+    // Fill Exact Fee-Subtracted Max Sendable DCR for Active Source Account
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_fill_max_send(move |addr, op_ret| {
+            let s = st.borrow();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let src = {
+                let idx = w.get_send_source_account();
+                (idx >= 0).then_some(idx as u32)
+            };
+            let res = match &s.backend {
+                ActiveBackend::Demo(mock) => {
+                    mock.max_sendable_amount(src, addr.as_str(), op_ret.as_str())
+                }
+                ActiveBackend::Live(live) => {
+                    live.max_sendable_amount(src, addr.as_str(), op_ret.as_str())
+                }
+                ActiveBackend::None => return,
+            };
+            match res {
+                Ok((max_atoms, fee_atoms, acct_name)) => {
+                    w.set_send_amount_input(max_atoms.format_input().into());
+                    show_toast(
+                        &w,
+                        &format!(
+                            "Max from {acct_name}: {} DCR (after {} DCR network fee)",
+                            max_atoms.format_precise(),
+                            fee_atoms.format_precise()
+                        ),
+                        false,
+                    );
+                }
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+
     // Preview Send -> Opens Confirm Send Modal with exact estimated fee
     {
         let ui_weak = ui.as_weak();
@@ -933,13 +996,23 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            let src = {
+                let idx = w.get_send_source_account();
+                (idx >= 0).then_some(idx as u32)
+            };
             let preview_res = match &s.backend {
-                ActiveBackend::Demo(mock) => {
-                    mock.preview_send_with_op_return(addr.as_str(), amt.as_str(), op_ret.as_str())
-                }
-                ActiveBackend::Live(live) => {
-                    live.preview_send_with_op_return(addr.as_str(), amt.as_str(), op_ret.as_str())
-                }
+                ActiveBackend::Demo(mock) => mock.preview_send_from_account(
+                    addr.as_str(),
+                    amt.as_str(),
+                    op_ret.as_str(),
+                    src,
+                ),
+                ActiveBackend::Live(live) => live.preview_send_from_account(
+                    addr.as_str(),
+                    amt.as_str(),
+                    op_ret.as_str(),
+                    src,
+                ),
                 ActiveBackend::None => return,
             };
             match preview_res {
@@ -977,22 +1050,24 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             let op_hex = preview.op_return_hex.as_deref().unwrap_or("");
+            let src_acct = Some(preview.source_account);
             let res = match &mut s.backend {
                 ActiveBackend::Demo(mock) => {
-                    mock.send_dcr_with_op_return(&preview.recipient, &amt_str, op_hex)
+                    mock.send_dcr_from_account(&preview.recipient, &amt_str, op_hex, src_acct)
                 }
                 ActiveBackend::Live(live) if live.is_hardware_wallet() => {
                     connect_matching_hardware(live.hardware_vendor()).and_then(|dev| {
-                        live.send_dcr_hardware_with_op_return(
+                        live.send_dcr_hardware_from_account(
                             &preview.recipient,
                             &amt_str,
                             op_hex,
+                            src_acct,
                             dev.as_ref(),
                         )
                     })
                 }
                 ActiveBackend::Live(live) => {
-                    live.send_dcr_with_op_return(&preview.recipient, &amt_str, op_hex)
+                    live.send_dcr_from_account(&preview.recipient, &amt_str, op_hex, src_acct)
                 }
                 ActiveBackend::None => return,
             };
@@ -2753,15 +2828,44 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                 name: a.name.clone().into(),
                 role_label: role_label.into(),
                 role_code,
-                total_label: format!("{} DCR", a.total.format_short()).into(),
-                spendable_label: format!("{} DCR", a.spendable.format_short()).into(),
+                total_label: format!("{} DCR", a.total.format_precise()).into(),
+                spendable_label: format!("{} DCR", a.spendable.format_precise()).into(),
                 xpub_preview: a.xpub_preview.clone().into(),
                 xpub_full: a.xpub_full.clone().into(),
                 hidden: a.hidden,
             }
         })
         .collect();
+    let send_acct_rows: Vec<AccountRow> = acct_rows
+        .iter()
+        .filter(|a| !a.hidden && !a.name.as_str().eq_ignore_ascii_case("voting"))
+        .cloned()
+        .collect();
     ui.set_accounts(ModelRc::new(VecModel::from(acct_rows)));
+    ui.set_send_accounts(ModelRc::new(VecModel::from(send_acct_rows)));
+
+    // Resolve active Send source account (defaulting to snap.default_send_account)
+    let cur_send_acct = ui.get_send_source_account();
+    let valid_cur = cur_send_acct >= 0
+        && snap.accounts.iter().any(|a| {
+            !a.hidden && !a.name.eq_ignore_ascii_case("voting") && a.index == cur_send_acct as u32
+        });
+    let active_send_idx = if valid_cur {
+        cur_send_acct as u32
+    } else {
+        let fallback = snap.default_send_account;
+        ui.set_send_source_account(fallback as i32);
+        fallback
+    };
+    if let Some(active_acct) = snap.accounts.iter().find(|a| a.index == active_send_idx) {
+        ui.set_send_account_name(active_acct.name.clone().into());
+        ui.set_send_account_spendable(active_acct.spendable.format_precise().into());
+        ui.set_send_account_is_mixed(active_acct.name.eq_ignore_ascii_case("mixed"));
+    } else {
+        ui.set_send_account_name("default".into());
+        ui.set_send_account_spendable(snap.balances.spendable.format_precise().into());
+        ui.set_send_account_is_mixed(false);
+    }
 
     // dcrtime Timestamps model
     ui.set_dcrtime_server(snap.dcrtime_server.clone().into());
@@ -3260,6 +3364,33 @@ mod tests {
             app.contains("callback optimize-utxos(int)")
                 && app.contains("optimize-utxos(mode) => { root.optimize-utxos(mode); }"),
             "MainWindow must forward optimize-utxos(int) from ToolsView"
+        );
+    }
+
+    #[test]
+    fn send_account_picker_max_sweep_copy_logs_and_wrapped_toast_are_wired() {
+        let txs = include_str!("../../koban-ui/ui/views/transactions.slint");
+        assert!(
+            txs.contains("From Account")
+                && txs.contains("in property <[AccountRow]> send-accounts")
+                && txs.contains("callback select-send-account(int)")
+                && txs.contains("callback fill-max-send(string, string)"),
+            "TransactionsView must wire From Account selector and fee-subtracted Max callback"
+        );
+        let tools = include_str!("../../koban-ui/ui/views/tools.slint");
+        assert!(
+            tools.contains("callback copy-logs()") && tools.contains("label: \"Copy Logs\""),
+            "ToolsView must expose Copy Logs button"
+        );
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        let toast_section = app
+            .split("toast-row := HorizontalLayout")
+            .nth(1)
+            .expect("toast-row in app.slint");
+        assert!(
+            toast_section.contains("wrap: word-wrap;")
+                && !toast_section.contains("overflow: elide;"),
+            "Toast overlay must wrap multi-clause error messages instead of eliding"
         );
     }
 }

@@ -26,7 +26,7 @@ pub use koban_services::dcrtime::{
     HashedTarget, normalize_sha256_hex, resolve_target_digest, short_hex_id,
 };
 pub use mock::MockWalletEngine;
-pub use session::PurseSession;
+pub use session::{PurseSession, init_persistent_logging, log_file_path};
 pub use settings::AppSettings;
 pub use types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
