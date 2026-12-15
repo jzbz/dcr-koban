@@ -11,7 +11,7 @@ A pure-Rust, Slint-powered desktop wallet for [Decred](https://decred.org), buil
 - **Modern seed & recovery ergonomics:** Defaults to **24-word BIP-39 recovery seeds** (SLIP-0044 `m/44'/42'/0'`, compatible with Trezor, Ledger, and `paper.dcr.pw`) with optional BIP-39 passphrases and **33-word Decred PGP seeds** under Advanced, displayed in 3 numbered columns, plus flexible wallet restore birthdays accepting either a block height or `YYYY-MM-DD` date with automatic safety lookbacks.
 - **Automation-first defaults:** Zero-config SPV out of the box, one-click automatic StakeShuffle privacy routing, single-input Liquid Reserve auto-staking with automatic healthy low-fee VSP selection, and one-click verified live `.redb` backups.
 - **Built-in Tor & SOCKS5 privacy:** Choose between Direct, one-click built-in Tor via **Arti**, or an external SOCKS5 proxy with per-circuit stream isolation and fail-closed clearnet-leak protection.
-- **Native Rust aesthetics & speed:** Dual Polished Glass themes (**Obsidian & Koban Gold** dark mode and **Washi & Ink** light mode) rendered with Slint's GPU-accelerated `femtovg` backend (with software fallback), HiDPI SVG vector indicators and gauges, and keyboard navigation (`Ctrl`/`Cmd`+`1`–`9` and `Escape`).
+- **Native Rust aesthetics & speed:** Three Polished Glass themes (**Obsidian & Koban Gold** dark mode, **Washi & Ink** light mode, and **Decred Blue**) rendered with Slint's GPU-accelerated `femtovg` backend (with software fallback), a collapsible floating navigation rail (`Ctrl`/`Cmd`+`B`), a `Ctrl`/`Cmd`+`K` Quick Actions command palette, branded `EcLevel::H` Receive QR PNG/SVG export, HiDPI SVG vector indicators and gauges, and keyboard navigation (`Ctrl`/`Cmd`+`1`–`9` and `Escape`).
 
 ## Workspace Crates
 
