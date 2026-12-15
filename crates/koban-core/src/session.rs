@@ -556,7 +556,7 @@ impl PurseSession {
         ));
         let wallet = loader
             .open_existing_wallet(INSECURE_PUB_PASSPHRASE.as_bytes())
-            .map_err(|err| format!("Failed to open wallet \"{}\": {err}", entry.name))?;
+            .map_err(|err| format_wallet_open_error(&entry.name, &err))?;
         Ok(Self::finish_open(
             entry, params, loader, wallet, start_spv, on_update,
         ))
@@ -4702,6 +4702,21 @@ impl Drop for PurseSession {
     }
 }
 
+fn format_wallet_open_error(name: &str, err: &dyn std::fmt::Display) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("database already open")
+        || lower.contains("cannot acquire lock")
+        || lower.contains("already locked")
+    {
+        format!(
+            "Wallet \"{name}\" is already open in another Decred Koban window. Close the other instance first, then click Open."
+        )
+    } else {
+        format!("Failed to open wallet \"{name}\": {raw}")
+    }
+}
+
 fn hex_encode_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -6205,6 +6220,49 @@ mod tests {
         );
 
         drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_existing_reports_friendly_error_when_wallet_db_is_locked() {
+        let dir = std::env::temp_dir().join(format!(
+            "koban-db-lock-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().expect("generate seed");
+        let first = PurseSession::create_new(
+            &registry,
+            "Locked Main Vault",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"lock-check-pass",
+            false,
+            None,
+        )
+        .expect("create first wallet session");
+
+        let entry = first.entry().clone();
+        let err = match PurseSession::open_existing(entry.clone(), false, None) {
+            Ok(_) => panic!("second open while first session holds redb lock must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("already open in another Decred Koban window")
+                && err.contains("Locked Main Vault"),
+            "expected friendly DB lock message, got: {err}"
+        );
+
+        // Once the first instance closes, reopening succeeds cleanly.
+        drop(first);
+        let reopened = PurseSession::open_existing(entry, false, None)
+            .expect("reopen succeeds after first session drops lock");
+        assert_eq!(reopened.entry().name, "Locked Main Vault");
+        drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }
 }

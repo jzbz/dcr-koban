@@ -32,6 +32,8 @@ pub struct AppSettings {
     pub external_rpc_user: String,
     /// Optional path to external `rpc.cert` PEM file.
     pub external_rpc_cert_path: String,
+    /// Last active real wallet `<network>/<slug>` identifier to reopen on launch.
+    pub last_wallet: String,
 }
 
 impl Default for AppSettings {
@@ -47,6 +49,7 @@ impl Default for AppSettings {
             external_rpc_addr: "127.0.0.1:9109".to_string(),
             external_rpc_user: String::new(),
             external_rpc_cert_path: String::new(),
+            last_wallet: String::new(),
         }
     }
 }
@@ -128,6 +131,7 @@ impl AppSettings {
                 "external_rpc_addr" if !val.is_empty() => s.external_rpc_addr = val.to_string(),
                 "external_rpc_user" => s.external_rpc_user = val.to_string(),
                 "external_rpc_cert_path" => s.external_rpc_cert_path = val.to_string(),
+                "last_wallet" => s.last_wallet = val.to_string(),
                 _ => {}
             }
         }
@@ -165,13 +169,15 @@ impl AppSettings {
              strict_privacy={}\n\
              external_rpc_addr={}\n\
              external_rpc_user={}\n\
-             external_rpc_cert_path={}\n",
+             external_rpc_cert_path={}\n\
+             last_wallet={}\n",
             self.socks5_addr.replace(['\r', '\n'], ""),
             self.tor_isolation,
             self.strict_privacy,
             self.external_rpc_addr.replace(['\r', '\n'], ""),
             self.external_rpc_user.replace(['\r', '\n'], ""),
             self.external_rpc_cert_path.replace(['\r', '\n'], ""),
+            self.last_wallet.replace(['\r', '\n'], ""),
         )
     }
 }
@@ -193,6 +199,7 @@ mod tests {
             external_rpc_addr: "127.0.0.1:19109".to_string(),
             external_rpc_user: "dcr".to_string(),
             external_rpc_cert_path: "/tmp/rpc.cert".to_string(),
+            last_wallet: "mainnet/main-wallet".to_string(),
         };
         let encoded = orig.serialize();
         let parsed = AppSettings::parse(&encoded);

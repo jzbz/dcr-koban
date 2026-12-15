@@ -192,6 +192,7 @@ fn settings_persistence_and_external_socks5_dialer_routing() {
         external_rpc_addr: "127.0.0.1:19109".to_string(),
         external_rpc_user: "koban".to_string(),
         external_rpc_cert_path: String::new(),
+        last_wallet: "testnet3/proxy-routed-wallet".to_string(),
     };
     saved.save(registry.root_dir()).expect("save settings.toml");
     let reloaded = AppSettings::load(registry.root_dir());

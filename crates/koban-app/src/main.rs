@@ -487,6 +487,13 @@ impl AppState {
         let _ = self.settings.save(self.registry.root_dir());
     }
 
+    fn remember_active_wallet(&mut self, storage_key: String) {
+        if self.settings.last_wallet != storage_key {
+            self.settings.last_wallet = storage_key;
+            self.save_settings();
+        }
+    }
+
     fn refresh_wallet_list(&mut self) {
         self.wallets = self.registry.list_wallets();
     }
@@ -608,6 +615,20 @@ fn main() -> Result<(), slint::PlatformError> {
                 );
             }
         });
+    }
+
+    // Auto-open the user's last active wallet (or sole existing wallet on disk)
+    // so running a new build goes straight into their wallet instead of the
+    // onboarding Launcher. If another instance already holds the DB lock,
+    // `on_open_wallet` stays on the Launcher and surfaces a clear banner.
+    let startup_wallet_idx = {
+        let s = state.borrow();
+        WalletRegistry::resolve_startup_wallet_index(&s.wallets, &s.settings.last_wallet)
+    };
+    if let Some(idx) = startup_wallet_idx
+        && let Ok(idx_i32) = i32::try_from(idx)
+    {
+        ui.invoke_open_wallet(idx_i32);
     }
 
     let ui_weak = ui.as_weak();
@@ -1013,8 +1034,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 Ok(mut session) => {
                     let start_err = activate_live_session(&mut session, &s.settings);
                     let name = session.entry().name.clone();
+                    let storage_key = session.entry().storage_key();
                     s.backend = ActiveBackend::Live(Box::new(session));
                     s.pending_seed = None;
+                    s.remember_active_wallet(storage_key);
                     if let Some(w) = ui_weak.upgrade() {
                         sync_launcher(&w, &s);
                         if let Some(snap) = s.snapshot() {
@@ -1151,8 +1174,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         drop(seed);
                         let start_err = activate_live_session(&mut session, &s.settings);
                         let wallet_name = session.entry().name.clone();
+                        let storage_key = session.entry().storage_key();
                         s.backend = ActiveBackend::Live(Box::new(session));
                         s.refresh_wallet_list();
+                        s.remember_active_wallet(storage_key);
                         if let Some(w) = ui_weak.upgrade() {
                             sync_launcher(&w, &s);
                             if let Some(snap) = s.snapshot() {
@@ -1239,9 +1264,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     Ok(mut session) => {
                         let start_err = activate_live_session(&mut session, &s.settings);
                         let wallet_name = session.entry().name.clone();
+                        let storage_key = session.entry().storage_key();
                         s.backend = ActiveBackend::Live(Box::new(session));
                         s.pending_seed = None;
                         s.refresh_wallet_list();
+                        s.remember_active_wallet(storage_key);
                         if let Some(w) = ui_weak.upgrade() {
                             sync_launcher(&w, &s);
                             if let Some(snap) = s.snapshot() {
@@ -1298,8 +1325,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 Ok(mut session) => {
                     let start_err = activate_live_session(&mut session, &s.settings);
                     let wallet_name = session.entry().name.clone();
+                    let storage_key = session.entry().storage_key();
                     s.backend = ActiveBackend::Live(Box::new(session));
                     s.refresh_wallet_list();
+                    s.remember_active_wallet(storage_key);
                     if let Some(w) = ui_weak.upgrade() {
                         sync_launcher(&w, &s);
                         if let Some(snap) = s.snapshot() {
@@ -1407,10 +1436,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 Ok(mut session) => {
                     let start_err = activate_live_session(&mut session, &s.settings);
                     let wallet_name = session.entry().name.clone();
+                    let storage_key = session.entry().storage_key();
                     let hw_model = info.model.clone();
                     s.backend = ActiveBackend::Live(Box::new(session));
                     s.pending_seed = None;
                     s.refresh_wallet_list();
+                    s.remember_active_wallet(storage_key);
                     if let Some(w) = ui_weak.upgrade() {
                         sync_launcher(&w, &s);
                         if let Some(snap) = s.snapshot() {
@@ -4119,12 +4150,21 @@ mod tests {
                 !call_snippet.contains("true,"),
                 "{ctor} must pass start_spv=false before applying saved settings: {call_snippet}"
             );
-            let arm_snippet = &code[start + call_end..code.len().min(start + call_end + 320)];
+            let arm_snippet = &code[start + call_end..code.len().min(start + call_end + 640)];
             assert!(
                 arm_snippet.contains("activate_live_session("),
                 "{ctor} must activate via shared activate_live_session helper: {arm_snippet}"
             );
+            assert!(
+                arm_snippet.contains("remember_active_wallet("),
+                "{ctor} must persist last_wallet via remember_active_wallet: {arm_snippet}"
+            );
         }
+        assert!(
+            code.contains("WalletRegistry::resolve_startup_wallet_index(")
+                && code.contains("ui.invoke_open_wallet("),
+            "main() must auto-open the persisted or sole wallet on startup"
+        );
     }
 
     #[test]

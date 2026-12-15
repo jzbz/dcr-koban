@@ -150,6 +150,14 @@ pub struct WalletEntry {
     pub preferred_vsp_url: Option<String>,
 }
 
+impl WalletEntry {
+    /// Stable `<network>/<slug>` identifier persisted in `settings.toml` as `last_wallet`.
+    #[must_use]
+    pub fn storage_key(&self) -> String {
+        format!("{}/{}", self.network.dir_name(), self.slug)
+    }
+}
+
 /// Freshly generated 256-bit seed mnemonic (24-word BIP-39 default, or 33-word
 /// Decred PGP under Advanced) for wallet creation.
 ///
@@ -527,6 +535,36 @@ impl WalletRegistry {
         entries
     }
 
+    /// Selects which discovered wallet (by index into `wallets`) should open
+    /// automatically on launch.
+    ///
+    /// Prefers the persisted `last_wallet` (`<network>/<slug>`), falling back to
+    /// the sole wallet on disk when only one exists so upgrading users go
+    /// straight into their wallet on first launch.
+    #[must_use]
+    pub fn resolve_startup_wallet_index(
+        wallets: &[WalletEntry],
+        last_wallet: &str,
+    ) -> Option<usize> {
+        if wallets.is_empty() {
+            return None;
+        }
+        let trimmed = last_wallet.trim();
+        if !trimmed.is_empty() {
+            if let Some(idx) = wallets.iter().position(|w| w.storage_key() == trimmed) {
+                return Some(idx);
+            }
+            let mut slug_matches = wallets
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.slug == trimmed);
+            if let (Some((idx, _)), None) = (slug_matches.next(), slug_matches.next()) {
+                return Some(idx);
+            }
+        }
+        (wallets.len() == 1).then_some(0)
+    }
+
     /// Computes and validates the target directory for a newly created wallet.
     ///
     /// # Errors
@@ -860,5 +898,63 @@ mod tests {
         assert_eq!(meta.0, "Vault");
         assert_eq!(meta.7.as_deref(), Some("https://stakey.net"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn dummy_wallet_entry(net: NetworkKind, slug: &str, name: &str) -> WalletEntry {
+        WalletEntry {
+            slug: slug.to_string(),
+            name: name.to_string(),
+            network: net,
+            dir_path: PathBuf::from(format!("/tmp/{}/{slug}", net.dir_name())),
+            watch_only: false,
+            auto_mix: false,
+            auto_stake: false,
+            liquid_reserve_atoms: DEFAULT_LIQUID_RESERVE_ATOMS,
+            hardware_vendor: None,
+            hardware_model: None,
+            preferred_vsp_url: None,
+        }
+    }
+
+    #[test]
+    fn resolve_startup_wallet_index_prefers_last_wallet_and_single_fallback() {
+        assert_eq!(WalletRegistry::resolve_startup_wallet_index(&[], ""), None);
+
+        let main = dummy_wallet_entry(NetworkKind::Mainnet, "main-wallet", "Main Wallet");
+        assert_eq!(main.storage_key(), "mainnet/main-wallet");
+        assert_eq!(
+            WalletRegistry::resolve_startup_wallet_index(std::slice::from_ref(&main), ""),
+            Some(0),
+            "single existing wallet should auto-open even before last_wallet is saved"
+        );
+        assert_eq!(
+            WalletRegistry::resolve_startup_wallet_index(
+                std::slice::from_ref(&main),
+                "mainnet/deleted-wallet"
+            ),
+            Some(0),
+            "single remaining wallet should still auto-open if last_wallet is stale"
+        );
+
+        let test_vault = dummy_wallet_entry(NetworkKind::Testnet3, "test-vault", "Test Vault");
+        let two = vec![main, test_vault];
+        assert_eq!(
+            WalletRegistry::resolve_startup_wallet_index(&two, ""),
+            None,
+            "multiple wallets without last_wallet should show launcher choice"
+        );
+        assert_eq!(
+            WalletRegistry::resolve_startup_wallet_index(&two, "testnet3/test-vault"),
+            Some(1)
+        );
+        assert_eq!(
+            WalletRegistry::resolve_startup_wallet_index(&two, "test-vault"),
+            Some(1)
+        );
+        assert_eq!(
+            WalletRegistry::resolve_startup_wallet_index(&two, "mainnet/missing"),
+            None,
+            "multiple wallets with stale last_wallet should fall back to launcher"
+        );
     }
 }
