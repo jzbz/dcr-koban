@@ -15,18 +15,20 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Sender, bounded};
 use koban_core::{
-    AccountRole, AppSettings, BlockExplorer, GeneratedSeed, HardwareDeviceInfo, HardwareSigner,
-    MixEpochStage, MockWalletEngine, NetworkKind, ProposalStatus, PurseSession, SeedFormat,
-    SendPreview, SyncBackendMode, ThemeMode, TicketStatus, TimestampRecord, TimestampStatus,
-    TorMode, TxKind, UtxoConsolidationMode, VoteChoice, WalletEntry, WalletRegistry,
-    WalletSnapshot, build_receive_payment_uri, enumerate_devices, format_byte_size,
-    format_transactions_csv, format_with_commas, normalize_sha256_hex, open_device,
-    parse_birthday_input, parse_decred_uri, resolve_target_digest, short_hex_id,
+    AccountRole, AppSettings, BlockExplorer, CompletedPoliteiaVote, GeneratedSeed,
+    HardwareDeviceInfo, HardwareSigner, MixEpochStage, MockWalletEngine, NetworkKind,
+    PoliteiaProposal, ProposalStatus, PurseSession, SeedFormat, SendPreview, SyncBackendMode,
+    ThemeMode, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind,
+    UtxoConsolidationMode, VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot,
+    build_receive_payment_uri, enumerate_devices, format_byte_size, format_transactions_csv,
+    format_with_commas, normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
+    resolve_target_digest, short_hex_id,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
@@ -453,6 +455,17 @@ fn build_command_palette_entries(
     dynamic
 }
 
+enum PoliteiaBgEvent {
+    SyncFinished {
+        wallet_key: String,
+        result: Result<Vec<PoliteiaProposal>, String>,
+    },
+    VoteFinished {
+        wallet_key: String,
+        result: Result<CompletedPoliteiaVote, String>,
+    },
+}
+
 struct AppState {
     registry: WalletRegistry,
     settings: AppSettings,
@@ -467,6 +480,9 @@ struct AppState {
     last_qr_key: Option<(String, ThemeMode)>,
     last_gauge_key: Option<(u8, ThemeMode)>,
     command_actions: Vec<CommandPaletteAction>,
+    politeia_sync_wallet: Option<String>,
+    politeia_vote_in_flight: bool,
+    politeia_events: Arc<Mutex<Vec<PoliteiaBgEvent>>>,
     backend: ActiveBackend,
     spv_notify_tx: Sender<()>,
 }
@@ -494,6 +510,9 @@ impl AppState {
             last_qr_key: None,
             last_gauge_key: None,
             command_actions: Vec::new(),
+            politeia_sync_wallet: None,
+            politeia_vote_in_flight: false,
+            politeia_events: Arc::new(Mutex::new(Vec::new())),
             backend: ActiveBackend::None,
             spv_notify_tx,
         }
@@ -2174,26 +2193,167 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Governance callbacks (Politeia sync + signed castballot, Consensus Agendas, Treasury Spends)
+    // Governance callbacks (async Politeia sync + signed castballot, Consensus Agendas, Treasury Spends)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_drain_politeia_events(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            let pending = s
+                .politeia_events
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            for ev in pending {
+                match ev {
+                    PoliteiaBgEvent::SyncFinished { wallet_key, result } => {
+                        if s.politeia_sync_wallet.as_deref() == Some(wallet_key.as_str()) {
+                            s.politeia_sync_wallet = None;
+                        }
+                        let matching_live = matches!(
+                            &s.backend,
+                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
+                        );
+                        if matching_live {
+                            match result {
+                                Ok(fetched) => {
+                                    let msg = match &mut s.backend {
+                                        ActiveBackend::Live(sess) => {
+                                            sess.apply_politeia_proposals(fetched)
+                                        }
+                                        _ => continue,
+                                    };
+                                    if let Some(snap) = s.snapshot() {
+                                        sync_ui(&w, &snap, &mut s);
+                                    }
+                                    show_toast(&w, &msg, false);
+                                }
+                                Err(err) => {
+                                    if let Some(snap) = s.snapshot() {
+                                        sync_ui(&w, &snap, &mut s);
+                                    } else {
+                                        w.set_politeia_syncing(false);
+                                    }
+                                    show_toast(&w, &err, true);
+                                }
+                            }
+                        } else if let Some(snap) = s.snapshot() {
+                            sync_ui(&w, &snap, &mut s);
+                        } else {
+                            w.set_politeia_syncing(false);
+                        }
+                    }
+                    PoliteiaBgEvent::VoteFinished { wallet_key, result } => {
+                        s.politeia_vote_in_flight = false;
+                        let matching_live = matches!(
+                            &s.backend,
+                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
+                        );
+                        if !matching_live {
+                            continue;
+                        }
+                        match result {
+                            Ok(completed) => {
+                                if let ActiveBackend::Live(sess) = &mut s.backend {
+                                    sess.apply_politeia_vote(&completed);
+                                }
+                                if let Some(snap) = s.snapshot() {
+                                    sync_ui(&w, &snap, &mut s);
+                                }
+                                show_toast(&w, &completed.message, false);
+                            }
+                            Err(err) => {
+                                if err.contains("Unlock wallet") {
+                                    w.set_show_unlock_modal(true);
+                                }
+                                show_toast(&w, &err, true);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_refresh_governance(move || {
-            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &mut s.backend {
-                ActiveBackend::Demo(_) => Ok("Demo Politeia proposals are up to date".to_string()),
-                ActiveBackend::Live(sess) => sess.sync_politeia(),
-                ActiveBackend::None => Err("No wallet open".to_string()),
+            let bg_job = {
+                let mut s = st.borrow_mut();
+                match &s.backend {
+                    ActiveBackend::Demo(_) => {
+                        if let Some(snap) = s.snapshot() {
+                            sync_ui(&w, &snap, &mut s);
+                        }
+                        show_toast(&w, "Demo Politeia proposals are up to date", false);
+                        return;
+                    }
+                    ActiveBackend::None => {
+                        show_toast(&w, "No wallet open", true);
+                        return;
+                    }
+                    ActiveBackend::Live(sess) => {
+                        let wallet_key = sess.entry().storage_key();
+                        if s.politeia_sync_wallet.as_deref() == Some(wallet_key.as_str()) {
+                            show_toast(&w, "Politeia sync is already in progress...", false);
+                            return;
+                        }
+                        match sess.prepare_politeia_sync() {
+                            Ok(prepared) => {
+                                s.politeia_sync_wallet = Some(wallet_key.clone());
+                                w.set_politeia_syncing(true);
+                                show_toast(&w, "Syncing Politeia proposals...", false);
+                                (wallet_key, prepared, Arc::clone(&s.politeia_events))
+                            }
+                            Err(err) => {
+                                show_toast(&w, &err, true);
+                                return;
+                            }
+                        }
+                    }
+                }
             };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => show_toast(&w, &err, true),
+
+            let (wallet_key, prepared, events) = bg_job;
+            let ui_cb = ui_weak.clone();
+            let wallet_key_spawn = wallet_key.clone();
+            if let Err(err) = thread::Builder::new()
+                .name("koban-politeia-sync".to_string())
+                .spawn(move || {
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepared.fetch()))
+                            .unwrap_or_else(|_| {
+                                Err("Politeia sync worker panicked unexpectedly".to_string())
+                            });
+                    if let Ok(mut g) = events.lock() {
+                        g.push(PoliteiaBgEvent::SyncFinished {
+                            wallet_key: wallet_key_spawn,
+                            result,
+                        });
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = ui_cb.upgrade() {
+                            win.invoke_drain_politeia_events();
+                        }
+                    });
+                })
+            {
+                let mut s = st.borrow_mut();
+                if s.politeia_sync_wallet.as_deref() == Some(wallet_key.as_str()) {
+                    s.politeia_sync_wallet = None;
+                }
+                w.set_politeia_syncing(false);
+                show_toast(
+                    &w,
+                    &format!("Failed to start Politeia sync thread: {err}"),
+                    true,
+                );
             }
         });
     }
@@ -2201,29 +2361,92 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_vote_proposal(move |idx, choice_code| {
-            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
             let choice = decode_vote_choice(choice_code);
-            let res = usize::try_from(idx)
-                .map_err(|_| "Invalid proposal index".to_string())
-                .and_then(|i| match &mut s.backend {
-                    ActiveBackend::Demo(mock) => mock.vote_proposal(i, choice),
-                    ActiveBackend::Live(sess) => sess.vote_proposal(i, choice),
-                    ActiveBackend::None => Err("No wallet open".to_string()),
-                });
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => {
-                    if err.contains("Unlock wallet") {
-                        w.set_show_unlock_modal(true);
+            let Ok(index) = usize::try_from(idx) else {
+                show_toast(&w, "Invalid proposal index", true);
+                return;
+            };
+            let bg_job = {
+                let mut s = st.borrow_mut();
+                let vote_in_flight = s.politeia_vote_in_flight;
+                match &mut s.backend {
+                    ActiveBackend::Demo(mock) => {
+                        let res = mock.vote_proposal(index, choice);
+                        if let Some(snap) = s.snapshot() {
+                            sync_ui(&w, &snap, &mut s);
+                        }
+                        match res {
+                            Ok(msg) => show_toast(&w, &msg, false),
+                            Err(err) => show_toast(&w, &err, true),
+                        }
+                        return;
                     }
-                    show_toast(&w, &err, true);
+                    ActiveBackend::None => {
+                        show_toast(&w, "No wallet open", true);
+                        return;
+                    }
+                    ActiveBackend::Live(sess) => {
+                        if vote_in_flight {
+                            show_toast(
+                                &w,
+                                "Politeia ballot submission is already in progress...",
+                                false,
+                            );
+                            return;
+                        }
+                        let wallet_key = sess.entry().storage_key();
+                        match sess.prepare_vote_proposal(index, choice) {
+                            Ok(prepared) => {
+                                s.politeia_vote_in_flight = true;
+                                show_toast(
+                                    &w,
+                                    "Submitting signed Politeia ticket ballot...",
+                                    false,
+                                );
+                                (wallet_key, prepared, Arc::clone(&s.politeia_events))
+                            }
+                            Err(err) => {
+                                if err.contains("Unlock wallet") {
+                                    w.set_show_unlock_modal(true);
+                                }
+                                show_toast(&w, &err, true);
+                                return;
+                            }
+                        }
+                    }
                 }
+            };
+
+            let (wallet_key, prepared, events) = bg_job;
+            let ui_cb = ui_weak.clone();
+            if let Err(err) = thread::Builder::new()
+                .name("koban-politeia-vote".to_string())
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        prepared.execute()
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err("Politeia vote worker panicked unexpectedly".to_string())
+                    });
+                    if let Ok(mut g) = events.lock() {
+                        g.push(PoliteiaBgEvent::VoteFinished { wallet_key, result });
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = ui_cb.upgrade() {
+                            win.invoke_drain_politeia_events();
+                        }
+                    });
+                })
+            {
+                st.borrow_mut().politeia_vote_in_flight = false;
+                show_toast(
+                    &w,
+                    &format!("Failed to start Politeia vote thread: {err}"),
+                    true,
+                );
             }
         });
     }
@@ -3564,6 +3787,13 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
 
     // Governance & Settings
     ui.set_open_proposals(snap.proposals_needing_vote() as i32);
+    let active_wallet_key = match &state.backend {
+        ActiveBackend::Live(sess) => Some(sess.entry().storage_key()),
+        _ => None,
+    };
+    ui.set_politeia_syncing(
+        active_wallet_key.is_some() && state.politeia_sync_wallet == active_wallet_key,
+    );
     ui.set_sync_mode(match snap.network.sync_mode {
         SyncBackendMode::Spv => 0,
         SyncBackendMode::ManagedDcroxide => 1,
@@ -3594,16 +3824,17 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
             q.is_empty()
                 || t.txid.to_ascii_lowercase().contains(&q)
                 || t.account.to_ascii_lowercase().contains(&q)
+                || t.address.to_ascii_lowercase().contains(&q)
                 || t.counterparty.to_ascii_lowercase().contains(&q)
         })
         .map(|t| {
-            let (kind_label, kind_code) = match t.kind {
-                TxKind::Received => ("Received", 0),
-                TxKind::Sent => ("Sent", 1),
-                TxKind::TicketPurchase => ("Ticket Purchased", 2),
-                TxKind::TicketVote => ("Ticket Vote", 3),
-                TxKind::CoinJoinMix => ("StakeShuffle Mix", 4),
-                TxKind::SelfTransfer => ("Internal Transfer", 5),
+            let (kind_label, kind_code, address_label) = match t.kind {
+                TxKind::Received => ("Received", 0, "Received On Address"),
+                TxKind::Sent => ("Sent", 1, "Sent To (Recipient Address)"),
+                TxKind::TicketPurchase => ("Ticket Purchased", 2, "Ticket Voting Address"),
+                TxKind::TicketVote => ("Ticket Vote", 3, "Vote Reward Address"),
+                TxKind::CoinJoinMix => ("StakeShuffle Mix", 4, "Mixed Output Address"),
+                TxKind::SelfTransfer => ("Internal Transfer", 5, "Destination Address"),
             };
             let amount_label = match t.kind {
                 TxKind::CoinJoinMix => format!("CoinJoin · {} DCR", t.amount.format_short()),
@@ -3618,13 +3849,31 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                     format_with_commas(u64::from(t.confirmations))
                 )
             };
+            let short_address = if t.address.is_empty() {
+                String::new()
+            } else {
+                let chars: Vec<char> = t.address.chars().collect();
+                if chars.len() > 12 {
+                    let head: String = chars[..5].iter().collect();
+                    let tail: String = chars[chars.len() - 4..].iter().collect();
+                    format!("{head}...{tail}")
+                } else {
+                    t.address.clone()
+                }
+            };
+            let address_display = if !t.address.is_empty() && t.counterparty.starts_with(&t.address)
+            {
+                t.counterparty.clone()
+            } else {
+                t.address.clone()
+            };
             TxRow {
                 txid: t.txid.clone().into(),
                 short_txid: t.short_txid.clone().into(),
                 kind_label: kind_label.into(),
                 kind_code,
                 amount_label: amount_label.into(),
-                fee_label: format!("{} DCR", t.fee.format_ledger()).into(),
+                fee_label: format!("{} DCR", t.fee.format_precise()).into(),
                 timestamp: t.timestamp.clone().into(),
                 account: t.account.clone().into(),
                 status_label: status_label.into(),
@@ -3636,6 +3885,10 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                         |h| format!("Block #{}", format_with_commas(u64::from(h))),
                     )
                     .into(),
+                address: t.address.clone().into(),
+                short_address: short_address.into(),
+                address_label: address_label.into(),
+                address_display: address_display.into(),
                 counterparty: t.counterparty.clone().into(),
             }
         })
@@ -4583,8 +4836,10 @@ mod tests {
         assert!(
             overview.contains("KobanWatermark")
                 && overview.contains("SplitBalanceText")
-                && overview.contains("has-scrub"),
-            "OverviewView must render KobanWatermark, SplitBalanceText, and interactive chart hover scrubbing"
+                && overview.contains("has-scrub")
+                && overview.contains("tx.kind-code == 1 ? Theme.accent-danger-soft")
+                && overview.contains("tx.kind-code == 1 ? Theme.accent-danger"),
+            "OverviewView must render KobanWatermark, SplitBalanceText, chart scrubbing, and red Sent highlights"
         );
 
         // #2 & #9A: Focused Transactions modes + branded Koban QR medallion, Save QR, & request URI builder
@@ -4595,6 +4850,10 @@ mod tests {
                 && txs.contains("Copy Payment URI")
                 && txs.contains("Save QR…")
                 && txs.contains("callback save-receive-qr()")
+                && txs.contains("tx.address-display")
+                && txs.contains("tx.address-label")
+                && txs.contains("label: \"Copy Address\"")
+                && txs.contains("tx.kind-code == 1 ? Theme.accent-danger")
                 && txs.contains(
                     "Theme.stealth-mode ? #7A808E : (Theme.blue-brand ? #3B82FF : #EAC065)"
                 )
@@ -4745,6 +5004,36 @@ mod tests {
     }
 
     #[test]
+    fn politeia_sync_and_vote_dispatch_off_ui_thread_and_render_status_labels() {
+        let gov = include_str!("../../koban-ui/ui/views/governance.slint");
+        assert!(
+            gov.contains("in property <bool> politeia-syncing: false;")
+                && gov.contains("root.politeia-syncing ? \"Syncing...\" : \"Sync Politeia\"")
+                && gov.contains("enabled: !root.politeia-syncing;")
+                && gov.contains("clamp(root.selected-proposal, 0, proposals.length - 1)")
+                && gov.contains("(p.user-vote == 2 ? \"Voted No\" : p.status-label)"),
+            "GovernanceView must wire politeia-syncing loading state, clamped master selection, and p.status-label fallback"
+        );
+
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        assert!(
+            app.contains("in property <bool> politeia-syncing: false;")
+                && app.contains("politeia-syncing: root.politeia-syncing;")
+                && app.contains("callback drain-politeia-events();"),
+            "MainWindow must wire politeia-syncing and drain-politeia-events callback"
+        );
+
+        let main_src = include_str!("main.rs");
+        let code = main_src.split("#[cfg(test)]").next().unwrap_or(main_src);
+        assert!(
+            code.contains("\"koban-politeia-sync\"")
+                && code.contains("\"koban-politeia-vote\"")
+                && code.contains("invoke_drain_politeia_events()"),
+            "main.rs must execute Politeia sync and voting off the GUI thread and marshal completions back via invoke_from_event_loop"
+        );
+    }
+
+    #[test]
     #[ignore = "renders live Slint Decred Blue window snapshots to KOBAN_PREVIEW_OUT_DIR"]
     fn capture_decred_blue_theme_previews() {
         use slint::ComponentHandle as _;
@@ -4790,6 +5079,9 @@ mod tests {
             last_qr_key: None,
             last_gauge_key: None,
             command_actions: Vec::new(),
+            politeia_sync_wallet: None,
+            politeia_vote_in_flight: false,
+            politeia_events: super::Arc::new(super::Mutex::new(Vec::new())),
             backend: super::ActiveBackend::Demo(Box::new(mock)),
             spv_notify_tx: spv_tx,
         }));

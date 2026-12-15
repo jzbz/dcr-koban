@@ -27,7 +27,7 @@ use dcroxide_txscript::SIG_HASH_ALL;
 use dcroxide_txscript::stdaddr::{
     Address, decode_address, hash160, new_address_pub_key_hash_ecdsa_secp256k1_v0,
 };
-use dcroxide_txscript::stdscript::{extract_addrs_v0, extract_pub_key_hash_v0};
+use dcroxide_txscript::stdscript::{extract_addrs, extract_addrs_v0, extract_pub_key_hash_v0};
 use dcroxide_wire::{CurrencyNet, MsgTx, TxIn, TxOut, var_int_serialize_size};
 use koban_hw::{
     DerivationPath, HardwareSignTxRequest, HardwareSigner, HardwareTxInput, HardwareTxOutput,
@@ -40,7 +40,8 @@ use koban_services::dcrtime::{
     short_hex_id, timestamp_digests, try_read_proof_json_input, verify_digests,
 };
 use koban_services::politeia::{
-    PoliteiaCastVote, PoliteiaVoteStatus, cast_ballot, fetch_proposals, fetch_vote_details,
+    PoliteiaCastVote, PoliteiaClient, PoliteiaProposal, PoliteiaVoteStatus, fetch_proposals,
+    politeia_api_url,
 };
 use koban_services::rates::fetch_dcr_usd_cents;
 use koban_services::{VspListing, fetch_vsp_info, fetch_vsp_registry, select_best_vsp};
@@ -191,6 +192,126 @@ pub fn init_persistent_logging(data_dir: &Path) -> Result<PathBuf, String> {
         })?;
     let _ = PERSISTENT_LOG_PATH.set(path.clone());
     Ok(path)
+}
+
+/// Owned, `Send`-safe Politeia proposal sync request prepared from a
+/// [`PurseSession`] so network I/O can execute off the GUI thread.
+pub struct PreparedPoliteiaSync {
+    network: String,
+    dial: Option<DialFn>,
+}
+
+impl PreparedPoliteiaSync {
+    /// Fetches active, pre-vote, and recent Politeia proposals over a single
+    /// HTTP/1.1 Keep-Alive TLS session.
+    ///
+    /// # Errors
+    /// Returns an error on unsupported network, network/TLS failure, or invalid JSON.
+    pub fn fetch(self) -> Result<Vec<PoliteiaProposal>, String> {
+        fetch_proposals(&self.network, 12, self.dial.as_ref())
+    }
+}
+
+/// Owned, `Send`-safe Politeia ticket ballot submission prepared from a
+/// [`PurseSession`] so `/ticketvote/v1/details`, ticket message signing, and
+/// `/ticketvote/v1/castballot` can run off the GUI thread over one Keep-Alive
+/// TLS session.
+pub struct PreparedPoliteiaVote {
+    wallet: Arc<Wallet>,
+    network: String,
+    token: String,
+    choice: VoteChoice,
+    owned_tickets: Vec<Hash>,
+    dial: Option<DialFn>,
+}
+
+/// Outcome of a completed background Politeia ticket ballot submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedPoliteiaVote {
+    /// Proposal censorship token that was voted on.
+    pub token: String,
+    /// Vote choice cast (`Yes` or `No`).
+    pub choice: VoteChoice,
+    /// Number of wallet-owned eligible tickets signed for this ballot.
+    pub eligible_tickets: u32,
+    /// User-facing status summary message.
+    pub message: String,
+}
+
+impl PreparedPoliteiaVote {
+    /// Fetches eligible tickets, signs all matching wallet-owned tickets, and
+    /// submits the ballot over one persistent HTTP/1.1 Keep-Alive TLS session.
+    ///
+    /// # Errors
+    /// Returns an error on network/TLS failure, signing failure, no eligible
+    /// wallet tickets, or if Politeia rejects all submitted votes.
+    pub fn execute(self) -> Result<CompletedPoliteiaVote, String> {
+        let mut client = PoliteiaClient::new(&self.network)?;
+        let details = client.fetch_vote_details(&self.token, self.dial.as_ref())?;
+        let eligible_set: BTreeSet<&str> = details
+            .eligible_tickets
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        let bit = match self.choice {
+            VoteChoice::Yes => details.yes_bit,
+            VoteChoice::No => details.no_bit,
+            VoteChoice::Abstain => 0,
+        };
+        let votebit_hex = format!("{bit:x}");
+
+        let mut signed_votes = Vec::new();
+        for th in self.owned_tickets {
+            let ticket_hex = th.to_string();
+            if !eligible_set.contains(ticket_hex.as_str()) {
+                continue;
+            }
+            let vsp_ticket = self
+                .wallet
+                .new_vsp_ticket(th)
+                .map_err(|err| format!("Failed to inspect ticket {ticket_hex}: {err}"))?;
+            let msg = format!("{}{ticket_hex}{votebit_hex}", self.token);
+            let sig = self
+                .wallet
+                .sign_message(&msg, vsp_ticket.commitment_addr())
+                .map_err(|err| format!("Failed to sign Politeia ballot: {err}"))?;
+            signed_votes.push(PoliteiaCastVote {
+                token: self.token.clone(),
+                ticket: ticket_hex,
+                votebit: votebit_hex.clone(),
+                signature: hex_encode_lower(&sig),
+            });
+        }
+
+        if signed_votes.is_empty() {
+            return Err(
+                "No wallet tickets are eligible for this proposal's snapshot block".to_string(),
+            );
+        }
+
+        let outcome = client.cast_ballot(&signed_votes, self.dial.as_ref())?;
+        let label = match self.choice {
+            VoteChoice::Yes => "Yes",
+            VoteChoice::No => "No",
+            VoteChoice::Abstain => "Abstain",
+        };
+        if !outcome.errors.is_empty() && outcome.accepted == 0 && outcome.already_voted == 0 {
+            return Err(format!("Politeia rejected ballot: {}", outcome.errors[0]));
+        }
+        let message = format!(
+            "Cast {label} vote on {}: {} accepted, {} already voted",
+            self.token,
+            format_with_commas(outcome.accepted as u64),
+            format_with_commas(outcome.already_voted as u64)
+        );
+        Ok(CompletedPoliteiaVote {
+            token: self.token,
+            choice: self.choice,
+            eligible_tickets: signed_votes.len() as u32,
+            message,
+        })
+    }
 }
 
 /// Active in-process `dcr-purse` wallet session with live SPV sync and
@@ -1603,21 +1724,36 @@ impl PurseSession {
         }
     }
 
-    /// Fetches active, pre-vote, and recent Politeia governance proposals for
-    /// this wallet's network. Disabled in Strict Privacy Mode until Tor routing
-    /// is enabled.
+    /// Validates local privacy/network/Tor preconditions and captures an owned
+    /// [`PreparedPoliteiaSync`] handle whose network I/O can safely execute on
+    /// a background thread without blocking the GUI event loop.
     ///
     /// # Errors
-    /// Returns an error in Strict Privacy Mode, on Simnet, or on network failure.
-    pub fn sync_politeia(&mut self) -> Result<String, String> {
+    /// Returns an error in Strict Privacy Mode, on Simnet, or if the configured
+    /// Tor/SOCKS5 dialer cannot be initialized.
+    pub fn prepare_politeia_sync(&self) -> Result<PreparedPoliteiaSync, String> {
         if self.strict_privacy {
             return Err(
                 "Politeia sync is disabled in Strict Privacy Mode (enable Tor in M6 or disable Strict Privacy)"
                     .to_string(),
             );
         }
+        let network = self.entry.network.dir_name();
+        if politeia_api_url(network).is_none() {
+            return Err(format!(
+                "No public Politeia server configured for {network}"
+            ));
+        }
         let dial = self.active_dial_fn()?;
-        let fetched = fetch_proposals(self.entry.network.dir_name(), 12, dial.as_ref())?;
+        Ok(PreparedPoliteiaSync {
+            network: network.to_string(),
+            dial,
+        })
+    }
+
+    /// Merges freshly fetched [`PoliteiaProposal`] records into this session,
+    /// preserving any prior local vote selections by proposal token.
+    pub fn apply_politeia_proposals(&mut self, fetched: Vec<PoliteiaProposal>) -> String {
         let prev_votes: BTreeMap<String, VoteChoice> = self
             .proposals
             .iter()
@@ -1683,20 +1819,38 @@ impl PurseSession {
             .iter()
             .filter(|p| p.status == ProposalStatus::VotingActive)
             .count();
-        Ok(format!(
+        format!(
             "Synced {} Politeia proposal(s) ({} active for voting)",
             format_with_commas(self.proposals.len() as u64),
             format_with_commas(active_count as u64)
-        ))
+        )
     }
 
-    /// Signs and submits a batched Politeia ticket ballot (`/ticketvote/v1/castballot`)
-    /// for all wallet-owned eligible tickets on proposal `index`.
+    /// Fetches active, pre-vote, and recent Politeia governance proposals for
+    /// this wallet's network. Disabled in Strict Privacy Mode until Tor routing
+    /// is enabled.
     ///
     /// # Errors
-    /// Returns an error if locked, watch-only, in Strict Privacy Mode, no owned
-    /// tickets are eligible, or Politeia rejects the ballot.
-    pub fn vote_proposal(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
+    /// Returns an error in Strict Privacy Mode, on Simnet, or on network failure.
+    pub fn sync_politeia(&mut self) -> Result<String, String> {
+        let prepared = self.prepare_politeia_sync()?;
+        let fetched = prepared.fetch()?;
+        Ok(self.apply_politeia_proposals(fetched))
+    }
+
+    /// Validates local wallet/proposal preconditions and captures a
+    /// `Send`-safe [`PreparedPoliteiaVote`] whose Politeia network calls and
+    /// ticket ballot signing can run on a background thread over one persistent
+    /// HTTP/1.1 Keep-Alive TLS session.
+    ///
+    /// # Errors
+    /// Returns an error if locked, watch-only, in Strict Privacy Mode, on an
+    /// unsupported network, or if the proposal is not open for voting.
+    pub fn prepare_vote_proposal(
+        &self,
+        index: usize,
+        choice: VoteChoice,
+    ) -> Result<PreparedPoliteiaVote, String> {
         if self.wallet.watching_only() {
             return Err("Watch-only wallets cannot sign Politeia ticket votes".to_string());
         }
@@ -1715,70 +1869,48 @@ impl PurseSession {
         if prop.status != ProposalStatus::VotingActive {
             return Err("Voting is not currently active for this proposal".to_string());
         }
-        let token = prop.token.clone();
+        let network = self.entry.network.dir_name();
+        if politeia_api_url(network).is_none() {
+            return Err(format!(
+                "No public Politeia server configured for {network}"
+            ));
+        }
         let dial = self.active_dial_fn()?;
-        let details = fetch_vote_details(self.entry.network.dir_name(), &token, dial.as_ref())?;
-        let eligible_set: BTreeSet<&str> = details
-            .eligible_tickets
-            .iter()
-            .map(String::as_str)
-            .collect();
-
-        let bit = match choice {
-            VoteChoice::Yes => details.yes_bit,
-            VoteChoice::No => details.no_bit,
-            VoteChoice::Abstain => 0,
-        };
-        let votebit_hex = format!("{bit:x}");
-
         let owned_tickets = self.live_ticket_hashes();
-        let mut signed_votes = Vec::new();
-        for th in owned_tickets {
-            let ticket_hex = th.to_string();
-            if !eligible_set.contains(ticket_hex.as_str()) {
-                continue;
-            }
-            let vsp_ticket = self
-                .wallet
-                .new_vsp_ticket(th)
-                .map_err(|err| format!("Failed to inspect ticket {ticket_hex}: {err}"))?;
-            let msg = format!("{token}{ticket_hex}{votebit_hex}");
-            let sig = self
-                .wallet
-                .sign_message(&msg, vsp_ticket.commitment_addr())
-                .map_err(|err| format!("Failed to sign Politeia ballot: {err}"))?;
-            signed_votes.push(PoliteiaCastVote {
-                token: token.clone(),
-                ticket: ticket_hex,
-                votebit: votebit_hex.clone(),
-                signature: hex_encode_lower(&sig),
-            });
-        }
+        Ok(PreparedPoliteiaVote {
+            wallet: Arc::clone(&self.wallet),
+            network: network.to_string(),
+            token: prop.token.clone(),
+            choice,
+            owned_tickets,
+            dial,
+        })
+    }
 
-        if signed_votes.is_empty() {
-            return Err(
-                "No wallet tickets are eligible for this proposal's snapshot block".to_string(),
-            );
+    /// Records the outcome of a completed background Politeia ballot submission
+    /// on the matching proposal in this session.
+    pub fn apply_politeia_vote(&mut self, completed: &CompletedPoliteiaVote) {
+        if let Some(p) = self
+            .proposals
+            .iter_mut()
+            .find(|p| p.token == completed.token)
+        {
+            p.user_vote = completed.choice;
+            p.eligible_tickets = completed.eligible_tickets;
         }
+    }
 
-        let outcome = cast_ballot(self.entry.network.dir_name(), &signed_votes, dial.as_ref())?;
-        if let Some(p) = self.proposals.get_mut(index) {
-            p.user_vote = choice;
-            p.eligible_tickets = signed_votes.len() as u32;
-        }
-        let label = match choice {
-            VoteChoice::Yes => "Yes",
-            VoteChoice::No => "No",
-            VoteChoice::Abstain => "Abstain",
-        };
-        if !outcome.errors.is_empty() && outcome.accepted == 0 && outcome.already_voted == 0 {
-            return Err(format!("Politeia rejected ballot: {}", outcome.errors[0]));
-        }
-        Ok(format!(
-            "Cast {label} vote on {token}: {} accepted, {} already voted",
-            format_with_commas(outcome.accepted as u64),
-            format_with_commas(outcome.already_voted as u64)
-        ))
+    /// Signs and submits a batched Politeia ticket ballot (`/ticketvote/v1/castballot`)
+    /// for all wallet-owned eligible tickets on proposal `index`.
+    ///
+    /// # Errors
+    /// Returns an error if locked, watch-only, in Strict Privacy Mode, no owned
+    /// tickets are eligible, or Politeia rejects the ballot.
+    pub fn vote_proposal(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
+        let prepared = self.prepare_vote_proposal(index, choice)?;
+        let completed = prepared.execute()?;
+        self.apply_politeia_vote(&completed);
+        Ok(completed.message)
     }
 
     /// Updates and persists the wallet's consensus agenda vote choice in
@@ -4612,16 +4744,34 @@ impl PurseSession {
                     let total_in: i64 = tx.my_inputs.iter().map(|i| i.previous_amount.0).sum();
                     let total_out: i64 = tx.my_outputs.iter().map(|o| o.amount.0).sum();
                     let net = total_out.saturating_sub(total_in);
+                    let parsed_tx = MsgTx::from_bytes(&tx.transaction)
+                        .ok()
+                        .map(|(parsed, _)| parsed);
                     let coinjoin_info = if tx.tx_type == TransactionType::Regular {
-                        MsgTx::from_bytes(&tx.transaction)
-                            .ok()
-                            .map(|(parsed, _)| possible_coinjoin(&parsed))
+                        parsed_tx
+                            .as_ref()
+                            .map(possible_coinjoin)
                             .filter(|(is_cj, _, _)| *is_cj)
                     } else {
                         None
                     };
 
-                    let (kind, display_amount, counterparty) =
+                    let push_unique = |list: &mut Vec<String>, addr: String| {
+                        if !addr.is_empty() && !list.contains(&addr) {
+                            list.push(addr);
+                        }
+                    };
+                    let decode_my_out_addr = |addr_opt: Option<&Address>, script: &[u8]| {
+                        addr_opt.map(ToString::to_string).or_else(|| {
+                            extract_addrs(0, script, &self.params)
+                                .1
+                                .into_iter()
+                                .next()
+                                .map(|a| a.to_string())
+                        })
+                    };
+
+                    let (kind, display_amount, address, counterparty) =
                         if let Some((_, mix_amt, mix_cnt)) = coinjoin_info {
                             let my_mixed: i64 = tx
                                 .my_outputs
@@ -4630,9 +4780,19 @@ impl PurseSession {
                                 .map(|o| o.amount.0)
                                 .sum();
                             let vol = if my_mixed > 0 { my_mixed } else { mix_amt };
+                            let mix_addr = tx
+                                .my_outputs
+                                .iter()
+                                .find(|o| o.amount.0 == mix_amt)
+                                .or_else(|| tx.my_outputs.first())
+                                .and_then(|o| {
+                                    decode_my_out_addr(o.address.as_ref(), &o.output_script)
+                                })
+                                .unwrap_or_default();
                             (
                                 TxKind::CoinJoinMix,
                                 Atoms(vol),
+                                mix_addr,
                                 format!("{} mixed outputs", format_with_commas(mix_cnt as u64)),
                             )
                         } else {
@@ -4650,18 +4810,121 @@ impl PurseSession {
                                     }
                                 }
                             };
-                            let cp = block_height.map_or_else(
-                                || "Mempool".to_string(),
-                                |h| format!("Block #{}", format_with_commas(u64::from(h))),
-                            );
-                            (kind, Atoms(net), cp)
+                            let mut addrs: Vec<String> = Vec::new();
+                            match kind {
+                                TxKind::Sent => {
+                                    if let Some(ref msg) = parsed_tx {
+                                        for (vout_idx, tx_out) in msg.tx_out.iter().enumerate() {
+                                            if tx
+                                                .my_outputs
+                                                .iter()
+                                                .any(|mine| mine.index as usize == vout_idx)
+                                            {
+                                                continue;
+                                            }
+                                            let (_, extracted) = extract_addrs(
+                                                tx_out.version,
+                                                &tx_out.pk_script,
+                                                &self.params,
+                                            );
+                                            for a in extracted {
+                                                push_unique(&mut addrs, a.to_string());
+                                            }
+                                        }
+                                    }
+                                    // Self-send / same-wallet transfer fallback (skip internal change when external output exists).
+                                    if addrs.is_empty() {
+                                        for o in tx.my_outputs.iter().filter(|o| !o.internal) {
+                                            if let Some(a) = decode_my_out_addr(
+                                                o.address.as_ref(),
+                                                &o.output_script,
+                                            ) {
+                                                push_unique(&mut addrs, a);
+                                            }
+                                        }
+                                    }
+                                    if addrs.is_empty() {
+                                        for o in &tx.my_outputs {
+                                            if let Some(a) = decode_my_out_addr(
+                                                o.address.as_ref(),
+                                                &o.output_script,
+                                            ) {
+                                                push_unique(&mut addrs, a);
+                                            }
+                                        }
+                                    }
+                                }
+                                TxKind::TicketPurchase => {
+                                    if let Some(ref msg) = parsed_tx
+                                        && let Some(first_out) = msg.tx_out.first()
+                                    {
+                                        let (_, extracted) = extract_addrs(
+                                            first_out.version,
+                                            &first_out.pk_script,
+                                            &self.params,
+                                        );
+                                        for a in extracted {
+                                            push_unique(&mut addrs, a.to_string());
+                                        }
+                                    }
+                                    if addrs.is_empty() {
+                                        for o in &tx.my_outputs {
+                                            if let Some(a) = decode_my_out_addr(
+                                                o.address.as_ref(),
+                                                &o.output_script,
+                                            ) {
+                                                push_unique(&mut addrs, a);
+                                            }
+                                        }
+                                    }
+                                }
+                                TxKind::Received
+                                | TxKind::SelfTransfer
+                                | TxKind::TicketVote
+                                | TxKind::CoinJoinMix => {
+                                    for o in tx.my_outputs.iter().filter(|o| !o.internal) {
+                                        if let Some(a) =
+                                            decode_my_out_addr(o.address.as_ref(), &o.output_script)
+                                        {
+                                            push_unique(&mut addrs, a);
+                                        }
+                                    }
+                                    if addrs.is_empty() {
+                                        for o in &tx.my_outputs {
+                                            if let Some(a) = decode_my_out_addr(
+                                                o.address.as_ref(),
+                                                &o.output_script,
+                                            ) {
+                                                push_unique(&mut addrs, a);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let primary_addr = addrs.first().cloned().unwrap_or_default();
+                            let cp = match addrs.as_slice() {
+                                [] => block_height.map_or_else(
+                                    || "Mempool".to_string(),
+                                    |h| format!("Block #{}", format_with_commas(u64::from(h))),
+                                ),
+                                [only] => only.clone(),
+                                [first, rest @ ..] => format!("{first} (+{} more)", rest.len()),
+                            };
+                            (kind, Atoms(net), primary_addr, cp)
                         };
-                    let acct_idx = tx
-                        .my_outputs
-                        .first()
-                        .map(|o| o.account)
-                        .or_else(|| tx.my_inputs.first().map(|i| i.previous_account))
-                        .unwrap_or(0);
+                    let acct_idx = if kind == TxKind::Sent {
+                        tx.my_inputs
+                            .first()
+                            .map(|i| i.previous_account)
+                            .or_else(|| tx.my_outputs.first().map(|o| o.account))
+                            .unwrap_or(0)
+                    } else {
+                        tx.my_outputs
+                            .first()
+                            .map(|o| o.account)
+                            .or_else(|| tx.my_inputs.first().map(|i| i.previous_account))
+                            .unwrap_or(0)
+                    };
                     let account = acct_names
                         .get(&acct_idx)
                         .cloned()
@@ -4678,6 +4941,7 @@ impl PurseSession {
                         account,
                         confirmations,
                         block_height,
+                        address,
                         counterparty,
                     });
                 }
@@ -6263,6 +6527,189 @@ mod tests {
             .expect("reopen succeeds after first session drops lock");
         assert_eq!(reopened.entry().name, "Locked Main Vault");
         drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sent_and_received_transactions_expose_recipient_and_receiving_addresses() {
+        let (dir, session, _backend, _mixed_acct, unmixed_acct) =
+            setup_consolidation_test_wallet("tx-addrs");
+        let _ops = mine_test_credits(&session, &[(unmixed_acct, 0, 100_000_000)]);
+
+        // 1. Mined incoming credit must expose the wallet's receiving address.
+        let recv_snap = session.snapshot();
+        let recv_tx = recv_snap
+            .transactions
+            .iter()
+            .find(|t| t.kind == TxKind::Received)
+            .expect("received tx in history");
+        let expected_recv_addr = session
+            .wallet
+            .address_at_idx(unmixed_acct, 0, 0)
+            .expect("derive credit addr")
+            .to_string();
+        assert_eq!(recv_tx.address, expected_recv_addr);
+        assert_eq!(recv_tx.counterparty, expected_recv_addr);
+
+        // 2. Send DCR with change + 0-DCR OP_RETURN to an external wallet address.
+        let ext_dir = std::env::temp_dir().join(format!(
+            "koban-ext-recip-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let ext_reg = WalletRegistry::new(ext_dir.clone());
+        let ext_seed = GeneratedSeed::generate().expect("generate external seed");
+        let ext_session = PurseSession::create_new(
+            &ext_reg,
+            "External Recipient",
+            NetworkKind::Simnet,
+            ext_seed.bytes.as_bytes(),
+            b"ext-pass-1234",
+            false,
+            None,
+        )
+        .expect("create external wallet");
+        let external_addr = ext_session
+            .wallet
+            .address_at_idx(0, 0, 0)
+            .expect("derive external recipient address")
+            .to_string();
+        drop(ext_session);
+        let _ = fs::remove_dir_all(&ext_dir);
+
+        session
+            .send_dcr_from_account(&external_addr, "0.25", "6b6f62616e", Some(unmixed_acct))
+            .expect("send DCR to external recipient with OP_RETURN");
+
+        let sent_snap = session.snapshot();
+        let sent_tx = sent_snap
+            .transactions
+            .iter()
+            .find(|t| t.kind == TxKind::Sent)
+            .expect("sent tx in history");
+        assert_eq!(
+            sent_tx.address, external_addr,
+            "sent tx must report the external recipient address, not change or OP_RETURN"
+        );
+        assert_eq!(sent_tx.counterparty, external_addr);
+        assert_eq!(sent_tx.account, "unmixed");
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn politeia_prepare_and_apply_preserve_votes_and_enforce_preconditions() {
+        let dir = std::env::temp_dir().join(format!(
+            "koban-politeia-prep-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let reg = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().expect("generate seed");
+
+        // Simnet must fail fast in prepare_politeia_sync without touching the network.
+        let sim = PurseSession::create_new(
+            &reg,
+            "Simnet Gov",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"gov-pass-1234",
+            false,
+            None,
+        )
+        .expect("create simnet wallet");
+        let sim_err = sim
+            .prepare_politeia_sync()
+            .err()
+            .expect("simnet should reject politeia sync");
+        assert!(sim_err.contains("No public Politeia server configured for simnet"));
+        drop(sim);
+
+        // Mainnet prepares cleanly when Strict Privacy is off, and rejects when enabled.
+        let mut main_sess = PurseSession::create_new(
+            &reg,
+            "Mainnet Gov",
+            NetworkKind::Mainnet,
+            seed.bytes.as_bytes(),
+            b"gov-pass-1234",
+            false,
+            None,
+        )
+        .expect("create mainnet wallet");
+        assert!(main_sess.prepare_politeia_sync().is_ok());
+
+        main_sess.toggle_strict_privacy();
+        let priv_err = main_sess
+            .prepare_politeia_sync()
+            .err()
+            .expect("strict privacy should reject politeia sync");
+        assert!(priv_err.contains("Strict Privacy"));
+        main_sess.toggle_strict_privacy();
+
+        // Apply fetched proposals and confirm prior user votes and percentages survive refresh.
+        let sample = vec![
+            PoliteiaProposal {
+                token: "760424537d5ba91d".to_string(),
+                title: "Decred Status platform 2027".to_string(),
+                author: "builder".to_string(),
+                budget: "$2,370".to_string(),
+                status: PoliteiaVoteStatus::VotingActive,
+                time_label: "4d 2h left".to_string(),
+                summary: "Maintains status infrastructure.".to_string(),
+                yes_votes: 6_000,
+                no_votes: 2_000,
+                eligible_tickets: 40_000,
+                quorum_percentage: 20,
+                pass_percentage: 60,
+                yes_bit: 2,
+                no_bit: 1,
+            },
+            PoliteiaProposal {
+                token: "8b1a640753852e17".to_string(),
+                title: "Bug Bounty Program 2026 H2".to_string(),
+                author: "sec".to_string(),
+                budget: "$111,000".to_string(),
+                status: PoliteiaVoteStatus::Approved,
+                time_label: "Approved".to_string(),
+                summary: "Security bounty funding.".to_string(),
+                yes_votes: 12_000,
+                no_votes: 1_000,
+                eligible_tickets: 40_000,
+                quorum_percentage: 20,
+                pass_percentage: 60,
+                yes_bit: 2,
+                no_bit: 1,
+            },
+        ];
+        let msg = main_sess.apply_politeia_proposals(sample.clone());
+        assert_eq!(msg, "Synced 2 Politeia proposal(s) (1 active for voting)");
+        assert_eq!(main_sess.proposals[0].yes_tenths, 750);
+        assert_eq!(main_sess.proposals[0].quorum_tenths, 200);
+        assert_eq!(main_sess.proposals[0].quorum_required_tenths, 200);
+
+        main_sess.apply_politeia_vote(&CompletedPoliteiaVote {
+            token: "760424537d5ba91d".to_string(),
+            choice: VoteChoice::Yes,
+            eligible_tickets: 3,
+            message: "Cast Yes".to_string(),
+        });
+        assert_eq!(main_sess.proposals[0].user_vote, VoteChoice::Yes);
+
+        let _ = main_sess.apply_politeia_proposals(sample);
+        assert_eq!(
+            main_sess.proposals[0].user_vote,
+            VoteChoice::Yes,
+            "re-syncing proposals must preserve recorded local vote choice"
+        );
+
+        drop(main_sess);
         let _ = fs::remove_dir_all(&dir);
     }
 }

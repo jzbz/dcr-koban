@@ -370,6 +370,8 @@ pub struct TxRecord {
     pub confirmations: u32,
     /// Block height if mined.
     pub block_height: Option<u32>,
+    /// Primary recipient (for Sent) or receiving (for Received/Mixed/Staking) Decred address, or empty if none.
+    pub address: String,
     /// Optional recipient or source summary.
     pub counterparty: String,
 }
@@ -1566,6 +1568,7 @@ mod tests {
             account: "Mixed".to_string(),
             confirmations: 6,
             block_height: Some(100),
+            address: "Ds...1".to_string(),
             counterparty: "Ds...1".to_string(),
         }]);
         assert!(csv.contains("\"Today, 14:22\",abc123,received,Mixed,10.0000,0.0001,6,100,Ds...1"));

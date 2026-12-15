@@ -458,6 +458,7 @@ export component OverviewView inherits ScrollView {
                                                 width: parent.width;
                                                 height: parent.height;
                                                 fill-color: tx.kind-code == 0 ? Theme.accent-mint-soft
+                                                    : tx.kind-code == 1 ? Theme.accent-danger-soft
                                                     : tx.kind-code == 3 ? Theme.accent-gold-soft
                                                     : tx.kind-code == 4 ? Theme.accent-mint-soft
                                                     : Theme.bg-elevated;
@@ -469,7 +470,7 @@ export component OverviewView inherits ScrollView {
                                             }
                                             if tx.kind-code == 1 : IconSent {
                                                 x: 8px; y: 8px; width: 18px; height: 18px;
-                                                icon-color: Theme.text-secondary;
+                                                icon-color: Theme.accent-danger;
                                             }
                                             if tx.kind-code == 2 || tx.kind-code == 3 : IconTicket {
                                                 x: 8px; y: 8px; width: 18px; height: 18px;
@@ -492,6 +493,7 @@ export component OverviewView inherits ScrollView {
                                     Text {
                                         text: hide-balances ? "••••" : tx.amount-label;
                                         color: tx.kind-code == 0 || tx.kind-code == 4 ? Theme.accent-mint
+                                            : tx.kind-code == 1 ? Theme.accent-danger
                                             : tx.kind-code == 3 ? Theme.accent-gold
                                             : Theme.text-primary;
                                         font-size: 13px;

@@ -304,6 +304,7 @@ export component MainWindow inherits Window {
 
     // Governance & Settings
     in property <int> open-proposals: 0;
+    in property <bool> politeia-syncing: false;
     in-out property <int> sync-mode: 0;
     in-out property <int> tor-mode: 0;
     in-out property <int> block-explorer: 0;
@@ -380,6 +381,7 @@ export component MainWindow inherits Window {
     callback vote-agenda(int, int);
     callback vote-tspend(int, int);
     callback refresh-governance();
+    callback drain-politeia-events();
     callback create-account(string);
     callback rename-account(int, string);
     callback copy-xpub(string, string);
@@ -1394,6 +1396,7 @@ export component MainWindow inherits Window {
                         agendas: root.agendas;
                         tspends: root.tspends;
                         hide-balances: root.hide-balances;
+                        politeia-syncing: root.politeia-syncing;
                         vote-proposal(i, c) => { root.vote-proposal(i, c); }
                         vote-agenda(i, c) => { root.vote-agenda(i, c); }
                         vote-tspend(i, c) => { root.vote-tspend(i, c); }

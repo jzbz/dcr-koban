@@ -198,6 +198,7 @@ impl MockWalletEngine {
                     account: "Unmixed".to_string(),
                     confirmations: 14,
                     block_height: Some(1_126_394),
+                    address: "Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x".to_string(),
                     counterparty: "Dsf8k2...9mP4x".to_string(),
                 },
                 TxRecord {
@@ -211,6 +212,7 @@ impl MockWalletEngine {
                     account: "Staking".to_string(),
                     confirmations: 62,
                     block_height: Some(1_126_346),
+                    address: "DsVote7mK4pR9vN2xW6yB8cT1hJ5kP3qL9a".to_string(),
                     counterparty: "Block #1,126,346".to_string(),
                 },
                 TxRecord {
@@ -224,6 +226,7 @@ impl MockWalletEngine {
                     account: "Mixed".to_string(),
                     confirmations: 218,
                     block_height: Some(1_126_190),
+                    address: "DsMix9k2Q4mL8pR7vN3xW6yB2cT5hJ8kP1x".to_string(),
                     counterparty: "4 outputs · 18 peers".to_string(),
                 },
                 TxRecord {
@@ -237,6 +240,7 @@ impl MockWalletEngine {
                     account: "Mixed".to_string(),
                     confirmations: 312,
                     block_height: Some(1_126_096),
+                    address: String::new(),
                     counterparty: "VSP: dcrvsp.com".to_string(),
                 },
                 TxRecord {
@@ -250,6 +254,7 @@ impl MockWalletEngine {
                     account: "Mixed".to_string(),
                     confirmations: 540,
                     block_height: Some(1_125_868),
+                    address: "Dsk9v4M2pT8wL5nR3cX7fJ6bQ1yH4mK3aQ8z".to_string(),
                     counterparty: "Dsk9v4...3aQ8z".to_string(),
                 },
             ],
@@ -654,6 +659,7 @@ impl MockWalletEngine {
                 account: acct_name.clone(),
                 confirmations: 0,
                 block_height: None,
+                address: recipient.to_string(),
                 counterparty,
             },
         );
@@ -879,6 +885,7 @@ impl MockWalletEngine {
                 account: "Mixed".to_string(),
                 confirmations: 0,
                 block_height: None,
+                address: String::new(),
                 counterparty: format!("VSP: {}", self.snapshot.staking.active_vsp_host),
             },
         );

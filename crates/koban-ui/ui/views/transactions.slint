@@ -76,10 +76,10 @@ export component TransactionsView inherits ScrollView {
             if root.sub-mode == 0 : HorizontalLayout {
                 spacing: 8px;
                 KobanInput {
-                    width: 220px;
+                    width: 256px;
                     height: 34px;
                     text <=> root.search-query;
-                    placeholder: "Search txid or account...";
+                    placeholder: "Search txid, address, or account...";
                     edited(q) => { root.search-changed(q); }
                 }
                 KobanButton {
@@ -532,7 +532,8 @@ export component TransactionsView inherits ScrollView {
                         Text { text: "Amount / Fee"; color: Theme.text-muted; font-size: 11px; }
                         Text {
                             text: hide-balances ? "••••  (fee ••••)" : tx.amount-label + "  (fee " + tx.fee-label + ")";
-                            color: Theme.text-primary;
+                            color: tx.kind-code == 1 ? Theme.accent-danger
+                                : ((tx.kind-code == 0 || tx.kind-code == 4) ? Theme.accent-mint : Theme.text-primary);
                             font-size: 12px;
                             font-weight: 600;
                             overflow: elide;
@@ -545,6 +546,51 @@ export component TransactionsView inherits ScrollView {
                         spacing: 4px;
                         Text { text: "Block / Account"; color: Theme.text-muted; font-size: 11px; }
                         Text { text: tx.block-label + " · " + tx.account; color: Theme.text-secondary; font-size: 12px; overflow: elide; }
+                    }
+                }
+
+                if tx.address-display != "" : Rectangle {
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        padding-top: 9px;
+                        padding-bottom: 9px;
+                        spacing: 12px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 3px;
+                            alignment: center;
+                            Text {
+                                text: tx.address-label;
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                            }
+                            Text {
+                                text: tx.address-display;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                font-weight: 500;
+                                overflow: elide;
+                            }
+                        }
+
+                        if tx.address != "" : VerticalLayout {
+                            alignment: center;
+                            KobanButton {
+                                label: "Copy Address";
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.copy-text(tx.address, "Address copied to clipboard"); }
+                            }
+                        }
                     }
                 }
 
@@ -599,10 +645,10 @@ export component TransactionsView inherits ScrollView {
                 Rectangle {
                     height: 20px;
                     property <length> w: self.width - 24px;
-                    Text { x: 12px; width: parent.w * 0.23; height: parent.height; text: "Type"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-                    Text { x: 12px + parent.w * 0.23; width: parent.w * 0.19; height: parent.height; text: "Timestamp"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-                    Text { x: 12px + parent.w * 0.42; width: parent.w * 0.15; height: parent.height; text: "Account"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-                    Text { x: 12px + parent.w * 0.57; width: parent.w * 0.21; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px; width: parent.w * 0.26; height: parent.height; text: "Type"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.26; width: parent.w * 0.17; height: parent.height; text: "Timestamp"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.43; width: parent.w * 0.15; height: parent.height; text: "Account"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.58; width: parent.w * 0.20; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.78; width: parent.w * 0.22; height: parent.height; text: "Amount"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
                 }
 
@@ -658,17 +704,25 @@ export component TransactionsView inherits ScrollView {
                             VerticalLayout {
                                 x: 12px;
                                 y: 0px;
-                                width: parent.w * 0.23 - 8px;
+                                width: parent.w * 0.26 - 8px;
                                 height: parent.height;
                                 alignment: center;
                                 Text { text: tx.kind-label; color: Theme.text-primary; font-size: 13px; font-weight: 600; overflow: elide; }
-                                Text { text: tx.short-txid; color: Theme.text-muted; font-family: Theme.font-mono; font-size: 11px; overflow: elide; }
+                                Text {
+                                    text: (tx.kind-code == 1 && tx.short-address != "")
+                                        ? (tx.short-txid + " → " + tx.short-address)
+                                        : tx.short-txid;
+                                    color: Theme.text-muted;
+                                    font-family: Theme.font-mono;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
                             }
 
                             Text {
-                                x: 12px + parent.w * 0.23;
+                                x: 12px + parent.w * 0.26;
                                 y: 0px;
-                                width: parent.w * 0.19 - 8px;
+                                width: parent.w * 0.17 - 8px;
                                 height: parent.height;
                                 text: tx.timestamp;
                                 color: Theme.text-secondary;
@@ -678,7 +732,7 @@ export component TransactionsView inherits ScrollView {
                             }
 
                             Rectangle {
-                                x: 12px + parent.w * 0.42;
+                                x: 12px + parent.w * 0.43;
                                 y: 0px;
                                 width: parent.w * 0.15 - 8px;
                                 height: parent.height;
@@ -693,9 +747,9 @@ export component TransactionsView inherits ScrollView {
                             }
 
                             Text {
-                                x: 12px + parent.w * 0.57;
+                                x: 12px + parent.w * 0.58;
                                 y: 0px;
-                                width: parent.w * 0.21 - 8px;
+                                width: parent.w * 0.20 - 8px;
                                 height: parent.height;
                                 text: tx.status-label;
                                 color: tx.confirmed ? Theme.accent-mint : Theme.accent-gold;
@@ -711,6 +765,7 @@ export component TransactionsView inherits ScrollView {
                                 height: parent.height;
                                 text: hide-balances ? "••••" : tx.amount-label;
                                 color: tx.kind-code == 0 || tx.kind-code == 4 ? Theme.accent-mint
+                                    : tx.kind-code == 1 ? Theme.accent-danger
                                     : tx.kind-code == 3 ? Theme.accent-gold
                                     : Theme.text-primary;
                                 font-size: 13px;

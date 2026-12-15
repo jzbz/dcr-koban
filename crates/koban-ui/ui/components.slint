@@ -81,6 +81,7 @@ export component KobanButton inherits Rectangle {
     /// 0 = Primary Gold, 1 = Frosted Secondary, 2 = Subtle Ghost, 3 = Danger Outline
     in property <int> variant: 1;
     in property <bool> compact: false;
+    in property <bool> enabled: true;
     callback clicked();
 
     height: compact ? 32px : 38px;
@@ -107,7 +108,7 @@ export component KobanButton inherits Rectangle {
     drop-shadow-blur: variant == 0 ? 14px : 0px;
     drop-shadow-offset-y: variant == 0 ? 4px : 0px;
     drop-shadow-color: Theme.shadow-glow-gold;
-    opacity: ta.pressed ? 0.86 : 1.0;
+    opacity: !root.enabled ? 0.50 : (ta.pressed ? 0.86 : 1.0);
     animate background, border-color, drop-shadow-color { duration: 160ms; easing: ease-out; }
     animate opacity { duration: 90ms; easing: ease-out; }
 
@@ -120,7 +121,8 @@ export component KobanButton inherits Rectangle {
     }
 
     ta := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
     }
 

@@ -13,6 +13,7 @@ export component GovernanceView inherits ScrollView {
     in property <[AgendaRow]> agendas;
     in property <[TSpendRow]> tspends;
     in property <bool> hide-balances: false;
+    in property <bool> politeia-syncing: false;
 
     callback vote-proposal(int, int); // (index, 1=Yes | 2=No)
     callback vote-agenda(int, int);   // (index, 0=Abstain | 1=Yes | 2=No)
@@ -51,9 +52,10 @@ export component GovernanceView inherits ScrollView {
                     item-width: 158px;
                 }
                 KobanButton {
-                    label: "Sync Politeia";
+                    label: root.politeia-syncing ? "Syncing..." : "Sync Politeia";
                     variant: 1;
                     compact: true;
+                    enabled: !root.politeia-syncing;
                     clicked => { root.refresh-governance(); }
                 }
             }
@@ -91,7 +93,7 @@ export component GovernanceView inherits ScrollView {
                 spacing: 12px;
 
                 for p[idx] in proposals : KobanCard {
-                    selected: idx == root.selected-proposal;
+                    selected: idx == clamp(root.selected-proposal, 0, proposals.length - 1);
                     interactive: true;
                     hovered: prop-ta.has-hover;
 
@@ -127,10 +129,10 @@ export component GovernanceView inherits ScrollView {
                                     text: p.status-code == 0 && p.user-vote == 0
                                         ? "Action Needed"
                                         : (p.user-vote == 1 ? "Voted Yes"
-                                            : (p.user-vote == 2 ? "Voted No" : "Pre-Vote"));
+                                            : (p.user-vote == 2 ? "Voted No" : p.status-label));
                                     color: p.status-code == 0 && p.user-vote == 0
                                         ? Theme.accent-amber
-                                        : (p.user-vote > 0 ? Theme.accent-mint : Theme.text-muted);
+                                        : ((p.user-vote > 0 || p.status-code == 1) ? Theme.accent-mint : Theme.text-muted);
                                     font-size: 11px;
                                     font-weight: 600;
                                     vertical-alignment: center;

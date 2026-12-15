@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use purse_wsrpc::DialFn;
 use serde::{Deserialize, Serialize};
 
-use crate::http::http_post_json;
+use crate::http::HttpKeepAliveClient;
 
 /// Mainnet Politeia API root (`proposals.decred.org`).
 pub const POLITEIA_MAINNET_API: &str = "https://proposals.decred.org/api";
@@ -120,6 +120,157 @@ pub fn politeia_api_url(network: &str) -> Option<&'static str> {
     }
 }
 
+/// Persistent Politeia v1 REST client reusing a single HTTP/1.1 Keep-Alive
+/// TLS session across `/inventory`, `/records`, `/summaries`, `/details`, and
+/// `/castballot` calls so batch syncs and voting never trip per-IP connection
+/// rate limits on `proposals.decred.org`.
+pub struct PoliteiaClient {
+    api_base: &'static str,
+    block_secs: u64,
+    http: HttpKeepAliveClient,
+}
+
+impl PoliteiaClient {
+    /// Creates a new Politeia client targeting the configured server for
+    /// `network` (`"mainnet"` or `"testnet3"`).
+    ///
+    /// # Errors
+    /// Returns an error if `network` has no configured public Politeia server.
+    pub fn new(network: &str) -> Result<Self, String> {
+        let api_base = politeia_api_url(network)
+            .ok_or_else(|| format!("No public Politeia server configured for {network}"))?;
+        let block_secs = if network.starts_with("test") {
+            120
+        } else {
+            300
+        };
+        Ok(Self {
+            api_base,
+            block_secs,
+            http: HttpKeepAliveClient::new(),
+        })
+    }
+
+    /// Fetches active, pre-vote, and recent completed Politeia proposals over
+    /// this client's persistent HTTP/1.1 Keep-Alive connection.
+    ///
+    /// # Errors
+    /// Returns an error on network/TLS failure, HTTP error, or invalid JSON.
+    pub fn fetch_proposals(
+        &mut self,
+        max_count: usize,
+        dial: Option<&DialFn>,
+    ) -> Result<Vec<PoliteiaProposal>, String> {
+        let inv_bytes = self.http.post_json(
+            &format!("{}/ticketvote/v1/inventory", self.api_base),
+            b"{}",
+            dial,
+        )?;
+        let inv: InventoryReply = serde_json::from_slice(&inv_bytes)
+            .map_err(|err| format!("failed to parse Politeia inventory: {err}"))?;
+
+        let tokens = select_inventory_tokens(&inv, max_count.max(1));
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut all_records: BTreeMap<String, RecordEntry> = BTreeMap::new();
+        let mut all_summaries: BTreeMap<String, VoteSummaryEntry> = BTreeMap::new();
+
+        for chunk in tokens.chunks(POLITEIA_BATCH_SIZE) {
+            let rec_req = RecordsRequest {
+                requests: chunk
+                    .iter()
+                    .map(|t| RecordItemRequest {
+                        token: t.clone(),
+                        filenames: vec![
+                            "proposalmetadata.json".to_string(),
+                            "index.md".to_string(),
+                        ],
+                    })
+                    .collect(),
+            };
+            let rec_body = serde_json::to_vec(&rec_req)
+                .map_err(|err| format!("failed to encode records request: {err}"))?;
+            let rec_bytes = self.http.post_json(
+                &format!("{}/records/v1/records", self.api_base),
+                &rec_body,
+                dial,
+            )?;
+            let rec_reply: RecordsReply = serde_json::from_slice(&rec_bytes)
+                .map_err(|err| format!("failed to parse Politeia records: {err}"))?;
+            all_records.extend(rec_reply.records);
+
+            let sum_req = SummariesRequest {
+                tokens: chunk.to_vec(),
+            };
+            let sum_body = serde_json::to_vec(&sum_req)
+                .map_err(|err| format!("failed to encode summaries request: {err}"))?;
+            let sum_bytes = self.http.post_json(
+                &format!("{}/ticketvote/v1/summaries", self.api_base),
+                &sum_body,
+                dial,
+            )?;
+            let sum_reply: SummariesReply = serde_json::from_slice(&sum_bytes)
+                .map_err(|err| format!("failed to parse Politeia vote summaries: {err}"))?;
+            all_summaries.extend(sum_reply.summaries);
+        }
+
+        Ok(assemble_proposals(
+            &tokens,
+            &all_records,
+            &all_summaries,
+            inv.bestblock,
+            self.block_secs,
+        ))
+    }
+
+    /// Fetches eligible ticket hashes and vote option bits for `token` over
+    /// this client's persistent HTTP/1.1 Keep-Alive connection.
+    ///
+    /// # Errors
+    /// Returns an error on network/TLS failure, HTTP error, or invalid JSON.
+    pub fn fetch_vote_details(
+        &mut self,
+        token: &str,
+        dial: Option<&DialFn>,
+    ) -> Result<PoliteiaVoteDetails, String> {
+        let body = serde_json::to_vec(&DetailsRequest {
+            token: token.to_string(),
+        })
+        .map_err(|err| format!("failed to encode details request: {err}"))?;
+        let resp_bytes = self.http.post_json(
+            &format!("{}/ticketvote/v1/details", self.api_base),
+            &body,
+            dial,
+        )?;
+        parse_vote_details_json(token, &resp_bytes)
+    }
+
+    /// Submits a batch of signed ticket votes via `/ticketvote/v1/castballot`
+    /// over this client's persistent HTTP/1.1 Keep-Alive connection.
+    ///
+    /// # Errors
+    /// Returns an error on network/TLS failure, HTTP error, or invalid JSON.
+    pub fn cast_ballot(
+        &mut self,
+        votes: &[PoliteiaCastVote],
+        dial: Option<&DialFn>,
+    ) -> Result<CastBallotOutcome, String> {
+        if votes.is_empty() {
+            return Ok(CastBallotOutcome::default());
+        }
+        let body = serde_json::to_vec(&CastBallotRequest { votes })
+            .map_err(|err| format!("failed to encode castballot request: {err}"))?;
+        let resp_bytes = self.http.post_json(
+            &format!("{}/ticketvote/v1/castballot", self.api_base),
+            &body,
+            dial,
+        )?;
+        parse_cast_ballot_reply(&resp_bytes)
+    }
+}
+
 /// Fetches active, pre-vote, and recent completed Politeia proposals for `network`.
 ///
 /// # Errors
@@ -129,65 +280,8 @@ pub fn fetch_proposals(
     max_count: usize,
     dial: Option<&DialFn>,
 ) -> Result<Vec<PoliteiaProposal>, String> {
-    let api_base = politeia_api_url(network)
-        .ok_or_else(|| format!("No public Politeia server configured for {network}"))?;
-
-    let inv_bytes = http_post_json(&format!("{api_base}/ticketvote/v1/inventory"), b"{}", dial)?;
-    let inv: InventoryReply = serde_json::from_slice(&inv_bytes)
-        .map_err(|err| format!("failed to parse Politeia inventory: {err}"))?;
-
-    let tokens = select_inventory_tokens(&inv, max_count.max(1));
-    if tokens.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut all_records: BTreeMap<String, RecordEntry> = BTreeMap::new();
-    let mut all_summaries: BTreeMap<String, VoteSummaryEntry> = BTreeMap::new();
-
-    for chunk in tokens.chunks(POLITEIA_BATCH_SIZE) {
-        let rec_req = RecordsRequest {
-            requests: chunk
-                .iter()
-                .map(|t| RecordItemRequest {
-                    token: t.clone(),
-                    filenames: vec!["proposalmetadata.json".to_string(), "index.md".to_string()],
-                })
-                .collect(),
-        };
-        let rec_body = serde_json::to_vec(&rec_req)
-            .map_err(|err| format!("failed to encode records request: {err}"))?;
-        let rec_bytes = http_post_json(&format!("{api_base}/records/v1/records"), &rec_body, dial)?;
-        let rec_reply: RecordsReply = serde_json::from_slice(&rec_bytes)
-            .map_err(|err| format!("failed to parse Politeia records: {err}"))?;
-        all_records.extend(rec_reply.records);
-
-        let sum_req = SummariesRequest {
-            tokens: chunk.to_vec(),
-        };
-        let sum_body = serde_json::to_vec(&sum_req)
-            .map_err(|err| format!("failed to encode summaries request: {err}"))?;
-        let sum_bytes = http_post_json(
-            &format!("{api_base}/ticketvote/v1/summaries"),
-            &sum_body,
-            dial,
-        )?;
-        let sum_reply: SummariesReply = serde_json::from_slice(&sum_bytes)
-            .map_err(|err| format!("failed to parse Politeia vote summaries: {err}"))?;
-        all_summaries.extend(sum_reply.summaries);
-    }
-
-    let block_secs: u64 = if network.starts_with("test") {
-        120
-    } else {
-        300
-    };
-    Ok(assemble_proposals(
-        &tokens,
-        &all_records,
-        &all_summaries,
-        inv.bestblock,
-        block_secs,
-    ))
+    let mut client = PoliteiaClient::new(network)?;
+    client.fetch_proposals(max_count, dial)
 }
 
 /// Fetches eligible ticket hashes and vote option bits for a proposal token.
@@ -199,15 +293,8 @@ pub fn fetch_vote_details(
     token: &str,
     dial: Option<&DialFn>,
 ) -> Result<PoliteiaVoteDetails, String> {
-    let api_base = politeia_api_url(network)
-        .ok_or_else(|| format!("No public Politeia server configured for {network}"))?;
-
-    let body = serde_json::to_vec(&DetailsRequest {
-        token: token.to_string(),
-    })
-    .map_err(|err| format!("failed to encode details request: {err}"))?;
-    let resp_bytes = http_post_json(&format!("{api_base}/ticketvote/v1/details"), &body, dial)?;
-    parse_vote_details_json(token, &resp_bytes)
+    let mut client = PoliteiaClient::new(network)?;
+    client.fetch_vote_details(token, dial)
 }
 
 /// Submits a batch of signed ticket votes via `/ticketvote/v1/castballot`.
@@ -222,13 +309,8 @@ pub fn cast_ballot(
     if votes.is_empty() {
         return Ok(CastBallotOutcome::default());
     }
-    let api_base = politeia_api_url(network)
-        .ok_or_else(|| format!("No public Politeia server configured for {network}"))?;
-
-    let body = serde_json::to_vec(&CastBallotRequest { votes })
-        .map_err(|err| format!("failed to encode castballot request: {err}"))?;
-    let resp_bytes = http_post_json(&format!("{api_base}/ticketvote/v1/castballot"), &body, dial)?;
-    parse_cast_ballot_reply(&resp_bytes)
+    let mut client = PoliteiaClient::new(network)?;
+    client.cast_ballot(votes, dial)
 }
 
 #[derive(Debug, Deserialize)]
@@ -747,5 +829,26 @@ mod tests {
         assert_eq!(format_usd_cents(100_000), "$1,000");
         assert_eq!(format_usd_cents(12_345_600), "$123,456");
         assert_eq!(format_usd_cents(u64::MAX), "$184,467,440,737,095,516");
+    }
+
+    #[test]
+    #[ignore = "queries live Mainnet https://proposals.decred.org/api over a single HTTP/1.1 Keep-Alive TLS session"]
+    fn fetches_live_mainnet_politeia_proposals_over_keep_alive() {
+        let proposals =
+            fetch_proposals("mainnet", 12, None).expect("live Mainnet Politeia fetch_proposals");
+        assert!(
+            !proposals.is_empty(),
+            "Mainnet Politeia must return at least one proposal"
+        );
+        for p in &proposals {
+            assert!(!p.token.is_empty(), "proposal token must be non-empty");
+            assert!(!p.title.is_empty(), "proposal title must be non-empty");
+            assert!(!p.author.is_empty(), "proposal author must be non-empty");
+            assert!(!p.summary.is_empty(), "proposal summary must be non-empty");
+            assert!(
+                !p.time_label.is_empty(),
+                "proposal time_label must be non-empty"
+            );
+        }
     }
 }
