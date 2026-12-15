@@ -23,7 +23,7 @@ export component SettingsView inherits ScrollView {
     in-out property <bool> tor-isolation: true;
     in-out property <bool> strict-privacy: false;
 
-    callback set-light-mode(bool);
+    callback set-theme-mode(int);
     callback set-sync-mode(int);
     callback set-tor-mode(int);
     callback apply-socks5-addr(string);
@@ -55,16 +55,16 @@ export component SettingsView inherits ScrollView {
                     horizontal-stretch: 1;
                     spacing: 4px;
                     Text { text: "Appearance"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
-                    Text { text: "Switch between Obsidian & Koban Gold dark mode and Washi & Ink light mode."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                    Text { text: "Choose between Obsidian & Gold dark, Washi & Ink light, and Decred Blue."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                 }
 
                 VerticalLayout {
                     alignment: center;
                     KobanSegmentedBar {
-                        options: ["Obsidian & Gold (Dark)", "Washi & Ink (Light)"];
-                        active-index: Theme.light-mode ? 1 : 0;
-                        item-width: 168px;
-                        selected(idx) => { root.set-light-mode(idx == 1); }
+                        options: ["Obsidian & Gold", "Washi & Ink", "Decred Blue"];
+                        active-index: Theme.theme-mode;
+                        item-width: 138px;
+                        selected(idx) => { root.set-theme-mode(idx); }
                     }
                 }
             }

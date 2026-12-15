@@ -4,7 +4,8 @@
 
 import { Theme } from "tokens.slint";
 
-/// Crisp SVG oval gold Koban coin embossed with the canonical Decred symbol.
+/// Crisp SVG oval Koban coin embossed with the canonical Decred symbol
+/// (minted gold in Obsidian & Gold / Washi & Ink, minted Key Blue sapphire in Decred Blue).
 export component KobanLogo inherits Rectangle {
     in property <length> logo-height: 46px;
     width: logo-height * 48 / 56;
@@ -14,7 +15,9 @@ export component KobanLogo inherits Rectangle {
     Image {
         width: parent.width;
         height: parent.height;
-        source: @image-url("../assets/icons/koban-logo.svg");
+        source: Theme.decred-blue
+            ? @image-url("../assets/icons/koban-logo-blue.svg")
+            : @image-url("../assets/icons/koban-logo.svg");
         image-fit: contain;
     }
 }

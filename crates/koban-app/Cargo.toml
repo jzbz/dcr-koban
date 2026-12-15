@@ -19,6 +19,7 @@ workspace = true
 [dependencies]
 arboard.workspace = true
 crossbeam-channel.workspace = true
+flate2.workspace = true
 koban-core.workspace = true
 koban-ui.workspace = true
 qrcode.workspace = true

@@ -98,7 +98,7 @@ export component KobanButton inherits Rectangle {
                 : (ta.has-hover ? Theme.bg-hover : transparent)));
     border-width: 1px;
     border-color: variant == 0
-        ? #FFF4D266
+        ? Theme.accent-btn-border
         : (variant == 3
             ? Theme.border-danger
             : (variant == 2
@@ -116,7 +116,7 @@ export component KobanButton inherits Rectangle {
         y: 1px;
         width: max(0px, parent.width - 12px);
         height: 1px;
-        background: variant == 0 ? #FFF9E666 : Theme.glass-sheen;
+        background: variant == 0 ? Theme.accent-btn-sheen : Theme.glass-sheen;
     }
 
     ta := TouchArea {
@@ -593,7 +593,7 @@ export component KobanSegmentedBar inherits Rectangle {
         border-radius: Theme.radius-pill;
         background: @linear-gradient(180deg, Theme.bar-gold-hi 0%, Theme.bar-gold 100%);
         border-width: 1px;
-        border-color: #FFF4D266;
+        border-color: Theme.accent-btn-border;
         drop-shadow-blur: 10px;
         drop-shadow-offset-y: 2px;
         drop-shadow-color: Theme.shadow-glow-gold;
@@ -604,7 +604,7 @@ export component KobanSegmentedBar inherits Rectangle {
             y: 1px;
             width: max(0px, parent.width - 16px);
             height: 1px;
-            background: #FFF9E666;
+            background: Theme.accent-btn-sheen;
         }
     }
 

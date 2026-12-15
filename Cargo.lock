@@ -4211,6 +4211,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "crossbeam-channel",
+ "flate2",
  "koban-core",
  "koban-ui",
  "qrcode",

@@ -9,7 +9,9 @@
 //! OS clipboard, SPV background notifications, and the Slint UI (`koban-ui`).
 
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -51,12 +53,13 @@ enum CommandPaletteAction {
     VerifyDigest(String),
     OpenTxSubMode(i32),
     CopyFreshReceive,
+    SaveReceiveQr,
     BuyTicket,
     ToggleMask,
     ToggleLock,
     RunBackup,
     ToggleRail,
-    SwitchTheme,
+    SetTheme(ThemeMode),
     OpenLauncher,
     GoRoute(i32),
 }
@@ -85,7 +88,7 @@ fn build_command_palette_entries(
     query: &str,
     snap: Option<&WalletSnapshot>,
     rail_collapsed: bool,
-    light_mode: bool,
+    theme: ThemeMode,
 ) -> Vec<(CommandItem, CommandPaletteAction)> {
     let trimmed = query.trim();
     let mut dynamic: Vec<(CommandItem, CommandPaletteAction)> = Vec::new();
@@ -149,7 +152,7 @@ fn build_command_palette_entries(
     );
     let locked = snap.is_some_and(|s| s.locked);
 
-    let catalog = [
+    let mut catalog = vec![
         CommandEntry {
             item: CommandItem {
                 id: "send".into(),
@@ -193,6 +196,17 @@ fn build_command_palette_entries(
             },
             keywords: "copy fresh new receive address clipboard",
             action: CommandPaletteAction::CopyFreshReceive,
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "save-qr".into(),
+                title: "Save Receive QR Code Image".into(),
+                subtitle: "Export 768×768 branded Receive QR as PNG or SVG".into(),
+                shortcut: SharedString::new(),
+                tone: 2,
+            },
+            keywords: "save export download qr png svg image receive",
+            action: CommandPaletteAction::SaveReceiveQr,
         },
         CommandEntry {
             item: CommandItem {
@@ -245,21 +259,6 @@ fn build_command_palette_entries(
             },
             keywords: "lock unlock passphrase security",
             action: CommandPaletteAction::ToggleLock,
-        },
-        CommandEntry {
-            item: CommandItem {
-                id: "theme".into(),
-                title: if light_mode {
-                    "Switch to Obsidian & Gold (Dark Mode)".into()
-                } else {
-                    "Switch to Washi & Ink (Light Mode)".into()
-                },
-                subtitle: "Toggle global appearance theme".into(),
-                shortcut: SharedString::new(),
-                tone: 1,
-            },
-            keywords: "theme dark light appearance obsidian washi",
-            action: CommandPaletteAction::SwitchTheme,
         },
         CommandEntry {
             item: CommandItem {
@@ -373,6 +372,47 @@ fn build_command_palette_entries(
         },
     ];
 
+    for (target, id, title, subtitle, tone, keywords) in [
+        (
+            ThemeMode::DecredBlue,
+            "theme-decred-blue",
+            "Switch Theme to Decred Blue",
+            "Sapphire frosted glass over deep Decred Navy & Key Blue",
+            3,
+            "theme decred blue navy cobalt sapphire appearance",
+        ),
+        (
+            ThemeMode::ObsidianGold,
+            "theme-obsidian-gold",
+            "Switch Theme to Obsidian & Gold (Dark)",
+            "Frosted glass over midnight obsidian with burnished Koban Gold",
+            1,
+            "theme dark obsidian gold appearance",
+        ),
+        (
+            ThemeMode::WashiInk,
+            "theme-washi-ink",
+            "Switch Theme to Washi & Ink (Light)",
+            "Luminous ceramic glass over warm Washi paper",
+            1,
+            "theme light washi ink appearance",
+        ),
+    ] {
+        if target != theme {
+            catalog.push(CommandEntry {
+                item: CommandItem {
+                    id: id.into(),
+                    title: title.into(),
+                    subtitle: subtitle.into(),
+                    shortcut: SharedString::new(),
+                    tone,
+                },
+                keywords,
+                action: CommandPaletteAction::SetTheme(target),
+            });
+        }
+    }
+
     let tokens: Vec<String> = trimmed
         .split_whitespace()
         .map(|t| t.to_ascii_lowercase())
@@ -408,8 +448,8 @@ struct AppState {
     pending_payment_uri: Option<String>,
     tx_search_query: String,
     receive_request_amount: String,
-    last_qr_text: String,
-    last_gauge_key: Option<(u8, bool)>,
+    last_qr_key: Option<(String, bool)>,
+    last_gauge_key: Option<(u8, ThemeMode)>,
     command_actions: Vec<CommandPaletteAction>,
     backend: ActiveBackend,
     spv_notify_tx: Sender<()>,
@@ -435,7 +475,7 @@ impl AppState {
             pending_payment_uri,
             tx_search_query: String::new(),
             receive_request_amount: String::new(),
-            last_qr_text: String::new(),
+            last_qr_key: None,
             last_gauge_key: None,
             command_actions: Vec::new(),
             backend: ActiveBackend::None,
@@ -496,7 +536,7 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let s = state.borrow();
         ui.global::<Theme>()
-            .set_light_mode(s.settings.theme == ThemeMode::WashiInk);
+            .set_theme_mode(s.settings.theme.ui_code());
         ui.set_external_rpc_addr(s.settings.external_rpc_addr.clone().into());
         ui.set_external_rpc_user(s.settings.external_rpc_user.clone().into());
         ui.set_external_rpc_cert(s.settings.external_rpc_cert_path.clone().into());
@@ -615,7 +655,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
         .map_err(|err| format!("Failed to write clipboard: {err}"))
 }
 
-fn render_qr_image(payload: &str) -> Image {
+fn render_qr_image(payload: &str, decred_blue: bool) -> Image {
     if payload.trim().is_empty() {
         return Image::default();
     }
@@ -629,6 +669,11 @@ fn render_qr_image(payload: &str) -> Image {
     let modules = width + quiet * 2;
     let scale = 6usize;
     let total = modules * scale;
+    let dark_px = if decred_blue {
+        Rgb8Pixel::new(6, 17, 51)
+    } else {
+        Rgb8Pixel::new(17, 21, 30)
+    };
     let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(total as u32, total as u32);
     let pixels = buf.make_mut_slice();
     for py in 0..total {
@@ -641,7 +686,7 @@ fn render_qr_image(payload: &str) -> Image {
                 false
             };
             pixels[py * total + px] = if dark {
-                Rgb8Pixel::new(17, 21, 30)
+                dark_px
             } else {
                 Rgb8Pixel::new(255, 255, 255)
             };
@@ -650,23 +695,230 @@ fn render_qr_image(payload: &str) -> Image {
     Image::from_rgb8(buf)
 }
 
+fn build_branded_qr_svg(payload: &str, decred_blue: bool) -> Result<String, String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Err("No Receive address or payment URI is active".to_string());
+    }
+    let code = QrCode::with_error_correction_level(trimmed.as_bytes(), EcLevel::H)
+        .or_else(|_| QrCode::new(trimmed.as_bytes()))
+        .map_err(|err| format!("Failed to encode QR code: {err}"))?;
+
+    let n = code.width();
+    let quiet_px = 64.0_f64;
+    let qr_span = 640.0_f64;
+    let cell = qr_span / (n as f64);
+
+    let mut modules_path = String::with_capacity(n * n * 28);
+    for y in 0..n {
+        for x in 0..n {
+            if matches!(code[(x, y)], QrColor::Dark) {
+                let x0 = quiet_px + (x as f64) * cell;
+                let y0 = quiet_px + (y as f64) * cell;
+                let x1 = quiet_px + ((x + 1) as f64) * cell;
+                let y1 = quiet_px + ((y + 1) as f64) * cell;
+                let _ = write!(modules_path, "M{x0:.2} {y0:.2}H{x1:.2}V{y1:.2}H{x0:.2}Z");
+            }
+        }
+    }
+
+    let (
+        card_border,
+        module_fill,
+        badge_border,
+        rim_0,
+        rim_1,
+        rim_2,
+        rim_3,
+        face_0,
+        face_1,
+        face_2,
+        dcr_l0,
+        dcr_l1,
+        dcr_r0,
+        dcr_r1,
+        outer_stroke,
+        inner_stroke,
+        hi_line,
+        recess_fill,
+    ) = if decred_blue {
+        (
+            "#D0E0FA", "#061133", "#3B82FF", "#D6E8FF", "#69A7FF", "#2970FF", "#103696", "#5C9CFF",
+            "#2970FF", "#133DA6", "#FFFFFF", "#C4DCFF", "#FFFFFF", "#DCEBFF", "#E3F0FF", "#071B52",
+            "#E3F0FF", "#061542",
+        )
+    } else {
+        (
+            "#E5DFD0", "#11151E", "#EAC065", "#FFF2C2", "#EAC065", "#C68E28", "#8A5E14", "#F6D585",
+            "#D7A03B", "#A8741B", "#FFF7DC", "#F5D78A", "#FFFDF2", "#FFE6A3", "#FFF5D4", "#6E470C",
+            "#FFF4D0", "#4A2C04",
+        )
+    };
+
+    Ok(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="768" height="768" viewBox="0 0 768 768">
+  <defs>
+    <linearGradient id="coin-rim" x1="0.15" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="{rim_0}"/>
+      <stop offset="32%" stop-color="{rim_1}"/>
+      <stop offset="72%" stop-color="{rim_2}"/>
+      <stop offset="100%" stop-color="{rim_3}"/>
+    </linearGradient>
+    <linearGradient id="coin-face" x1="0.2" y1="0.05" x2="0.8" y2="0.95">
+      <stop offset="0%" stop-color="{face_0}"/>
+      <stop offset="50%" stop-color="{face_1}"/>
+      <stop offset="100%" stop-color="{face_2}"/>
+    </linearGradient>
+    <linearGradient id="coin-dcr-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="{dcr_l0}"/>
+      <stop offset="100%" stop-color="{dcr_l1}"/>
+    </linearGradient>
+    <linearGradient id="coin-dcr-r" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="{dcr_r0}"/>
+      <stop offset="100%" stop-color="{dcr_r1}"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="764" height="764" rx="52" ry="52" fill="#FFFFFF" stroke="{card_border}" stroke-width="4"/>
+  <path d="{modules_path}" fill="{module_fill}" shape-rendering="crispEdges"/>
+  <rect x="306" y="294" width="156" height="180" rx="78" ry="78" fill="#000000" fill-opacity="0.10"/>
+  <rect x="310" y="296" width="148" height="172" rx="74" ry="74" fill="#FFFFFF" stroke="{badge_border}" stroke-width="6"/>
+  <g transform="translate(326.4, 314.8) scale(2.4)">
+    <rect x="3" y="2" width="42" height="52" rx="21" ry="21" fill="url(#coin-rim)" stroke="{outer_stroke}" stroke-opacity="0.70" stroke-width="1"/>
+    <rect x="7" y="6" width="34" height="44" rx="17" ry="17" fill="url(#coin-face)" stroke="{inner_stroke}" stroke-opacity="0.46" stroke-width="1"/>
+    <line x1="15" y1="11.5" x2="33" y2="11.5" stroke="{inner_stroke}" stroke-opacity="0.34" stroke-width="1" stroke-linecap="round"/>
+    <line x1="13" y1="14.5" x2="35" y2="14.5" stroke="{hi_line}" stroke-opacity="0.28" stroke-width="0.8" stroke-linecap="round"/>
+    <line x1="13" y1="41.5" x2="35" y2="41.5" stroke="{hi_line}" stroke-opacity="0.28" stroke-width="0.8" stroke-linecap="round"/>
+    <line x1="15" y1="44.5" x2="33" y2="44.5" stroke="{inner_stroke}" stroke-opacity="0.34" stroke-width="1" stroke-linecap="round"/>
+    <g transform="translate(10.46, 17.5) scale(0.096) translate(-144, -142)" fill="{recess_fill}" fill-opacity="0.55">
+      <path d="M202.75,200.75,144,142h63.45l94,94H238a47,47,0,0,0,0,94h23.5l47,47H238a94,94,0,0,1-94-94C144,244.88,162.8,214.15,202.75,200.75Z"/>
+      <path d="M367.25,318.25,426,377H362.55l-94-94H332a47,47,0,0,0,0-94H308.5l-47-47H332a94,94,0,0,1,94,94C426,274.12,407.2,304.85,367.25,318.25Z"/>
+    </g>
+    <g transform="translate(10.46, 16.72) scale(0.096) translate(-144, -142)">
+      <path fill="url(#coin-dcr-l)" d="M202.75,200.75,144,142h63.45l94,94H238a47,47,0,0,0,0,94h23.5l47,47H238a94,94,0,0,1-94-94C144,244.88,162.8,214.15,202.75,200.75Z"/>
+      <path fill="url(#coin-dcr-r)" d="M367.25,318.25,426,377H362.55l-94-94H332a47,47,0,0,0,0-94H308.5l-47-47H332a94,94,0,0,1,94,94C426,274.12,407.2,304.85,367.25,318.25Z"/>
+    </g>
+  </g>
+</svg>"##
+    ))
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc = flate2::Crc::new();
+    crc.update(chunk_type);
+    crc.update(data);
+    out.extend_from_slice(&crc.sum().to_be_bytes());
+}
+
+fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "PNG row dimension overflow".to_string())?;
+    let expected_len = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| "PNG buffer dimension overflow".to_string())?;
+    if rgba.len() != expected_len || width == 0 || height == 0 {
+        return Err("Invalid RGBA8 pixel buffer dimensions for PNG export".to_string());
+    }
+
+    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for row in rgba.chunks_exact(row_bytes) {
+        raw_scanlines.push(0u8); // Filter type 0 (None)
+        raw_scanlines.extend_from_slice(row);
+    }
+
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    zlib.write_all(&raw_scanlines)
+        .map_err(|err| format!("PNG zlib compression failed: {err}"))?;
+    let idat = zlib
+        .finish()
+        .map_err(|err| format!("PNG zlib finalize failed: {err}"))?;
+
+    let mut out = Vec::with_capacity(64 + idat.len());
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // 8-bit depth
+    ihdr[9] = 6; // RGBA truecolor with alpha
+    write_png_chunk(&mut out, b"IHDR", &ihdr);
+    write_png_chunk(&mut out, b"IDAT", &idat);
+    write_png_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
+fn render_branded_qr_png(payload: &str, decred_blue: bool) -> Result<(Vec<u8>, String), String> {
+    let svg = build_branded_qr_svg(payload, decred_blue)?;
+    let img = Image::load_from_svg_data(svg.as_bytes())
+        .map_err(|_| "Failed to rasterize branded QR vector image".to_string())?;
+    let rgba = img
+        .to_rgba8()
+        .ok_or_else(|| "Failed to extract RGBA8 buffer for QR export".to_string())?;
+    let png = encode_rgba8_png(rgba.width(), rgba.height(), rgba.as_bytes())?;
+    Ok((png, svg))
+}
+
+fn suggested_qr_filename(receive_address: &str, uri: &str) -> String {
+    let addr: String = receive_address
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let short_addr = if addr.len() > 14 {
+        format!("{}-{}", &addr[..8], &addr[addr.len() - 6..])
+    } else if !addr.is_empty() {
+        addr
+    } else {
+        "receive".to_string()
+    };
+    if let Some((_, amt_part)) = uri.split_once("?amount=") {
+        let clean_amt: String = amt_part
+            .chars()
+            .take_while(|&c| c != '&')
+            .filter(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        if !clean_amt.is_empty() {
+            return format!("decred-qr-{short_addr}-{clean_amt}dcr.png");
+        }
+    }
+    format!("decred-qr-{short_addr}.png")
+}
+
+fn default_qr_export_dir(fallback_root: &Path) -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(h) = home {
+        let downloads = h.join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+        if h.is_dir() {
+            return h;
+        }
+    }
+    fallback_root.join("qr-codes")
+}
+
 fn refresh_receive_qr_and_uri(ui: &MainWindow, receive_address: &str, state: &mut AppState) {
     let uri = build_receive_payment_uri(receive_address, &state.receive_request_amount);
+    let decred_blue = ui.global::<Theme>().get_decred_blue();
     ui.set_receive_payment_uri(uri.clone().into());
-    if state.last_qr_text != uri {
-        state.last_qr_text.clone_from(&uri);
-        ui.set_receive_qr(render_qr_image(&uri));
+    let key = (uri.clone(), decred_blue);
+    if state.last_qr_key.as_ref() != Some(&key) {
+        state.last_qr_key = Some(key);
+        ui.set_receive_qr(render_qr_image(&uri, decred_blue));
     }
 }
 
 fn refresh_command_palette(ui: &MainWindow, state: &mut AppState, query: &str) {
     let snap = state.snapshot();
-    let entries = build_command_palette_entries(
-        query,
-        snap.as_ref(),
-        ui.get_rail_collapsed(),
-        ui.global::<Theme>().get_light_mode(),
-    );
+    let current_theme = ThemeMode::from_ui_code(ui.global::<Theme>().get_theme_mode());
+    let entries =
+        build_command_palette_entries(query, snap.as_ref(), ui.get_rail_collapsed(), current_theme);
     let mut items = Vec::with_capacity(entries.len());
     state.command_actions.clear();
     for (item, action) in entries {
@@ -679,17 +931,19 @@ fn refresh_command_palette(ui: &MainWindow, state: &mut AppState, query: &str) {
 /// Generates a scalable vector radial ring gauge rasterized by Slint's built-in
 /// `resvg`/`tiny-skia` engine at exact physical DPI with analytic anti-aliasing
 /// and smooth round line caps.
-fn render_ring_gauge_image(percent: u8, light_mode: bool, stroke_units: f32) -> Image {
+fn render_ring_gauge_image(percent: u8, theme: ThemeMode, stroke_units: f32) -> Image {
     let pct = percent.min(100);
     let (disc_fill, disc_alpha, track_hex, track_alpha, grad_start, grad_end, grad_alpha) =
-        if light_mode {
-            (
+        match theme {
+            ThemeMode::WashiInk => (
                 "#FFFFFF", "0.38", "#141A29", "0.10", "#15A073", "#24C792", "0.90",
-            )
-        } else {
-            (
+            ),
+            ThemeMode::DecredBlue => (
+                "#5294FF", "0.08", "#8AB8FF", "0.16", "#2ED6A1", "#5796FF", "0.95",
+            ),
+            ThemeMode::ObsidianGold => (
                 "#FFFFFF", "0.03", "#FFFFFF", "0.09", "#2ED6A1", "#68F0C5", "0.92",
-            )
+            ),
         };
     let r = 65.0_f64;
     let cx = 80.0_f64;
@@ -1216,16 +1470,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Theme toggle
+    // Theme selector (0 = Obsidian & Gold, 1 = Washi & Ink, 2 = Decred Blue)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
-        ui.on_set_light_mode(move |light| {
-            let theme = if light {
-                ThemeMode::WashiInk
-            } else {
-                ThemeMode::ObsidianGold
-            };
+        ui.on_set_theme_mode(move |code| {
+            let theme = ThemeMode::from_ui_code(code);
             let mut s = st.borrow_mut();
             s.settings.theme = theme;
             s.save_settings();
@@ -1235,7 +1485,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::None => {}
             }
             if let Some(w) = ui_weak.upgrade() {
-                w.global::<Theme>().set_light_mode(light);
+                w.global::<Theme>().set_theme_mode(theme.ui_code());
                 if let Some(snap) = s.snapshot() {
                     sync_ui(&w, &snap, &mut s);
                 }
@@ -2749,6 +2999,103 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
+    // Export High-Resolution Branded Receive QR (768x768 PNG or scalable SVG)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_save_receive_qr(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let (addr, uri, decred_blue, fallback_root) = {
+                let s = st.borrow();
+                let addr = w.get_receive_address().trim().to_string();
+                let uri = build_receive_payment_uri(&addr, &s.receive_request_amount);
+                let decred_blue = w.global::<Theme>().get_decred_blue();
+                let fallback_root = s.registry.root_dir().to_path_buf();
+                (addr, uri, decred_blue, fallback_root)
+            };
+            if addr.is_empty() {
+                show_toast(&w, "No Receive address available to export yet", true);
+                return;
+            }
+            let (png_bytes, svg_text) = match render_branded_qr_png(&uri, decred_blue) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    show_toast(&w, &err, true);
+                    return;
+                }
+            };
+            let default_name = suggested_qr_filename(&addr, &uri);
+            let initial_dir = default_qr_export_dir(&fallback_root);
+            let fallback_dir = fallback_root.join("qr-codes");
+            let ui_cb = ui_weak.clone();
+
+            thread::spawn(move || {
+                let chosen = save_file_dialog(
+                    "Save Decred Receive QR Code (.png or .svg)",
+                    &initial_dir,
+                    &fallback_dir,
+                    &default_name,
+                );
+                let outcome: Result<Option<PathBuf>, String> = match chosen {
+                    Ok(Some(mut target)) => {
+                        if target.extension().is_none() {
+                            target.set_extension("png");
+                        }
+                        if let Some(parent) = target.parent()
+                            && !parent.as_os_str().is_empty()
+                            && let Err(err) = fs::create_dir_all(parent)
+                        {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_cb.upgrade() {
+                                    show_toast(
+                                        &win,
+                                        &format!("Failed to create QR output directory: {err}"),
+                                        true,
+                                    );
+                                }
+                            });
+                            return;
+                        }
+                        let is_svg = target
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+                        let payload: &[u8] = if is_svg {
+                            svg_text.as_bytes()
+                        } else {
+                            &png_bytes
+                        };
+                        fs::write(&target, payload)
+                            .map(|()| Some(target))
+                            .map_err(|err| format!("Failed to save QR image: {err}"))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(err) => Err(err),
+                };
+
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(win) = ui_cb.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(Some(saved_path)) => {
+                            let display_name = saved_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| saved_path.display().to_string());
+                            show_toast(&win, &format!("Saved Receive QR to {display_name}"), false);
+                        }
+                        Ok(None) => {}
+                        Err(err) => show_toast(&win, &err, true),
+                    }
+                });
+            });
+        });
+    }
+
     // Ctrl+K Floating Frosted-Glass Command Palette (#5)
     {
         let ui_weak = ui.as_weak();
@@ -2818,6 +3165,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     w.invoke_new_receive_address();
                     w.invoke_copy_address();
                 }
+                CommandPaletteAction::SaveReceiveQr => {
+                    w.set_tx_sub_mode(2);
+                    w.set_active_route(1);
+                    w.invoke_save_receive_qr();
+                }
                 CommandPaletteAction::BuyTicket => {
                     w.set_active_route(3);
                     w.invoke_buy_ticket_now();
@@ -2834,9 +3186,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 CommandPaletteAction::ToggleRail => {
                     w.set_rail_collapsed(!w.get_rail_collapsed());
                 }
-                CommandPaletteAction::SwitchTheme => {
-                    let next_light = !w.global::<Theme>().get_light_mode();
-                    w.invoke_set_light_mode(next_light);
+                CommandPaletteAction::SetTheme(target) => {
+                    w.invoke_set_theme_mode(target.ui_code());
+                    show_toast(
+                        &w,
+                        &format!("Switched appearance to {}", target.display_name()),
+                        false,
+                    );
                 }
                 CommandPaletteAction::OpenLauncher => {
                     w.invoke_regenerate_seed();
@@ -2938,8 +3294,7 @@ fn decode_vote_choice(code: i32) -> VoteChoice {
 }
 
 fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
-    ui.global::<Theme>()
-        .set_light_mode(snap.theme == ThemeMode::WashiInk);
+    ui.global::<Theme>().set_theme_mode(snap.theme.ui_code());
 
     ui.set_wallet_name(snap.wallet_name.clone().into());
     ui.set_wallet_locked(snap.locked);
@@ -3028,12 +3383,11 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     });
     let privacy_pct = snap.balances.privacy_percent();
     ui.set_privacy_pct(i32::from(privacy_pct));
-    let light_mode = snap.theme == ThemeMode::WashiInk;
-    let gauge_key = (privacy_pct, light_mode);
+    let gauge_key = (privacy_pct, snap.theme);
     if state.last_gauge_key != Some(gauge_key) {
         state.last_gauge_key = Some(gauge_key);
-        ui.set_privacy_gauge_image(render_ring_gauge_image(privacy_pct, light_mode, 11.5));
-        ui.set_mini_privacy_gauge_image(render_ring_gauge_image(privacy_pct, light_mode, 15.5));
+        ui.set_privacy_gauge_image(render_ring_gauge_image(privacy_pct, snap.theme, 11.5));
+        ui.set_mini_privacy_gauge_image(render_ring_gauge_image(privacy_pct, snap.theme, 15.5));
     }
     ui.set_mixed_balance(format!("{} DCR", snap.balances.mixed.format_short()).into());
     let (pm_w, pm_f) = snap.balances.mixed.format_split_short();
@@ -3535,6 +3889,209 @@ fn pick_file_dialog(_title: &str) -> Result<Option<PathBuf>, String> {
     )
 }
 
+#[cfg(target_os = "linux")]
+fn save_file_dialog(
+    title: &str,
+    initial_dir: &Path,
+    fallback_dir: &Path,
+    default_filename: &str,
+) -> Result<Option<PathBuf>, String> {
+    let default_path = initial_dir.join(default_filename).display().to_string();
+    let file_arg = format!("--filename={default_path}");
+    let prefer_kde = std::env::var("KDE_FULL_SESSION").is_ok()
+        || std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|d| d.to_ascii_uppercase().contains("KDE"))
+            .unwrap_or(false);
+
+    let candidates: &[(&str, &[&str])] = if prefer_kde {
+        &[
+            (
+                "kdialog",
+                &[
+                    "--title",
+                    title,
+                    "--getsavefilename",
+                    &default_path,
+                    "image/png image/svg+xml",
+                ],
+            ),
+            (
+                "zenity",
+                &[
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--title",
+                    title,
+                    &file_arg,
+                ],
+            ),
+            (
+                "qarma",
+                &[
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--title",
+                    title,
+                    &file_arg,
+                ],
+            ),
+            (
+                "yad",
+                &[
+                    "--file",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--title",
+                    title,
+                    &file_arg,
+                ],
+            ),
+        ]
+    } else {
+        &[
+            (
+                "zenity",
+                &[
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--title",
+                    title,
+                    &file_arg,
+                ],
+            ),
+            (
+                "kdialog",
+                &[
+                    "--title",
+                    title,
+                    "--getsavefilename",
+                    &default_path,
+                    "image/png image/svg+xml",
+                ],
+            ),
+            (
+                "qarma",
+                &[
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--title",
+                    title,
+                    &file_arg,
+                ],
+            ),
+            (
+                "yad",
+                &[
+                    "--file",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--title",
+                    title,
+                    &file_arg,
+                ],
+            ),
+        ]
+    };
+
+    for (bin, args) in candidates {
+        match Command::new(bin).args(*args).output() {
+            Ok(output) => {
+                if output.status.success() {
+                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if chosen.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(PathBuf::from(chosen)));
+                }
+                return Ok(None);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("Failed to launch {bin}: {err}")),
+        }
+    }
+    Ok(Some(fallback_dir.join(default_filename)))
+}
+
+#[cfg(target_os = "macos")]
+fn save_file_dialog(
+    title: &str,
+    _initial_dir: &Path,
+    _fallback_dir: &Path,
+    default_filename: &str,
+) -> Result<Option<PathBuf>, String> {
+    let escaped_title = title.replace('"', "\\\"");
+    let escaped_name = default_filename.replace('"', "\\\"");
+    let script = format!(
+        "POSIX path of (choose file name with prompt \"{escaped_title}\" default name \"{escaped_name}\")"
+    );
+    let output = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|err| format!("Failed to open macOS save dialog: {err}"))?;
+    if output.status.success() {
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if chosen.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(PathBuf::from(chosen)))
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn save_file_dialog(
+    title: &str,
+    initial_dir: &Path,
+    _fallback_dir: &Path,
+    default_filename: &str,
+) -> Result<Option<PathBuf>, String> {
+    let escaped_title = title.replace('\'', "''");
+    let escaped_dir = initial_dir.display().to_string().replace('\'', "''");
+    let escaped_name = default_filename.replace('\'', "''");
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $d = New-Object System.Windows.Forms.SaveFileDialog; \
+         $d.Title = '{escaped_title}'; \
+         $d.InitialDirectory = '{escaped_dir}'; \
+         $d.FileName = '{escaped_name}'; \
+         $d.DefaultExt = 'png'; \
+         $d.Filter = 'PNG Image (*.png)|*.png|SVG Vector (*.svg)|*.svg'; \
+         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+             [Console]::Out.Write($d.FileName) \
+         }}"
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-Sta", "-Command", &script])
+        .output()
+        .map_err(|err| format!("Failed to open Windows save dialog: {err}"))?;
+    if output.status.success() {
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if chosen.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(PathBuf::from(chosen)))
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn save_file_dialog(
+    _title: &str,
+    _initial_dir: &Path,
+    fallback_dir: &Path,
+    default_filename: &str,
+) -> Result<Option<PathBuf>, String> {
+    Ok(Some(fallback_dir.join(default_filename)))
+}
+
 fn activate_live_session(session: &mut PurseSession, settings: &AppSettings) -> Option<String> {
     session.activate_with_settings(settings).err()
 }
@@ -3746,12 +4303,16 @@ mod tests {
 
     #[test]
     fn ring_gauge_svg_renders_for_all_percentages_and_themes() {
-        for light in [false, true] {
+        for theme in [
+            super::ThemeMode::ObsidianGold,
+            super::ThemeMode::WashiInk,
+            super::ThemeMode::DecredBlue,
+        ] {
             for pct in [0u8, 1, 50, 94, 100] {
-                let img = super::render_ring_gauge_image(pct, light, 11.5);
+                let img = super::render_ring_gauge_image(pct, theme, 11.5);
                 assert!(
                     img.size().width > 0 && img.size().height > 0,
-                    "ring gauge SVG must decode cleanly for pct={pct}, light={light}"
+                    "ring gauge SVG must decode cleanly for pct={pct}, theme={theme:?}"
                 );
             }
         }
@@ -3952,18 +4513,69 @@ mod tests {
             "OverviewView must render KobanWatermark, SplitBalanceText, and interactive chart hover scrubbing"
         );
 
-        // #2 & #9A: Focused Transactions modes + branded Koban QR medallion & request URI builder
+        // #2 & #9A: Focused Transactions modes + branded Koban QR medallion, Save QR, & request URI builder
         let txs = include_str!("../../koban-ui/ui/views/transactions.slint");
         assert!(
             txs.contains("options: [\"Activity\", \"Send DCR\", \"Receive DCR\"]")
                 && txs.contains("request-amount-changed")
                 && txs.contains("Copy Payment URI")
+                && txs.contains("Save QR…")
+                && txs.contains("callback save-receive-qr()")
+                && txs.contains("Theme.decred-blue ? #3B82FF : #EAC065")
                 && txs.contains("KobanLogo"),
-            "TransactionsView must wire Activity/Send/Receive modes, center Koban QR medallion, and request URI builder"
+            "TransactionsView must wire Activity/Send/Receive modes, Save QR…, Decred Blue QR medallion, and request URI builder"
         );
-        let qr_img =
-            super::render_qr_image("decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=25.00");
+        let icons_slint = include_str!("../../koban-ui/ui/icons.slint");
+        assert!(
+            icons_slint.contains("koban-logo-blue.svg")
+                && icons_slint.contains("Theme.decred-blue"),
+            "KobanLogo must switch to koban-logo-blue.svg when Decred Blue theme is active"
+        );
+        let qr_img = super::render_qr_image(
+            "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=25.00",
+            false,
+        );
         assert!(qr_img.size().width >= 150 && qr_img.size().height >= 150);
+        let qr_img_blue = super::render_qr_image(
+            "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=25.00",
+            true,
+        );
+        assert_eq!(qr_img.size(), qr_img_blue.size());
+
+        for decred_blue in [false, true] {
+            let (png_bytes, svg_text) = super::render_branded_qr_png(
+                "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=25.00",
+                decred_blue,
+            )
+            .expect("render branded 768x768 QR PNG");
+            assert_eq!(&png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+            assert_eq!(&png_bytes[12..16], b"IHDR");
+            assert_eq!(
+                u32::from_be_bytes(png_bytes[16..20].try_into().unwrap()),
+                768
+            );
+            assert_eq!(
+                u32::from_be_bytes(png_bytes[20..24].try_into().unwrap()),
+                768
+            );
+            assert_eq!(
+                &png_bytes[png_bytes.len() - 8..png_bytes.len() - 4],
+                b"IEND"
+            );
+            assert!(png_bytes.len() > 2_000);
+            if decred_blue {
+                assert!(svg_text.contains("#2970FF") && svg_text.contains("#3B82FF"));
+            } else {
+                assert!(svg_text.contains("#EAC065"));
+            }
+        }
+        assert_eq!(
+            super::suggested_qr_filename(
+                "Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx",
+                "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=25.5"
+            ),
+            "decred-qr-Dcur2mcG-3Qeqkx-25.5dcr.png"
+        );
 
         // #3 & #4: Horizontal CoinJoin routing pipeline & sub-tabbed Tools
         let privacy = include_str!("../../koban-ui/ui/views/privacy.slint");
@@ -3977,25 +4589,159 @@ mod tests {
             "ToolsView must organize utilities into three zero-scroll sub-tabs"
         );
 
-        // #5: Command Palette filtering, URI detection, and SHA-256 detection
-        let all_cmds = super::build_command_palette_entries("", None, false, false);
+        // #5: Command Palette filtering, Decred Blue theme switching, URI detection, and SHA-256 detection
+        let all_cmds =
+            super::build_command_palette_entries("", None, false, super::ThemeMode::ObsidianGold);
         assert!(all_cmds.len() >= 15);
-        let ticket_cmds = super::build_command_palette_entries("ticket buy", None, false, false);
+        let blue_cmds = super::build_command_palette_entries(
+            "decred blue",
+            None,
+            false,
+            super::ThemeMode::ObsidianGold,
+        );
+        assert_eq!(blue_cmds[0].0.id.as_str(), "theme-decred-blue");
+        let ticket_cmds = super::build_command_palette_entries(
+            "ticket buy",
+            None,
+            false,
+            super::ThemeMode::ObsidianGold,
+        );
         assert_eq!(ticket_cmds[0].0.id.as_str(), "buy-ticket");
         let uri_cmds = super::build_command_palette_entries(
             "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=12.5",
             None,
             false,
-            false,
+            super::ThemeMode::ObsidianGold,
         );
         assert_eq!(uri_cmds[0].0.id.as_str(), "uri-send");
         let hash_cmds = super::build_command_palette_entries(
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             None,
             false,
-            false,
+            super::ThemeMode::ObsidianGold,
         );
         assert_eq!(hash_cmds[0].0.id.as_str(), "hash-tx");
         assert_eq!(hash_cmds[1].0.id.as_str(), "hash-dcrtime");
+
+        let settings_slint = include_str!("../../koban-ui/ui/views/settings.slint");
+        assert!(
+            settings_slint.contains("\"Obsidian & Gold\", \"Washi & Ink\", \"Decred Blue\""),
+            "SettingsView must expose all three themes including Decred Blue"
+        );
+    }
+
+    #[test]
+    #[ignore = "renders live Slint Decred Blue window snapshots to KOBAN_PREVIEW_OUT_DIR"]
+    fn capture_decred_blue_theme_previews() {
+        use slint::ComponentHandle as _;
+        use std::cell::Cell;
+
+        let Some(out_dir) = std::env::var_os("KOBAN_PREVIEW_OUT_DIR").map(super::PathBuf::from)
+        else {
+            return;
+        };
+        super::fs::create_dir_all(&out_dir).expect("create preview dir");
+
+        let (qr_png, _) = super::render_branded_qr_png(
+            "decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=25.00",
+            true,
+        )
+        .expect("render Decred Blue exported QR PNG");
+        super::fs::write(out_dir.join("decred_blue_exported_qr.png"), qr_png)
+            .expect("write exported qr png");
+
+        let ui = super::MainWindow::new().expect("create MainWindow");
+        ui.window().set_size(slint::LogicalSize::new(1340.0, 860.0));
+
+        let (spv_tx, _spv_rx) = super::bounded::<()>(2);
+        let tmp_reg = std::env::temp_dir().join("koban-preview-reg");
+        let mut mock = super::MockWalletEngine::new();
+        mock.set_theme(super::ThemeMode::DecredBlue);
+        let settings = super::AppSettings {
+            theme: super::ThemeMode::DecredBlue,
+            ..Default::default()
+        };
+
+        let state = super::Rc::new(super::RefCell::new(super::AppState {
+            registry: super::WalletRegistry::new(tmp_reg),
+            settings,
+            wallets: Vec::new(),
+            hardware_devices: Vec::new(),
+            seed_format: super::SeedFormat::Bip39Words24,
+            pending_seed: None,
+            pending_send: None,
+            pending_payment_uri: None,
+            tx_search_query: String::new(),
+            receive_request_amount: "25.00".to_string(),
+            last_qr_key: None,
+            last_gauge_key: None,
+            command_actions: Vec::new(),
+            backend: super::ActiveBackend::Demo(Box::new(mock)),
+            spv_notify_tx: spv_tx,
+        }));
+
+        {
+            let mut s = state.borrow_mut();
+            let snap = s.snapshot().expect("demo snapshot");
+            super::sync_ui(&ui, &snap, &mut s);
+            ui.set_receive_request_amount("25.00".into());
+            ui.set_has_active_wallet(true);
+            ui.set_show_launcher(false);
+            ui.set_active_route(0);
+        }
+
+        ui.show().expect("show window");
+
+        let step = super::Rc::new(Cell::new(0usize));
+        let timer = slint::Timer::default();
+        let ui_weak = ui.as_weak();
+        let st_ref = super::Rc::clone(&state);
+        let step_ref = super::Rc::clone(&step);
+        timer.start(
+            slint::TimerMode::Repeated,
+            super::Duration::from_millis(700),
+            move || {
+                let Some(w) = ui_weak.upgrade() else {
+                    let _ = slint::quit_event_loop();
+                    return;
+                };
+                let cur = step_ref.get();
+                let save_snap = |name: &str| {
+                    if let Ok(buf) = w.window().take_snapshot()
+                        && let Ok(png) =
+                            super::encode_rgba8_png(buf.width(), buf.height(), buf.as_bytes())
+                    {
+                        let _ = super::fs::write(out_dir.join(name), png);
+                    }
+                };
+                match cur {
+                    0 => {
+                        save_snap("decred_blue_overview.png");
+                        w.set_tx_sub_mode(2);
+                        w.set_active_route(1);
+                        let mut s = st_ref.borrow_mut();
+                        let addr = w.get_receive_address().to_string();
+                        super::refresh_receive_qr_and_uri(&w, &addr, &mut s);
+                        step_ref.set(1);
+                    }
+                    1 => {
+                        save_snap("decred_blue_receive_qr.png");
+                        w.set_active_route(2);
+                        step_ref.set(2);
+                    }
+                    2 => {
+                        save_snap("decred_blue_privacy.png");
+                        w.set_active_route(8);
+                        step_ref.set(3);
+                    }
+                    _ => {
+                        save_snap("decred_blue_settings.png");
+                        let _ = w.hide();
+                        let _ = slint::quit_event_loop();
+                    }
+                }
+            },
+        );
+        slint::run_event_loop().expect("run preview loop");
     }
 }

@@ -12,7 +12,7 @@ use crate::types::{BlockExplorer, SyncBackendMode, ThemeMode, TorMode};
 /// Persisted global desktop preferences restored across application restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
-    /// Active UI theme (`ObsidianGold` dark default or `WashiInk` light).
+    /// Active UI theme (`ObsidianGold` dark default, `WashiInk` light, or `DecredBlue`).
     pub theme: ThemeMode,
     /// Preferred chain sync backend (`Spv`, `ManagedDcroxide`, or `ExternalRpc`).
     pub sync_mode: SyncBackendMode,
@@ -97,7 +97,8 @@ impl AppSettings {
             match key {
                 "theme" => {
                     s.theme = match val {
-                        "light" => ThemeMode::WashiInk,
+                        "light" | "washi_ink" => ThemeMode::WashiInk,
+                        "decred_blue" | "blue" => ThemeMode::DecredBlue,
                         _ => ThemeMode::ObsidianGold,
                     };
                 }
@@ -137,6 +138,7 @@ impl AppSettings {
         let theme = match self.theme {
             ThemeMode::ObsidianGold => "dark",
             ThemeMode::WashiInk => "light",
+            ThemeMode::DecredBlue => "decred_blue",
         };
         let sync_mode = match self.sync_mode {
             SyncBackendMode::Spv => "spv",
@@ -195,5 +197,11 @@ mod tests {
         let encoded = orig.serialize();
         let parsed = AppSettings::parse(&encoded);
         assert_eq!(parsed, orig);
+
+        let mut blue = orig;
+        blue.theme = ThemeMode::DecredBlue;
+        let blue_encoded = blue.serialize();
+        assert!(blue_encoded.contains("theme=decred_blue"));
+        assert_eq!(AppSettings::parse(&blue_encoded), blue);
     }
 }

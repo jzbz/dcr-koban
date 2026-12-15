@@ -224,10 +224,44 @@ pub fn format_with_commas(value: u64) -> String {
 /// Active theme palette for Decred Koban.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
-    /// Obsidian & Koban Gold dark theme (default).
+    /// Obsidian & Koban Gold dark theme (default, UI code `0`).
     ObsidianGold,
-    /// Washi & Ink warm light theme.
+    /// Washi & Ink warm light theme (UI code `1`).
     WashiInk,
+    /// Decred Blue royal navy & Key Blue glass theme (UI code `2`).
+    DecredBlue,
+}
+
+impl ThemeMode {
+    /// Numeric index bound to Slint `Theme.theme-mode` (`0 = ObsidianGold`, `1 = WashiInk`, `2 = DecredBlue`).
+    #[must_use]
+    pub const fn ui_code(self) -> i32 {
+        match self {
+            Self::ObsidianGold => 0,
+            Self::WashiInk => 1,
+            Self::DecredBlue => 2,
+        }
+    }
+
+    /// Converts a Slint `Theme.theme-mode` index (`0`, `1`, `2`) into a [`ThemeMode`].
+    #[must_use]
+    pub const fn from_ui_code(code: i32) -> Self {
+        match code {
+            1 => Self::WashiInk,
+            2 => Self::DecredBlue,
+            _ => Self::ObsidianGold,
+        }
+    }
+
+    /// Human-readable display label for the theme.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ObsidianGold => "Obsidian & Gold",
+            Self::WashiInk => "Washi & Ink",
+            Self::DecredBlue => "Decred Blue",
+        }
+    }
 }
 
 /// Synchronization backend mode.

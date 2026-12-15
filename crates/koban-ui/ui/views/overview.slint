@@ -94,7 +94,7 @@ export component OverviewView inherits ScrollView {
                     width: 210px;
                     height: 252px;
                     tint-color: Theme.accent-gold;
-                    opacity: Theme.light-mode ? 0.085 : 0.062;
+                    opacity: Theme.light-mode ? 0.085 : (Theme.decred-blue ? 0.082 : 0.062);
                 }
             }
 
@@ -594,7 +594,7 @@ export component OverviewView inherits ScrollView {
                             height: parent.height;
                             viewbox-x: 0; viewbox-y: 0; viewbox-width: 300; viewbox-height: 120;
                             fit: fill;
-                            fill: @linear-gradient(180deg, #E6BA6138 0%, #E6BA6103 100%);
+                            fill: @linear-gradient(180deg, Theme.chart-fill-top 0%, Theme.chart-fill-bottom 100%);
                             stroke: transparent;
                             commands: chart-box.active-area != ""
                                 ? chart-box.active-area
@@ -630,7 +630,7 @@ export component OverviewView inherits ScrollView {
                             y: chart-box.dot-y - 9px;
                             width: 18px;
                             height: 18px;
-                            background: @radial-gradient(circle, #E6BA6166 0%, transparent 72%);
+                            background: @radial-gradient(circle, Theme.chart-bead-glow 0%, transparent 72%);
                             animate x { duration: 90ms; easing: ease-out; }
                             animate y { duration: 140ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 

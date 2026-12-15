@@ -355,7 +355,7 @@ export component MainWindow inherits Window {
     // Workspace callbacks
     callback toggle-hide-balances();
     callback toggle-lock();
-    callback set-light-mode(bool);
+    callback set-theme-mode(int);
     callback preview-send(string, string, string);
     callback select-send-account(int);
     callback fill-max-send(string, string);
@@ -408,6 +408,7 @@ export component MainWindow inherits Window {
     callback dismiss-toast();
     callback notify-toast-shown();
     callback receive-amount-changed(string);
+    callback save-receive-qr();
     callback open-command-palette();
     callback command-query-changed(string);
     callback execute-command(int);
@@ -636,7 +637,7 @@ export component MainWindow inherits Window {
         background: @linear-gradient(145deg, Theme.bg-canvas-alt 0%, Theme.bg-canvas 55%, Theme.bg-canvas-alt 100%);
         clip: true;
 
-        // Warm Koban Gold aura (Launcher, Overview, Transactions, Staking, Accounts)
+        // Primary aura (Launcher, Overview, Transactions, Staking, Accounts)
         Rectangle {
             x: 90px;
             y: -170px;
@@ -644,7 +645,7 @@ export component MainWindow inherits Window {
             height: 490px;
             opacity: parent.aura-gold ? 1.0 : 0.0;
             background: @radial-gradient(circle,
-                Theme.light-mode ? #C8942E1D : #E5B85C22 0%,
+                Theme.aura-primary 0%,
                 transparent 70%);
             animate opacity { duration: 480ms; easing: ease-in-out; }
         }
@@ -657,7 +658,7 @@ export component MainWindow inherits Window {
             height: 490px;
             opacity: parent.aura-mint ? 1.0 : 0.0;
             background: @radial-gradient(circle,
-                Theme.light-mode ? #15A0731C : #2ED6A124 0%,
+                Theme.aura-mint-glow 0%,
                 transparent 70%);
             animate opacity { duration: 480ms; easing: ease-in-out; }
         }
@@ -670,7 +671,7 @@ export component MainWindow inherits Window {
             height: 490px;
             opacity: parent.aura-cobalt ? 1.0 : 0.0;
             background: @radial-gradient(circle,
-                Theme.light-mode ? #2463EB1B : #3B82F624 0%,
+                Theme.aura-cobalt-glow 0%,
                 transparent 70%);
             animate opacity { duration: 480ms; easing: ease-in-out; }
         }
@@ -681,7 +682,7 @@ export component MainWindow inherits Window {
             width: 520px;
             height: 420px;
             background: @radial-gradient(circle,
-                Theme.light-mode ? #2463EB0D : #3B82F612 0%,
+                Theme.aura-mid-wash 0%,
                 transparent 72%);
         }
 
@@ -691,7 +692,7 @@ export component MainWindow inherits Window {
             width: 640px;
             height: 480px;
             background: @radial-gradient(circle,
-                Theme.light-mode ? #C8942E12 : #2ED6A114 0%,
+                Theme.aura-corner-wash 0%,
                 transparent 70%);
         }
     }
@@ -1318,6 +1319,7 @@ export component MainWindow inherits Window {
                         fill-max-send(addr, op-ret) => { root.fill-max-send(addr, op-ret); }
                         new-receive-address => { root.new-receive-address(); }
                         copy-address => { root.copy-address(); }
+                        save-receive-qr => { root.save-receive-qr(); }
                         request-amount-changed(v) => { root.receive-amount-changed(v); }
                         verify-receive-on-device => { root.verify-receive-on-device(); }
                         copy-text(t, m) => { root.copy-text(t, m); }
@@ -1477,7 +1479,7 @@ export component MainWindow inherits Window {
                         external-rpc-cert <=> root.external-rpc-cert;
                         tor-isolation <=> root.tor-isolation;
                         strict-privacy <=> root.strict-privacy;
-                        set-light-mode(v) => { root.set-light-mode(v); }
+                        set-theme-mode(m) => { root.set-theme-mode(m); }
                         set-sync-mode(m) => { root.set-sync-mode(m); }
                         set-tor-mode(m) => { root.set-tor-mode(m); }
                         apply-socks5-addr(a) => { root.apply-socks5-addr(a); }
