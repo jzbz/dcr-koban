@@ -5014,6 +5014,15 @@ mod tests {
                 && gov.contains("(p.user-vote == 2 ? \"Voted No\" : p.status-label)"),
             "GovernanceView must wire politeia-syncing loading state, clamped master selection, and p.status-label fallback"
         );
+        let telemetry_idx = gov
+            .find("// Voting Telemetry Card")
+            .expect("Voting Telemetry Card in GovernanceView");
+        let telemetry_snippet = &gov[telemetry_idx..gov.len().min(telemetry_idx + 800)];
+        assert!(
+            telemetry_snippet.contains("vertical-stretch: 0;")
+                && telemetry_snippet.contains("alignment: start;"),
+            "Voting Telemetry Card must disable vertical stretch and align content at start so long proposal lists cannot oversize it"
+        );
 
         let app = include_str!("../../koban-ui/ui/app.slint");
         assert!(
