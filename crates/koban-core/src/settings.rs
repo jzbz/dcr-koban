@@ -12,7 +12,7 @@ use crate::types::{BlockExplorer, SyncBackendMode, ThemeMode, TorMode};
 /// Persisted global desktop preferences restored across application restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
-    /// Active UI theme (`ObsidianGold` dark default, `WashiInk` light, or `DecredBlue`).
+    /// Active UI theme (`ObsidianGold` dark default, `WashiInk` light, `DecredBlue`, `DecredModern`, or `Stealth`).
     pub theme: ThemeMode,
     /// Preferred chain sync backend (`Spv`, `ManagedDcroxide`, or `ExternalRpc`).
     pub sync_mode: SyncBackendMode,
@@ -102,6 +102,8 @@ impl AppSettings {
                     s.theme = match val {
                         "light" | "washi_ink" => ThemeMode::WashiInk,
                         "decred_blue" | "blue" => ThemeMode::DecredBlue,
+                        "decred_modern" | "modern" => ThemeMode::DecredModern,
+                        "stealth" | "jet_black" => ThemeMode::Stealth,
                         _ => ThemeMode::ObsidianGold,
                     };
                 }
@@ -143,6 +145,8 @@ impl AppSettings {
             ThemeMode::ObsidianGold => "dark",
             ThemeMode::WashiInk => "light",
             ThemeMode::DecredBlue => "decred_blue",
+            ThemeMode::DecredModern => "decred_modern",
+            ThemeMode::Stealth => "stealth",
         };
         let sync_mode = match self.sync_mode {
             SyncBackendMode::Spv => "spv",
@@ -205,10 +209,22 @@ mod tests {
         let parsed = AppSettings::parse(&encoded);
         assert_eq!(parsed, orig);
 
-        let mut blue = orig;
+        let mut blue = orig.clone();
         blue.theme = ThemeMode::DecredBlue;
         let blue_encoded = blue.serialize();
         assert!(blue_encoded.contains("theme=decred_blue"));
         assert_eq!(AppSettings::parse(&blue_encoded), blue);
+
+        let mut modern = orig.clone();
+        modern.theme = ThemeMode::DecredModern;
+        let modern_encoded = modern.serialize();
+        assert!(modern_encoded.contains("theme=decred_modern"));
+        assert_eq!(AppSettings::parse(&modern_encoded), modern);
+
+        let mut stealth = orig;
+        stealth.theme = ThemeMode::Stealth;
+        let stealth_encoded = stealth.serialize();
+        assert!(stealth_encoded.contains("theme=stealth"));
+        assert_eq!(AppSettings::parse(&stealth_encoded), stealth);
     }
 }

@@ -291,12 +291,12 @@ export component DcrtimeView inherits ScrollView {
                     if root.has-verify-result : Rectangle {
                         border-radius: Theme.radius-md;
                         background: root.verify-result.status-code == 0 ? Theme.accent-mint-soft
-                            : root.verify-result.status-code == 1 ? Theme.accent-gold-soft
+                            : root.verify-result.status-code == 1 ? Theme.accent-amber-soft
                             : root.verify-result.status-code == 3 ? Theme.accent-danger-soft
                             : Theme.bg-elevated;
                         border-width: 1px;
                         border-color: root.verify-result.status-code == 0 ? Theme.border-mint
-                            : root.verify-result.status-code == 1 ? Theme.border-gold
+                            : root.verify-result.status-code == 1 ? Theme.border-amber
                             : root.verify-result.status-code == 3 ? Theme.border-danger
                             : Theme.border-strong;
 
@@ -316,7 +316,7 @@ export component DcrtimeView inherits ScrollView {
                                         width: parent.width;
                                         height: parent.height;
                                         fill-color: root.verify-result.status-code == 0 ? Theme.accent-mint
-                                            : root.verify-result.status-code == 1 ? Theme.accent-gold
+                                            : root.verify-result.status-code == 1 ? Theme.accent-amber
                                             : root.verify-result.status-code == 3 ? Theme.accent-danger
                                             : Theme.text-muted;
                                     }

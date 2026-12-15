@@ -374,14 +374,6 @@ fn build_command_palette_entries(
 
     for (target, id, title, subtitle, tone, keywords) in [
         (
-            ThemeMode::DecredBlue,
-            "theme-decred-blue",
-            "Switch Theme to Decred Blue",
-            "Sapphire frosted glass over deep Decred Navy & Key Blue",
-            3,
-            "theme decred blue navy cobalt sapphire appearance",
-        ),
-        (
             ThemeMode::ObsidianGold,
             "theme-obsidian-gold",
             "Switch Theme to Obsidian & Gold (Dark)",
@@ -396,6 +388,30 @@ fn build_command_palette_entries(
             "Luminous ceramic glass over warm Washi paper",
             1,
             "theme light washi ink appearance",
+        ),
+        (
+            ThemeMode::DecredModern,
+            "theme-decred-modern",
+            "Switch Theme to Decred Modern",
+            "Pure black stage with smoked glass, #2970ff electric & #2ed6a1 Teal",
+            3,
+            "theme decred modern black oled teal amber appearance",
+        ),
+        (
+            ThemeMode::DecredBlue,
+            "theme-decred-blue",
+            "Switch Theme to Decred Blue",
+            "Sapphire frosted glass over deep Decred Navy & Key Blue",
+            3,
+            "theme decred blue navy cobalt sapphire appearance",
+        ),
+        (
+            ThemeMode::Stealth,
+            "theme-stealth",
+            "Switch Theme to Stealth",
+            "Jet-black carbon glass with brushed titanium & platinum accents",
+            0,
+            "theme stealth jet black carbon titanium monochrome dark appearance",
         ),
     ] {
         if target != theme {
@@ -448,7 +464,7 @@ struct AppState {
     pending_payment_uri: Option<String>,
     tx_search_query: String,
     receive_request_amount: String,
-    last_qr_key: Option<(String, bool)>,
+    last_qr_key: Option<(String, ThemeMode)>,
     last_gauge_key: Option<(u8, ThemeMode)>,
     command_actions: Vec<CommandPaletteAction>,
     backend: ActiveBackend,
@@ -676,7 +692,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
         .map_err(|err| format!("Failed to write clipboard: {err}"))
 }
 
-fn render_qr_image(payload: &str, decred_blue: bool) -> Image {
+fn render_qr_image(payload: &str, theme: ThemeMode) -> Image {
     if payload.trim().is_empty() {
         return Image::default();
     }
@@ -690,10 +706,11 @@ fn render_qr_image(payload: &str, decred_blue: bool) -> Image {
     let modules = width + quiet * 2;
     let scale = 6usize;
     let total = modules * scale;
-    let dark_px = if decred_blue {
-        Rgb8Pixel::new(6, 17, 51)
-    } else {
-        Rgb8Pixel::new(17, 21, 30)
+    let dark_px = match theme {
+        ThemeMode::DecredBlue => Rgb8Pixel::new(6, 17, 51),
+        ThemeMode::DecredModern => Rgb8Pixel::new(8, 11, 18),
+        ThemeMode::Stealth => Rgb8Pixel::new(9, 10, 13),
+        ThemeMode::ObsidianGold | ThemeMode::WashiInk => Rgb8Pixel::new(17, 21, 30),
     };
     let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(total as u32, total as u32);
     let pixels = buf.make_mut_slice();
@@ -716,7 +733,7 @@ fn render_qr_image(payload: &str, decred_blue: bool) -> Image {
     Image::from_rgb8(buf)
 }
 
-fn build_branded_qr_svg(payload: &str, decred_blue: bool) -> Result<String, String> {
+fn build_branded_qr_svg(payload: &str, theme: ThemeMode) -> Result<String, String> {
     let trimmed = payload.trim();
     if trimmed.is_empty() {
         return Err("No Receive address or payment URI is active".to_string());
@@ -762,18 +779,27 @@ fn build_branded_qr_svg(payload: &str, decred_blue: bool) -> Result<String, Stri
         inner_stroke,
         hi_line,
         recess_fill,
-    ) = if decred_blue {
-        (
+    ) = match theme {
+        ThemeMode::DecredBlue => (
             "#D0E0FA", "#061133", "#3B82FF", "#D6E8FF", "#69A7FF", "#2970FF", "#103696", "#5C9CFF",
             "#2970FF", "#133DA6", "#FFFFFF", "#C4DCFF", "#FFFFFF", "#DCEBFF", "#E3F0FF", "#071B52",
             "#E3F0FF", "#061542",
-        )
-    } else {
-        (
+        ),
+        ThemeMode::DecredModern => (
+            "#D0E0FA", "#080B12", "#3D7DFF", "#D6E8FF", "#69A7FF", "#2970FF", "#103696", "#5C9CFF",
+            "#2970FF", "#133DA6", "#FFFFFF", "#C4DCFF", "#FFFFFF", "#DCEBFF", "#E3F0FF", "#071B52",
+            "#E3F0FF", "#061542",
+        ),
+        ThemeMode::Stealth => (
+            "#D4D7DF", "#090A0D", "#7A808E", "#F2F4F8", "#9AA1AF", "#454A55", "#17191F", "#2C3039",
+            "#15171D", "#08090C", "#FFFFFF", "#B8C0CE", "#FFFFFF", "#D6DCE8", "#F0F2F7", "#000000",
+            "#E8ECF4", "#000000",
+        ),
+        ThemeMode::ObsidianGold | ThemeMode::WashiInk => (
             "#E5DFD0", "#11151E", "#EAC065", "#FFF2C2", "#EAC065", "#C68E28", "#8A5E14", "#F6D585",
             "#D7A03B", "#A8741B", "#FFF7DC", "#F5D78A", "#FFFDF2", "#FFE6A3", "#FFF5D4", "#6E470C",
             "#FFF4D0", "#4A2C04",
-        )
+        ),
     };
 
     Ok(format!(
@@ -871,8 +897,8 @@ fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Str
     Ok(out)
 }
 
-fn render_branded_qr_png(payload: &str, decred_blue: bool) -> Result<(Vec<u8>, String), String> {
-    let svg = build_branded_qr_svg(payload, decred_blue)?;
+fn render_branded_qr_png(payload: &str, theme: ThemeMode) -> Result<(Vec<u8>, String), String> {
+    let svg = build_branded_qr_svg(payload, theme)?;
     let img = Image::load_from_svg_data(svg.as_bytes())
         .map_err(|_| "Failed to rasterize branded QR vector image".to_string())?;
     let rgba = img
@@ -926,12 +952,12 @@ fn default_qr_export_dir(fallback_root: &Path) -> PathBuf {
 
 fn refresh_receive_qr_and_uri(ui: &MainWindow, receive_address: &str, state: &mut AppState) {
     let uri = build_receive_payment_uri(receive_address, &state.receive_request_amount);
-    let decred_blue = ui.global::<Theme>().get_decred_blue();
+    let theme = ThemeMode::from_ui_code(ui.global::<Theme>().get_theme_mode());
     ui.set_receive_payment_uri(uri.clone().into());
-    let key = (uri.clone(), decred_blue);
+    let key = (uri.clone(), theme);
     if state.last_qr_key.as_ref() != Some(&key) {
         state.last_qr_key = Some(key);
-        ui.set_receive_qr(render_qr_image(&uri, decred_blue));
+        ui.set_receive_qr(render_qr_image(&uri, theme));
     }
 }
 
@@ -961,6 +987,12 @@ fn render_ring_gauge_image(percent: u8, theme: ThemeMode, stroke_units: f32) -> 
             ),
             ThemeMode::DecredBlue => (
                 "#5294FF", "0.08", "#8AB8FF", "0.16", "#2ED6A1", "#5796FF", "0.95",
+            ),
+            ThemeMode::DecredModern => (
+                "#FFFFFF", "0.04", "#FFFFFF", "0.13", "#2ED6A1", "#2970FF", "0.96",
+            ),
+            ThemeMode::Stealth => (
+                "#FFFFFF", "0.03", "#FFFFFF", "0.11", "#8E96A8", "#F2F4F8", "0.95",
             ),
             ThemeMode::ObsidianGold => (
                 "#FFFFFF", "0.03", "#FFFFFF", "0.09", "#2ED6A1", "#68F0C5", "0.92",
@@ -3038,19 +3070,19 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let (addr, uri, decred_blue, fallback_root) = {
+            let (addr, uri, theme, fallback_root) = {
                 let s = st.borrow();
                 let addr = w.get_receive_address().trim().to_string();
                 let uri = build_receive_payment_uri(&addr, &s.receive_request_amount);
-                let decred_blue = w.global::<Theme>().get_decred_blue();
+                let theme = ThemeMode::from_ui_code(w.global::<Theme>().get_theme_mode());
                 let fallback_root = s.registry.root_dir().to_path_buf();
-                (addr, uri, decred_blue, fallback_root)
+                (addr, uri, theme, fallback_root)
             };
             if addr.is_empty() {
                 show_toast(&w, "No Receive address available to export yet", true);
                 return;
             }
-            let (png_bytes, svg_text) = match render_branded_qr_png(&uri, decred_blue) {
+            let (png_bytes, svg_text) = match render_branded_qr_png(&uri, theme) {
                 Ok(pair) => pair,
                 Err(err) => {
                     show_toast(&w, &err, true);
@@ -4347,6 +4379,8 @@ mod tests {
             super::ThemeMode::ObsidianGold,
             super::ThemeMode::WashiInk,
             super::ThemeMode::DecredBlue,
+            super::ThemeMode::DecredModern,
+            super::ThemeMode::Stealth,
         ] {
             for pct in [0u8, 1, 50, 94, 100] {
                 let img = super::render_ring_gauge_image(pct, theme, 11.5);
@@ -4561,31 +4595,46 @@ mod tests {
                 && txs.contains("Copy Payment URI")
                 && txs.contains("Save QR…")
                 && txs.contains("callback save-receive-qr()")
-                && txs.contains("Theme.decred-blue ? #3B82FF : #EAC065")
+                && txs.contains(
+                    "Theme.stealth-mode ? #7A808E : (Theme.blue-brand ? #3B82FF : #EAC065)"
+                )
                 && txs.contains("KobanLogo"),
-            "TransactionsView must wire Activity/Send/Receive modes, Save QR…, Decred Blue QR medallion, and request URI builder"
+            "TransactionsView must wire Activity/Send/Receive modes, Save QR…, themed QR medallions, and request URI builder"
         );
         let icons_slint = include_str!("../../koban-ui/ui/icons.slint");
         assert!(
             icons_slint.contains("koban-logo-blue.svg")
-                && icons_slint.contains("Theme.decred-blue"),
-            "KobanLogo must switch to koban-logo-blue.svg when Decred Blue theme is active"
+                && icons_slint.contains("koban-logo-stealth.svg")
+                && icons_slint.contains("Theme.blue-brand")
+                && icons_slint.contains("Theme.stealth-mode"),
+            "KobanLogo must switch between gold, Key Blue, and Stealth titanium SVGs by theme"
         );
         let qr_img = super::render_qr_image(
             "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=25.00",
-            false,
+            super::ThemeMode::ObsidianGold,
         );
         assert!(qr_img.size().width >= 150 && qr_img.size().height >= 150);
-        let qr_img_blue = super::render_qr_image(
-            "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=25.00",
-            true,
-        );
-        assert_eq!(qr_img.size(), qr_img_blue.size());
+        for theme in [
+            super::ThemeMode::DecredBlue,
+            super::ThemeMode::DecredModern,
+            super::ThemeMode::Stealth,
+        ] {
+            let themed_qr = super::render_qr_image(
+                "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=25.00",
+                theme,
+            );
+            assert_eq!(qr_img.size(), themed_qr.size());
+        }
 
-        for decred_blue in [false, true] {
+        for theme in [
+            super::ThemeMode::ObsidianGold,
+            super::ThemeMode::DecredBlue,
+            super::ThemeMode::DecredModern,
+            super::ThemeMode::Stealth,
+        ] {
             let (png_bytes, svg_text) = super::render_branded_qr_png(
                 "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=25.00",
-                decred_blue,
+                theme,
             )
             .expect("render branded 768x768 QR PNG");
             assert_eq!(&png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -4603,10 +4652,19 @@ mod tests {
                 b"IEND"
             );
             assert!(png_bytes.len() > 2_000);
-            if decred_blue {
-                assert!(svg_text.contains("#2970FF") && svg_text.contains("#3B82FF"));
-            } else {
-                assert!(svg_text.contains("#EAC065"));
+            match theme {
+                super::ThemeMode::DecredBlue => {
+                    assert!(svg_text.contains("#2970FF") && svg_text.contains("#3B82FF"));
+                }
+                super::ThemeMode::DecredModern => {
+                    assert!(svg_text.contains("#2970FF") && svg_text.contains("#3D7DFF"));
+                }
+                super::ThemeMode::Stealth => {
+                    assert!(svg_text.contains("#7A808E") && svg_text.contains("#15171D"));
+                }
+                _ => {
+                    assert!(svg_text.contains("#EAC065"));
+                }
             }
         }
         assert_eq!(
@@ -4640,6 +4698,20 @@ mod tests {
             super::ThemeMode::ObsidianGold,
         );
         assert_eq!(blue_cmds[0].0.id.as_str(), "theme-decred-blue");
+        let modern_cmds = super::build_command_palette_entries(
+            "decred modern",
+            None,
+            false,
+            super::ThemeMode::ObsidianGold,
+        );
+        assert_eq!(modern_cmds[0].0.id.as_str(), "theme-decred-modern");
+        let stealth_cmds = super::build_command_palette_entries(
+            "stealth",
+            None,
+            false,
+            super::ThemeMode::ObsidianGold,
+        );
+        assert_eq!(stealth_cmds[0].0.id.as_str(), "theme-stealth");
         let ticket_cmds = super::build_command_palette_entries(
             "ticket buy",
             None,
@@ -4665,8 +4737,10 @@ mod tests {
 
         let settings_slint = include_str!("../../koban-ui/ui/views/settings.slint");
         assert!(
-            settings_slint.contains("\"Obsidian & Gold\", \"Washi & Ink\", \"Decred Blue\""),
-            "SettingsView must expose all three themes including Decred Blue"
+            settings_slint.contains(
+                "\"Obsidian & Gold\", \"Washi & Ink\", \"Decred Modern\", \"Decred Blue\", \"Stealth\""
+            ),
+            "SettingsView must expose all five themes in display order"
         );
     }
 
@@ -4684,7 +4758,7 @@ mod tests {
 
         let (qr_png, _) = super::render_branded_qr_png(
             "decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=25.00",
-            true,
+            super::ThemeMode::DecredBlue,
         )
         .expect("render Decred Blue exported QR PNG");
         super::fs::write(out_dir.join("decred_blue_exported_qr.png"), qr_png)

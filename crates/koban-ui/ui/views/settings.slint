@@ -46,24 +46,27 @@ export component SettingsView inherits ScrollView {
 
         // Appearance
         KobanCard {
-            HorizontalLayout {
+            VerticalLayout {
                 padding: 20px;
-                spacing: 16px;
-                alignment: space-between;
+                spacing: 14px;
 
                 VerticalLayout {
-                    horizontal-stretch: 1;
                     spacing: 4px;
                     Text { text: "Appearance"; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
-                    Text { text: "Choose between Obsidian & Gold dark, Washi & Ink light, and Decred Blue."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                    Text {
+                        text: "Choose between Obsidian & Gold dark, Washi & Ink light, Decred Modern, Decred Blue, and jet-black Stealth.";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
                 }
 
-                VerticalLayout {
-                    alignment: center;
+                HorizontalLayout {
+                    alignment: start;
                     KobanSegmentedBar {
-                        options: ["Obsidian & Gold", "Washi & Ink", "Decred Blue"];
+                        options: ["Obsidian & Gold", "Washi & Ink", "Decred Modern", "Decred Blue", "Stealth"];
                         active-index: Theme.theme-mode;
-                        item-width: 138px;
+                        item-width: 136px;
                         selected(idx) => { root.set-theme-mode(idx); }
                     }
                 }

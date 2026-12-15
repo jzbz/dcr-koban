@@ -2,92 +2,101 @@
 // Use of this source code is governed by an ISC license that can be found in
 // the LICENSE file.
 
-/// Tri-theme glassy design tokens:
+/// Five-theme glassy design tokens:
 /// - 0 ("Obsidian & Gold"): frosted glass over deep midnight obsidian with burnished Koban Gold
 /// - 1 ("Washi & Ink"):     luminous translucent ceramic glass over warm Washi paper
-/// - 2 ("Decred Blue"):     sapphire frosted glass over deep Decred Navy (#091440) with Key Blue (#2970FF) & Turquoise (#2ED6A1)
+/// - 2 ("Decred Modern"):   pure-black (#000000) stage with smoked glass, rgba(255,255,255,0.13) hairlines, #2970FF/#3D7DFF/#70CBFF blues, #2ED6A1 teal, #FFCE5A amber & #FF6A5A red
+/// - 3 ("Decred Blue"):     sapphire frosted glass over deep Decred Navy (#091440) with Key Blue (#2970FF) & Turquoise (#2ED6A1)
+/// - 4 ("Stealth"):         jet-black carbon matte glass with brushed titanium & liquid platinum accents
 export global Theme {
-    /// 0 = Obsidian & Gold (Dark), 1 = Washi & Ink (Light), 2 = Decred Blue
+    /// 0 = Obsidian & Gold (Dark), 1 = Washi & Ink (Light), 2 = Decred Modern, 3 = Decred Blue, 4 = Stealth
     in-out property <int> theme-mode: 0;
     out property <bool> light-mode: theme-mode == 1;
-    out property <bool> decred-blue: theme-mode == 2;
+    out property <bool> decred-modern: theme-mode == 2;
+    out property <bool> decred-blue: theme-mode == 3;
+    out property <bool> stealth-mode: theme-mode == 4;
+    out property <bool> blue-brand: theme-mode == 2 || theme-mode == 3;
 
     // Surface hierarchy (translucent frosted layers)
-    out property <color> bg-canvas:       light-mode ? #F3F1EA   : (decred-blue ? #061133   : #060911);
-    out property <color> bg-canvas-alt:   light-mode ? #ECE9DF   : (decred-blue ? #0B1C52   : #0C1220);
-    out property <color> bg-rail:         light-mode ? #F0EDE5D6 : (decred-blue ? #091742D8 : #0B101CC8);
-    out property <color> bg-header:       light-mode ? #F6F4EDD0 : (decred-blue ? #071338BA : #090D17AD);
-    out property <color> bg-surface:      light-mode ? #FFFFFFBA : (decred-blue ? #0E2159B0 : #111827A6);
-    out property <color> bg-surface-hi:   light-mode ? #FFFFFFE0 : (decred-blue ? #152E75CA : #172136C2);
-    out property <color> bg-elevated:     light-mode ? #F7F5EEB8 : (decred-blue ? #17317BA8 : #1A243B9E);
-    out property <color> bg-input:        light-mode ? #FFFFFFCF : (decred-blue ? #071336CF : #0A0F1BBA);
-    out property <color> bg-hover:        light-mode ? #E8E3D89E : (decred-blue ? #1F3E94B2 : #22304DA6);
-    out property <color> bg-nav-active:   light-mode ? #FFFFFFE0 : (decred-blue ? #1B3785CC : #1C2740BD);
-    out property <color> bg-scrim:        light-mode ? #1216215C : (decred-blue ? #03091ECC : #04070EC4);
-    out property <color> bg-toast:        light-mode ? #FAF8F2FA : (decred-blue ? #0C1D4FF5 : #121B2EF5);
-    out property <color> bg-toast-top:    light-mode ? #FFFFFFFC : (decred-blue ? #162E75F7 : #1D2A44F7);
+    out property <color> bg-canvas:       light-mode ? #F3F1EA   : (decred-blue ? #061133   : (decred-modern ? #000000   : (stealth-mode ? #000000   : #060911)));
+    out property <color> bg-canvas-alt:   light-mode ? #ECE9DF   : (decred-blue ? #0B1C52   : (decred-modern ? #000000   : (stealth-mode ? #040405   : #0C1220)));
+    out property <color> bg-rail:         light-mode ? #F0EDE5D6 : (decred-blue ? #091742D8 : (decred-modern ? #0A0B0EDB : (stealth-mode ? #070709E6 : #0B101CC8)));
+    out property <color> bg-header:       light-mode ? #F6F4EDD0 : (decred-blue ? #071338BA : (decred-modern ? #050608BD : (stealth-mode ? #040405CC : #090D17AD)));
+    out property <color> bg-surface:      light-mode ? #FFFFFFBA : (decred-blue ? #0E2159B0 : (decred-modern ? #0D0E12BA : (stealth-mode ? #0A0A0DC7 : #111827A6)));
+    out property <color> bg-surface-hi:   light-mode ? #FFFFFFE0 : (decred-blue ? #152E75CA : (decred-modern ? #15171ECA : (stealth-mode ? #121317D6 : #172136C2)));
+    out property <color> bg-elevated:     light-mode ? #F7F5EEB8 : (decred-blue ? #17317BA8 : (decred-modern ? #181A22AD : (stealth-mode ? #16171CB8 : #1A243B9E)));
+    out property <color> bg-input:        light-mode ? #FFFFFFCF : (decred-blue ? #071336CF : (decred-modern ? #08090CD9 : (stealth-mode ? #050507EB : #0A0F1BBA)));
+    out property <color> bg-hover:        light-mode ? #E8E3D89E : (decred-blue ? #1F3E94B2 : (decred-modern ? #222633B8 : (stealth-mode ? #202229C7 : #22304DA6)));
+    out property <color> bg-nav-active:   light-mode ? #FFFFFFE0 : (decred-blue ? #1B3785CC : (decred-modern ? #162038CF : (stealth-mode ? #1B1D24E0 : #1C2740BD)));
+    out property <color> bg-scrim:        light-mode ? #1216215C : (decred-blue ? #03091ECC : (decred-modern ? #000000D9 : (stealth-mode ? #000000E0 : #04070EC4)));
+    out property <color> bg-toast:        light-mode ? #FAF8F2FA : (decred-blue ? #0C1D4FF5 : (decred-modern ? #0E1015F7 : (stealth-mode ? #0C0D10FA : #121B2EF5)));
+    out property <color> bg-toast-top:    light-mode ? #FFFFFFFC : (decred-blue ? #162E75F7 : (decred-modern ? #171A24FA : (stealth-mode ? #16181EFC : #1D2A44F7)));
 
     // Glass rim, hairlines & ambient shadows
-    out property <color> glass-sheen:       light-mode ? #FFFFFFF2 : (decred-blue ? #B8D4FF33 : #FFFFFF22);
-    out property <color> glass-sheen-end:   light-mode ? #FFFFFF55 : (decred-blue ? #8AB8FF0D : #FFFFFF07);
-    out property <color> glass-bottom-rim:  light-mode ? #FFFFFF99 : (decred-blue ? #8AB8FF14 : #FFFFFF0A);
-    out property <color> glass-btn-top:     light-mode ? #FFFFFFE8 : (decred-blue ? #1E3D8FC4 : #243250B8);
-    out property <color> glass-rim-hi:      light-mode ? #FFFFFFF5 : (decred-blue ? #A8CCFF47 : #FFFFFF33);
-    out property <color> accent-btn-border: decred-blue ? #A8CEFF7A : #FFF4D266;
-    out property <color> accent-btn-sheen:  decred-blue ? #DCEBFF80 : #FFF9E666;
-    out property <color> border-subtle:     light-mode ? #DCD8CEB8 : (decred-blue ? #7AAEFF26 : #FFFFFF16);
-    out property <color> border-strong:     light-mode ? #CBC5B7CC : (decred-blue ? #8AB8FF3D : #FFFFFF26);
-    out property <color> border-gold:       light-mode ? #C8942E77 : (decred-blue ? #4D8FFF80 : #E5B85C66);
-    out property <color> border-mint:       light-mode ? #15A07355 : (decred-blue ? #2ED6A15C : #2ED6A152);
-    out property <color> border-cobalt:     light-mode ? #2463EB50 : (decred-blue ? #818CF860 : #3B82F652);
-    out property <color> border-danger:     light-mode ? #D63B5155 : (decred-blue ? #FF647C5E : #EF5A6F55);
-    out property <color> shadow-card:       light-mode ? #14182412 : (decred-blue ? #02061766 : #00000055);
-    out property <color> shadow-toast:      light-mode ? #1418242B : (decred-blue ? #010412AD : #00000099);
-    out property <color> shadow-glow-gold:  light-mode ? #C8942E22 : (decred-blue ? #2970FF45 : #E5B85C28);
+    out property <color> glass-sheen:       light-mode ? #FFFFFFF2 : (decred-blue ? #B8D4FF33 : (decred-modern ? #FFFFFF29 : (stealth-mode ? #FFFFFF24 : #FFFFFF22)));
+    out property <color> glass-sheen-end:   light-mode ? #FFFFFF55 : (decred-blue ? #8AB8FF0D : (decred-modern ? #FFFFFF08 : (stealth-mode ? #FFFFFF07 : #FFFFFF07)));
+    out property <color> glass-bottom-rim:  light-mode ? #FFFFFF99 : (decred-blue ? #8AB8FF14 : (decred-modern ? #FFFFFF0F : (stealth-mode ? #FFFFFF0C : #FFFFFF0A)));
+    out property <color> glass-btn-top:     light-mode ? #FFFFFFE8 : (decred-blue ? #1E3D8FC4 : (decred-modern ? #1E212BC4 : (stealth-mode ? #1E2027CC : #243250B8)));
+    out property <color> glass-rim-hi:      light-mode ? #FFFFFFF5 : (decred-blue ? #A8CCFF47 : (decred-modern ? #70CBFF52 : (stealth-mode ? #FFFFFF45 : #FFFFFF33)));
+    out property <color> accent-btn-border: decred-blue ? #A8CEFF7A : (decred-modern ? #70CBFF80 : (stealth-mode ? #FFFFFF80 : #FFF4D266));
+    out property <color> accent-btn-sheen:  decred-blue ? #DCEBFF80 : (decred-modern ? #E0F2FF85 : (stealth-mode ? #FFFFFF99 : #FFF9E666));
+    out property <color> border-subtle:     light-mode ? #DCD8CEB8 : (decred-blue ? #7AAEFF26 : (decred-modern ? #FFFFFF21 : (stealth-mode ? #FFFFFF1A : #FFFFFF16)));
+    out property <color> border-strong:     light-mode ? #CBC5B7CC : (decred-blue ? #8AB8FF3D : (decred-modern ? #FFFFFF36 : (stealth-mode ? #FFFFFF2E : #FFFFFF26)));
+    out property <color> border-gold:       light-mode ? #C8942E77 : (decred-blue ? #4D8FFF80 : (decred-modern ? #2970FF85 : (stealth-mode ? #E4E6EB52 : #E5B85C66)));
+    out property <color> border-mint:       light-mode ? #15A07355 : (decred-blue ? #2ED6A15C : (decred-modern ? #2ED6A15C : (stealth-mode ? #2CC9964D : #2ED6A152)));
+    out property <color> border-cobalt:     light-mode ? #2463EB50 : (decred-blue ? #818CF860 : (decred-modern ? #70CBFF5C : (stealth-mode ? #8E96A852 : #3B82F652)));
+    out property <color> border-danger:     light-mode ? #D63B5155 : (decred-blue ? #FF647C5E : (decred-modern ? #FF6A5A5E : (stealth-mode ? #E5535359 : #EF5A6F55)));
+    out property <color> border-amber:      light-mode ? #C8942E77 : (decred-blue ? #4D8FFF80 : (decred-modern ? #FFCE5A66 : (stealth-mode ? #D6B25E59 : #E5B85C66)));
+    out property <color> shadow-card:       light-mode ? #14182412 : (decred-blue ? #02061766 : (decred-modern ? #00000080 : (stealth-mode ? #00000099 : #00000055)));
+    out property <color> shadow-toast:      light-mode ? #1418242B : (decred-blue ? #010412AD : (decred-modern ? #000000CC : (stealth-mode ? #000000D9 : #00000099)));
+    out property <color> shadow-glow-gold:  light-mode ? #C8942E22 : (decred-blue ? #2970FF45 : (decred-modern ? #2970FF4D : (stealth-mode ? #FFFFFF1F : #E5B85C28)));
 
     // Translucent liquid-glass tracks & bar fills
-    out property <color> glass-track:        light-mode ? #141A2914 : (decred-blue ? #8AB8FF1A : #FFFFFF12);
-    out property <color> glass-track-border: light-mode ? #141A291C : (decred-blue ? #8AB8FF29 : #FFFFFF1A);
-    out property <color> bar-gold:           light-mode ? #C58F28CC : (decred-blue ? #2970FFDC : #E6BA61C8);
-    out property <color> bar-gold-hi:        light-mode ? #DFA940E3 : (decred-blue ? #5796FFEB : #F5D082E3);
-    out property <color> bar-mint:           light-mode ? #15A073C4 : (decred-blue ? #2ED6A1CC : #2ED6A1C4);
-    out property <color> bar-mint-hi:        light-mode ? #22BD8BDC : (decred-blue ? #62ECC0E3 : #5CE6BBDC);
-    out property <color> bar-cobalt:         light-mode ? #2463EBC0 : (decred-blue ? #7C8CFFCC : #3B82F6C0);
-    out property <color> bar-cobalt-hi:      light-mode ? #4B83F2DC : (decred-blue ? #A5B4FCE3 : #60A5FADC);
-    out property <color> bar-danger:         light-mode ? #D63B51B8 : (decred-blue ? #F25C72C0 : #EF5A6FB8);
-    out property <color> bar-danger-track:   light-mode ? #D63B5124 : (decred-blue ? #F25C722B : #EF5A6F26);
+    out property <color> glass-track:        light-mode ? #141A2914 : (decred-blue ? #8AB8FF1A : (decred-modern ? #FFFFFF14 : (stealth-mode ? #FFFFFF12 : #FFFFFF12)));
+    out property <color> glass-track-border: light-mode ? #141A291C : (decred-blue ? #8AB8FF29 : (decred-modern ? #FFFFFF21 : (stealth-mode ? #FFFFFF1E : #FFFFFF1A)));
+    out property <color> bar-gold:           light-mode ? #C58F28CC : (decred-blue ? #2970FFDC : (decred-modern ? #2970FFE0 : (stealth-mode ? #CFD3DCE3 : #E6BA61C8)));
+    out property <color> bar-gold-hi:        light-mode ? #DFA940E3 : (decred-blue ? #5796FFEB : (decred-modern ? #3D7DFFED : (stealth-mode ? #F2F4F8F2 : #F5D082E3)));
+    out property <color> bar-mint:           light-mode ? #15A073C4 : (decred-blue ? #2ED6A1CC : (decred-modern ? #2ED6A1CC : (stealth-mode ? #2CC996C4 : #2ED6A1C4)));
+    out property <color> bar-mint-hi:        light-mode ? #22BD8BDC : (decred-blue ? #62ECC0E3 : (decred-modern ? #5CE8BCE3 : (stealth-mode ? #56DBAEE0 : #5CE6BBDC)));
+    out property <color> bar-cobalt:         light-mode ? #2463EBC0 : (decred-blue ? #7C8CFFCC : (decred-modern ? #70CBFFC8 : (stealth-mode ? #7C8496C4 : #3B82F6C0)));
+    out property <color> bar-cobalt-hi:      light-mode ? #4B83F2DC : (decred-blue ? #A5B4FCE3 : (decred-modern ? #9EE0FFE3 : (stealth-mode ? #A3ACBEE0 : #60A5FADC)));
+    out property <color> bar-danger:         light-mode ? #D63B51B8 : (decred-blue ? #F25C72C0 : (decred-modern ? #FF6A5AC4 : (stealth-mode ? #E55353BF : #EF5A6FB8)));
+    out property <color> bar-danger-track:   light-mode ? #D63B5124 : (decred-blue ? #F25C722B : (decred-modern ? #FF6A5A2B : (stealth-mode ? #E5535329 : #EF5A6F26)));
 
     // Typography
-    out property <color> text-primary:    light-mode ? #121621 : (decred-blue ? #F3F7FF : #F4F6FA);
-    out property <color> text-secondary:  light-mode ? #565D6E : (decred-blue ? #A3B8E0 : #9BA7C0);
-    out property <color> text-muted:      light-mode ? #82899A : (decred-blue ? #6D86B8 : #667491);
-    out property <color> text-on-gold:    (light-mode || decred-blue) ? #FFFFFF : #090C12;
-    out property <color> text-on-mint:    light-mode ? #FFFFFF : #071220;
+    out property <color> text-primary:    light-mode ? #121621 : (decred-blue ? #F3F7FF : (decred-modern ? #F5F5F6   : (stealth-mode ? #F2F3F5 : #F4F6FA)));
+    out property <color> text-secondary:  light-mode ? #565D6E : (decred-blue ? #A3B8E0 : (decred-modern ? #F5F5F6AD : (stealth-mode ? #A1A6B3 : #9BA7C0)));
+    out property <color> text-muted:      light-mode ? #82899A : (decred-blue ? #6D86B8 : (decred-modern ? #F5F5F680 : (stealth-mode ? #6C717E : #667491)));
+    out property <color> text-on-gold:    (light-mode || blue-brand) ? #FFFFFF : (stealth-mode ? #060709 : #090C12);
+    out property <color> text-on-mint:    light-mode ? #FFFFFF : ((decred-modern || stealth-mode) ? #04120D : #071220);
 
     // Signature Accents
-    out property <color> accent-gold:       light-mode ? #C58F28   : (decred-blue ? #4D8FFF   : #E6BA61);
-    out property <color> accent-gold-hi:    light-mode ? #D7A13B   : (decred-blue ? #7AB0FF   : #F5D082);
-    out property <color> accent-gold-lo:    light-mode ? #AF7B1B   : (decred-blue ? #2970FF   : #C9983B);
-    out property <color> accent-gold-soft:  light-mode ? #C58F281A : (decred-blue ? #2970FF2B : #E6BA611F);
+    out property <color> accent-gold:       light-mode ? #C58F28   : (decred-blue ? #4D8FFF   : (decred-modern ? #3D7DFF   : (stealth-mode ? #E4E6EB   : #E6BA61)));
+    out property <color> accent-gold-hi:    light-mode ? #D7A13B   : (decred-blue ? #7AB0FF   : (decred-modern ? #70CBFF   : (stealth-mode ? #FAFAFC   : #F5D082)));
+    out property <color> accent-gold-lo:    light-mode ? #AF7B1B   : (decred-blue ? #2970FF   : (decred-modern ? #2970FF   : (stealth-mode ? #B8BEC9   : #C9983B)));
+    out property <color> accent-gold-soft:  light-mode ? #C58F281A : (decred-blue ? #2970FF2B : (decred-modern ? #2970FF29 : (stealth-mode ? #FFFFFF17 : #E6BA611F)));
 
-    out property <color> accent-mint:       light-mode ? #15A073   : #2ED6A1;
-    out property <color> accent-mint-soft:  light-mode ? #15A0731A : (decred-blue ? #2ED6A122 : #2ED6A11E);
+    out property <color> accent-mint:       light-mode ? #15A073   : (stealth-mode ? #2CC996   : #2ED6A1);
+    out property <color> accent-mint-soft:  light-mode ? #15A0731A : (decred-blue ? #2ED6A122 : (decred-modern ? #2ED6A122 : (stealth-mode ? #2CC9961F : #2ED6A11E)));
 
-    out property <color> accent-cobalt:      light-mode ? #2463EB   : (decred-blue ? #8E9BFF   : #3B82F6);
-    out property <color> accent-cobalt-soft: light-mode ? #2463EB18 : (decred-blue ? #818CF826 : #3B82F620);
+    out property <color> accent-cobalt:      light-mode ? #2463EB   : (decred-blue ? #8E9BFF   : (decred-modern ? #70CBFF   : (stealth-mode ? #949DB0   : #3B82F6)));
+    out property <color> accent-cobalt-soft: light-mode ? #2463EB18 : (decred-blue ? #818CF826 : (decred-modern ? #70CBFF24 : (stealth-mode ? #949DB021 : #3B82F620)));
 
-    out property <color> accent-danger:      light-mode ? #D63B51   : (decred-blue ? #FF667D   : #EF5A6F);
-    out property <color> accent-danger-soft: light-mode ? #D63B5118 : (decred-blue ? #FF667D24 : #EF5A6F20);
+    out property <color> accent-danger:      light-mode ? #D63B51   : (decred-blue ? #FF667D   : (decred-modern ? #FF6A5A   : (stealth-mode ? #EB5757   : #EF5A6F)));
+    out property <color> accent-danger-soft: light-mode ? #D63B5118 : (decred-blue ? #FF667D24 : (decred-modern ? #FF6A5A24 : (stealth-mode ? #EB575721 : #EF5A6F20)));
+
+    out property <color> accent-amber:       light-mode ? #C58F28   : (decred-blue ? #4D8FFF   : (decred-modern ? #FFCE5A   : (stealth-mode ? #D6B25E   : #E6BA61)));
+    out property <color> accent-amber-soft:  light-mode ? #C58F281A : (decred-blue ? #2970FF2B : (decred-modern ? #FFCE5A24 : (stealth-mode ? #D6B25E1F : #E6BA611F)));
 
     // Chart area & ambient backdrop glows
-    out property <color> chart-fill-top:    light-mode ? #C58F282E : (decred-blue ? #2970FF42 : #E6BA6138);
-    out property <color> chart-fill-bottom: light-mode ? #C58F2803 : (decred-blue ? #2970FF04 : #E6BA6103);
-    out property <color> chart-bead-glow:   light-mode ? #C58F2859 : (decred-blue ? #4D8FFF73 : #E6BA6166);
-    out property <color> aura-primary:      light-mode ? #C8942E1D : (decred-blue ? #2970FF36 : #E5B85C22);
-    out property <color> aura-mint-glow:    light-mode ? #15A0731C : (decred-blue ? #2ED6A130 : #2ED6A124);
-    out property <color> aura-cobalt-glow:  light-mode ? #2463EB1B : (decred-blue ? #5C9DFF36 : #3B82F624);
-    out property <color> aura-mid-wash:     light-mode ? #2463EB0D : (decred-blue ? #2970FF1C : #3B82F612);
-    out property <color> aura-corner-wash:  light-mode ? #C8942E12 : (decred-blue ? #2ED6A120 : #2ED6A114);
+    out property <color> chart-fill-top:    light-mode ? #C58F282E : (decred-blue ? #2970FF42 : (decred-modern ? #2970FF45 : (stealth-mode ? #E4E6EB2E : #E6BA6138)));
+    out property <color> chart-fill-bottom: light-mode ? #C58F2803 : (decred-blue ? #2970FF04 : (decred-modern ? #2970FF04 : (stealth-mode ? #E4E6EB03 : #E6BA6103)));
+    out property <color> chart-bead-glow:   light-mode ? #C58F2859 : (decred-blue ? #4D8FFF73 : (decred-modern ? #3D7DFF7A : (stealth-mode ? #FFFFFF66 : #E6BA6166)));
+    out property <color> aura-primary:      light-mode ? #C8942E1D : (decred-blue ? #2970FF36 : (decred-modern ? #2970FF2B : (stealth-mode ? #FFFFFF0F : #E5B85C22)));
+    out property <color> aura-mint-glow:    light-mode ? #15A0731C : (decred-blue ? #2ED6A130 : (decred-modern ? #2ED6A124 : (stealth-mode ? #2CC99617 : #2ED6A124)));
+    out property <color> aura-cobalt-glow:  light-mode ? #2463EB1B : (decred-blue ? #5C9DFF36 : (decred-modern ? #70CBFF26 : (stealth-mode ? #949DB017 : #3B82F624)));
+    out property <color> aura-mid-wash:     light-mode ? #2463EB0D : (decred-blue ? #2970FF1C : (decred-modern ? #2970FF12 : (stealth-mode ? #FFFFFF08 : #3B82F612)));
+    out property <color> aura-corner-wash:  light-mode ? #C8942E12 : (decred-blue ? #2ED6A120 : (decred-modern ? #2ED6A114 : (stealth-mode ? #FFFFFF0A : #2ED6A114)));
 
     // Typography families (embedded SIL OFL fonts)
     out property <string> font-sans: "Sora";

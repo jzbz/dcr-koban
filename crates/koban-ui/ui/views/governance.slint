@@ -115,7 +115,7 @@ export component GovernanceView inherits ScrollView {
                                     width: 7px;
                                     height: 7px;
                                     y: (parent.height - self.height) / 2;
-                                    fill-color: Theme.accent-gold;
+                                    fill-color: Theme.accent-amber;
                                 }
                                 if p.user-vote > 0 : IconCheck {
                                     width: 12px;
@@ -129,7 +129,7 @@ export component GovernanceView inherits ScrollView {
                                         : (p.user-vote == 1 ? "Voted Yes"
                                             : (p.user-vote == 2 ? "Voted No" : "Pre-Vote"));
                                     color: p.status-code == 0 && p.user-vote == 0
-                                        ? Theme.accent-gold
+                                        ? Theme.accent-amber
                                         : (p.user-vote > 0 ? Theme.accent-mint : Theme.text-muted);
                                     font-size: 11px;
                                     font-weight: 600;
