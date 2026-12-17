@@ -200,6 +200,7 @@ impl KobanEngine {
     /// # Errors
     /// Returns an error if no live wallet is open or backup verification fails.
     pub fn export_verified_backup(&self, now_unix_secs: i64) -> Result<Vec<u8>, String> {
+        let _ = crate::storage::set_bulk_sync_mode(false);
         match &self.mode {
             ActiveMode::Live(w) => w.export_verified_backup(now_unix_secs),
             ActiveMode::Demo(_) => {
@@ -207,6 +208,20 @@ impl KobanEngine {
             }
             ActiveMode::None => Err("No wallet open".to_string()),
         }
+    }
+
+    /// Toggles deferred OPFS `flush()` mode for fast bulk SPV header catch-up.
+    ///
+    /// # Errors
+    /// Returns an error if flushing deferred OPFS handles fails.
+    pub fn set_bulk_sync(&self, enabled: bool) -> Result<(), String> {
+        crate::storage::set_bulk_sync_mode(enabled)
+    }
+
+    /// Resets the in-flight `getcfsv2` pipeline cursor so subsequent requests resume
+    /// from the lowest unverified staged header (e.g. after `/ws/p2p` reconnect).
+    pub fn spv_reset_cfilter_pipeline(&mut self) {
+        self.spv.reset_cfilter_pipeline();
     }
 
     /// Verifies uploaded `.redb` backup bytes for `network_str`.
@@ -700,12 +715,15 @@ impl KobanEngine {
         self.spv.encode_get_headers(w, pver)
     }
 
-    /// Encodes the next `MsgGetCFsV2` batch P2P wire frame for `/ws/p2p` (or `None` if caught up).
+    /// Encodes the next `MsgGetCFsV2` batch P2P wire frame for `/ws/p2p` (up to `100`
+    /// staged headers per batch, advancing the pipeline cursor so multiple non-overlapping
+    /// batches can be kept in flight simultaneously), or `None` if all staged headers are
+    /// already requested.
     ///
     /// # Errors
     /// Returns an error if no live wallet is open.
     pub fn spv_encode_next_getcfilters(
-        &self,
+        &mut self,
         pver: u32,
         max_batch: usize,
     ) -> Result<Option<Vec<u8>>, String> {
@@ -983,9 +1001,21 @@ mod wasm_api {
             Ok(Uint8Array::from(bytes.as_slice()))
         }
 
+        /// Toggles deferred OPFS `flush()` mode during bulk header catch-up.
+        pub fn set_bulk_sync(&self, enabled: bool) -> Result<(), JsValue> {
+            self.inner
+                .set_bulk_sync(enabled)
+                .map_err(|e| JsValue::from_str(&e))
+        }
+
+        /// Resets the pipelined `getcfsv2` cursor (used on `/ws/p2p` reconnect or timeout).
+        pub fn spv_reset_cfilter_pipeline(&mut self) {
+            self.inner.spv_reset_cfilter_pipeline();
+        }
+
         /// Encodes the next `MsgGetCFsV2` batch P2P wire frame (or `None` when caught up).
         pub fn spv_encode_next_getcfilters(
-            &self,
+            &mut self,
             pver: u32,
             max_batch: u32,
         ) -> Result<Option<Uint8Array>, JsValue> {
@@ -1482,5 +1512,90 @@ mod tests {
             .unwrap();
         assert_eq!(good_addr["valid"], true);
         let _ = (NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX);
+    }
+
+    #[test]
+    fn spv_getcfilters_pipeline_advances_in_100_block_batches_and_resets() {
+        let mut eng = KobanEngine::new();
+        eng.set_bulk_sync(true).unwrap();
+        let bip39 = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon art";
+        let _ = eng
+            .create_memory_wallet("simnet", bip39, "", "testpass", "0", 1_770_000_000)
+            .unwrap();
+
+        let simnet = NetworkKind::Simnet.params();
+        let mut prev = simnet.genesis_hash;
+        let mut raw_headers = Vec::with_capacity(240 * 180);
+        let mut hashes = Vec::with_capacity(240);
+        for h in 1..=240u32 {
+            let hdr = BlockHeader {
+                version: 1,
+                prev_block: prev,
+                merkle_root: Hash::ZERO,
+                stake_root: Hash::ZERO,
+                vote_bits: 1,
+                final_state: [0u8; 6],
+                voters: 0,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 0,
+                bits: 0x207f_ffff,
+                sbits: 0,
+                height: h,
+                size: 180,
+                timestamp: 1_770_000_000 + h * 60,
+                nonce: h,
+                extra_data: [0u8; 32],
+                stake_version: 0,
+            };
+            prev = hdr.block_hash();
+            hashes.push(prev);
+            raw_headers.extend_from_slice(&hdr.serialize());
+        }
+
+        let ingest = eng.spv_ingest_raw_headers(&raw_headers).unwrap();
+        assert_eq!(ingest["accepted"], 240);
+        assert_eq!(ingest["pending_cfilter_count"], 240);
+
+        // Even if caller passes 500, Rust clamps to dcrd's MaxCFiltersV2PerBatch = 100
+        // and advances the pipeline cursor across 3 non-overlapping batches: 1..=100, 101..=200, 201..=240.
+        let net = NetworkKind::Simnet.currency_net();
+        let mut ranges = Vec::new();
+        for _ in 0..3 {
+            let frame = eng
+                .spv_encode_next_getcfilters(PROTOCOL_VERSION, 500)
+                .unwrap()
+                .expect("expected next pipelined getcfsv2 batch");
+            let (msg, _) = dcroxide_wire::read_message(&frame, PROTOCOL_VERSION, net).unwrap();
+            let dcroxide_wire::Message::GetCFsV2(req) = msg else {
+                panic!("expected GetCFsV2");
+            };
+            ranges.push((req.start_hash, req.end_hash));
+        }
+        assert_eq!(ranges[0], (hashes[0], hashes[99]));
+        assert_eq!(ranges[1], (hashes[100], hashes[199]));
+        assert_eq!(ranges[2], (hashes[200], hashes[239]));
+        assert!(
+            eng.spv_encode_next_getcfilters(PROTOCOL_VERSION, 100)
+                .unwrap()
+                .is_none(),
+            "pipeline should report None once all staged headers are in flight"
+        );
+
+        // Simulated reconnect resets the cursor back to block 1.
+        eng.spv_reset_cfilter_pipeline();
+        let replay = eng
+            .spv_encode_next_getcfilters(PROTOCOL_VERSION, 100)
+            .unwrap()
+            .expect("expected batch 1 after pipeline reset");
+        let (msg, _) = dcroxide_wire::read_message(&replay, PROTOCOL_VERSION, net).unwrap();
+        let dcroxide_wire::Message::GetCFsV2(req) = msg else {
+            panic!("expected GetCFsV2");
+        };
+        assert_eq!((req.start_hash, req.end_hash), (hashes[0], hashes[99]));
+
+        eng.set_bulk_sync(false).unwrap();
     }
 }

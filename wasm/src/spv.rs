@@ -83,6 +83,7 @@ pub struct BlockScanResult {
 pub struct SpvCoordinator {
     staged_headers: BTreeMap<u32, (BlockHeader, Hash)>,
     staged_by_hash: BTreeMap<Hash, u32>,
+    cfilter_cursor_height: u32,
 }
 
 impl SpvCoordinator {
@@ -92,10 +93,17 @@ impl SpvCoordinator {
         Self::default()
     }
 
-    /// Clears staged headers.
+    /// Clears staged headers and resets the pipelined `getcfsv2` cursor.
     pub fn reset(&mut self) {
         self.staged_headers.clear();
         self.staged_by_hash.clear();
+        self.cfilter_cursor_height = 0;
+    }
+
+    /// Resets the in-flight `getcfsv2` pipeline cursor so subsequent requests resume
+    /// from the lowest unverified staged header (used on `/ws/p2p` reconnect or timeout).
+    pub fn reset_cfilter_pipeline(&mut self) {
+        self.cfilter_cursor_height = 0;
     }
 
     /// Returns the number of verified headers waiting for `MsgCFiltersV2` proofs.
@@ -157,13 +165,16 @@ impl SpvCoordinator {
         .map_err(|err| format!("failed encoding getheaders: {err}"))
     }
 
-    /// Encodes the next `MsgGetCFsV2` batch request (up to `max_batch` <= 2,000 staged
-    /// headers) to send over `/ws/p2p`, returning `Ok(None)` if no headers await filters.
+    /// Encodes the next `MsgGetCFsV2` batch request (up to `max_batch <= 100` staged
+    /// headers, matching `dcrd`'s `MaxCFiltersV2PerBatch = 100`) starting after the
+    /// pipelined cursor `cfilter_cursor_height`, advancing the cursor so callers can
+    /// keep multiple non-overlapping `getcfsv2` requests in flight over `/ws/p2p`.
+    /// Returns `Ok(None)` when all currently staged headers are already requested.
     ///
     /// # Errors
     /// Returns an error if wire encoding fails.
     pub fn encode_next_getcfilters_v2(
-        &self,
+        &mut self,
         wallet: &WasmWallet,
         pver: u32,
         max_batch: usize,
@@ -171,17 +182,20 @@ impl SpvCoordinator {
         if self.staged_headers.is_empty() {
             return Ok(None);
         }
-        let cap = max_batch.clamp(1, 2_000);
-        let mut iter = self.staged_headers.values();
-        let Some((_, start_hash)) = iter.next() else {
+        let cap = max_batch.clamp(1, 100);
+        let start_min = self.cfilter_cursor_height.saturating_add(1);
+        let mut iter = self.staged_headers.range(start_min..);
+        let Some((&first_h, &(_, start_hash))) = iter.next() else {
             return Ok(None);
         };
-        let mut end_hash = *start_hash;
-        for (_, h) in iter.take(cap - 1) {
-            end_hash = *h;
+        let mut end_h = first_h;
+        let mut end_hash = start_hash;
+        for (&h, &(_, hash)) in iter.take(cap - 1) {
+            end_h = h;
+            end_hash = hash;
         }
         let msg = WireMessage::GetCFsV2(MsgGetCFsV2 {
-            start_hash: *start_hash,
+            start_hash,
             end_hash,
         });
         let raw = write_message(
@@ -190,6 +204,7 @@ impl SpvCoordinator {
             wallet.network().currency_net(),
         )
         .map_err(|err| format!("failed encoding getcfsv2: {err}"))?;
+        self.cfilter_cursor_height = end_h;
         Ok(Some(raw))
     }
 

@@ -11,9 +11,30 @@
 //!   stored in a thread-local handle table.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use redb::{BackendError, StorageBackend};
+
+/// When enabled, `OpfsSyncBackend::sync_data` defers OS `FileSystemSyncAccessHandle.flush()`
+/// calls during bulk header catch-up and performs one durable flush when disabled.
+static BULK_SYNC_DEFER_FLUSH: AtomicBool = AtomicBool::new(false);
+
+/// Toggles deferred OPFS `flush()` mode for bulk SPV catch-up.
+///
+/// Passing `false` immediately flushes any dirty OPFS handles so all committed
+/// `redb` pages are persisted durably to disk.
+///
+/// # Errors
+/// Returns an error if flushing a dirty OPFS handle fails.
+pub fn set_bulk_sync_mode(enabled: bool) -> Result<(), String> {
+    BULK_SYNC_DEFER_FLUSH.store(enabled, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    if !enabled {
+        opfs::flush_dirty_opfs_handles()?;
+    }
+    Ok(())
+}
 
 /// In-memory `redb::StorageBackend` backed by a shared byte buffer so callers
 /// can snapshot raw `.redb` bytes for verified live backup downloads or
@@ -116,7 +137,7 @@ impl StorageBackend for MemoryStorageBackend {
 #[cfg(target_arch = "wasm32")]
 mod opfs {
     use std::cell::RefCell;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -124,10 +145,39 @@ mod opfs {
     use redb::{BackendError, StorageBackend};
     use wasm_bindgen::{JsCast, JsValue};
 
+    use super::BULK_SYNC_DEFER_FLUSH;
+
     static NEXT_HANDLE_ID: AtomicU32 = AtomicU32::new(1);
 
     thread_local! {
         static OPFS_HANDLES: RefCell<BTreeMap<u32, JsValue>> = const { RefCell::new(BTreeMap::new()) };
+        static DIRTY_OPFS_HANDLES: RefCell<BTreeSet<u32>> = const { RefCell::new(BTreeSet::new()) };
+    }
+
+    fn call_flush(handle: &JsValue) -> Result<(), io::Error> {
+        let flush_fn = Reflect::get(handle, &JsValue::from_str("flush"))
+            .map_err(|e| js_err("flush lookup", e))?
+            .dyn_into::<Function>()
+            .map_err(|e| js_err("flush not a function", e))?;
+        flush_fn.call0(handle).map_err(|e| js_err("flush", e))?;
+        Ok(())
+    }
+
+    /// Flushes every OPFS handle that skipped `flush()` during bulk sync mode.
+    pub fn flush_dirty_opfs_handles() -> Result<(), String> {
+        let dirty: Vec<u32> = DIRTY_OPFS_HANDLES.with(|set| {
+            let mut b = set.borrow_mut();
+            let ids: Vec<u32> = b.iter().copied().collect();
+            b.clear();
+            ids
+        });
+        for id in dirty {
+            let maybe = OPFS_HANDLES.with(|map| map.borrow().get(&id).cloned());
+            if let Some(handle) = maybe {
+                call_flush(&handle).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
     }
 
     /// Registers a JS `FileSystemSyncAccessHandle` in the worker-local handle table
@@ -143,12 +193,17 @@ mod opfs {
     /// Closes (via JS `close()` if available) and unregisters a previously registered
     /// OPFS `FileSystemSyncAccessHandle`.
     pub fn close_opfs_handle(id: u32) {
+        let was_dirty = DIRTY_OPFS_HANDLES.with(|set| set.borrow_mut().remove(&id));
         let removed = OPFS_HANDLES.with(|map| map.borrow_mut().remove(&id));
-        if let Some(handle) = removed
-            && let Ok(close_fn) = Reflect::get(&handle, &JsValue::from_str("close"))
-            && let Ok(func) = close_fn.dyn_into::<Function>()
-        {
-            let _ = func.call0(&handle);
+        if let Some(handle) = removed {
+            if was_dirty {
+                let _ = call_flush(&handle);
+            }
+            if let Ok(close_fn) = Reflect::get(&handle, &JsValue::from_str("close"))
+                && let Ok(func) = close_fn.dyn_into::<Function>()
+            {
+                let _ = func.call0(&handle);
+            }
         }
     }
 
@@ -266,14 +321,16 @@ mod opfs {
         }
 
         fn sync_data(&self) -> Result<(), BackendError> {
-            Ok(with_handle(self.handle_id, |handle| {
-                let flush_fn = Reflect::get(handle, &JsValue::from_str("flush"))
-                    .map_err(|e| js_err("flush lookup", e))?
-                    .dyn_into::<Function>()
-                    .map_err(|e| js_err("flush not a function", e))?;
-                flush_fn.call0(handle).map_err(|e| js_err("flush", e))?;
-                Ok(())
-            })?)
+            if BULK_SYNC_DEFER_FLUSH.load(Ordering::Relaxed) {
+                DIRTY_OPFS_HANDLES.with(|set| {
+                    set.borrow_mut().insert(self.handle_id);
+                });
+                return Ok(());
+            }
+            DIRTY_OPFS_HANDLES.with(|set| {
+                set.borrow_mut().remove(&self.handle_id);
+            });
+            Ok(with_handle(self.handle_id, call_flush)?)
         }
 
         fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
