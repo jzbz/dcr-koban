@@ -30,23 +30,23 @@ dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "58cc807ac
 dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "58cc807ace900b5ef2bc3b724ba009329b9ec677" }
 
 # Pure-Rust Decred wallet stack (dcr-purse master)
-purse-config = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-ctx = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-dcrutil = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-errors = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-hdkeychain = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-loader = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-logging = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-p2p = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-rpcsync = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-seed = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-spv = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-store = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-ticketbuyer = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-txauthor = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-udb = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-wallet = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
-purse-wsrpc = { git = "https://github.com/jzbz/dcr-purse", rev = "0e61272e560ebe340776865cccf8d94bae741515" }
+purse-config = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-ctx = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-dcrutil = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-errors = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-hdkeychain = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-loader = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-logging = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-p2p = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-rpcsync = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-seed = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-spv = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-store = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-ticketbuyer = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-txauthor = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-udb = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-wallet = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
+purse-wsrpc = { git = "https://github.com/jzbz/dcr-purse", rev = "86e3fb566ff72b6bf491be7178778cb65d20f0df" }
 
 arboard = "3.7.0"
 arti-client = { version = "0.49.0", default-features = false, features = ["tokio", "rustls", "static-sqlite", "compression"] }
