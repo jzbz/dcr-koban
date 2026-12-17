@@ -478,7 +478,72 @@ impl WalletRegistry {
                 .join("share")
                 .join("dcr-koban");
         }
-        env::temp_dir().join("dcr-koban")
+        Self::secure_temp_fallback_dir()
+    }
+
+    fn secure_temp_fallback_dir() -> PathBuf {
+        let base = env::temp_dir();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+            let current_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
+            let suffix = current_uid.map_or_else(
+                || {
+                    let user = env::var("USER")
+                        .or_else(|_| env::var("LOGNAME"))
+                        .unwrap_or_else(|_| format!("pid-{}", std::process::id()));
+                    let clean: String = user
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                        .take(32)
+                        .collect();
+                    if clean.is_empty() {
+                        format!("pid-{}", std::process::id())
+                    } else {
+                        clean
+                    }
+                },
+                |uid| format!("uid-{uid}"),
+            );
+
+            let primary = base.join(format!("dcr-koban-{suffix}"));
+            let is_safe_existing = |path: &Path| -> bool {
+                let Ok(meta) = fs::symlink_metadata(path) else {
+                    return false;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return false;
+                }
+                if let Some(uid) = current_uid
+                    && meta.uid() != uid
+                {
+                    return false;
+                }
+                meta.permissions().mode() & 0o077 == 0
+                    || fs::set_permissions(path, fs::Permissions::from_mode(0o700)).is_ok()
+            };
+
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            if builder.create(&primary).is_ok() || is_safe_existing(&primary) {
+                return primary;
+            }
+            for attempt in 0u32..32 {
+                let candidate = base.join(format!(
+                    "dcr-koban-{suffix}-{}-{attempt}",
+                    std::process::id()
+                ));
+                if builder.create(&candidate).is_ok() {
+                    return candidate;
+                }
+            }
+            primary
+        }
+        #[cfg(not(unix))]
+        {
+            base.join(format!("dcr-koban-{}", std::process::id()))
+        }
     }
 
     /// Returns the root data directory.

@@ -19,6 +19,7 @@ export component StakingView inherits ScrollView {
     in property <string> total-rewards-label: "+84.62 DCR";
     in property <string> est-apy-label: "Est. 6.4% APY";
     in property <string> vsp-fee-summary: "14 / 14 Paid";
+    in property <string> vsp-fee-subtitle: "No live tickets";
     in property <bool> hide-balances: false;
     in property <bool> auto-vsp: true;
     in property <[VspRow]> vsps;
@@ -388,7 +389,7 @@ export component StakingView inherits ScrollView {
                 horizontal-stretch: 1;
                 title: "VSP Fee Status";
                 value: hide-balances ? "•• / •• Paid" : vsp-fee-summary;
-                subtitle: "✓ All tickets active";
+                subtitle: hide-balances ? "••••" : vsp-fee-subtitle;
                 highlight-mint: true;
             }
         }

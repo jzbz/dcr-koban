@@ -21,14 +21,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Sender, bounded};
 use koban_core::{
-    AccountRole, AppSettings, BlockExplorer, CompletedPoliteiaVote, GeneratedSeed,
-    HardwareDeviceInfo, HardwareSigner, MixEpochStage, MockWalletEngine, NetworkKind,
-    PoliteiaProposal, ProposalStatus, PurseSession, SeedFormat, SendPreview, SyncBackendMode,
-    ThemeMode, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind,
-    UtxoConsolidationMode, VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot,
-    build_receive_payment_uri, enumerate_devices, format_byte_size, format_transactions_csv,
-    format_with_commas, normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
-    resolve_target_digest, short_hex_id,
+    AccountRole, AppSettings, BlockExplorer, CompletedPoliteiaVote, DcrtimeAnchorState,
+    DcrtimeDigestReport, GeneratedSeed, HardwareDeviceInfo, HardwareSigner, HashedTarget,
+    MixEpochStage, MockWalletEngine, NetworkKind, PoliteiaProposal, ProposalStatus, PurseSession,
+    SeedFormat, SendPreview, SyncBackendMode, ThemeMode, TicketStatus, TimestampRecord,
+    TimestampStatus, TorMode, TxKind, UtxoConsolidationMode, VoteChoice, WalletEntry,
+    WalletRegistry, WalletSnapshot, build_receive_payment_uri, enumerate_devices,
+    fetch_dcr_usd_cents, format_byte_size, format_transactions_csv, format_with_commas,
+    normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
+    resolve_target_digest, short_hex_id, timestamp_digests, try_read_proof_json_input,
+    verify_digests,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
@@ -464,6 +466,28 @@ enum PoliteiaBgEvent {
         wallet_key: String,
         result: Result<CompletedPoliteiaVote, String>,
     },
+    RateFinished {
+        wallet_key: String,
+        result: Result<u64, String>,
+    },
+    TimestampPreviewHashed {
+        seq: u64,
+        size_str: String,
+        result: Result<HashedTarget, String>,
+    },
+    TimestampSubmitFinished {
+        wallet_key: String,
+        result: Result<TimestampRecord, String>,
+    },
+    TimestampVerifyFinished {
+        wallet_key: Option<String>,
+        result: Result<TimestampRecord, String>,
+    },
+    TimestampRefreshFinished {
+        wallet_key: String,
+        server_host: String,
+        result: Result<Vec<DcrtimeDigestReport>, String>,
+    },
 }
 
 struct AppState {
@@ -479,9 +503,12 @@ struct AppState {
     receive_request_amount: String,
     last_qr_key: Option<(String, ThemeMode)>,
     last_gauge_key: Option<(u8, ThemeMode)>,
+    last_snapshot: Option<WalletSnapshot>,
     command_actions: Vec<CommandPaletteAction>,
     politeia_sync_wallet: Option<String>,
     politeia_vote_in_flight: bool,
+    rate_refresh_in_flight: bool,
+    timestamp_preview_seq: u64,
     politeia_events: Arc<Mutex<Vec<PoliteiaBgEvent>>>,
     backend: ActiveBackend,
     spv_notify_tx: Sender<()>,
@@ -509,23 +536,34 @@ impl AppState {
             receive_request_amount: String::new(),
             last_qr_key: None,
             last_gauge_key: None,
+            last_snapshot: None,
             command_actions: Vec::new(),
             politeia_sync_wallet: None,
             politeia_vote_in_flight: false,
+            rate_refresh_in_flight: false,
+            timestamp_preview_seq: 0,
             politeia_events: Arc::new(Mutex::new(Vec::new())),
             backend: ActiveBackend::None,
             spv_notify_tx,
         }
     }
 
-    fn save_settings(&self) {
-        let _ = self.settings.save(self.registry.root_dir());
+    fn save_settings(&self) -> Result<(), String> {
+        self.settings.save(self.registry.root_dir())
+    }
+
+    fn save_settings_or_toast(&self, ui: &MainWindow) {
+        if let Err(err) = self.save_settings() {
+            show_toast(ui, &format!("Could not save settings: {err}"), true);
+        }
     }
 
     fn remember_active_wallet(&mut self, storage_key: String) {
         if self.settings.last_wallet != storage_key {
             self.settings.last_wallet = storage_key;
-            self.save_settings();
+            if let Err(err) = self.save_settings() {
+                eprintln!("warning: failed to persist active wallet preference: {err}");
+            }
         }
     }
 
@@ -981,7 +1019,7 @@ fn refresh_receive_qr_and_uri(ui: &MainWindow, receive_address: &str, state: &mu
 }
 
 fn refresh_command_palette(ui: &MainWindow, state: &mut AppState, query: &str) {
-    let snap = state.snapshot();
+    let snap = state.last_snapshot.clone().or_else(|| state.snapshot());
     let current_theme = ThemeMode::from_ui_code(ui.global::<Theme>().get_theme_mode());
     let entries =
         build_command_palette_entries(query, snap.as_ref(), ui.get_rail_collapsed(), current_theme);
@@ -1560,17 +1598,19 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let theme = ThemeMode::from_ui_code(code);
             let mut s = st.borrow_mut();
             s.settings.theme = theme;
-            s.save_settings();
             match &mut s.backend {
                 ActiveBackend::Demo(mock) => mock.set_theme(theme),
                 ActiveBackend::Live(live) => live.set_theme(theme),
                 ActiveBackend::None => {}
             }
             if let Some(w) = ui_weak.upgrade() {
+                s.save_settings_or_toast(&w);
                 w.global::<Theme>().set_theme_mode(theme.ui_code());
                 if let Some(snap) = s.snapshot() {
                     sync_ui(&w, &snap, &mut s);
                 }
+            } else {
+                let _ = s.save_settings();
             }
         });
     }
@@ -1709,7 +1749,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Preview Send -> Opens Confirm Send Modal with exact estimated fee
+    // Preview Send -> Opens Confirm Send Modal with estimated fee
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -1817,7 +1857,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             s.tx_search_query = query.to_string();
             if let Some(w) = ui_weak.upgrade()
-                && let Some(snap) = s.snapshot()
+                && let Some(snap) = s.last_snapshot.clone().or_else(|| s.snapshot())
             {
                 sync_ui(&w, &snap, &mut s);
             }
@@ -2273,6 +2313,124 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             }
                         }
                     }
+                    PoliteiaBgEvent::RateFinished { wallet_key, result } => {
+                        s.rate_refresh_in_flight = false;
+                        let matching_live = matches!(
+                            &s.backend,
+                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
+                        );
+                        if !matching_live {
+                            continue;
+                        }
+                        match result {
+                            Ok(cents) => {
+                                let msg = match &mut s.backend {
+                                    ActiveBackend::Live(sess) => sess.apply_exchange_rate(cents),
+                                    _ => continue,
+                                };
+                                if let Some(snap) = s.snapshot() {
+                                    sync_ui(&w, &snap, &mut s);
+                                }
+                                show_toast(&w, &msg, false);
+                            }
+                            Err(err) => show_toast(&w, &err, true),
+                        }
+                    }
+                    PoliteiaBgEvent::TimestampPreviewHashed {
+                        seq,
+                        size_str,
+                        result,
+                    } => {
+                        if seq != s.timestamp_preview_seq {
+                            continue;
+                        }
+                        if let Ok(t) = result {
+                            w.set_timestamp_preview_label(t.label.into());
+                            w.set_timestamp_preview_size(size_str.into());
+                            w.set_timestamp_preview_digest(t.digest.into());
+                        }
+                    }
+                    PoliteiaBgEvent::TimestampSubmitFinished { wallet_key, result } => {
+                        let matching_live = matches!(
+                            &s.backend,
+                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
+                        );
+                        if !matching_live {
+                            continue;
+                        }
+                        match result {
+                            Ok(rec) => {
+                                if let ActiveBackend::Live(sess) = &mut s.backend
+                                    && let Err(err) = sess.apply_timestamp_record(rec.clone())
+                                {
+                                    show_toast(&w, &err, true);
+                                    continue;
+                                }
+                                if let Some(snap) = s.snapshot() {
+                                    sync_ui(&w, &snap, &mut s);
+                                }
+                                present_timestamp_submit_result(&w, &rec);
+                            }
+                            Err(err) => show_toast(&w, &err, true),
+                        }
+                    }
+                    PoliteiaBgEvent::TimestampVerifyFinished { wallet_key, result } => {
+                        if let Some(ref expected) = wallet_key {
+                            let matching_live = matches!(
+                                &s.backend,
+                                ActiveBackend::Live(sess) if sess.entry().storage_key() == *expected
+                            );
+                            if !matching_live {
+                                continue;
+                            }
+                        }
+                        match result {
+                            Ok(rec) => {
+                                if wallet_key.is_some()
+                                    && let ActiveBackend::Live(sess) = &mut s.backend
+                                    && let Err(err) = sess.apply_verified_timestamp(&rec)
+                                {
+                                    show_toast(&w, &err, true);
+                                }
+                                if let Some(snap) = s.snapshot() {
+                                    sync_ui(&w, &snap, &mut s);
+                                }
+                                present_timestamp_verify_result(&w, &rec);
+                            }
+                            Err(err) => show_toast(&w, &err, true),
+                        }
+                    }
+                    PoliteiaBgEvent::TimestampRefreshFinished {
+                        wallet_key,
+                        server_host,
+                        result,
+                    } => {
+                        let matching_live = matches!(
+                            &s.backend,
+                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
+                        );
+                        if !matching_live {
+                            continue;
+                        }
+                        match result {
+                            Ok(reports) => {
+                                let res = match &mut s.backend {
+                                    ActiveBackend::Live(sess) => {
+                                        sess.apply_refreshed_timestamps(&server_host, &reports)
+                                    }
+                                    _ => continue,
+                                };
+                                if let Some(snap) = s.snapshot() {
+                                    sync_ui(&w, &snap, &mut s);
+                                }
+                                match res {
+                                    Ok(msg) => show_toast(&w, &msg, false),
+                                    Err(err) => show_toast(&w, &err, true),
+                                }
+                            }
+                            Err(err) => show_toast(&w, &err, true),
+                        }
+                    }
                 }
             }
         });
@@ -2647,10 +2805,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     }
     {
         let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
         ui.on_timestamp_input_changed(move |raw| {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            let mut s = st.borrow_mut();
+            s.timestamp_preview_seq = s.timestamp_preview_seq.wrapping_add(1);
+            let seq = s.timestamp_preview_seq;
             let trimmed = raw.trim().trim_matches('"');
             if trimmed.is_empty() {
                 w.set_timestamp_preview_label(SharedString::default());
@@ -2680,12 +2842,30 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     .unwrap_or("Selected file")
                     .to_string();
                 let size_str = format_byte_size(meta.len());
-                if meta.len() <= 64 * 1024 * 1024
-                    && let Ok(t) = resolve_target_digest(cleaned)
-                {
-                    w.set_timestamp_preview_label(t.label.into());
-                    w.set_timestamp_preview_size(size_str.into());
-                    w.set_timestamp_preview_digest(t.digest.into());
+                if meta.len() <= 64 * 1024 * 1024 {
+                    w.set_timestamp_preview_label(name.into());
+                    w.set_timestamp_preview_size(format!("{size_str} · hashing…").into());
+                    w.set_timestamp_preview_digest(SharedString::default());
+                    let path_owned = cleaned.to_string();
+                    let events = Arc::clone(&s.politeia_events);
+                    let ui_bg = ui_weak.clone();
+                    let _ = thread::Builder::new()
+                        .name("koban-dcrtime-hash".to_string())
+                        .spawn(move || {
+                            let result = resolve_target_digest(&path_owned);
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::TimestampPreviewHashed {
+                                    seq,
+                                    size_str,
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_bg.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        });
                 } else {
                     w.set_timestamp_preview_label(name.into());
                     w.set_timestamp_preview_size(format!("{size_str} · hashed on submit").into());
@@ -2706,36 +2886,97 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => mock.timestamp_target(input.as_str()),
-                ActiveBackend::Live(live) => live.timestamp_target(input.as_str()),
-                ActiveBackend::None => return,
-            };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(rec) => {
-                    w.set_timestamp_preview_label(rec.label.clone().into());
-                    w.set_timestamp_preview_size(rec.file_size_label.clone().into());
-                    w.set_timestamp_preview_digest(rec.digest.clone().into());
-                    w.set_selected_timestamp_index(0);
-                    let is_err = rec.status == TimestampStatus::InvalidProof;
-                    let msg = match rec.status {
-                        TimestampStatus::Anchored => format!(
-                            "Already anchored on Decred ({}) · Merkle proof verified",
-                            rec.short_txid
-                        ),
-                        TimestampStatus::PendingAnchor => format!(
-                            "Timestamped {} · queued for next hourly Decred anchor",
-                            rec.label
-                        ),
-                        TimestampStatus::InvalidProof => rec.status_detail.clone(),
-                        TimestampStatus::NotFound => format!("Recorded {}", rec.label),
-                    };
-                    show_toast(&w, &msg, is_err);
+            match &mut s.backend {
+                ActiveBackend::Demo(mock) => {
+                    let res = mock.timestamp_target(input.as_str());
+                    if let Some(snap) = s.snapshot() {
+                        sync_ui(&w, &snap, &mut s);
+                    }
+                    match res {
+                        Ok(rec) => present_timestamp_submit_result(&w, &rec),
+                        Err(err) => show_toast(&w, &err, true),
+                    }
                 }
-                Err(err) => show_toast(&w, &err, true),
+                ActiveBackend::Live(live) => {
+                    let (server_url, server_host, dial) = match live.prepare_dcrtime_context() {
+                        Ok(ctx) => ctx,
+                        Err(err) => {
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    };
+                    let wallet_key = live.entry().storage_key();
+                    let input_owned = input.to_string();
+                    let events = Arc::clone(&s.politeia_events);
+                    let ui_bg = ui_weak.clone();
+                    show_toast(&w, "Hashing and submitting digest to dcrtime…", false);
+                    let _ = thread::Builder::new()
+                        .name("koban-dcrtime-submit".to_string())
+                        .spawn(move || {
+                            let result = (|| {
+                                let target = resolve_target_digest(&input_owned)?;
+                                let results = timestamp_digests(
+                                    &server_url,
+                                    std::slice::from_ref(&target.digest),
+                                    dial.as_ref(),
+                                )?;
+                                let (_, server_ts, _) =
+                                    results.into_iter().next().ok_or_else(|| {
+                                        "dcrtime returned an empty timestamp reply".to_string()
+                                    })?;
+                                if let Ok(reports) = verify_digests(
+                                    &server_url,
+                                    std::slice::from_ref(&target.digest),
+                                    dial.as_ref(),
+                                ) && let Some(first) = reports.first()
+                                    && first.state != DcrtimeAnchorState::NotFound
+                                {
+                                    let mut merged = first.clone();
+                                    if merged.server_timestamp <= 0 && server_ts > 0 {
+                                        merged.server_timestamp = server_ts;
+                                    }
+                                    Ok(TimestampRecord::from_report(
+                                        target.label,
+                                        target.file_size,
+                                        server_host,
+                                        &merged,
+                                    ))
+                                } else {
+                                    let synthetic = DcrtimeDigestReport {
+                                        digest: target.digest,
+                                        state: DcrtimeAnchorState::PendingServerFlush,
+                                        server_timestamp: server_ts,
+                                        flush_timestamp: 0,
+                                        chain_timestamp: 0,
+                                        transaction: String::new(),
+                                        merkle_root: String::new(),
+                                        merkle_verified: false,
+                                        anchor_verified: false,
+                                        num_leaves: 0,
+                                        proof_json: String::new(),
+                                    };
+                                    Ok(TimestampRecord::from_report(
+                                        target.label,
+                                        target.file_size,
+                                        server_host,
+                                        &synthetic,
+                                    ))
+                                }
+                            })();
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::TimestampSubmitFinished {
+                                    wallet_key,
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_bg.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        });
+                }
+                ActiveBackend::None => {}
             }
         });
     }
@@ -2747,32 +2988,76 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => mock.verify_target(input.as_str()),
-                ActiveBackend::Live(live) => live.verify_target(input.as_str()),
-                ActiveBackend::None => return,
-            };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(rec) => {
-                    let is_err = rec.status == TimestampStatus::InvalidProof;
-                    let toast_msg = match rec.status {
-                        TimestampStatus::Anchored => {
-                            format!("Verified on Decred · {}", rec.chain_timestamp_label)
-                        }
-                        TimestampStatus::PendingAnchor => {
-                            format!("Found on dcrtime · {}", rec.chain_timestamp_label)
-                        }
-                        TimestampStatus::NotFound => "Digest not found on dcrtime yet".to_string(),
-                        TimestampStatus::InvalidProof => rec.status_detail.clone(),
-                    };
-                    w.set_verify_result(timestamp_record_to_row(&rec));
-                    w.set_has_verify_result(true);
-                    show_toast(&w, &toast_msg, is_err);
+            match &mut s.backend {
+                ActiveBackend::Demo(mock) => {
+                    let res = mock.verify_target(input.as_str());
+                    if let Some(snap) = s.snapshot() {
+                        sync_ui(&w, &snap, &mut s);
+                    }
+                    match res {
+                        Ok(rec) => present_timestamp_verify_result(&w, &rec),
+                        Err(err) => show_toast(&w, &err, true),
+                    }
                 }
-                Err(err) => show_toast(&w, &err, true),
+                ActiveBackend::Live(live) => {
+                    let trimmed = input.trim().to_string();
+                    let wallet_key = live.entry().storage_key();
+                    let live_ctx = live.prepare_dcrtime_context();
+                    let events = Arc::clone(&s.politeia_events);
+                    let ui_bg = ui_weak.clone();
+                    show_toast(&w, "Verifying digest / proof…", false);
+                    let _ = thread::Builder::new()
+                        .name("koban-dcrtime-verify".to_string())
+                        .spawn(move || {
+                            let (key_opt, result) = if let Some(proof_res) =
+                                try_read_proof_json_input(&trimmed)
+                            {
+                                let res = proof_res.map(|report| {
+                                    let label =
+                                        format!("Proof JSON · {}", short_hex_id(&report.digest));
+                                    TimestampRecord::from_report(
+                                        label,
+                                        None,
+                                        "Offline Proof Verification".to_string(),
+                                        &report,
+                                    )
+                                });
+                                (None, res)
+                            } else {
+                                let res = (|| {
+                                    let (server_url, server_host, dial) = live_ctx?;
+                                    let target = resolve_target_digest(&trimmed)?;
+                                    let reports = verify_digests(
+                                        &server_url,
+                                        std::slice::from_ref(&target.digest),
+                                        dial.as_ref(),
+                                    )?;
+                                    let report = reports.first().ok_or_else(|| {
+                                        "dcrtime server returned no verification record".to_string()
+                                    })?;
+                                    Ok(TimestampRecord::from_report(
+                                        target.label,
+                                        target.file_size,
+                                        server_host,
+                                        report,
+                                    ))
+                                })();
+                                (Some(wallet_key), res)
+                            };
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::TimestampVerifyFinished {
+                                    wallet_key: key_opt,
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_bg.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        });
+                }
+                ActiveBackend::None => {}
             }
         });
     }
@@ -2784,17 +3069,63 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => mock.refresh_timestamps(),
-                ActiveBackend::Live(live) => live.refresh_timestamps(),
-                ActiveBackend::None => return,
-            };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => show_toast(&w, &err, true),
+            match &mut s.backend {
+                ActiveBackend::Demo(mock) => {
+                    let res = mock.refresh_timestamps();
+                    if let Some(snap) = s.snapshot() {
+                        sync_ui(&w, &snap, &mut s);
+                    }
+                    match res {
+                        Ok(msg) => show_toast(&w, &msg, false),
+                        Err(err) => show_toast(&w, &err, true),
+                    }
+                }
+                ActiveBackend::Live(live) => {
+                    let (server_url, server_host, dial) = match live.prepare_dcrtime_context() {
+                        Ok(ctx) => ctx,
+                        Err(err) => {
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    };
+                    let digests = live.tracked_timestamp_digests();
+                    if digests.is_empty() {
+                        show_toast(&w, "No tracked timestamps to refresh", false);
+                        return;
+                    }
+                    let wallet_key = live.entry().storage_key();
+                    let events = Arc::clone(&s.politeia_events);
+                    let ui_bg = ui_weak.clone();
+                    show_toast(&w, "Refreshing tracked timestamps from dcrtime…", false);
+                    let _ = thread::Builder::new()
+                        .name("koban-dcrtime-refresh".to_string())
+                        .spawn(move || {
+                            let result = (|| {
+                                let mut all_reports = Vec::with_capacity(digests.len());
+                                for chunk in digests.chunks(64) {
+                                    all_reports.extend(verify_digests(
+                                        &server_url,
+                                        chunk,
+                                        dial.as_ref(),
+                                    )?);
+                                }
+                                Ok(all_reports)
+                            })();
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::TimestampRefreshFinished {
+                                    wallet_key,
+                                    server_host,
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_bg.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        });
+                }
+                ActiveBackend::None => {}
             }
         });
     }
@@ -3036,13 +3367,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => live.set_sync_mode(mode),
                 ActiveBackend::None => {
                     s.settings.sync_mode = mode;
-                    s.save_settings();
+                    s.save_settings_or_toast(&w);
                     return;
                 }
             };
             if res.is_ok() {
                 s.settings.sync_mode = mode;
-                s.save_settings();
+                s.save_settings_or_toast(&w);
             }
             if let Some(snap) = s.snapshot() {
                 sync_ui(&w, &snap, &mut s);
@@ -3071,13 +3402,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => live.set_tor_mode(mode),
                 ActiveBackend::None => {
                     s.settings.tor_mode = mode;
-                    s.save_settings();
+                    s.save_settings_or_toast(&w);
                     return;
                 }
             };
             if res.is_ok() {
                 s.settings.tor_mode = mode;
-                s.save_settings();
+                s.save_settings_or_toast(&w);
             }
             if let Some(snap) = s.snapshot() {
                 sync_ui(&w, &snap, &mut s);
@@ -3103,7 +3434,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             if res.is_ok() {
                 s.settings.socks5_addr = addr.trim().to_string();
-                s.save_settings();
+                s.save_settings_or_toast(&w);
             }
             if let Some(snap) = s.snapshot() {
                 sync_ui(&w, &snap, &mut s);
@@ -3136,7 +3467,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 s.settings.external_rpc_addr = addr.trim().to_string();
                 s.settings.external_rpc_user = user.trim().to_string();
                 s.settings.external_rpc_cert_path = cert.trim().to_string();
-                s.save_settings();
+                s.save_settings_or_toast(&w);
             }
             if let Some(snap) = s.snapshot() {
                 sync_ui(&w, &snap, &mut s);
@@ -3160,7 +3491,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             s.settings.block_explorer = explorer;
-            s.save_settings();
+            s.save_settings_or_toast(&w);
             let msg = match &mut s.backend {
                 ActiveBackend::Demo(mock) => mock.set_block_explorer(explorer),
                 ActiveBackend::Live(live) => live.set_block_explorer(explorer),
@@ -3189,7 +3520,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 Ok(msg) => {
                     if let Some(snap) = s.snapshot() {
                         s.settings.tor_isolation = snap.network.tor_isolation;
-                        s.save_settings();
+                        s.save_settings_or_toast(&w);
                         sync_ui(&w, &snap, &mut s);
                     }
                     show_toast(&w, msg, false);
@@ -3213,7 +3544,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             if let Some(snap) = s.snapshot() {
                 s.settings.strict_privacy = snap.network.strict_privacy;
-                s.save_settings();
+                s.save_settings_or_toast(&w);
                 sync_ui(&w, &snap, &mut s);
             }
             show_toast(&w, msg, false);
@@ -3227,17 +3558,43 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &mut s.backend {
-                ActiveBackend::Live(live) => live.refresh_exchange_rate(),
-                ActiveBackend::Demo(_) => Ok("Demo DCR/USD spot rate: $15.00".to_string()),
-                ActiveBackend::None => Err("No wallet open".to_string()),
-            };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => show_toast(&w, &err, true),
+            match &s.backend {
+                ActiveBackend::Demo(_) => {
+                    show_toast(&w, "Demo DCR/USD spot rate: $15.00", false);
+                }
+                ActiveBackend::None => {
+                    show_toast(&w, "No wallet open", true);
+                }
+                ActiveBackend::Live(live) => {
+                    if s.rate_refresh_in_flight {
+                        return;
+                    }
+                    let dial = match live.prepare_exchange_rate_refresh() {
+                        Ok(d) => d,
+                        Err(err) => {
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    };
+                    let wallet_key = live.entry().storage_key();
+                    let events = Arc::clone(&s.politeia_events);
+                    let ui_bg = ui_weak.clone();
+                    s.rate_refresh_in_flight = true;
+                    show_toast(&w, "Refreshing DCR/USD spot rate…", false);
+                    let _ = thread::Builder::new()
+                        .name("koban-rate-refresh".to_string())
+                        .spawn(move || {
+                            let result = fetch_dcr_usd_cents(dial.as_ref());
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::RateFinished { wallet_key, result });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_bg.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        });
+                }
             }
         });
     }
@@ -3423,12 +3780,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 CommandPaletteAction::PrefillSendUri(raw) => {
                     let parsed = parse_decred_uri(&raw);
                     w.set_send_recipient_input(parsed.address.into());
-                    if let Some(amt) = parsed.amount {
-                        w.set_send_amount_input(amt.into());
-                    }
-                    if let Some(op_hex) = parsed.op_return_hex {
-                        w.set_send_op_return_input(op_hex.into());
-                    }
+                    w.set_send_amount_input(parsed.amount.unwrap_or_default().into());
+                    w.set_send_op_return_input(parsed.op_return_hex.unwrap_or_default().into());
                     w.set_tx_sub_mode(1);
                     w.set_active_route(1);
                     show_toast(&w, "Loaded payment details into Send DCR composer", false);
@@ -3549,17 +3902,42 @@ fn sync_hardware_list(ui: &MainWindow, state: &AppState) {
     ui.set_hardware_devices(ModelRc::new(VecModel::from(hw_items)));
 }
 
+fn select_matching_hardware_device<'a>(
+    devices: &'a [HardwareDeviceInfo],
+    expected_vendor: Option<&str>,
+) -> Result<&'a HardwareDeviceInfo, String> {
+    match expected_vendor {
+        Some(v) => devices
+            .iter()
+            .find(|d| d.vendor.as_str() == v)
+            .ok_or_else(|| {
+                let vendor_label = match v {
+                    "trezor" => "Trezor",
+                    "ledger" => "Ledger",
+                    other => other,
+                };
+                if devices.is_empty() {
+                    format!(
+                        "No {vendor_label} connected — plug in your {vendor_label} hardware wallet (and open the Decred app on Ledger) then retry"
+                    )
+                } else {
+                    format!(
+                        "Paired {vendor_label} hardware wallet not detected — connect your {vendor_label} device then retry"
+                    )
+                }
+            }),
+        None => devices.first().ok_or_else(|| {
+            "No Trezor or Ledger connected — plug in your hardware wallet (and open the Decred app on Ledger) then retry"
+                .to_string()
+        }),
+    }
+}
+
 fn connect_matching_hardware(
     expected_vendor: Option<&str>,
 ) -> Result<Box<dyn HardwareSigner>, String> {
     let devices = enumerate_devices();
-    let target = expected_vendor
-        .and_then(|v| devices.iter().find(|d| d.vendor.as_str() == v))
-        .or_else(|| devices.first())
-        .ok_or_else(|| {
-            "No Trezor or Ledger connected — plug in your hardware wallet (and open the Decred app on Ledger) then retry"
-                .to_string()
-        })?;
+    let target = select_matching_hardware_device(&devices, expected_vendor)?;
     open_device(target)
 }
 
@@ -3580,6 +3958,7 @@ fn decode_vote_choice(code: i32) -> VoteChoice {
 }
 
 fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
+    state.last_snapshot = Some(snap.clone());
     ui.global::<Theme>().set_theme_mode(snap.theme.ui_code());
 
     ui.set_wallet_name(snap.wallet_name.clone().into());
@@ -3779,7 +4158,31 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         points_all: to_hover_model(&r[3].hover_points),
     });
     ui.set_est_apy_label(format!("Est. {} APY", snap.staking.est_apy).into());
-    ui.set_vsp_fee_summary(format!("{live_count_label} / {live_count_label} Paid").into());
+    let fee_paid_count = snap
+        .tickets
+        .iter()
+        .filter(|t| {
+            (t.status == TicketStatus::Live || t.status == TicketStatus::Immature) && t.fee_paid
+        })
+        .count();
+    ui.set_vsp_fee_summary(
+        format!(
+            "{} / {live_count_label} Paid",
+            format_with_commas(fee_paid_count as u64)
+        )
+        .into(),
+    );
+    let vsp_fee_subtitle = if live_count == 0 {
+        "No live tickets".to_string()
+    } else if fee_paid_count == live_count {
+        format!("All {live_count_label} live tickets fee-paid")
+    } else {
+        format!(
+            "{} of {live_count_label} awaiting VSP fee",
+            format_with_commas((live_count - fee_paid_count) as u64)
+        )
+    };
+    ui.set_vsp_fee_subtitle(vsp_fee_subtitle.into());
 
     // Receive address + live QR code & optional ?amount= URI generation
     ui.set_receive_address(snap.receive_address.clone().into());
@@ -4075,9 +4478,55 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_timestamps(ModelRc::new(VecModel::from(ts_rows)));
 }
 
+fn present_timestamp_submit_result(w: &MainWindow, rec: &TimestampRecord) {
+    w.set_timestamp_preview_label(rec.label.clone().into());
+    w.set_timestamp_preview_size(rec.file_size_label.clone().into());
+    w.set_timestamp_preview_digest(rec.digest.clone().into());
+    w.set_selected_timestamp_index(0);
+    let is_err = rec.status == TimestampStatus::InvalidProof;
+    let msg = match rec.status {
+        TimestampStatus::Anchored => format!(
+            "Already anchored on Decred ({}) · Merkle proof verified",
+            rec.short_txid
+        ),
+        TimestampStatus::UnverifiedAnchor => rec.status_detail.clone(),
+        TimestampStatus::PendingAnchor => format!(
+            "Timestamped {} · queued for next hourly Decred anchor",
+            rec.label
+        ),
+        TimestampStatus::InvalidProof => rec.status_detail.clone(),
+        TimestampStatus::NotFound => format!("Recorded {}", rec.label),
+    };
+    show_toast(w, &msg, is_err);
+}
+
+fn present_timestamp_verify_result(w: &MainWindow, rec: &TimestampRecord) {
+    let is_err = rec.status == TimestampStatus::InvalidProof;
+    let toast_msg = match rec.status {
+        TimestampStatus::Anchored => {
+            format!("Verified on Decred · {}", rec.chain_timestamp_label)
+        }
+        TimestampStatus::UnverifiedAnchor => {
+            format!(
+                "Merkle proof consistent (anchor not verified on-chain) · {}",
+                rec.chain_timestamp_label
+            )
+        }
+        TimestampStatus::PendingAnchor => {
+            format!("Found on dcrtime · {}", rec.chain_timestamp_label)
+        }
+        TimestampStatus::NotFound => "Digest not found on dcrtime yet".to_string(),
+        TimestampStatus::InvalidProof => rec.status_detail.clone(),
+    };
+    w.set_verify_result(timestamp_record_to_row(rec));
+    w.set_has_verify_result(true);
+    show_toast(w, &toast_msg, is_err);
+}
+
 fn timestamp_record_to_row(rec: &TimestampRecord) -> TimestampRow {
     let (status_label, status_code) = match rec.status {
         TimestampStatus::Anchored => ("Anchored", 0),
+        TimestampStatus::UnverifiedAnchor => ("Unverified Anchor", 1),
         TimestampStatus::PendingAnchor => ("Pending", 1),
         TimestampStatus::NotFound => ("Not Found", 2),
         TimestampStatus::InvalidProof => ("Invalid Proof", 3),
@@ -5001,6 +5450,40 @@ mod tests {
             ),
             "SettingsView must expose all five themes in display order"
         );
+
+        // Paired hardware vendor selection must never fall back to a different vendor's device
+        let ledger_dev = super::HardwareDeviceInfo {
+            id: "ledger-hid-0".to_string(),
+            vendor: koban_core::HardwareVendor::Ledger,
+            transport: koban_core::HardwareTransportKind::UsbHid,
+            model: "Ledger Nano X".to_string(),
+            label: "Ledger".to_string(),
+            firmware_version: "2.2.0".to_string(),
+            initialized: true,
+        };
+        assert_eq!(
+            super::select_matching_hardware_device(
+                std::slice::from_ref(&ledger_dev),
+                Some("ledger")
+            )
+            .unwrap()
+            .id,
+            "ledger-hid-0"
+        );
+        assert!(
+            super::select_matching_hardware_device(
+                std::slice::from_ref(&ledger_dev),
+                Some("trezor")
+            )
+            .is_err(),
+            "expecting trezor must not fall back to a connected ledger device"
+        );
+        assert_eq!(
+            super::select_matching_hardware_device(std::slice::from_ref(&ledger_dev), None)
+                .unwrap()
+                .id,
+            "ledger-hid-0"
+        );
     }
 
     #[test]
@@ -5087,9 +5570,12 @@ mod tests {
             receive_request_amount: "25.00".to_string(),
             last_qr_key: None,
             last_gauge_key: None,
+            last_snapshot: None,
             command_actions: Vec::new(),
             politeia_sync_wallet: None,
             politeia_vote_in_flight: false,
+            rate_refresh_in_flight: false,
+            timestamp_preview_seq: 0,
             politeia_events: super::Arc::new(super::Mutex::new(Vec::new())),
             backend: super::ActiveBackend::Demo(Box::new(mock)),
             spv_notify_tx: spv_tx,

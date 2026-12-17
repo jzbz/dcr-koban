@@ -23,9 +23,12 @@ pub use koban_hw::{
     HardwareSigner, HardwareTransportKind, HardwareVendor, enumerate_devices, open_device,
 };
 pub use koban_services::dcrtime::{
-    HashedTarget, normalize_sha256_hex, resolve_target_digest, short_hex_id,
+    DcrtimeAnchorState, DcrtimeDigestReport, HashedTarget, normalize_sha256_hex,
+    resolve_target_digest, short_hex_id, timestamp_digests, try_read_proof_json_input,
+    verify_digests,
 };
 pub use koban_services::politeia::PoliteiaProposal;
+pub use koban_services::rates::fetch_dcr_usd_cents;
 pub use mock::MockWalletEngine;
 pub use session::{
     CompletedPoliteiaVote, PreparedPoliteiaSync, PreparedPoliteiaVote, PurseSession,

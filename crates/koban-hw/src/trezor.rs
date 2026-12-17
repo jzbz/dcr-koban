@@ -83,15 +83,26 @@ struct BridgeSession {
     session: String,
 }
 
-/// Enumerates connected Trezor devices via Trezor Bridge (preferred when
-/// running) and direct USB HID fallback.
+/// Enumerates connected Trezor devices via direct USB HID first and also
+/// checks Trezor Bridge (if running) as a secondary transport.
 #[must_use]
 pub fn enumerate_trezor_devices() -> Vec<HardwareDeviceInfo> {
-    let mut found = enumerate_bridge_devices();
-    if found.is_empty() {
-        found.extend(enumerate_hid_devices());
-    }
+    let mut found = enumerate_hid_devices();
+    found.extend(enumerate_bridge_devices());
     found
+}
+
+fn validate_bridge_segment<'a>(label: &str, seg: &'a str) -> Result<&'a str, String> {
+    if seg.is_empty()
+        || seg.len() > 128
+        || seg.contains("..")
+        || !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(format!("Invalid Trezor Bridge {label} segment"));
+    }
+    Ok(seg)
 }
 
 fn enumerate_bridge_devices() -> Vec<HardwareDeviceInfo> {
@@ -103,6 +114,7 @@ fn enumerate_bridge_devices() -> Vec<HardwareDeviceInfo> {
     };
     entries
         .into_iter()
+        .filter(|d| validate_bridge_segment("device path", &d.path).is_ok())
         .map(|d| {
             let model = model_from_vid_pid(d.vendor, d.product);
             let mut info = HardwareDeviceInfo {
@@ -121,6 +133,13 @@ fn enumerate_bridge_devices() -> Vec<HardwareDeviceInfo> {
                 && let Ok(feat) = query_features(&mut session)
             {
                 apply_features(&mut info, &feat);
+            }
+            if !info.label.contains("[Trezor Bridge - unverified HTTP]") {
+                if info.label.is_empty() {
+                    info.label = "[Trezor Bridge - unverified HTTP]".to_string();
+                } else {
+                    info.label.push_str(" [Trezor Bridge - unverified HTTP]");
+                }
             }
             info
         })
@@ -480,8 +499,8 @@ struct ParsedTxRequest {
     request_type: u64,
     request_index: usize,
     tx_hash: Option<Vec<u8>>,
-    extra_data_len: usize,
-    extra_data_offset: usize,
+    extra_data_len: u64,
+    extra_data_offset: u64,
     signature_index: Option<usize>,
     signature: Option<Vec<u8>>,
     serialized_tx: Vec<u8>,
@@ -493,13 +512,15 @@ fn parse_tx_request(resp: &[u8]) -> ParsedTxRequest {
         ..ParsedTxRequest::default()
     };
     if let Some(details) = pb_find_bytes(resp, 2) {
-        out.request_index = pb_find_varint(&details, 1).unwrap_or(0) as usize;
+        out.request_index = pb_find_varint(&details, 1)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(usize::MAX);
         out.tx_hash = pb_find_bytes(&details, 2);
-        out.extra_data_len = pb_find_varint(&details, 3).unwrap_or(0) as usize;
-        out.extra_data_offset = pb_find_varint(&details, 4).unwrap_or(0) as usize;
+        out.extra_data_len = pb_find_varint(&details, 3).unwrap_or(0);
+        out.extra_data_offset = pb_find_varint(&details, 4).unwrap_or(0);
     }
     if let Some(ser) = pb_find_bytes(resp, 3) {
-        out.signature_index = pb_find_varint(&ser, 1).map(|v| v as usize);
+        out.signature_index = pb_find_varint(&ser, 1).and_then(|v| usize::try_from(v).ok());
         out.signature = pb_find_bytes(&ser, 2);
         if let Some(chunk) = pb_find_bytes(&ser, 3) {
             out.serialized_tx = chunk;
@@ -639,12 +660,10 @@ fn build_tx_ack_payload(
                     pb_write_bytes(&mut tx_type, 3, &bin_out);
                 }
                 REQ_TXEXTRADATA => {
-                    let end = tx_req.extra_data_offset + tx_req.extra_data_len;
-                    pb_write_bytes(
-                        &mut tx_type,
-                        9,
-                        &vec![0u8; end.saturating_sub(tx_req.extra_data_offset)],
-                    );
+                    return Err(format!(
+                        "Previous Decred tx carries no extra_data (requested offset {}, len {})",
+                        tx_req.extra_data_offset, tx_req.extra_data_len
+                    ));
                 }
                 other => {
                     return Err(format!("Unsupported Trezor prev-tx TxRequest type {other}"));
@@ -724,12 +743,14 @@ enum TrezorTransport {
 
 impl TrezorTransport {
     fn open_bridge(path: &str) -> Result<Self, String> {
-        let endpoint = format!("/acquire/{path}/null");
+        let safe_path = validate_bridge_segment("device path", path)?;
+        let endpoint = format!("/acquire/{safe_path}/null");
         let body = bridge_post(&endpoint, "")?;
         let parsed: BridgeSession = serde_json::from_str(&body)
             .map_err(|err| format!("Invalid Trezor Bridge session reply: {err}"))?;
+        let safe_session = validate_bridge_segment("session id", &parsed.session)?;
         Ok(Self::Bridge {
-            session_id: parsed.session,
+            session_id: safe_session.to_string(),
         })
     }
 
@@ -838,6 +859,13 @@ fn hid_exchange(
 }
 
 fn bridge_post(path: &str, body: &str) -> Result<String, String> {
+    if !path.starts_with('/')
+        || path
+            .bytes()
+            .any(|b| b <= 0x20 || matches!(b, b'?' | b'#' | b'\\'))
+    {
+        return Err("Invalid Trezor Bridge request path".to_string());
+    }
     let addr: SocketAddr = TREZOR_BRIDGE_ADDR
         .parse()
         .map_err(|_| "invalid bridge address".to_string())?;
@@ -1153,5 +1181,97 @@ mod tests {
         small_req.outputs[0].script_pk = small_int_script;
         small_req.outputs[0].op_return_data = Some(vec![0x05]);
         assert!(build_tx_ack_payload(&small_req, &tx_req).is_err());
+    }
+
+    #[test]
+    fn trezor_prev_tx_extradata_rejects_nonzero_or_overflowing_bounds() {
+        let empty_req = HardwareSignTxRequest {
+            network: HardwareNetwork::Mainnet,
+            tx_version: 1,
+            lock_time: 0,
+            expiry: 0,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        };
+        let prev_tx = crate::build_unsigned_msg_tx(&empty_req);
+        let prev_hash = [0x42u8; 32];
+        let mut hash_be = prev_hash;
+        hash_be.reverse();
+        let req = HardwareSignTxRequest {
+            network: HardwareNetwork::Mainnet,
+            tx_version: 1,
+            lock_time: 0,
+            expiry: 0,
+            inputs: vec![crate::HardwareTxInput {
+                prev_hash,
+                prev_index: 0,
+                tree: 0,
+                amount: 100_000_000,
+                sequence: u32::MAX,
+                block_height: 100,
+                block_index: 1,
+                prev_script_pk: vec![0x76, 0xa9],
+                prev_script_version: 0,
+                derivation: DerivationPath::bip44_address(HardwareNetwork::Mainnet, 0, 0, 0),
+                prev_tx: Some(crate::PrevTxData {
+                    hash: prev_hash,
+                    version: 1,
+                    lock_time: 0,
+                    expiry: 0,
+                    tx: prev_tx,
+                }),
+            }],
+            outputs: Vec::new(),
+        };
+        let zero_req = ParsedTxRequest {
+            request_type: REQ_TXEXTRADATA,
+            tx_hash: Some(hash_be.to_vec()),
+            extra_data_offset: 0,
+            extra_data_len: 0,
+            ..ParsedTxRequest::default()
+        };
+        assert!(build_tx_ack_payload(&req, &zero_req).is_err());
+
+        let overflow_req = ParsedTxRequest {
+            request_type: REQ_TXEXTRADATA,
+            tx_hash: Some(hash_be.to_vec()),
+            extra_data_offset: u64::MAX,
+            extra_data_len: 16,
+            ..ParsedTxRequest::default()
+        };
+        assert!(build_tx_ack_payload(&req, &overflow_req).is_err());
+
+        // Wire-encoded 1 << 32 must not truncate to 0 in parse_tx_request.
+        let mut details = Vec::new();
+        pb_write_bytes(&mut details, 2, &hash_be);
+        pb_write_varint(&mut details, 3, 1u64 << 32);
+        pb_write_varint(&mut details, 4, 1u64 << 32);
+        let mut raw_msg = Vec::new();
+        pb_write_varint(&mut raw_msg, 1, REQ_TXEXTRADATA);
+        pb_write_bytes(&mut raw_msg, 2, &details);
+        let parsed_high_bit = parse_tx_request(&raw_msg);
+        assert_eq!(parsed_high_bit.extra_data_len, 1u64 << 32);
+        assert_eq!(parsed_high_bit.extra_data_offset, 1u64 << 32);
+        assert!(build_tx_ack_payload(&req, &parsed_high_bit).is_err());
+
+        let huge_alloc_req = ParsedTxRequest {
+            request_type: REQ_TXEXTRADATA,
+            tx_hash: Some(hash_be.to_vec()),
+            extra_data_offset: 0,
+            extra_data_len: 100 * 1024 * 1024,
+            ..ParsedTxRequest::default()
+        };
+        assert!(build_tx_ack_payload(&req, &huge_alloc_req).is_err());
+    }
+
+    #[test]
+    fn trezor_bridge_segment_validation_blocks_http_and_path_injection() {
+        assert!(validate_bridge_segment("path", "1:2").is_ok());
+        assert!(validate_bridge_segment("session", "abc-123_4.5").is_ok());
+        assert!(validate_bridge_segment("path", "").is_err());
+        assert!(validate_bridge_segment("path", "../release/1").is_err());
+        assert!(validate_bridge_segment("path", "1/2").is_err());
+        assert!(validate_bridge_segment("session", "1 HTTP/1.1\r\nX-Injected: 1").is_err());
+        assert!(TrezorTransport::open_bridge("1\r\nHost: evil").is_err());
     }
 }

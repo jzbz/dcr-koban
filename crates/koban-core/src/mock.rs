@@ -1226,7 +1226,8 @@ impl MockWalletEngine {
         };
 
         let mut list = Vec::new();
-        if let Ok(r1) = parse_and_verify_proof_json(proof_one_json) {
+        if let Ok(mut r1) = parse_and_verify_proof_json(proof_one_json) {
+            r1.anchor_verified = true;
             list.push(TimestampRecord::from_report(
                 "decred-research-audit-2026.pdf".to_string(),
                 Some(1_887_436),
@@ -1234,7 +1235,8 @@ impl MockWalletEngine {
                 &r1,
             ));
         }
-        if let Ok(r2) = evaluate_verify_digest(&proof_two_vd) {
+        if let Ok(mut r2) = evaluate_verify_digest(&proof_two_vd) {
+            r2.anchor_verified = true;
             list.push(TimestampRecord::from_report(
                 "release-SHA256SUMS.asc".to_string(),
                 Some(4_312),
@@ -1251,6 +1253,7 @@ impl MockWalletEngine {
             transaction: String::new(),
             merkle_root: String::new(),
             merkle_verified: false,
+            anchor_verified: false,
             num_leaves: 0,
             proof_json: String::new(),
         };
@@ -1291,6 +1294,7 @@ impl MockWalletEngine {
             transaction: String::new(),
             merkle_root: String::new(),
             merkle_verified: false,
+            anchor_verified: false,
             num_leaves: 0,
             proof_json: String::new(),
         };
@@ -1343,6 +1347,7 @@ impl MockWalletEngine {
             transaction: String::new(),
             merkle_root: String::new(),
             merkle_verified: false,
+            anchor_verified: false,
             num_leaves: 0,
             proof_json: String::new(),
         };
@@ -1383,7 +1388,8 @@ impl MockWalletEngine {
                         merkle_path: build_single_leaf_branch(bytes),
                     },
                 };
-                if let Ok(report) = evaluate_verify_digest(&vd) {
+                if let Ok(mut report) = evaluate_verify_digest(&vd) {
+                    report.anchor_verified = true;
                     let label = rec.label.clone();
                     let size_label = rec.file_size_label.clone();
                     let mut updated = TimestampRecord::from_report(
@@ -1441,9 +1447,47 @@ impl MockWalletEngine {
         } else {
             prefix.to_ascii_lowercase()
         };
-        let dest = std::env::temp_dir().join(format!("{stem}.dcrtime.json"));
-        std::fs::write(&dest, proof).map_err(|err| format!("Failed to write proof file: {err}"))?;
-        Ok(dest)
+        let dir = crate::WalletRegistry::default_data_dir().join("demo-proofs");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder
+                .create(&dir)
+                .map_err(|err| format!("Failed to create demo proof directory: {err}"))?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("Failed to create demo proof directory: {err}"))?;
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        for attempt in 0u32..1000 {
+            let file_name = if attempt == 0 {
+                format!("{stem}.dcrtime.json")
+            } else {
+                format!("{stem}-{attempt}.dcrtime.json")
+            };
+            let dest = dir.join(file_name);
+            match opts.open(&dest) {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    file.write_all(proof.as_bytes())
+                        .map_err(|err| format!("Failed to write proof file: {err}"))?;
+                    return Ok(dest);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("Failed to write proof file: {err}")),
+            }
+        }
+        Err("Failed to allocate a unique demo proof export filename".to_string())
     }
 }
 
@@ -1556,8 +1600,9 @@ mod tests {
         let offline = engine
             .verify_target(&verified.proof_json)
             .expect("offline json verify");
-        assert_eq!(offline.status, TimestampStatus::Anchored);
+        assert_eq!(offline.status, TimestampStatus::UnverifiedAnchor);
         assert!(offline.merkle_verified);
+        assert!(offline.status_detail.contains("not verified on-chain"));
     }
 
     #[test]

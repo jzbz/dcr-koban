@@ -293,6 +293,7 @@ export component MainWindow inherits Window {
     in property <RewardChartSeries> reward-chart;
     in property <string> est-apy-label: "—";
     in property <string> vsp-fee-summary: "0 / 0 Paid";
+    in property <string> vsp-fee-subtitle: "No live tickets";
 
     // Transactions / Receive
     in-out property <int> selected-tx-index: -1;
@@ -1373,6 +1374,7 @@ export component MainWindow inherits Window {
                         total-rewards-label: root.total-rewards-label;
                         est-apy-label: root.est-apy-label;
                         vsp-fee-summary: root.vsp-fee-summary;
+                        vsp-fee-subtitle: root.vsp-fee-subtitle;
                         hide-balances: root.hide-balances;
                         auto-vsp: root.auto-vsp;
                         vsps: root.vsps;
@@ -1611,7 +1613,10 @@ export component MainWindow inherits Window {
         animate opacity { duration: 200ms; easing: ease-in-out; }
 
         TouchArea {
-            clicked => { root.show-unlock-modal = false; }
+            clicked => {
+                root.unlock-pass-input = "";
+                root.show-unlock-modal = false;
+            }
         }
 
         KobanCard {

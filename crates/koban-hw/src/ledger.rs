@@ -229,7 +229,7 @@ impl HardwareSigner for LedgerSigner {
             .encode_into(&mut prefix_bytes)
             .map_err(|e| format!("Failed to encode Decred transaction prefix: {e}"))?;
 
-        // Stream prefix chunks to Ledger (`P1 = 0x00` first chunk, `0x80` continuation; `P2 = 0x00` prefix)
+        // Stream prefix chunks to Ledger (`P1 = 0x00` first chunk, `0x80` continuation; `P2 = 0x00` more prefix chunks, `0x01` final prefix chunk)
         let chunks: Vec<&[u8]> = prefix_bytes.chunks(240).collect();
         for (idx, chunk) in chunks.iter().enumerate() {
             let p1 = if idx == 0 { 0x00 } else { 0x80 };
@@ -521,6 +521,30 @@ pub fn unframe_hid_apdu(packets: &[[u8; HID_PACKET_SIZE]]) -> Result<Vec<u8>, St
     Ok(out)
 }
 
+fn validate_hid_packet_read_len(
+    is_first: bool,
+    read_len: usize,
+    remaining_apdu_len: usize,
+) -> Result<usize, String> {
+    let header_len = if is_first { 7 } else { 5 };
+    if read_len < header_len {
+        return Err(if is_first {
+            "Ledger HID read timed out or returned empty packet".to_string()
+        } else {
+            "Truncated Ledger HID continuation packet".to_string()
+        });
+    }
+    let payload_need = remaining_apdu_len.min(HID_PACKET_SIZE - header_len);
+    if read_len < header_len + payload_need {
+        return Err(if is_first {
+            "Truncated Ledger HID initial packet".to_string()
+        } else {
+            "Truncated Ledger HID continuation packet".to_string()
+        });
+    }
+    Ok(payload_need)
+}
+
 fn hid_exchange_apdu(dev: &hidapi::HidDevice, apdu: &[u8]) -> Result<Vec<u8>, String> {
     for pkt in frame_hid_apdu(apdu) {
         let mut report = [0u8; HID_PACKET_SIZE + 1];
@@ -539,18 +563,16 @@ fn hid_exchange_apdu(dev: &hidapi::HidDevice, apdu: &[u8]) -> Result<Vec<u8>, St
         return Err("Ledger HID read timed out or returned empty packet".to_string());
     }
     let total_len = u16::from_be_bytes([first[5], first[6]]) as usize;
+    let mut got = validate_hid_packet_read_len(true, n, total_len)?;
     packets.push(first);
-    let mut got = (HID_PACKET_SIZE - 7).min(total_len);
 
     while got < total_len {
         let mut pkt = [0u8; HID_PACKET_SIZE];
         let m = dev
             .read_timeout(&mut pkt, 15_000)
             .map_err(|e| format!("Ledger HID continuation read failed: {e}"))?;
-        if m < 5 {
-            return Err("Truncated Ledger HID continuation packet".to_string());
-        }
-        got += (HID_PACKET_SIZE - 5).min(total_len - got);
+        let need = validate_hid_packet_read_len(false, m, total_len - got)?;
+        got += need;
         packets.push(pkt);
     }
 
@@ -599,6 +621,10 @@ mod tests {
         assert!(packets.len() >= 3);
         let decoded = unframe_hid_apdu(&packets).unwrap();
         assert_eq!(decoded, apdu);
+        assert_eq!(validate_hid_packet_read_len(true, 64, 180).unwrap(), 57);
+        assert!(validate_hid_packet_read_len(true, 30, 57).is_err());
+        assert_eq!(validate_hid_packet_read_len(false, 64, 64).unwrap(), 59);
+        assert!(validate_hid_packet_read_len(false, 20, 40).is_err());
     }
 
     #[test]

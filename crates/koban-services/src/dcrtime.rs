@@ -182,6 +182,9 @@ pub struct DcrtimeDigestReport {
     pub merkle_root: String,
     /// `true` strictly when [`verify_merkle_branch`] cryptographically proved inclusion.
     pub merkle_verified: bool,
+    /// `true` only when the on-chain anchor metadata was returned directly by a live
+    /// `dcrtime` verification query rather than an unverified offline JSON document.
+    pub anchor_verified: bool,
     /// Number of leaves in the anchored hourly Merkle tree (`0` if unanchored).
     pub num_leaves: u32,
     /// Pretty-printed canonical `VerifyDigest` JSON proof.
@@ -284,10 +287,13 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
 #[must_use]
 pub fn short_hex_id(hex_str: &str) -> String {
     let trimmed = hex_str.trim();
-    if trimmed.len() <= 18 {
+    let char_count = trimmed.chars().count();
+    if char_count <= 18 {
         return trimmed.to_string();
     }
-    format!("{}…{}", &trimmed[..8], &trimmed[trimmed.len() - 8..])
+    let prefix: String = trimmed.chars().take(8).collect();
+    let suffix: String = trimmed.chars().skip(char_count - 8).collect();
+    format!("{prefix}…{suffix}")
 }
 
 /// Computes the SHA-256 digest of a local file by streaming it in 64 KiB chunks.
@@ -580,6 +586,13 @@ pub fn verify_merkle_branch(
 /// # Errors
 /// Returns an error only if the payload's own `digest` field is not valid 64-char hex.
 pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestReport, String> {
+    evaluate_verify_digest_with_trust(vd, false)
+}
+
+fn evaluate_verify_digest_with_trust(
+    vd: &DcrtimeVerifyDigest,
+    anchor_verified: bool,
+) -> Result<DcrtimeDigestReport, String> {
     let digest = normalize_sha256_hex(&vd.digest)
         .ok_or_else(|| "dcrtime reply contained an invalid SHA-256 digest".to_string())?;
     let digest_bytes = decode_sha256_hex(&digest)?;
@@ -601,6 +614,7 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
             transaction: String::new(),
             merkle_root: String::new(),
             merkle_verified: false,
+            anchor_verified: false,
             num_leaves: ci.merkle_path.num_leaves,
             proof_json: String::new(),
         });
@@ -629,6 +643,7 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
             transaction: String::new(),
             merkle_root: String::new(),
             merkle_verified: false,
+            anchor_verified: false,
             num_leaves: 0,
             proof_json: String::new(),
         });
@@ -646,6 +661,7 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
             transaction: txid,
             merkle_root,
             merkle_verified: false,
+            anchor_verified: false,
             num_leaves,
             proof_json: String::new(),
         });
@@ -671,6 +687,7 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
             transaction: String::new(),
             merkle_root: String::new(),
             merkle_verified: false,
+            anchor_verified: false,
             num_leaves: 0,
             proof_json: String::new(),
         });
@@ -688,6 +705,7 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
             transaction: String::new(),
             merkle_root,
             merkle_verified: false,
+            anchor_verified: false,
             num_leaves,
             proof_json: String::new(),
         });
@@ -739,6 +757,7 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
                 transaction: txid,
                 merkle_root,
                 merkle_verified: true,
+                anchor_verified,
                 num_leaves,
                 proof_json,
             })
@@ -752,6 +771,7 @@ pub fn evaluate_verify_digest(vd: &DcrtimeVerifyDigest) -> Result<DcrtimeDigestR
             transaction: txid,
             merkle_root,
             merkle_verified: false,
+            anchor_verified: false,
             num_leaves,
             proof_json: String::new(),
         }),
@@ -961,7 +981,7 @@ pub fn verify_digests(
 
     let mut reports = Vec::with_capacity(reply.digests.len());
     for item in &reply.digests {
-        reports.push(evaluate_verify_digest(item)?);
+        reports.push(evaluate_verify_digest_with_trust(item, true)?);
     }
     Ok(reports)
 }
@@ -1320,6 +1340,7 @@ mod tests {
         let report = parse_and_verify_proof_json(&serialized).expect("offline verify");
         assert_eq!(report.state, DcrtimeAnchorState::Anchored);
         assert!(report.merkle_verified);
+        assert!(!report.anchor_verified);
         assert_eq!(report.num_leaves, 1);
 
         // Exported report.proof_json must wrap in canonical v2.VerifyBatchReply
@@ -1330,6 +1351,7 @@ mod tests {
             parse_and_verify_proof_json(&report.proof_json).expect("re-verify exported batch json");
         assert_eq!(re_verified.state, DcrtimeAnchorState::Anchored);
         assert!(re_verified.merkle_verified);
+        assert!(!re_verified.anchor_verified);
 
         let proof_file =
             std::env::temp_dir().join(format!("koban-proof-{}.dcrtime.json", std::process::id()));
@@ -1338,6 +1360,7 @@ mod tests {
             .expect("recognize .dcrtime.json proof path")
             .expect("verify .dcrtime.json offline");
         assert_eq!(file_verdict.state, DcrtimeAnchorState::Anchored);
+        assert!(!file_verdict.anchor_verified);
         let _ = std::fs::remove_file(&proof_file);
 
         // Regular non-proof .json user files must return None so they hash via SHA-256.
@@ -1347,6 +1370,19 @@ mod tests {
             .expect("write regular json");
         assert!(try_read_proof_json_input(&doc_file.display().to_string()).is_none());
         let _ = std::fs::remove_file(&doc_file);
+    }
+
+    #[test]
+    fn short_hex_id_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(short_hex_id("短文字列"), "短文字列");
+        assert_eq!(
+            short_hex_id("日本語テスト文字列データ確認用サンプル12345"),
+            "日本語テスト文字…ンプル12345"
+        );
+        let emoji = "🔐".repeat(25);
+        let shortened = short_hex_id(&emoji);
+        assert_eq!(shortened.chars().count(), 17);
+        assert!(shortened.contains('…'));
     }
 
     #[test]

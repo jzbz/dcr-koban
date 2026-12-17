@@ -14,9 +14,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -30,8 +31,8 @@ use dcroxide_txscript::stdaddr::{
 use dcroxide_txscript::stdscript::{extract_addrs, extract_addrs_v0, extract_pub_key_hash_v0};
 use dcroxide_wire::{CurrencyNet, MsgTx, TxIn, TxOut, var_int_serialize_size};
 use koban_hw::{
-    DerivationPath, HardwareSignTxRequest, HardwareSigner, HardwareTxInput, HardwareTxOutput,
-    PrevTxData,
+    DerivationPath, HardwareSignTxRequest, HardwareSignedTx, HardwareSigner, HardwareTxInput,
+    HardwareTxOutput, PrevTxData,
 };
 use koban_node::{ManagedNodeConfig, ManagedNodeSupervisor};
 use koban_services::dcrtime::{
@@ -67,7 +68,7 @@ use purse_txauthor::{AuthoredTx, ChangeSource};
 use purse_udb::addrmgr::{IMPORTED_ADDR_ACCOUNT, INTERNAL_BRANCH};
 use purse_udb::txstore::verify_backup as verify_udb_backup;
 use purse_wallet::{
-    AccountsResult, BlockIdentifier, CONSOLIDATION_MIN_CONF, Config as PurseWalletConfig,
+    AccountsResult, Balances, BlockIdentifier, CONSOLIDATION_MIN_CONF, Config as PurseWalletConfig,
     GapPolicy, Input as PurseInput, MAINNET_CONSOLIDATION_MAX_TX_SIZE, OutputSelectionAlgorithm,
     PrevScripts, ProcessRandom, PurchaseTicketsRequest, TicketStatus as PurseTicketStatus,
     TransactionType, VspClient, VspClientConfig, VspPolicy, Wallet, outpoint_key,
@@ -296,8 +297,13 @@ impl PreparedPoliteiaVote {
             VoteChoice::No => "No",
             VoteChoice::Abstain => "Abstain",
         };
-        if !outcome.errors.is_empty() && outcome.accepted == 0 && outcome.already_voted == 0 {
-            return Err(format!("Politeia rejected ballot: {}", outcome.errors[0]));
+        if outcome.accepted == 0 && outcome.already_voted == 0 {
+            let reason = outcome
+                .errors
+                .first()
+                .map(String::as_str)
+                .unwrap_or("Politeia accepted 0 votes");
+            return Err(format!("Politeia rejected ballot: {reason}"));
         }
         let message = format!(
             "Cast {label} vote on {}: {} accepted, {} already voted",
@@ -360,6 +366,20 @@ pub struct PurseSession {
     usd_cents_per_dcr: u64,
     timestamps: Vec<TimestampRecord>,
     last_backup_label: String,
+    snapshot_gen: AtomicU64,
+    snapshot_cache: Mutex<Option<CachedSnapshot>>,
+}
+
+struct CachedSnapshot {
+    generation: u64,
+    captured_at: Instant,
+    locked: bool,
+    tip_height: i32,
+    sync_height: u32,
+    sync_peers: u32,
+    sync_synced: bool,
+    mix_stage: MixEpochStage,
+    snapshot: WalletSnapshot,
 }
 
 impl PurseSession {
@@ -399,7 +419,9 @@ impl PurseSession {
 
         // Upgrade newly created wallets to SLIP-0044 coin type (`m/44'/42'/0'`
         // on Mainnet, matching Trezor, Ledger, paper.dcr.pw, and modern dcrwallet).
-        let _ = wallet.upgrade_to_slip0044_coin_type();
+        wallet
+            .upgrade_to_slip0044_coin_type()
+            .map_err(|err| format!("Failed to upgrade wallet to SLIP-0044 coin type: {err}"))?;
 
         // Stamp 24h prior to current UTC time as wallet birthday so new wallets
         // skip historical cfilters while tolerating peer/local clock skew.
@@ -414,7 +436,9 @@ impl PurseSession {
             height: 0,
             time: now_secs.saturating_sub(NEW_WALLET_SAFETY_SECS),
         };
-        let _ = wallet.set_birth_state(&birth);
+        wallet
+            .set_birth_state(&birth)
+            .map_err(|err| format!("Failed to record wallet birthday state: {err}"))?;
 
         WalletRegistry::write_wallet_meta(
             &dir_path,
@@ -508,7 +532,9 @@ impl PurseSession {
         // BIP-39 wallets (Koban, Trezor, Ledger, paper.dcr.pw) always derive
         // SLIP-0044 (`m/44'/42'/0'` on Mainnet / `m/44'/1'/0'` on Testnet3).
         if is_bip39 {
-            let _ = wallet.upgrade_to_slip0044_coin_type();
+            wallet
+                .upgrade_to_slip0044_coin_type()
+                .map_err(|err| format!("Failed to upgrade restored wallet to SLIP-0044: {err}"))?;
         }
 
         if let Some(bday) = birthday {
@@ -528,7 +554,9 @@ impl PurseSession {
                     time,
                 },
             };
-            let _ = wallet.set_birth_state(&birth);
+            wallet
+                .set_birth_state(&birth)
+                .map_err(|err| format!("Failed to record restored wallet birthday: {err}"))?;
         }
 
         WalletRegistry::write_wallet_meta(
@@ -771,6 +799,15 @@ impl PurseSession {
             usd_cents_per_dcr: 0,
             timestamps,
             last_backup_label: "Not yet backed up".to_string(),
+            snapshot_gen: AtomicU64::new(0),
+            snapshot_cache: Mutex::new(None),
+        }
+    }
+
+    fn invalidate_snapshot(&self) {
+        self.snapshot_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut g) = self.snapshot_cache.lock() {
+            *g = None;
         }
     }
 
@@ -801,16 +838,19 @@ impl PurseSession {
     /// Updates UI theme preference.
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.theme = theme;
+        self.invalidate_snapshot();
     }
 
     /// Toggles UI balance masking.
     pub fn toggle_hide_balances(&mut self) {
         self.hide_balances = !self.hide_balances;
+        self.invalidate_snapshot();
     }
 
     /// Toggles Strict Privacy mode.
     pub fn toggle_strict_privacy(&mut self) -> &'static str {
         self.strict_privacy = !self.strict_privacy;
+        self.invalidate_snapshot();
         if self.strict_privacy {
             "Strict Privacy enabled — optional external APIs disabled"
         } else {
@@ -821,6 +861,7 @@ impl PurseSession {
     /// Selects the external block explorer (`data.dcr.pw` default or `dcrdata.org`).
     pub fn set_block_explorer(&mut self, explorer: BlockExplorer) -> &'static str {
         self.block_explorer = explorer;
+        self.invalidate_snapshot();
         match explorer {
             BlockExplorer::DataDcrPw => "Block explorer set to data.dcr.pw",
             BlockExplorer::DcrdataOrg => "Block explorer set to dcrdata.org",
@@ -846,6 +887,7 @@ impl PurseSession {
         if settings.sync_mode != self.sync_mode {
             let _ = self.set_sync_mode(settings.sync_mode);
         }
+        self.invalidate_snapshot();
     }
 
     /// Enables chain synchronization and starts the configured sync backend.
@@ -854,6 +896,7 @@ impl PurseSession {
     /// Returns an error if the active Tor dialer or sync backend fails to start.
     pub fn start_sync(&mut self) -> Result<(), String> {
         self.start_sync_enabled = true;
+        self.invalidate_snapshot();
         self.restart_sync_backend()
     }
 
@@ -875,13 +918,23 @@ impl PurseSession {
         if let Some(ref bridge) = self.arti_bridge {
             bridge.set_stream_isolation(self.tor_isolation);
         }
-        if settings.tor_mode != self.tor_mode {
-            self.set_tor_mode(settings.tor_mode)?;
+        // Keep sync deferred while applying Tor/sync mode so we only launch the
+        // sync backend once, after all privacy/proxy settings are active.
+        let prev_enabled = self.start_sync_enabled;
+        self.start_sync_enabled = false;
+        if settings.tor_mode != self.tor_mode
+            && let Err(err) = self.set_tor_mode(settings.tor_mode)
+        {
+            self.start_sync_enabled = prev_enabled;
+            self.invalidate_snapshot();
+            return Err(err);
         }
         if settings.sync_mode != self.sync_mode {
-            self.set_sync_mode(settings.sync_mode)?;
+            self.sync_mode = settings.sync_mode;
         }
-        self.start_sync()
+        self.start_sync_enabled = true;
+        self.invalidate_snapshot();
+        self.restart_sync_backend()
     }
 
     /// Returns the active [`DialFn`] matching the wallet's Tor / SOCKS5 policy.
@@ -989,6 +1042,7 @@ impl PurseSession {
             self.wallet.set_dialer(dial);
             self.restart_sync_backend()?;
         }
+        self.invalidate_snapshot();
         Ok(format!("SOCKS5 proxy address saved ({trimmed})"))
     }
 
@@ -1007,6 +1061,7 @@ impl PurseSession {
             self.wallet.set_dialer(dial);
             self.restart_sync_backend()?;
         }
+        self.invalidate_snapshot();
         if self.tor_isolation {
             Ok("Tor Stream Isolation enabled")
         } else {
@@ -1064,7 +1119,31 @@ impl PurseSession {
         if self.sync_mode == SyncBackendMode::ExternalRpc {
             self.restart_sync_backend()?;
         }
+        self.invalidate_snapshot();
         Ok(format!("External RPC endpoint configured ({trimmed})"))
+    }
+
+    /// Prepares a `Send`-safe dialer for refreshing the optional DCR/USD spot price
+    /// off the UI thread. Strictly disabled in Strict Privacy Mode.
+    ///
+    /// # Errors
+    /// Returns an error in Strict Privacy Mode or if the active dialer is unavailable.
+    pub fn prepare_exchange_rate_refresh(&self) -> Result<Option<DialFn>, String> {
+        if self.strict_privacy {
+            return Err("Exchange rate lookups are disabled in Strict Privacy Mode".to_string());
+        }
+        self.active_dial_fn()
+    }
+
+    /// Applies a freshly fetched DCR/USD spot price (in USD cents) to this session.
+    pub fn apply_exchange_rate(&mut self, cents: u64) -> String {
+        self.usd_cents_per_dcr = cents;
+        self.invalidate_snapshot();
+        format!(
+            "Updated DCR/USD rate: ${}.{:02}",
+            format_with_commas(cents / 100),
+            cents % 100
+        )
     }
 
     /// Refreshes the optional DCR/USD spot price over the active [`DialFn`].
@@ -1073,17 +1152,9 @@ impl PurseSession {
     /// # Errors
     /// Returns an error in Strict Privacy Mode or if price lookup fails.
     pub fn refresh_exchange_rate(&mut self) -> Result<String, String> {
-        if self.strict_privacy {
-            return Err("Exchange rate lookups are disabled in Strict Privacy Mode".to_string());
-        }
-        let dial = self.active_dial_fn()?;
+        let dial = self.prepare_exchange_rate_refresh()?;
         let cents = fetch_dcr_usd_cents(dial.as_ref())?;
-        self.usd_cents_per_dcr = cents;
-        Ok(format!(
-            "Updated DCR/USD rate: ${}.{:02}",
-            format_with_commas(cents / 100),
-            cents % 100
-        ))
+        Ok(self.apply_exchange_rate(cents))
     }
 
     /// Returns recent diagnostic log lines from the wallet log file, managed
@@ -1173,8 +1244,19 @@ impl PurseSession {
 
     fn restart_sync_backend(&mut self) -> Result<(), String> {
         self.stop_sync_backend();
+        self.invalidate_snapshot();
         if !self.start_sync_enabled {
             return Ok(());
+        }
+        // If standalone StakeShuffle mixing started before sync was enabled, stop
+        // its standalone `Wallet::run` thread so the sync backend's mixing hook
+        // becomes the sole owner of `wallet.mix_client`.
+        let resume_mix_driver = self.mix_client_thread.is_some();
+        if resume_mix_driver {
+            self.stop_mix_workers();
+            if self.auto_mix_enabled && !self.mix_paused && !self.wallet.locked() {
+                let _ = self.start_mix_workers();
+            }
         }
 
         let dial = self.active_dial_fn()?;
@@ -1344,6 +1426,7 @@ impl PurseSession {
         if self.auto_staking_enabled && self.start_ticket_buyer().is_ok() {
             resumed.push("Auto-Staking");
         }
+        self.invalidate_snapshot();
         if !resumed.is_empty() {
             return Ok("Wallet unlocked — background automation resumed");
         }
@@ -1357,6 +1440,7 @@ impl PurseSession {
         self.stop_mix_workers();
         self.cached_passphrase = None;
         self.wallet.lock();
+        self.invalidate_snapshot();
         if self.auto_mix_enabled || self.auto_staking_enabled {
             "Wallet locked — background mixing and auto-staking paused"
         } else {
@@ -1445,9 +1529,9 @@ impl PurseSession {
                 self.discovered_vsps.push(custom.clone());
                 custom
             } else {
-                select_best_vsp(&self.discovered_vsps)
-                    .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
-                    .clone()
+                return Err(format!(
+                    "Pinned VSP {pinned} is unreachable or invalid — check network/Tor settings or switch to Auto-VSP"
+                ));
             }
         } else {
             select_best_vsp(&self.discovered_vsps)
@@ -1456,6 +1540,7 @@ impl PurseSession {
         };
 
         self.activate_vsp_listing(chosen.clone())?;
+        self.invalidate_snapshot();
         let synced_tickets = self.sync_vsp_tickets();
         let ticket_note = if synced_tickets > 0 {
             format!(
@@ -1495,7 +1580,8 @@ impl PurseSession {
         self.activate_vsp_listing(listing.clone())?;
         self.auto_vsp = false;
         self.entry.preferred_vsp_url = Some(listing.url);
-        let _ = self.persist_meta();
+        self.persist_meta()?;
+        self.invalidate_snapshot();
         let _ = self.sync_vsp_tickets();
         Ok(format!(
             "Selected VSP {host} ({fee:.1}% fee · {uptime:.2}% uptime)"
@@ -1509,7 +1595,8 @@ impl PurseSession {
     pub fn enable_auto_vsp(&mut self) -> Result<String, String> {
         self.auto_vsp = true;
         self.entry.preferred_vsp_url = None;
-        let _ = self.persist_meta();
+        self.persist_meta()?;
+        self.invalidate_snapshot();
         if self.discovered_vsps.is_empty() {
             return self.sync_vsps();
         }
@@ -1517,6 +1604,7 @@ impl PurseSession {
             .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
             .clone();
         self.activate_vsp_listing(best.clone())?;
+        self.invalidate_snapshot();
         let _ = self.sync_vsp_tickets();
         Ok(format!(
             "Auto-VSP enabled: {} ({:.1}% fee · {:.2}% uptime)",
@@ -1547,7 +1635,8 @@ impl PurseSession {
         } else {
             self.discovered_vsps.push(listing);
         }
-        let _ = self.persist_meta();
+        self.persist_meta()?;
+        self.invalidate_snapshot();
         Ok(format!("Configured VSP {host} ({fee:.1}% fee)"))
     }
 
@@ -1588,7 +1677,8 @@ impl PurseSession {
             self.auto_staking_enabled = false;
             self.entry.auto_stake = false;
             self.stop_ticket_buyer();
-            let _ = self.persist_meta();
+            self.persist_meta()?;
+            self.invalidate_snapshot();
             return Ok("Auto-Staking paused".to_string());
         }
         if self.wallet.locked() {
@@ -1601,6 +1691,7 @@ impl PurseSession {
         self.entry.auto_stake = true;
         self.persist_meta()?;
         self.start_ticket_buyer()?;
+        self.invalidate_snapshot();
         let vsp_name = self
             .active_vsp
             .as_ref()
@@ -1621,6 +1712,7 @@ impl PurseSession {
         self.liquid_reserve = atoms;
         self.entry.liquid_reserve_atoms = atoms.0;
         self.persist_meta()?;
+        self.invalidate_snapshot();
         if self.auto_staking_enabled && !self.wallet.locked() {
             self.stop_ticket_buyer();
             let _ = self.start_ticket_buyer();
@@ -1670,6 +1762,7 @@ impl PurseSession {
             .wallet
             .purchase_tickets(&ctx, &*backend, &mut req)
             .map_err(|err| format!("Ticket purchase failed: {err}"))?;
+        self.invalidate_snapshot();
         let hash_preview = resp
             .ticket_hashes
             .first()
@@ -1819,6 +1912,7 @@ impl PurseSession {
             .iter()
             .filter(|p| p.status == ProposalStatus::VotingActive)
             .count();
+        self.invalidate_snapshot();
         format!(
             "Synced {} Politeia proposal(s) ({} active for voting)",
             format_with_commas(self.proposals.len() as u64),
@@ -1898,6 +1992,7 @@ impl PurseSession {
             p.user_vote = completed.choice;
             p.eligible_tickets = completed.eligible_tickets;
         }
+        self.invalidate_snapshot();
     }
 
     /// Signs and submits a batched Politeia ticket ballot (`/ticketvote/v1/castballot`)
@@ -1935,6 +2030,7 @@ impl PurseSession {
             .map_err(|err| format!("Failed to save agenda preference: {err}"))?;
 
         let vsp_synced = self.push_vote_choices_to_vsp();
+        self.invalidate_snapshot();
         let label = match choice {
             VoteChoice::Abstain => "Abstain",
             VoteChoice::Yes => "Yes",
@@ -1971,6 +2067,7 @@ impl PurseSession {
             .map_err(|err| format!("Failed to save treasury spend policy: {err}"))?;
 
         let vsp_synced = self.push_vote_choices_to_vsp();
+        self.invalidate_snapshot();
         let label = match choice {
             VoteChoice::Abstain => "Abstain",
             VoteChoice::Yes => "Approve",
@@ -2152,7 +2249,8 @@ impl PurseSession {
             self.mix_paused = false;
             self.entry.auto_mix = false;
             self.stop_mix_workers();
-            let _ = self.persist_meta();
+            self.persist_meta()?;
+            self.invalidate_snapshot();
             return Ok("Automatic StakeShuffle privacy disabled".to_string());
         }
 
@@ -2166,6 +2264,7 @@ impl PurseSession {
         self.entry.auto_mix = true;
         self.persist_meta()?;
         self.start_mix_workers()?;
+        self.invalidate_snapshot();
         Ok(format!(
             "Automatic StakeShuffle enabled (mixed #{mixed_acct} · unmixed #{unmixed_acct})"
         ))
@@ -2187,10 +2286,12 @@ impl PurseSession {
             }
             self.mix_paused = false;
             self.start_mix_workers()?;
+            self.invalidate_snapshot();
             Ok("StakeShuffle mixing resumed")
         } else {
             self.mix_paused = true;
             self.stop_mix_workers();
+            self.invalidate_snapshot();
             Ok("StakeShuffle mixing paused")
         }
     }
@@ -2310,6 +2411,7 @@ impl PurseSession {
             .wallet
             .new_external_address(&ctx, acct, GapPolicy::Wrap)
             .map_err(|err| format!("Failed to derive new address: {err}"))?;
+        self.invalidate_snapshot();
         Ok(addr.address().to_string())
     }
 
@@ -2330,6 +2432,7 @@ impl PurseSession {
             .wallet
             .next_account(&ctx, clean.as_bytes())
             .map_err(|err| format!("Failed to create account: {err}"))?;
+        self.invalidate_snapshot();
         Ok(format!("Created account \"{clean}\" (#{idx})"))
     }
 
@@ -2345,6 +2448,7 @@ impl PurseSession {
         self.wallet
             .rename_account(account, clean.as_bytes())
             .map_err(|err| format!("Failed to rename account: {err}"))?;
+        self.invalidate_snapshot();
         Ok(format!("Renamed account #{account} to \"{clean}\""))
     }
 
@@ -2749,6 +2853,7 @@ impl PurseSession {
                 ));
             }
         };
+        self.invalidate_snapshot();
         let short = truncate_middle(&hash.to_string(), 8, 6);
         if op_return_bytes.is_some() {
             Ok(format!(
@@ -3162,12 +3267,11 @@ impl PurseSession {
         )?;
         let has_op_return = req.outputs.iter().any(|o| o.op_return_data.is_some());
         let signed = device.sign_transaction(&req)?;
-        if signed.script_sigs.len() != tx.tx_in.len() {
-            return Err("Hardware signer returned mismatched input signature count".to_string());
-        }
+        verify_hardware_signed_tx(&req, &signed)?;
         for (tx_in, script_sig) in tx.tx_in.iter_mut().zip(signed.script_sigs) {
             tx_in.signature_script = script_sig;
         }
+        self.invalidate_snapshot();
         let backend = self.wallet.network_backend().map_err(|err| {
             format!(
                 "Network offline — cannot broadcast signed tx: {}",
@@ -3403,6 +3507,7 @@ impl PurseSession {
         self.wallet
             .abandon_transaction(&hash)
             .map_err(|err| format!("Could not abandon transaction: {err}"))?;
+        self.invalidate_snapshot();
         Ok(format!(
             "Abandoned transaction {}",
             truncate_middle(txid.trim(), 8, 6)
@@ -3740,6 +3845,7 @@ impl PurseSession {
             .wallet
             .publish_transaction(&ctx, &msgtx, &*backend)
             .map_err(|err| format!("Consolidation broadcast failed: {err}"))?;
+        self.invalidate_snapshot();
 
         Ok((hash, msgtx.tx_in.len(), Atoms(out_val)))
     }
@@ -3853,6 +3959,7 @@ impl PurseSession {
         verify_res.map_err(|err| format!("Backup verification failed: {err}"))?;
 
         self.last_backup_label = format!("Verified {filename} · BLAKE-256 OK");
+        self.invalidate_snapshot();
         Ok(format!(
             "Created and verified {} (BLAKE-256 + UDB checks passed)",
             filename
@@ -3861,10 +3968,22 @@ impl PurseSession {
 
     fn load_timestamps(wallet_dir: &std::path::Path) -> Vec<TimestampRecord> {
         let path = wallet_dir.join("timestamps.json");
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Ok(raw) = fs::read_to_string(&path) else {
             return Vec::new();
         };
-        let mut list: Vec<TimestampRecord> = serde_json::from_str(&raw).unwrap_or_default();
+        let mut list: Vec<TimestampRecord> = match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = wallet_dir.join(format!("timestamps.json.corrupt-{ts}"));
+                let _ =
+                    fs::rename(&path, &backup).or_else(|_| fs::copy(&path, &backup).map(|_| ()));
+                return Vec::new();
+            }
+        };
         for rec in &mut list {
             if is_zero_sha256_hex(&rec.txid) {
                 rec.txid.clear();
@@ -3936,6 +4055,102 @@ impl PurseSession {
         self.timestamps.insert(0, record);
     }
 
+    /// Prepares `Send`-safe `dcrtime` endpoint and dialer settings for off-UI-thread
+    /// timestamp submission, verification, or batch refresh.
+    ///
+    /// # Errors
+    /// Returns an error in Strict Privacy Mode, on Simnet, or if the dialer is unavailable.
+    pub fn prepare_dcrtime_context(&self) -> Result<(String, String, Option<DialFn>), String> {
+        if self.strict_privacy {
+            return Err("dcrtime requests are disabled in Strict Privacy Mode".to_string());
+        }
+        let server_url = self.dcrtime_server_url()?.to_string();
+        let server_host = self.dcrtime_server_host().to_string();
+        let dial = self.active_dial_fn()?;
+        Ok((server_url, server_host, dial))
+    }
+
+    /// Returns all currently tracked `dcrtime` SHA-256 digests for batch refresh.
+    #[must_use]
+    pub fn tracked_timestamp_digests(&self) -> Vec<String> {
+        self.timestamps.iter().map(|r| r.digest.clone()).collect()
+    }
+
+    /// Records and persists a timestamp result obtained off the UI thread.
+    ///
+    /// # Errors
+    /// Returns an error if persisting `timestamps.json` fails.
+    pub fn apply_timestamp_record(&mut self, record: TimestampRecord) -> Result<(), String> {
+        self.upsert_timestamp(record);
+        self.save_timestamps()?;
+        self.invalidate_snapshot();
+        Ok(())
+    }
+
+    /// Updates and persists a tracked timestamp entry if its digest is in this wallet's ledger.
+    ///
+    /// # Errors
+    /// Returns an error if persisting `timestamps.json` fails.
+    pub fn apply_verified_timestamp(&mut self, record: &TimestampRecord) -> Result<(), String> {
+        if self
+            .timestamps
+            .iter()
+            .any(|existing| existing.digest == record.digest)
+        {
+            self.upsert_timestamp(record.clone());
+            self.save_timestamps()?;
+            self.invalidate_snapshot();
+        }
+        Ok(())
+    }
+
+    /// Applies batch-refreshed `dcrtime` verification reports and persists `timestamps.json`.
+    ///
+    /// # Errors
+    /// Returns an error if persisting `timestamps.json` fails.
+    pub fn apply_refreshed_timestamps(
+        &mut self,
+        server_host: &str,
+        reports: &[DcrtimeDigestReport],
+    ) -> Result<String, String> {
+        let mut anchored = 0usize;
+        let mut pending = 0usize;
+        for report in reports {
+            if let Some(existing) = self
+                .timestamps
+                .iter_mut()
+                .find(|r| r.digest == report.digest)
+            {
+                let updated = TimestampRecord::from_report(
+                    existing.label.clone(),
+                    None,
+                    server_host.to_string(),
+                    report,
+                );
+                let preserved_size = existing.file_size_label.clone();
+                let preserved_server_ts = existing.server_timestamp_label.clone();
+                *existing = updated;
+                existing.file_size_label = preserved_size;
+                if existing.server_timestamp_label == "—" && preserved_server_ts != "—" {
+                    existing.server_timestamp_label = preserved_server_ts;
+                }
+                match existing.status {
+                    TimestampStatus::Anchored => anchored += 1,
+                    TimestampStatus::PendingAnchor => pending += 1,
+                    TimestampStatus::UnverifiedAnchor
+                    | TimestampStatus::NotFound
+                    | TimestampStatus::InvalidProof => {}
+                }
+            }
+        }
+        self.save_timestamps()?;
+        self.invalidate_snapshot();
+        Ok(format!(
+            "Checked {} timestamp(s) · {anchored} anchored · {pending} pending",
+            reports.len()
+        ))
+    }
+
     /// Computes a local file's SHA-256 (or validates a 64-char hex digest) and
     /// submits it to `dcrtime` over the active [`DialFn`] (Direct, Arti Tor, or SOCKS5).
     ///
@@ -3943,16 +4158,11 @@ impl PurseSession {
     /// Returns an error in Strict Privacy Mode, on Simnet, on invalid file/digest
     /// input, or on network/protocol failure.
     pub fn timestamp_target(&mut self, input: &str) -> Result<TimestampRecord, String> {
-        if self.strict_privacy {
-            return Err("dcrtime requests are disabled in Strict Privacy Mode".to_string());
-        }
-        let server_url = self.dcrtime_server_url()?;
-        let server_host = self.dcrtime_server_host().to_string();
+        let (server_url, server_host, dial) = self.prepare_dcrtime_context()?;
         let target = resolve_target_digest(input)?;
-        let dial = self.active_dial_fn()?;
 
         let results = timestamp_digests(
-            server_url,
+            &server_url,
             std::slice::from_ref(&target.digest),
             dial.as_ref(),
         )?;
@@ -3962,7 +4172,7 @@ impl PurseSession {
             .ok_or_else(|| "dcrtime returned an empty timestamp reply".to_string())?;
 
         let record = if let Ok(reports) = verify_digests(
-            server_url,
+            &server_url,
             std::slice::from_ref(&target.digest),
             dial.as_ref(),
         ) && let Some(first) = reports.first()
@@ -3983,14 +4193,14 @@ impl PurseSession {
                 transaction: String::new(),
                 merkle_root: String::new(),
                 merkle_verified: false,
+                anchor_verified: false,
                 num_leaves: 0,
                 proof_json: String::new(),
             };
             TimestampRecord::from_report(target.label, target.file_size, server_host, &synthetic)
         };
 
-        self.upsert_timestamp(record.clone());
-        let _ = self.save_timestamps();
+        self.apply_timestamp_record(record.clone())?;
         Ok(record)
     }
 
@@ -4018,16 +4228,11 @@ impl PurseSession {
             return Ok(record);
         }
 
-        if self.strict_privacy {
-            return Err("dcrtime requests are disabled in Strict Privacy Mode".to_string());
-        }
-        let server_url = self.dcrtime_server_url()?;
-        let server_host = self.dcrtime_server_host().to_string();
+        let (server_url, server_host, dial) = self.prepare_dcrtime_context()?;
         let target = resolve_target_digest(trimmed)?;
-        let dial = self.active_dial_fn()?;
 
         let reports = verify_digests(
-            server_url,
+            &server_url,
             std::slice::from_ref(&target.digest),
             dial.as_ref(),
         )?;
@@ -4037,75 +4242,28 @@ impl PurseSession {
         let record =
             TimestampRecord::from_report(target.label, target.file_size, server_host, report);
 
-        if self
-            .timestamps
-            .iter()
-            .any(|existing| existing.digest == record.digest)
-        {
-            self.upsert_timestamp(record.clone());
-            let _ = self.save_timestamps();
-        }
+        self.apply_verified_timestamp(&record)?;
         Ok(record)
     }
 
     /// Batch-queries `dcrtime` `/v2/verify/batch` for all tracked timestamps in
-    /// this wallet, promoting queued or confirming entries to `Anchored` once
-    /// confirmed on-chain and locally Merkle-verified.
+    /// this wallet (chunked in batches of 64), promoting queued or confirming
+    /// entries to `Anchored` once confirmed on-chain and locally Merkle-verified.
     ///
     /// # Errors
     /// Returns an error in Strict Privacy Mode, on Simnet, or on network failure.
     pub fn refresh_timestamps(&mut self) -> Result<String, String> {
-        if self.strict_privacy {
-            return Err("dcrtime requests are disabled in Strict Privacy Mode".to_string());
-        }
-        let server_url = self.dcrtime_server_url()?;
-        let server_host = self.dcrtime_server_host().to_string();
+        let (server_url, server_host, dial) = self.prepare_dcrtime_context()?;
         if self.timestamps.is_empty() {
             return Ok("No tracked timestamps to refresh".to_string());
         }
 
-        let digests: Vec<String> = self
-            .timestamps
-            .iter()
-            .take(64)
-            .map(|r| r.digest.clone())
-            .collect();
-        let dial = self.active_dial_fn()?;
-        let reports = verify_digests(server_url, &digests, dial.as_ref())?;
-
-        let mut anchored = 0usize;
-        let mut pending = 0usize;
-        for report in &reports {
-            if let Some(existing) = self
-                .timestamps
-                .iter_mut()
-                .find(|r| r.digest == report.digest)
-            {
-                let updated = TimestampRecord::from_report(
-                    existing.label.clone(),
-                    None,
-                    server_host.clone(),
-                    report,
-                );
-                let preserved_size = existing.file_size_label.clone();
-                let preserved_server_ts = existing.server_timestamp_label.clone();
-                *existing = updated;
-                existing.file_size_label = preserved_size;
-                if existing.server_timestamp_label == "—" && preserved_server_ts != "—" {
-                    existing.server_timestamp_label = preserved_server_ts;
-                }
-                match existing.status {
-                    TimestampStatus::Anchored => anchored += 1,
-                    TimestampStatus::PendingAnchor => pending += 1,
-                    TimestampStatus::NotFound | TimestampStatus::InvalidProof => {}
-                }
-            }
+        let digests = self.tracked_timestamp_digests();
+        let mut reports = Vec::with_capacity(digests.len());
+        for chunk in digests.chunks(64) {
+            reports.extend(verify_digests(&server_url, chunk, dial.as_ref())?);
         }
-        let _ = self.save_timestamps();
-        Ok(format!(
-            "Checked {} timestamp(s) · {anchored} anchored · {pending} pending",
-            reports.len()
-        ))
+        self.apply_refreshed_timestamps(&server_host, &reports)
     }
 
     /// Exports a `dcrtime` JSON proof file to `<wallet-dir>/proofs/<short>.dcrtime.json`.
@@ -4150,9 +4308,33 @@ impl PurseSession {
     }
 
     /// Reads a fresh, consistent [`WalletSnapshot`] directly from `wallet.redb`
-    /// and live SPV sync telemetry.
+    /// and live SPV sync telemetry, reusing a short-lived cache when neither
+    /// session state nor live chain/sync telemetry changed.
     #[must_use]
     pub fn snapshot(&self) -> WalletSnapshot {
+        let generation = self.snapshot_gen.load(Ordering::Acquire);
+        let locked = self.wallet.locked();
+        let (_, tip_height) = self.wallet.main_chain_tip();
+        let sync = self
+            .sync_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mix_live = self.mix_state.lock().map(|g| g.clone()).unwrap_or_default();
+        if let Ok(cache) = self.snapshot_cache.lock()
+            && let Some(ref c) = *cache
+            && c.generation == generation
+            && c.locked == locked
+            && c.tip_height == tip_height
+            && c.sync_height == sync.block_height
+            && c.sync_peers == sync.peer_count
+            && c.sync_synced == sync.synced
+            && c.mix_stage == mix_live.stage
+            && c.captured_at.elapsed() < Duration::from_millis(400)
+        {
+            return c.snapshot.clone();
+        }
+
         let balances_vec = self.wallet.account_balances(1).unwrap_or_default();
         let mut spendable = 0i64;
         let mut staked = 0i64;
@@ -4161,6 +4343,10 @@ impl PurseSession {
         let mut unmixed = 0i64;
 
         let accounts_res = self.wallet.accounts().ok();
+        let default_send_account = accounts_res
+            .as_ref()
+            .map(|ar| self.default_spend_account_from(ar, &balances_vec).0)
+            .unwrap_or(0);
         let mut acct_names: std::collections::HashMap<u32, String> =
             std::collections::HashMap::new();
         if let Some(ref ar) = accounts_res {
@@ -4253,21 +4439,13 @@ impl PurseSession {
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "Syncing address...".to_string());
 
-        let (_, tip_height) = self.wallet.main_chain_tip();
         let transactions = self.read_recent_transactions(tip_height, &acct_names);
 
-        let sync = self
-            .sync_state
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
         let block_height = sync
             .block_height
             .max(u32::try_from(tip_height.max(0)).unwrap_or(0));
 
         let (epoch_number, next_epoch_in) = current_mix_epoch(self.wallet.mixpool().epoch_secs());
-        let mix_live = self.mix_state.lock().map(|g| g.clone()).unwrap_or_default();
-        let locked = self.wallet.locked();
 
         let stake_info = self.wallet.stake_info().unwrap_or_default();
         let ticket_price = if stake_info.sdiff.0 > 0 {
@@ -4393,7 +4571,7 @@ impl PurseSession {
             sync.stage.clone()
         };
 
-        WalletSnapshot {
+        let snapshot = WalletSnapshot {
             wallet_name: format!(
                 "{} ({})",
                 self.entry.name,
@@ -4473,8 +4651,22 @@ impl PurseSession {
             timestamps: self.timestamps.clone(),
             dcrtime_server: self.dcrtime_server_host().to_string(),
             last_backup_label: self.last_backup_label.clone(),
-            default_send_account: self.default_spend_account().0,
+            default_send_account,
+        };
+        if let Ok(mut cache) = self.snapshot_cache.lock() {
+            *cache = Some(CachedSnapshot {
+                generation,
+                captured_at: Instant::now(),
+                locked,
+                tip_height,
+                sync_height: sync.block_height,
+                sync_peers: sync.peer_count,
+                sync_synced: sync.synced,
+                mix_stage: mix_live.stage,
+                snapshot: snapshot.clone(),
+            });
         }
+        snapshot
     }
 
     fn read_tickets_and_rewards(&self) -> (Vec<TicketRecord>, Vec<(i64, i64)>) {
@@ -4578,7 +4770,14 @@ impl PurseSession {
             return (0, "default".to_string());
         };
         let balances = self.wallet.account_balances(1).unwrap_or_default();
+        self.default_spend_account_from(&ar, &balances)
+    }
 
+    fn default_spend_account_from(
+        &self,
+        ar: &AccountsResult,
+        balances: &[Balances],
+    ) -> (u32, String) {
         struct Candidate {
             num: u32,
             name: String,
@@ -5628,6 +5827,34 @@ fn find_unmixed_account(ar: &AccountsResult) -> Option<u32> {
         .iter()
         .find(|a| a.properties.account_name.eq_ignore_ascii_case(b"unmixed"))
         .map(|a| a.properties.account_number)
+}
+
+fn verify_hardware_signed_tx(
+    req: &HardwareSignTxRequest,
+    signed: &HardwareSignedTx,
+) -> Result<(), String> {
+    if signed.script_sigs.len() != req.inputs.len() || signed.pubkeys.len() != req.inputs.len() {
+        return Err("Hardware signer returned mismatched input signature count".to_string());
+    }
+    for (i, inp) in req.inputs.iter().enumerate() {
+        let pk = &signed.pubkeys[i];
+        let script_sig = &signed.script_sigs[i];
+        if inp.prev_script_version == 0
+            && let Some(expected_pkh) = extract_pub_key_hash_v0(&inp.prev_script_pk)
+        {
+            if pk.len() != 33 || hash160(pk) != expected_pkh {
+                return Err(format!(
+                    "Hardware signer returned a public key that does not match input #{i}'s expected P2PKH script"
+                ));
+            }
+            if !script_sig.ends_with(pk) {
+                return Err(format!(
+                    "Hardware signer scriptSig for input #{i} does not commit to the verified public key"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6710,6 +6937,81 @@ mod tests {
         );
 
         drop(main_sess);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_hardware_signed_tx_rejects_mismatched_pubkey_hash() {
+        let valid_pk = [0x02u8; 33];
+        let pkh = hash160(&valid_pk);
+        let mut p2pkh = Vec::with_capacity(25);
+        p2pkh.extend_from_slice(&[0x76, 0xa9, 0x14]);
+        p2pkh.extend_from_slice(&pkh);
+        p2pkh.extend_from_slice(&[0x88, 0xac]);
+
+        let req = HardwareSignTxRequest {
+            network: koban_hw::HardwareNetwork::Mainnet,
+            tx_version: 1,
+            lock_time: 0,
+            expiry: 0,
+            inputs: vec![HardwareTxInput {
+                prev_hash: [0x11; 32],
+                prev_index: 0,
+                tree: 0,
+                amount: 100_000_000,
+                sequence: u32::MAX,
+                block_height: 10,
+                block_index: 1,
+                prev_script_pk: p2pkh,
+                prev_script_version: 0,
+                derivation: DerivationPath::bip44_address(
+                    koban_hw::HardwareNetwork::Mainnet,
+                    0,
+                    0,
+                    0,
+                ),
+                prev_tx: None,
+            }],
+            outputs: Vec::new(),
+        };
+
+        let good_script = koban_hw::build_p2pkh_script_sig(&[0x30, 0x06, 0x01], &valid_pk);
+        let good = HardwareSignedTx {
+            signatures: vec![vec![0x30, 0x06, 0x01]],
+            pubkeys: vec![valid_pk.to_vec()],
+            script_sigs: vec![good_script],
+            serialized_tx: None,
+        };
+        assert!(verify_hardware_signed_tx(&req, &good).is_ok());
+
+        let wrong_pk = [0x03u8; 33];
+        let bad_script = koban_hw::build_p2pkh_script_sig(&[0x30, 0x06, 0x01], &wrong_pk);
+        let bad = HardwareSignedTx {
+            signatures: vec![vec![0x30, 0x06, 0x01]],
+            pubkeys: vec![wrong_pk.to_vec()],
+            script_sigs: vec![bad_script],
+            serialized_tx: None,
+        };
+        assert!(verify_hardware_signed_tx(&req, &bad).is_err());
+    }
+
+    #[test]
+    fn load_timestamps_backs_up_corrupt_json_before_returning_empty() {
+        let dir = std::env::temp_dir().join(format!("koban-corrupt-ts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ts_path = dir.join("timestamps.json");
+        fs::write(&ts_path, "{ not valid json").unwrap();
+
+        let loaded = PurseSession::load_timestamps(&dir);
+        assert!(loaded.is_empty());
+        assert!(!ts_path.exists());
+        let has_backup = fs::read_dir(&dir).unwrap().filter_map(Result::ok).any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("timestamps.json.corrupt-")
+        });
+        assert!(has_backup, "corrupt timestamps.json must be preserved");
         let _ = fs::remove_dir_all(&dir);
     }
 }

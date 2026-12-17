@@ -34,18 +34,39 @@ impl Atoms {
     /// Returns an error message if the string is empty, negative, malformed,
     /// has more than 8 decimal places, or overflows `i64`.
     pub fn parse_dcr(input: &str) -> Result<Self, &'static str> {
-        let trimmed = input.trim().replace(',', "");
-        if trimmed.is_empty() {
+        let raw = input.trim();
+        if raw.is_empty() {
             return Err("amount is empty");
         }
-        if trimmed.starts_with('-') {
+        if raw.starts_with('-') {
             return Err("amount must be non-negative");
         }
-        let cleaned = trimmed.strip_prefix('+').unwrap_or(&trimmed);
-        let (whole_str, frac_str) = match cleaned.split_once('.') {
+        let unsigned = raw.strip_prefix('+').unwrap_or(raw);
+        let (raw_whole, frac_str) = match unsigned.split_once('.') {
             Some((w, f)) => (w, f),
-            None => (cleaned, ""),
+            None => (unsigned, ""),
         };
+        if frac_str.contains(',') {
+            return Err("invalid numeric amount");
+        }
+        let whole_cow: std::borrow::Cow<'_, str> = if raw_whole.contains(',') {
+            let mut groups = raw_whole.split(',');
+            let Some(first) = groups.next() else {
+                return Err("invalid numeric amount");
+            };
+            if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid numeric amount");
+            }
+            for g in groups {
+                if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("invalid numeric amount");
+                }
+            }
+            std::borrow::Cow::Owned(raw_whole.replace(',', ""))
+        } else {
+            std::borrow::Cow::Borrowed(raw_whole)
+        };
+        let whole_str = whole_cow.as_ref();
         if frac_str.len() > 8 {
             return Err("amount has more than 8 decimal places");
         }
@@ -567,6 +588,8 @@ impl StakingRewardSeries {
                 earned: Atoms::ZERO,
                 y_tenths: 1080,
             });
+            let mut cursor = 0usize;
+            let mut running_cum = 0i64;
             for step in 1..=12usize {
                 let cutoff = if step == 12 {
                     now
@@ -576,11 +599,11 @@ impl StakingRewardSeries {
                 let cum = if step == 12 {
                     earned_atoms
                 } else {
-                    filtered
-                        .iter()
-                        .take_while(|(ts, _)| *ts <= cutoff)
-                        .map(|(_, a)| *a)
-                        .fold(0i64, i64::saturating_add)
+                    while cursor < filtered.len() && filtered[cursor].0 <= cutoff {
+                        running_cum = running_cum.saturating_add(filtered[cursor].1);
+                        cursor += 1;
+                    }
+                    running_cum
                 };
                 let ratio = (cum as f64 / earned_atoms as f64).clamp(0.0, 1.0);
                 let curr_y = 108.0 - 96.0 * ratio;
@@ -956,7 +979,17 @@ pub fn parse_op_return_hex(hex_raw: &str) -> Result<Option<Vec<u8>>, String> {
     if !stripped.len().is_multiple_of(2) {
         return Err("OP_RETURN hex must have an even number of hex digits".to_string());
     }
+    let max_bytes = dcroxide_txscript::stdscript::MAX_DATA_CARRIER_SIZE_V0;
     let bytes = stripped.as_bytes();
+    let scan_limit = bytes.len().min(max_bytes * 2 + 2);
+    if !bytes[..scan_limit].iter().all(|b| hex_nibble(*b).is_some()) {
+        return Err("OP_RETURN data must be valid hexadecimal".to_string());
+    }
+    if bytes.len() / 2 > max_bytes {
+        return Err(format!(
+            "OP_RETURN payload exceeds Decred's {max_bytes}-byte standard limit"
+        ));
+    }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     let (pairs, _) = bytes.as_chunks::<2>();
     for pair in pairs {
@@ -967,12 +1000,6 @@ pub fn parse_op_return_hex(hex_raw: &str) -> Result<Option<Vec<u8>>, String> {
             return Err("OP_RETURN data must be valid hexadecimal".to_string());
         };
         out.push((hi << 4) | lo);
-    }
-    if out.len() > dcroxide_txscript::stdscript::MAX_DATA_CARRIER_SIZE_V0 {
-        return Err(format!(
-            "OP_RETURN payload exceeds Decred's {}-byte standard limit",
-            dcroxide_txscript::stdscript::MAX_DATA_CARRIER_SIZE_V0
-        ));
     }
     Ok(Some(out))
 }
@@ -1015,7 +1042,12 @@ pub fn resolve_send_amount(
     explicit_amount: &str,
 ) -> Result<Atoms, String> {
     let from_uri = match uri_amount.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(Atoms::parse_dcr(raw).map_err(str::to_string)?),
+        Some(raw) => {
+            if raw.contains(',') {
+                return Err("invalid numeric amount".to_string());
+            }
+            Some(Atoms::parse_dcr(raw).map_err(str::to_string)?)
+        }
         None => None,
     };
     let from_field = if explicit_amount.trim().is_empty() {
@@ -1181,8 +1213,12 @@ pub struct NetworkPrivacyConfig {
 /// Verification and on-chain anchoring state of a `dcrtime` file/digest timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimestampStatus {
-    /// Confirmed on the Decred blockchain with a locally verified Merkle proof.
+    /// Confirmed on the Decred blockchain with a locally verified Merkle proof
+    /// returned by a live `dcrtime` verification query.
     Anchored,
+    /// Merkle inclusion proof is internally consistent offline, but the claimed
+    /// on-chain anchor transaction has not been verified against `dcrtime` or a node.
+    UnverifiedAnchor,
     /// Accepted by `dcrtime` (either queued for hourly flush or broadcast awaiting confirmations).
     PendingAnchor,
     /// Digest has not been submitted to `dcrtime`.
@@ -1254,25 +1290,48 @@ impl TimestampRecord {
                 } else {
                     "leaves"
                 };
-                (
-                    TimestampStatus::Anchored,
-                    format!(
-                        "Anchored on Decred · {chain_utc} · Merkle proof verified ({} {leaf_word})",
-                        format_with_commas(u64::from(report.num_leaves))
-                    ),
-                    chain_utc,
-                )
+                if report.anchor_verified {
+                    (
+                        TimestampStatus::Anchored,
+                        format!(
+                            "Anchored on Decred · {chain_utc} · Merkle proof verified ({} {leaf_word})",
+                            format_with_commas(u64::from(report.num_leaves))
+                        ),
+                        chain_utc,
+                    )
+                } else {
+                    (
+                        TimestampStatus::UnverifiedAnchor,
+                        format!(
+                            "Merkle proof consistent (anchor not verified on-chain) · claimed {chain_utc} ({} {leaf_word})",
+                            format_with_commas(u64::from(report.num_leaves))
+                        ),
+                        format!("Unverified ({chain_utc})"),
+                    )
+                }
             }
             DcrtimeAnchorState::Confirming {
                 confirmations,
                 min_confirmations,
-            } => (
-                TimestampStatus::PendingAnchor,
-                format!(
-                    "Anchor tx broadcast ({confirmations}/{min_confirmations} confirmations) · Merkle proof verified locally"
-                ),
-                format!("Confirming ({confirmations}/{min_confirmations})"),
-            ),
+            } => {
+                if report.anchor_verified {
+                    (
+                        TimestampStatus::PendingAnchor,
+                        format!(
+                            "Anchor tx broadcast ({confirmations}/{min_confirmations} confirmations) · Merkle proof verified locally"
+                        ),
+                        format!("Confirming ({confirmations}/{min_confirmations})"),
+                    )
+                } else {
+                    (
+                        TimestampStatus::UnverifiedAnchor,
+                        format!(
+                            "Merkle proof consistent (anchor not verified on-chain) · claimed {confirmations}/{min_confirmations} confirmations"
+                        ),
+                        "Unverified (offline)".to_string(),
+                    )
+                }
+            }
             DcrtimeAnchorState::PendingServerFlush => (
                 TimestampStatus::PendingAnchor,
                 if report.server_timestamp > 0 {
@@ -1737,6 +1796,16 @@ mod tests {
         assert!(resolve_send_amount(Some("25.5"), "1.0").is_err());
         assert!(resolve_send_amount(Some("not-a-number"), "1.0").is_err());
         assert!(resolve_send_amount(None, "").is_err());
+        // Reject comma-decimal locale typos and commas inside decred: URI ?amount=
+        assert!(Atoms::parse_dcr("1,2").is_err());
+        assert!(Atoms::parse_dcr("12,34").is_err());
+        assert!(Atoms::parse_dcr("1.2,3").is_err());
+        assert_eq!(
+            Atoms::parse_dcr("1,234.50").unwrap(),
+            Atoms(123_450_000_000)
+        );
+        assert!(resolve_send_amount(Some("1,2"), "").is_err());
+        assert!(resolve_send_amount(Some("1,234"), "").is_err());
     }
 
     #[test]

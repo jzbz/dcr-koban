@@ -158,8 +158,43 @@ fn strict_privacy_mode_blocks_all_optional_external_services() {
     let offline = sess
         .verify_target(valid_proof)
         .expect("offline JSON proof must verify even in Strict Privacy Mode");
-    assert_eq!(offline.status, koban_core::TimestampStatus::Anchored);
+    assert_eq!(
+        offline.status,
+        koban_core::TimestampStatus::UnverifiedAnchor
+    );
     assert!(offline.merkle_verified);
+    assert!(
+        offline.status_detail.contains("not verified on-chain"),
+        "offline proof must warn that on-chain anchor was not verified: {}",
+        offline.status_detail
+    );
+
+    // A fabricated offline proof with an arbitrary txid and self-consistent single-leaf
+    // Merkle root must never be reported as Anchored.
+    let fabricated_proof = r#"{
+        "digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "servertimestamp":1700000000,
+        "flushtimestamp":1700000010,
+        "result":1,
+        "chaininformation":{
+            "chaintimestamp":1700000020,
+            "transaction":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "merkleroot":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "merklepath":{
+                "NumLeaves":1,
+                "Hashes":[[170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170]],
+                "Flags":"AQ=="
+            }
+        }
+    }"#;
+    let fabricated = sess
+        .verify_target(fabricated_proof)
+        .expect("fabricated offline proof evaluates locally");
+    assert_ne!(fabricated.status, koban_core::TimestampStatus::Anchored);
+    assert_eq!(
+        fabricated.status,
+        koban_core::TimestampStatus::UnverifiedAnchor
+    );
 
     let tampered = valid_proof.replace(
         "d7ceb688ac8dcc8e130f038fe6c8968540454b8c933037343fb91a3b39acba46",

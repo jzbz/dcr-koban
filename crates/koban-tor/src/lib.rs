@@ -429,25 +429,33 @@ async fn run_arti_loop(cfg: ArtiLoopConfig, mut shutdown_rx: watch::Receiver<boo
         let _ = tx.try_send(());
     }
 
-    // Serve authenticated SOCKS5 connections until shutdown, capping concurrent tasks.
+    // Serve authenticated SOCKS5 connections until shutdown. Keep pre-auth
+    // handshakes bounded separately so stalled unauthenticated peers cannot
+    // exhaust the authenticated relay permit pool.
+    let handshake_limiter = Arc::new(tokio::sync::Semaphore::new(MAX_SOCKS5_HANDSHAKES));
     let conn_limiter = Arc::new(tokio::sync::Semaphore::new(MAX_SOCKS5_CONCURRENT_CONNS));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => break,
             accepted = listener.accept() => {
                 let Ok((mut stream, _peer)) = accepted else { continue };
-                let Ok(permit) = Arc::clone(&conn_limiter).try_acquire_owned() else {
+                let Ok(hs_permit) = Arc::clone(&handshake_limiter).try_acquire_owned() else {
                     drop(stream);
                     continue;
                 };
+                let relay_limiter = Arc::clone(&conn_limiter);
                 let client = Arc::clone(&tor_client);
                 let secret = Arc::clone(&auth_secret);
                 let iso_flag = Arc::clone(&stream_isolation);
                 tokio::spawn(async move {
-                    let _permit = permit;
-                    let Ok((target_host, target_port)) =
-                        handshake_socks5_client(&mut stream, &secret).await
-                    else {
+                    let handshake_res =
+                        handshake_socks5_client(&mut stream, &secret).await;
+                    drop(hs_permit);
+                    let Ok((target_host, target_port)) = handshake_res else {
+                        return;
+                    };
+                    let Ok(_relay_permit) = relay_limiter.try_acquire_owned() else {
+                        let _ = write_socks5_reply(&mut stream, 0x01).await;
                         return;
                     };
                     // Apply per-stream IsolationToken whenever Tor Stream Isolation is enabled.
@@ -474,9 +482,10 @@ async fn run_arti_loop(cfg: ArtiLoopConfig, mut shutdown_rx: watch::Receiver<boo
     }
 }
 
+const MAX_SOCKS5_HANDSHAKES: usize = 32;
 const MAX_SOCKS5_CONCURRENT_CONNS: usize = 128;
 #[cfg(not(test))]
-const SOCKS5_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const SOCKS5_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 #[cfg(test)]
 const SOCKS5_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
@@ -700,6 +709,45 @@ mod tests {
                 res.expect("handshake_socks5_client must enforce its own timeout before 400ms");
             let err = inner.expect_err("stalled client must fail handshake");
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        });
+    }
+
+    #[test]
+    fn socks5_pre_auth_permits_are_isolated_from_relay_permits() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let handshake_limiter = Arc::new(tokio::sync::Semaphore::new(2));
+            let relay_limiter = Arc::new(tokio::sync::Semaphore::new(1));
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            // Exhaust both pre-auth handshake slots with stalled unauthenticated peers.
+            let _stall1 = TcpStream::connect(addr).await.unwrap();
+            let _stall2 = TcpStream::connect(addr).await.unwrap();
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let hs1 = Arc::clone(&handshake_limiter).try_acquire_owned().unwrap();
+            let hs2 = Arc::clone(&handshake_limiter).try_acquire_owned().unwrap();
+            assert!(Arc::clone(&handshake_limiter).try_acquire_owned().is_err());
+            // Relay pool must still be completely untouched.
+            assert_eq!(relay_limiter.available_permits(), 1);
+
+            let j1 = tokio::spawn(async move {
+                let _ = handshake_socks5_client(&mut s1, "secret").await;
+                drop(hs1);
+            });
+            let j2 = tokio::spawn(async move {
+                let _ = handshake_socks5_client(&mut s2, "secret").await;
+                drop(hs2);
+            });
+            j1.await.unwrap();
+            j2.await.unwrap();
+            assert_eq!(handshake_limiter.available_permits(), 2);
+            assert_eq!(relay_limiter.available_permits(), 1);
         });
     }
 
