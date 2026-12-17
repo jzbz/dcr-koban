@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     dcroxide = {
-      url = "github:jzbz/dcroxide/309da9b90c62f978957f2e75382f3f04ad31acc2";
+      url = "github:jzbz/dcroxide/58cc807ace900b5ef2bc3b724ba009329b9ec677";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -53,8 +53,8 @@
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {
-              "dcroxide-base58-0.1.0" = "sha256-L3ltBWE/p/MMK7+6cwPQiravp8Oswy5amhRHeWBfAks=";
-              "purse-chain-0.1.0" = "sha256-Hi2VsJKBG71x3Sljv1u37aRvZmuyx9et/6b2lmEj1ZQ=";
+              "dcroxide-base58-0.1.0" = "sha256-fvnUHFWnMNqFYby+V3X6EEvRRUvHz9yllaMU64FfQkE=";
+              "purse-chain-0.1.0" = "sha256-eGBmA9udAc81aKPLxf8qcg1dfTVSYw8/F6jBDdscNEk=";
             };
           };
 
