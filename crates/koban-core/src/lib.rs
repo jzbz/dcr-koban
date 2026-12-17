@@ -20,7 +20,8 @@ pub mod wallets;
 pub use bip39::{SeedFormat, entropy_to_bip39_words, validate_and_derive_bip39_seed};
 pub use koban_hw::{
     DerivationPath, HardwareDeviceInfo, HardwareNetwork, HardwareSignTxRequest, HardwareSignedTx,
-    HardwareSigner, HardwareTransportKind, HardwareVendor, enumerate_devices, open_device,
+    HardwareSigner, HardwareTransportKind, HardwareVendor, discover_devices, enumerate_devices,
+    open_device,
 };
 pub use koban_services::dcrtime::{
     DcrtimeAnchorState, DcrtimeDigestReport, HashedTarget, normalize_sha256_hex,

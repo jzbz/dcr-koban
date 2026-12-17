@@ -84,12 +84,26 @@ struct BridgeSession {
 }
 
 /// Enumerates connected Trezor devices via direct USB HID first and also
-/// checks Trezor Bridge (if running) as a secondary transport.
+/// checks Trezor Bridge (if running) as a secondary transport, probing Bridge
+/// features for display in the Launcher scanner.
 #[must_use]
 pub fn enumerate_trezor_devices() -> Vec<HardwareDeviceInfo> {
     let mut found = enumerate_hid_devices();
-    found.extend(enumerate_bridge_devices());
+    found.extend(enumerate_bridge_devices_inner(true));
     found
+}
+
+/// Discovers connected Trezor devices without opening active sessions or
+/// querying firmware features: checks USB HID descriptors first and only
+/// queries Trezor Bridge `/enumerate` (JSON metadata only) when no USB HID
+/// Trezor is found.
+#[must_use]
+pub fn discover_trezor_devices() -> Vec<HardwareDeviceInfo> {
+    let found = enumerate_hid_devices();
+    if !found.is_empty() {
+        return found;
+    }
+    enumerate_bridge_devices_inner(false)
 }
 
 fn validate_bridge_segment<'a>(label: &str, seg: &'a str) -> Result<&'a str, String> {
@@ -105,7 +119,7 @@ fn validate_bridge_segment<'a>(label: &str, seg: &'a str) -> Result<&'a str, Str
     Ok(seg)
 }
 
-fn enumerate_bridge_devices() -> Vec<HardwareDeviceInfo> {
+fn enumerate_bridge_devices_inner(probe_features: bool) -> Vec<HardwareDeviceInfo> {
     let Ok(body) = bridge_post("/enumerate", "") else {
         return Vec::new();
     };
@@ -129,7 +143,8 @@ fn enumerate_bridge_devices() -> Vec<HardwareDeviceInfo> {
                 firmware_version: String::new(),
                 initialized: true,
             };
-            if let Ok(mut session) = TrezorTransport::open_bridge(&d.path)
+            if probe_features
+                && let Ok(mut session) = TrezorTransport::open_bridge(&d.path)
                 && let Ok(feat) = query_features(&mut session)
             {
                 apply_features(&mut info, &feat);
@@ -421,11 +436,11 @@ fn query_compressed_pubkey(
     if msg_type != MSG_PUBLIC_KEY {
         return Err(format!("Unexpected Trezor pubkey response type {msg_type}"));
     }
-    let node = pb_find_bytes(&resp, 1)
+    let node = pb_find_bytes_ref(&resp, 1)
         .ok_or_else(|| "Trezor PublicKey missing HDNodeType field".to_string())?;
-    let pk = pb_find_bytes(&node, 6)
+    let pk = pb_find_bytes_ref(node, 6)
         .ok_or_else(|| "Trezor HDNodeType missing public_key field".to_string())?;
-    compress_secp256k1_pubkey(&pk)
+    compress_secp256k1_pubkey(pk)
 }
 
 #[derive(Debug, Default)]
@@ -438,19 +453,48 @@ struct ParsedFeatures {
     initialized: bool,
 }
 
+fn parse_features(resp: &[u8]) -> ParsedFeatures {
+    let mut model = None;
+    let mut label = None;
+    let mut major = None;
+    let mut minor = None;
+    let mut patch = None;
+    let mut initialized = None;
+    for (field, val) in pb_iter(resp) {
+        match (field, val) {
+            (2, PbValue::Varint(n)) if major.is_none() => major = Some(n),
+            (3, PbValue::Varint(n)) if minor.is_none() => minor = Some(n),
+            (4, PbValue::Varint(n)) if patch.is_none() => patch = Some(n),
+            (10, PbValue::Bytes(b)) if label.is_none() => {
+                if let Ok(s) = std::str::from_utf8(b) {
+                    label = Some(s.to_owned());
+                }
+            }
+            (12, PbValue::Varint(n)) if initialized.is_none() => initialized = Some(n != 0),
+            (21, PbValue::Bytes(b)) if model.is_none() => {
+                if let Ok(s) = std::str::from_utf8(b) {
+                    model = Some(s.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    ParsedFeatures {
+        model,
+        label,
+        major: major.unwrap_or(0),
+        minor: minor.unwrap_or(0),
+        patch: patch.unwrap_or(0),
+        initialized: initialized.unwrap_or(true),
+    }
+}
+
 fn query_features(t: &mut TrezorTransport) -> Result<ParsedFeatures, String> {
     let (msg_type, resp) = call_handling_prompts(t, MSG_INITIALIZE, &[])?;
     if msg_type != MSG_FEATURES {
         return Err(format!("Expected Trezor Features (17), got {msg_type}"));
     }
-    Ok(ParsedFeatures {
-        model: pb_find_string(&resp, 21),
-        label: pb_find_string(&resp, 10),
-        major: pb_find_varint(&resp, 2).unwrap_or(0),
-        minor: pb_find_varint(&resp, 3).unwrap_or(0),
-        patch: pb_find_varint(&resp, 4).unwrap_or(0),
-        initialized: pb_find_varint(&resp, 12).unwrap_or(1) != 0,
-    })
+    Ok(parse_features(&resp))
 }
 
 fn apply_features(info: &mut HardwareDeviceInfo, feat: &ParsedFeatures) {
@@ -476,22 +520,49 @@ fn parse_public_key_xpub(network: HardwareNetwork, resp: &[u8]) -> Result<String
         HardwareNetwork::Testnet3 => "tpub",
         HardwareNetwork::Simnet => "spub",
     };
-    if let Some(xpub) = pb_find_string(resp, 2)
+    let mut xpub_opt: Option<&str> = None;
+    let mut node_opt: Option<&[u8]> = None;
+    for (field, val) in pb_iter(resp) {
+        match (field, val) {
+            (1, PbValue::Bytes(b)) if node_opt.is_none() => node_opt = Some(b),
+            (2, PbValue::Bytes(b)) if xpub_opt.is_none() => {
+                if let Ok(s) = std::str::from_utf8(b) {
+                    xpub_opt = Some(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(xpub) = xpub_opt
         && xpub.starts_with(expected_prefix)
     {
-        return Ok(xpub);
+        return Ok(xpub.to_owned());
     }
-    let node = pb_find_bytes(resp, 1)
-        .ok_or_else(|| "Trezor PublicKey missing both xpub and HDNodeType".to_string())?;
-    let depth = pb_find_varint(&node, 1).unwrap_or(3) as u8;
-    let fp = (pb_find_varint(&node, 2).unwrap_or(0) as u32).to_be_bytes();
-    let child_num = pb_find_varint(&node, 3).unwrap_or(0) as u32;
-    let chain_code = pb_find_bytes(&node, 4)
-        .ok_or_else(|| "Trezor HDNodeType missing chain_code".to_string())?;
-    let pubkey = pb_find_bytes(&node, 6)
-        .ok_or_else(|| "Trezor HDNodeType missing public_key".to_string())?;
-    let compressed = compress_secp256k1_pubkey(&pubkey)?;
-    encode_decred_xpub(network, depth, fp, child_num, &chain_code, &compressed)
+    let node =
+        node_opt.ok_or_else(|| "Trezor PublicKey missing both xpub and HDNodeType".to_string())?;
+    let mut depth_opt = None;
+    let mut fp_opt = None;
+    let mut child_opt = None;
+    let mut chain_code_opt: Option<&[u8]> = None;
+    let mut pubkey_opt: Option<&[u8]> = None;
+    for (field, val) in pb_iter(node) {
+        match (field, val) {
+            (1, PbValue::Varint(n)) if depth_opt.is_none() => depth_opt = Some(n as u8),
+            (2, PbValue::Varint(n)) if fp_opt.is_none() => fp_opt = Some((n as u32).to_be_bytes()),
+            (3, PbValue::Varint(n)) if child_opt.is_none() => child_opt = Some(n as u32),
+            (4, PbValue::Bytes(b)) if chain_code_opt.is_none() => chain_code_opt = Some(b),
+            (6, PbValue::Bytes(b)) if pubkey_opt.is_none() => pubkey_opt = Some(b),
+            _ => {}
+        }
+    }
+    let depth = depth_opt.unwrap_or(3);
+    let fp = fp_opt.unwrap_or([0u8; 4]);
+    let child_num = child_opt.unwrap_or(0);
+    let chain_code =
+        chain_code_opt.ok_or_else(|| "Trezor HDNodeType missing chain_code".to_string())?;
+    let pubkey = pubkey_opt.ok_or_else(|| "Trezor HDNodeType missing public_key".to_string())?;
+    let compressed = compress_secp256k1_pubkey(pubkey)?;
+    encode_decred_xpub(network, depth, fp, child_num, chain_code, &compressed)
 }
 
 #[derive(Debug, Default)]
@@ -507,25 +578,64 @@ struct ParsedTxRequest {
 }
 
 fn parse_tx_request(resp: &[u8]) -> ParsedTxRequest {
-    let mut out = ParsedTxRequest {
-        request_type: pb_find_varint(resp, 1).unwrap_or(REQ_TXFINISHED),
-        ..ParsedTxRequest::default()
-    };
-    if let Some(details) = pb_find_bytes(resp, 2) {
-        out.request_index = pb_find_varint(&details, 1)
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(usize::MAX);
-        out.tx_hash = pb_find_bytes(&details, 2);
-        out.extra_data_len = pb_find_varint(&details, 3).unwrap_or(0);
-        out.extra_data_offset = pb_find_varint(&details, 4).unwrap_or(0);
-    }
-    if let Some(ser) = pb_find_bytes(resp, 3) {
-        out.signature_index = pb_find_varint(&ser, 1).and_then(|v| usize::try_from(v).ok());
-        out.signature = pb_find_bytes(&ser, 2);
-        if let Some(chunk) = pb_find_bytes(&ser, 3) {
-            out.serialized_tx = chunk;
+    let mut request_type_opt = None;
+    let mut details_opt: Option<&[u8]> = None;
+    let mut ser_opt: Option<&[u8]> = None;
+    for (field, val) in pb_iter(resp) {
+        match (field, val) {
+            (1, PbValue::Varint(n)) if request_type_opt.is_none() => request_type_opt = Some(n),
+            (2, PbValue::Bytes(b)) if details_opt.is_none() => details_opt = Some(b),
+            (3, PbValue::Bytes(b)) if ser_opt.is_none() => ser_opt = Some(b),
+            _ => {}
         }
     }
+
+    let mut out = ParsedTxRequest {
+        request_type: request_type_opt.unwrap_or(REQ_TXFINISHED),
+        ..ParsedTxRequest::default()
+    };
+
+    if let Some(details) = details_opt {
+        let mut req_idx_opt = None;
+        let mut tx_hash_opt: Option<&[u8]> = None;
+        let mut extra_len_opt = None;
+        let mut extra_off_opt = None;
+        for (field, val) in pb_iter(details) {
+            match (field, val) {
+                (1, PbValue::Varint(n)) if req_idx_opt.is_none() => req_idx_opt = Some(n),
+                (2, PbValue::Bytes(b)) if tx_hash_opt.is_none() => tx_hash_opt = Some(b),
+                (3, PbValue::Varint(n)) if extra_len_opt.is_none() => extra_len_opt = Some(n),
+                (4, PbValue::Varint(n)) if extra_off_opt.is_none() => extra_off_opt = Some(n),
+                _ => {}
+            }
+        }
+        out.request_index = req_idx_opt
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(usize::MAX);
+        out.tx_hash = tx_hash_opt.map(ToOwned::to_owned);
+        out.extra_data_len = extra_len_opt.unwrap_or(0);
+        out.extra_data_offset = extra_off_opt.unwrap_or(0);
+    }
+
+    if let Some(ser) = ser_opt {
+        let mut sig_idx_opt = None;
+        let mut sig_opt: Option<&[u8]> = None;
+        let mut chunk_opt: Option<&[u8]> = None;
+        for (field, val) in pb_iter(ser) {
+            match (field, val) {
+                (1, PbValue::Varint(n)) if sig_idx_opt.is_none() => sig_idx_opt = Some(n),
+                (2, PbValue::Bytes(b)) if sig_opt.is_none() => sig_opt = Some(b),
+                (3, PbValue::Bytes(b)) if chunk_opt.is_none() => chunk_opt = Some(b),
+                _ => {}
+            }
+        }
+        out.signature_index = sig_idx_opt.and_then(|v| usize::try_from(v).ok());
+        out.signature = sig_opt.map(ToOwned::to_owned);
+        if let Some(chunk) = chunk_opt {
+            out.serialized_tx = chunk.to_owned();
+        }
+    }
+
     out
 }
 
@@ -956,79 +1066,86 @@ enum PbValue<'a> {
     Bytes(&'a [u8]),
 }
 
-fn pb_iter(data: &[u8]) -> Vec<(u32, PbValue<'_>)> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let Some(tag) = pb_read_varint(data, &mut pos) else {
-            break;
-        };
-        let field = (tag >> 3) as u32;
-        let wire = (tag & 0x07) as u8;
-        match wire {
-            0 => {
-                if let Some(v) = pb_read_varint(data, &mut pos) {
-                    out.push((field, PbValue::Varint(v)));
-                } else {
-                    break;
-                }
-            }
-            1 => {
-                if let Some(end) = pos.checked_add(8)
-                    && end <= data.len()
-                {
-                    pos = end;
-                } else {
-                    break;
-                }
-            }
-            2 => {
-                let Some(len) = pb_read_varint(data, &mut pos) else {
-                    break;
-                };
-                let Ok(len) = usize::try_from(len) else {
-                    break;
-                };
-                if let Some(end) = pos.checked_add(len)
-                    && end <= data.len()
-                {
-                    out.push((field, PbValue::Bytes(&data[pos..end])));
-                    pos = end;
-                } else {
-                    break;
-                }
-            }
-            5 => {
-                if let Some(end) = pos.checked_add(4)
-                    && end <= data.len()
-                {
-                    pos = end;
-                } else {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-    out
+struct PbIter<'a> {
+    data: &'a [u8],
+    pos: usize,
 }
 
+impl<'a> Iterator for PbIter<'a> {
+    type Item = (u32, PbValue<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.pos < self.data.len() {
+            let tag = pb_read_varint(self.data, &mut self.pos)?;
+            let field = (tag >> 3) as u32;
+            let wire = (tag & 0x07) as u8;
+            match wire {
+                0 => {
+                    let v = pb_read_varint(self.data, &mut self.pos)?;
+                    return Some((field, PbValue::Varint(v)));
+                }
+                1 => {
+                    let end = self.pos.checked_add(8)?;
+                    if end > self.data.len() {
+                        self.pos = self.data.len();
+                        return None;
+                    }
+                    self.pos = end;
+                }
+                2 => {
+                    let len = usize::try_from(pb_read_varint(self.data, &mut self.pos)?).ok()?;
+                    let end = self.pos.checked_add(len)?;
+                    if end > self.data.len() {
+                        self.pos = self.data.len();
+                        return None;
+                    }
+                    let slice = &self.data[self.pos..end];
+                    self.pos = end;
+                    return Some((field, PbValue::Bytes(slice)));
+                }
+                5 => {
+                    let end = self.pos.checked_add(4)?;
+                    if end > self.data.len() {
+                        self.pos = self.data.len();
+                        return None;
+                    }
+                    self.pos = end;
+                }
+                _ => {
+                    self.pos = self.data.len();
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
+fn pb_iter(data: &[u8]) -> PbIter<'_> {
+    PbIter { data, pos: 0 }
+}
+
+#[cfg(test)]
 fn pb_find_varint(data: &[u8], field: u32) -> Option<u64> {
-    pb_iter(data).into_iter().find_map(|(f, v)| match (f, v) {
+    pb_iter(data).find_map(|(f, v)| match (f, v) {
         (f, PbValue::Varint(n)) if f == field => Some(n),
         _ => None,
     })
 }
 
-fn pb_find_bytes(data: &[u8], field: u32) -> Option<Vec<u8>> {
-    pb_iter(data).into_iter().find_map(|(f, v)| match (f, v) {
-        (f, PbValue::Bytes(b)) if f == field => Some(b.to_vec()),
+fn pb_find_bytes_ref(data: &[u8], field: u32) -> Option<&[u8]> {
+    pb_iter(data).find_map(|(f, v)| match (f, v) {
+        (f, PbValue::Bytes(b)) if f == field => Some(b),
         _ => None,
     })
 }
 
+fn pb_find_bytes(data: &[u8], field: u32) -> Option<Vec<u8>> {
+    pb_find_bytes_ref(data, field).map(ToOwned::to_owned)
+}
+
 fn pb_find_string(data: &[u8], field: u32) -> Option<String> {
-    pb_find_bytes(data, field).and_then(|b| String::from_utf8(b).ok())
+    pb_find_bytes_ref(data, field).and_then(|b| std::str::from_utf8(b).ok().map(str::to_owned))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1101,8 +1218,44 @@ mod tests {
         let crafted = [
             0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0xaa,
         ];
-        let fields = pb_iter(&crafted);
-        assert!(fields.is_empty());
+        assert!(pb_iter(&crafted).next().is_none());
+    }
+
+    #[test]
+    fn single_pass_decoders_preserve_first_occurrence_and_parse_features() {
+        let mut features_raw = Vec::new();
+        pb_write_varint(&mut features_raw, 2, 2);
+        pb_write_varint(&mut features_raw, 2, 99);
+        pb_write_varint(&mut features_raw, 3, 8);
+        pb_write_varint(&mut features_raw, 4, 1);
+        pb_write_string(&mut features_raw, 10, "Primary");
+        pb_write_string(&mut features_raw, 10, "Duplicate");
+        pb_write_varint(&mut features_raw, 12, 0);
+        pb_write_varint(&mut features_raw, 12, 1);
+        pb_write_string(&mut features_raw, 21, "Safe 5");
+        pb_write_string(&mut features_raw, 21, "Ignored");
+
+        let feat = parse_features(&features_raw);
+        assert_eq!(feat.major, 2);
+        assert_eq!(feat.minor, 8);
+        assert_eq!(feat.patch, 1);
+        assert_eq!(feat.label.as_deref(), Some("Primary"));
+        assert!(!feat.initialized);
+        assert_eq!(feat.model.as_deref(), Some("Safe 5"));
+
+        // Duplicate TxRequest fields must retain first occurrence.
+        let mut det1 = Vec::new();
+        pb_write_varint(&mut det1, 1, 1);
+        let mut det2 = Vec::new();
+        pb_write_varint(&mut det2, 1, 9);
+        let mut tx_req = Vec::new();
+        pb_write_varint(&mut tx_req, 1, REQ_TXINPUT);
+        pb_write_varint(&mut tx_req, 1, REQ_TXOUTPUT);
+        pb_write_bytes(&mut tx_req, 2, &det1);
+        pb_write_bytes(&mut tx_req, 2, &det2);
+        let parsed = parse_tx_request(&tx_req);
+        assert_eq!(parsed.request_type, REQ_TXINPUT);
+        assert_eq!(parsed.request_index, 1);
     }
 
     #[test]

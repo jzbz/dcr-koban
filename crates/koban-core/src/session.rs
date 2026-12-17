@@ -2519,7 +2519,7 @@ impl PurseSession {
     }
 
     /// Authors an unsigned preview transaction via `Wallet::new_unsigned_transaction`
-    /// to verify inputs and calculate the exact fee before user confirmation.
+    /// to verify inputs and calculate the estimated fee before user confirmation.
     ///
     /// Supports `decred:<addr>?amount=<dcr>&op_return=<hex>` payment URIs.
     ///
@@ -2745,28 +2745,11 @@ impl PurseSession {
         let (acct_idx, acct_name) = self.resolve_spend_account(source_account)?;
         let change_acct = self.default_change_account(acct_idx);
         let ctx = Ctx::background();
-        let mut rng = ProcessRandom;
-        let mut placeholder_change = StaticScriptChangeSource::p2pkh_placeholder();
-        let hash = match self.wallet.new_unsigned_transaction(
-            &outputs,
-            relay_fee,
-            acct_idx,
-            1,
-            OutputSelectionAlgorithm::Default,
-            Some(&mut placeholder_change),
-            None,
-            &mut rng,
-        ) {
-            Ok(_) => self
-                .wallet
-                .send_outputs(&ctx, &outputs, acct_idx, change_acct, 1)
-                .map_err(|err| {
-                    if err.is_kind(PurseErrorKind::InsufficientBalance) {
-                        self.diagnose_insufficient_balance(acct_idx, &acct_name, Some(amount), None)
-                    } else {
-                        format!("Send failed: {}", sanitize_wallet_error(&err.to_string()))
-                    }
-                })?,
+        let hash = match self
+            .wallet
+            .send_outputs(&ctx, &outputs, acct_idx, change_acct, 1)
+        {
+            Ok(h) => h,
             Err(err) if err.is_kind(PurseErrorKind::InsufficientBalance) => {
                 match self.try_author_sweep(acct_idx, version, pk_script, &op_return_only) {
                     Ok((mut sweep, max_val)) if max_val > 0 && amount.0 <= max_val => {
@@ -2848,7 +2831,7 @@ impl PurseSession {
             }
             Err(err) => {
                 return Err(format!(
-                    "Cannot build transaction: {}",
+                    "Send failed: {}",
                     sanitize_wallet_error(&err.to_string())
                 ));
             }
@@ -3048,8 +3031,10 @@ impl PurseSession {
             None,
             &mut rng,
         ) {
-            Ok(dry) => {
+            Ok(mut dry) => {
                 if dry.change_index >= 0 {
+                    let chg_idx = usize::try_from(dry.change_index)
+                        .map_err(|_| "Invalid change output index".to_string())?;
                     let change_addr =
                         self.wallet
                             .new_change_address(&ctx, change_acct)
@@ -3060,24 +3045,34 @@ impl PurseSession {
                                 )
                             })?;
                     let (chg_ver, chg_script) = change_addr.payment_script();
-                    let mut real_change = StaticScriptChangeSource::new(chg_script, chg_ver);
-                    self.wallet
-                        .new_unsigned_transaction(
-                            &outputs,
-                            relay_fee,
-                            acct_idx,
-                            1,
-                            OutputSelectionAlgorithm::Default,
-                            Some(&mut real_change),
-                            None,
-                            &mut rng,
-                        )
-                        .map_err(|err| {
-                            format!(
-                                "Cannot build unsigned transaction: {}",
-                                sanitize_wallet_error(&err.to_string())
+                    let matches_placeholder = dry.tx.tx_out.get(chg_idx).is_some_and(|out| {
+                        out.pk_script.len() == chg_script.len() && out.version == chg_ver
+                    });
+                    if matches_placeholder {
+                        let out = &mut dry.tx.tx_out[chg_idx];
+                        out.pk_script = chg_script;
+                        out.version = chg_ver;
+                        dry
+                    } else {
+                        let mut real_change = StaticScriptChangeSource::new(chg_script, chg_ver);
+                        self.wallet
+                            .new_unsigned_transaction(
+                                &outputs,
+                                relay_fee,
+                                acct_idx,
+                                1,
+                                OutputSelectionAlgorithm::Default,
+                                Some(&mut real_change),
+                                None,
+                                &mut rng,
                             )
-                        })?
+                            .map_err(|err| {
+                                format!(
+                                    "Cannot build unsigned transaction: {}",
+                                    sanitize_wallet_error(&err.to_string())
+                                )
+                            })?
+                    }
                 } else {
                     dry
                 }
@@ -7012,6 +7007,59 @@ mod tests {
                 .starts_with("timestamps.json.corrupt-")
         });
         assert!(has_backup, "corrupt timestamps.json must be preserved");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_pass_send_preserves_change_cursor_on_insufficient_balance_and_patches_hw_change() {
+        let (dir, session, _backend, _mixed_acct, unmixed_acct) =
+            setup_consolidation_test_wallet("single-pass-send");
+        let _ops = mine_test_credits(&session, &[(unmixed_acct, 0, 100_000_000)]);
+
+        let recip = session
+            .wallet
+            .address_at_idx(0, 0, 8)
+            .expect("derive recipient")
+            .to_string();
+
+        // 1. A failed InsufficientBalance software send must not advance the internal change cursor.
+        let expected_first_change = session
+            .wallet
+            .address_at_idx(unmixed_acct, 1, 0)
+            .expect("derive internal index 0")
+            .to_string();
+        let err = session
+            .send_dcr_from_account(&recip, "5.0", "", Some(unmixed_acct))
+            .unwrap_err();
+        assert!(
+            err.contains("Insufficient") || err.contains("balance"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Hardware send with change derives that exact first change address (index 0)
+        //    and patches the placeholder script in-place without a second authoring pass.
+        let (hw_tx, hw_req, _, _) = session
+            .build_hardware_sign_request_from_account(&recip, "0.4", "", Some(unmixed_acct))
+            .expect("hardware send with change should succeed");
+        assert_eq!(hw_tx.tx_out.len(), 2);
+        let change_out = hw_req
+            .outputs
+            .iter()
+            .find(|o| o.change_derivation.is_some())
+            .expect("expected hardware change output with derivation path");
+        assert_eq!(
+            change_out.address.as_deref(),
+            Some(expected_first_change.as_str()),
+            "failed send must not burn internal change index 0, and hw change must patch real script"
+        );
+        let placeholder_pkh = [0u8; 20];
+        assert_ne!(
+            extract_pub_key_hash_v0(&change_out.script_pk),
+            Some(&placeholder_pkh[..]),
+            "placeholder all-zero P2PKH must be replaced by derived change script"
+        );
+
+        drop(session);
         let _ = fs::remove_dir_all(&dir);
     }
 }

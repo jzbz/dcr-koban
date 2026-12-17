@@ -50,12 +50,27 @@ const INS_GET_WALLET_PUBLIC_KEY: u8 = 0x02;
 const INS_SIGN_TRANSACTION: u8 = 0x04;
 const INS_SIGN_MESSAGE: u8 = 0x08;
 
-/// Enumerates connected Ledger USB HID devices and optional Speculos TCP emulator.
+/// Enumerates connected Ledger USB HID devices and optional Speculos TCP emulator,
+/// probing each device's Decred BOLOS app version for display in the Launcher scanner.
 #[must_use]
 pub fn enumerate_ledger_devices() -> Vec<HardwareDeviceInfo> {
+    enumerate_ledger_devices_inner(true, std::env::var(LEDGER_SPECULOS_ENV).ok().as_deref())
+}
+
+/// Discovers connected Ledger USB HID devices and optional Speculos TCP emulator
+/// without opening transport handles or sending `INS_GET_APP_CONFIGURATION`.
+#[must_use]
+pub fn discover_ledger_devices() -> Vec<HardwareDeviceInfo> {
+    enumerate_ledger_devices_inner(false, std::env::var(LEDGER_SPECULOS_ENV).ok().as_deref())
+}
+
+fn enumerate_ledger_devices_inner(
+    probe_version: bool,
+    speculos_addr: Option<&str>,
+) -> Vec<HardwareDeviceInfo> {
     let mut out = Vec::new();
 
-    if let Ok(addr) = std::env::var(LEDGER_SPECULOS_ENV) {
+    if let Some(addr) = speculos_addr {
         let trimmed = addr.trim();
         if !trimmed.is_empty() {
             let mut info = HardwareDeviceInfo {
@@ -67,7 +82,8 @@ pub fn enumerate_ledger_devices() -> Vec<HardwareDeviceInfo> {
                 firmware_version: String::new(),
                 initialized: true,
             };
-            if let Ok(mut tr) = LedgerTransport::open_speculos(trimmed)
+            if probe_version
+                && let Ok(mut tr) = LedgerTransport::open_speculos(trimmed)
                 && let Ok(ver) = query_app_version(&mut tr)
             {
                 info.firmware_version = ver;
@@ -103,7 +119,8 @@ pub fn enumerate_ledger_devices() -> Vec<HardwareDeviceInfo> {
                 firmware_version: String::new(),
                 initialized: true,
             };
-            if let Ok(mut tr) = LedgerTransport::open_hid(&path)
+            if probe_version
+                && let Ok(mut tr) = LedgerTransport::open_hid(&path)
                 && let Ok(ver) = query_app_version(&mut tr)
             {
                 info.firmware_version = ver;
@@ -680,5 +697,26 @@ mod tests {
         assert_eq!(parsed.compressed_pubkey[0], 0x03);
         assert_eq!(parsed.address, "DsTestAddr123456");
         assert_eq!(parsed.chain_code, Some([0xAB; 32]));
+    }
+
+    #[test]
+    fn ledger_discovery_without_probe_does_not_open_speculos_socket() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let devices = enumerate_ledger_devices_inner(false, Some(&addr.to_string()));
+        if listener.accept().is_ok() {
+            accepted.store(true, Ordering::SeqCst);
+        }
+        assert!(
+            !accepted.load(Ordering::SeqCst),
+            "descriptor-only Ledger discovery must not connect to Speculos TCP"
+        );
+        assert!(devices.iter().any(|d| d.id == format!("speculos:{addr}")));
     }
 }

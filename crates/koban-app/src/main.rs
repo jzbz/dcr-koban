@@ -11,10 +11,12 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,15 +24,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crossbeam_channel::{Sender, bounded};
 use koban_core::{
     AccountRole, AppSettings, BlockExplorer, CompletedPoliteiaVote, DcrtimeAnchorState,
-    DcrtimeDigestReport, GeneratedSeed, HardwareDeviceInfo, HardwareSigner, HashedTarget,
-    MixEpochStage, MockWalletEngine, NetworkKind, PoliteiaProposal, ProposalStatus, PurseSession,
-    SeedFormat, SendPreview, SyncBackendMode, ThemeMode, TicketStatus, TimestampRecord,
-    TimestampStatus, TorMode, TxKind, UtxoConsolidationMode, VoteChoice, WalletEntry,
-    WalletRegistry, WalletSnapshot, build_receive_payment_uri, enumerate_devices,
-    fetch_dcr_usd_cents, format_byte_size, format_transactions_csv, format_with_commas,
-    normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
-    resolve_target_digest, short_hex_id, timestamp_digests, try_read_proof_json_input,
-    verify_digests,
+    DcrtimeDigestReport, GeneratedSeed, HardwareDeviceInfo, HardwareSigner, HardwareVendor,
+    HashedTarget, MixEpochStage, MockWalletEngine, NetworkKind, PoliteiaProposal, ProposalStatus,
+    PurseSession, SeedFormat, SendPreview, SyncBackendMode, ThemeMode, TicketStatus,
+    TimestampRecord, TimestampStatus, TorMode, TxKind, UtxoConsolidationMode, VoteChoice,
+    WalletEntry, WalletRegistry, WalletSnapshot, build_receive_payment_uri, discover_devices,
+    encode_hex_lower, enumerate_devices, fetch_dcr_usd_cents, format_byte_size,
+    format_transactions_csv, format_with_commas, normalize_sha256_hex, open_device,
+    parse_birthday_input, parse_decred_uri, resolve_target_digest, short_hex_id, timestamp_digests,
+    try_read_proof_json_input, verify_digests,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
@@ -580,38 +582,289 @@ impl AppState {
     }
 }
 
-fn startup_payment_uri_from_args<I: IntoIterator<Item = String>>(args: I) -> Option<String> {
-    args.into_iter().skip(1).find(|arg| {
-        arg.trim()
+fn is_decred_payment_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.contains('\r')
+        && !trimmed.contains('\n')
+        && trimmed
             .as_bytes()
             .get(..7)
             .is_some_and(|p| p.eq_ignore_ascii_case(b"decred:"))
-    })
 }
 
-fn apply_pending_payment_uri(ui: &MainWindow, state: &mut AppState) -> bool {
-    let Some(raw_uri) = state.pending_payment_uri.take() else {
+fn startup_payment_uri_from_args<I: IntoIterator<Item = String>>(args: I) -> Option<String> {
+    args.into_iter()
+        .skip(1)
+        .find(|arg| is_decred_payment_uri(arg))
+}
+
+trait SendComposerTarget {
+    fn set_recipient(&mut self, value: String);
+    fn set_amount(&mut self, value: String);
+    fn set_op_return(&mut self, value: String);
+    fn set_tx_sub_mode(&mut self, mode: i32);
+    fn set_active_route(&mut self, route: i32);
+    fn toast(&mut self, message: &str, is_error: bool);
+}
+
+impl SendComposerTarget for MainWindow {
+    fn set_recipient(&mut self, value: String) {
+        MainWindow::set_send_recipient_input(self, value.into());
+    }
+
+    fn set_amount(&mut self, value: String) {
+        MainWindow::set_send_amount_input(self, value.into());
+    }
+
+    fn set_op_return(&mut self, value: String) {
+        MainWindow::set_send_op_return_input(self, value.into());
+    }
+
+    fn set_tx_sub_mode(&mut self, mode: i32) {
+        MainWindow::set_tx_sub_mode(self, mode);
+    }
+
+    fn set_active_route(&mut self, route: i32) {
+        MainWindow::set_active_route(self, route);
+    }
+
+    fn toast(&mut self, message: &str, is_error: bool) {
+        show_toast(self, message, is_error);
+    }
+}
+
+fn apply_payment_uri_to_composer<T: SendComposerTarget>(
+    target: &mut T,
+    raw_uri: &str,
+    toast_msg: &str,
+) {
+    let parsed = parse_decred_uri(raw_uri);
+    target.set_recipient(parsed.address);
+    target.set_amount(parsed.amount.unwrap_or_default());
+    target.set_op_return(parsed.op_return_hex.unwrap_or_default());
+    target.set_tx_sub_mode(1);
+    target.set_active_route(1);
+    target.toast(toast_msg, false);
+}
+
+fn take_and_apply_pending_payment_uri<T: SendComposerTarget>(
+    target: &mut T,
+    pending_uri: &mut Option<String>,
+) -> bool {
+    let Some(raw_uri) = pending_uri.take() else {
         return false;
     };
-    let parsed = parse_decred_uri(&raw_uri);
-    ui.set_send_recipient_input(parsed.address.into());
-    ui.set_send_amount_input(parsed.amount.unwrap_or_default().into());
-    ui.set_send_op_return_input(parsed.op_return_hex.unwrap_or_default().into());
-    ui.set_tx_sub_mode(1);
-    ui.set_active_route(1);
-    show_toast(
-        ui,
+    apply_payment_uri_to_composer(
+        target,
+        &raw_uri,
         "Loaded decred: payment URI — review details before sending",
-        false,
     );
     true
 }
 
+fn apply_pending_payment_uri(ui: &MainWindow, state: &mut AppState) -> bool {
+    // `MainWindow` is a cheap `Rc`-backed Slint handle clone.
+    let mut handle = ui.clone_strong();
+    take_and_apply_pending_payment_uri(&mut handle, &mut state.pending_payment_uri)
+}
+
+const URI_IPC_COOKIE_FILE: &str = "uri-ipc.cookie";
+const URI_IPC_MAX_BYTES: u64 = 4096;
+const URI_IPC_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_uri_ipc_cookie(contents: &str) -> Option<(u16, String)> {
+    let line = contents.lines().next()?.trim();
+    let (port_str, token) = line.split_once(' ')?;
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 || token.len() < 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((port, token.to_string()))
+}
+
+fn write_private_cookie(path: &Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("cookie.tmp");
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path)
+}
+
+/// Attempts to forward a `decred:` payment URI to an already-running Decred Koban
+/// instance listening on localhost via its authenticated cookie file.
+fn try_forward_payment_uri(data_dir: &Path, uri: &str) -> bool {
+    if !is_decred_payment_uri(uri) || uri.len() > (URI_IPC_MAX_BYTES as usize).saturating_sub(128) {
+        return false;
+    }
+    let cookie_path = data_dir.join(URI_IPC_COOKIE_FILE);
+    let Ok(cookie) = fs::read_to_string(&cookie_path) else {
+        return false;
+    };
+    let Some((port, token)) = parse_uri_ipc_cookie(&cookie) else {
+        return false;
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, URI_IPC_TIMEOUT) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(URI_IPC_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(URI_IPC_TIMEOUT));
+    let payload = format!("{token} {}\n", uri.trim());
+    if stream.write_all(payload.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut reply = [0u8; 16];
+    let Ok(n) = stream.read(&mut reply) else {
+        return false;
+    };
+    &reply[..n] == b"OK\n"
+}
+
+struct PaymentUriIpcGuard {
+    cookie_path: PathBuf,
+    cookie_contents: String,
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl PaymentUriIpcGuard {
+    fn start<F>(data_dir: &Path, on_uri: F) -> Option<Self>
+    where
+        F: Fn(String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).ok()?;
+        let port = listener.local_addr().ok()?.port();
+        let seed = GeneratedSeed::generate().ok()?;
+        let token = encode_hex_lower(&seed.bytes.as_bytes()[..32]);
+        let cookie_contents = format!("{port} {token}\n");
+        let cookie_path = data_dir.join(URI_IPC_COOKIE_FILE);
+        write_private_cookie(&cookie_path, &cookie_contents).ok()?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let token_bytes = token.into_bytes();
+        let on_uri = Arc::new(on_uri);
+        let _ = thread::Builder::new()
+            .name("koban-uri-ipc".to_string())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if shutdown_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = incoming else {
+                        continue;
+                    };
+                    let _ = stream.set_read_timeout(Some(URI_IPC_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(URI_IPC_TIMEOUT));
+                    let mut buf = Vec::new();
+                    let read_res = (&mut stream)
+                        .take(URI_IPC_MAX_BYTES + 1)
+                        .read_to_end(&mut buf);
+                    if read_res.is_err() || buf.len() > URI_IPC_MAX_BYTES as usize || buf.is_empty()
+                    {
+                        let _ = stream.write_all(b"ERR\n");
+                        continue;
+                    }
+                    let Ok(text) = std::str::from_utf8(&buf) else {
+                        let _ = stream.write_all(b"ERR\n");
+                        continue;
+                    };
+                    let Some(line) = text.lines().next() else {
+                        let _ = stream.write_all(b"ERR\n");
+                        continue;
+                    };
+                    let Some((rx_token, rx_uri)) = line.split_once(' ') else {
+                        let _ = stream.write_all(b"ERR\n");
+                        continue;
+                    };
+                    if !constant_time_eq(rx_token.as_bytes(), &token_bytes)
+                        || !is_decred_payment_uri(rx_uri)
+                    {
+                        let _ = stream.write_all(b"ERR\n");
+                        continue;
+                    }
+                    on_uri(rx_uri.trim().to_string());
+                    let _ = stream.write_all(b"OK\n");
+                }
+            });
+
+        Some(Self {
+            cookie_path,
+            cookie_contents,
+            port,
+            shutdown,
+        })
+    }
+}
+
+impl Drop for PaymentUriIpcGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], self.port)),
+            Duration::from_millis(50),
+        );
+        if fs::read_to_string(&self.cookie_path).ok().as_deref()
+            == Some(self.cookie_contents.as_str())
+        {
+            let _ = fs::remove_file(&self.cookie_path);
+        }
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
+    let startup_uri = startup_payment_uri_from_args(std::env::args());
+    let data_dir = WalletRegistry::default_data_dir();
+    if let Some(ref uri) = startup_uri
+        && try_forward_payment_uri(&data_dir, uri)
+    {
+        return Ok(());
+    }
+
     let ui = MainWindow::new()?;
     let (spv_tx, spv_rx) = bounded::<()>(8);
-    let startup_uri = startup_payment_uri_from_args(std::env::args());
     let state = Rc::new(RefCell::new(AppState::new(spv_tx, startup_uri)));
+
+    let (ipc_uri_tx, ipc_uri_rx) = bounded::<String>(16);
+    let ui_weak_ipc = ui.as_weak();
+    let _uri_ipc_guard = PaymentUriIpcGuard::start(&data_dir, move |uri| {
+        if ipc_uri_tx.try_send(uri).is_ok() {
+            let w = ui_weak_ipc.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = w.upgrade() {
+                    let _ = win.show();
+                }
+            });
+        }
+    });
 
     {
         let s = state.borrow();
@@ -735,6 +988,29 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(snap) = s.snapshot() {
                     sync_ui(&win, &snap, &mut s);
                 }
+            }
+            if let Ok(uri) = ipc_uri_rx.try_recv()
+                && let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade())
+            {
+                let mut s = st.borrow_mut();
+                s.pending_payment_uri = Some(uri);
+                let can_send_now = match &s.backend {
+                    ActiveBackend::Demo(_) => true,
+                    ActiveBackend::Live(live) => {
+                        !live.entry().watch_only || live.is_hardware_wallet()
+                    }
+                    ActiveBackend::None => false,
+                };
+                if can_send_now && !win.get_show_launcher() {
+                    let _ = apply_pending_payment_uri(&win, &mut s);
+                } else {
+                    show_toast(
+                        &win,
+                        "Received decred: payment URI — open a wallet to review before sending",
+                        false,
+                    );
+                }
+                let _ = win.show();
             }
         },
     );
@@ -3778,13 +4054,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             match action {
                 CommandPaletteAction::PrefillSendUri(raw) => {
-                    let parsed = parse_decred_uri(&raw);
-                    w.set_send_recipient_input(parsed.address.into());
-                    w.set_send_amount_input(parsed.amount.unwrap_or_default().into());
-                    w.set_send_op_return_input(parsed.op_return_hex.unwrap_or_default().into());
-                    w.set_tx_sub_mode(1);
-                    w.set_active_route(1);
-                    show_toast(&w, "Loaded payment details into Send DCR composer", false);
+                    let mut handle = w.clone_strong();
+                    apply_payment_uri_to_composer(
+                        &mut handle,
+                        &raw,
+                        "Loaded payment details into Send DCR composer",
+                    );
                 }
                 CommandPaletteAction::SearchTx(hash) => {
                     w.invoke_search_changed(hash.into());
@@ -3933,10 +4208,20 @@ fn select_matching_hardware_device<'a>(
     }
 }
 
+fn discover_devices_for_expected_vendor(expected_vendor: Option<&str>) -> Vec<HardwareDeviceInfo> {
+    match expected_vendor {
+        Some(v) => match HardwareVendor::from_id(v) {
+            Some(vendor) => discover_devices(Some(vendor)),
+            None => Vec::new(),
+        },
+        None => discover_devices(None),
+    }
+}
+
 fn connect_matching_hardware(
     expected_vendor: Option<&str>,
 ) -> Result<Box<dyn HardwareSigner>, String> {
-    let devices = enumerate_devices();
+    let devices = discover_devices_for_expected_vendor(expected_vendor);
     let target = select_matching_hardware_device(&devices, expected_vendor)?;
     open_device(target)
 }
@@ -5212,6 +5497,151 @@ mod tests {
                 && txs.contains("OP_RETURN Data"),
             "TransactionsView must expose the 3-arg preview-send callback and OP_RETURN field"
         );
+
+        // Behavioral tests for SendComposerTarget prefill, no-op, and stale-field clearing.
+        #[derive(Default)]
+        struct MockComposerTarget {
+            recipient: String,
+            amount: String,
+            op_return: String,
+            tx_sub_mode: i32,
+            active_route: i32,
+            toasts: Vec<(String, bool)>,
+        }
+        impl super::SendComposerTarget for MockComposerTarget {
+            fn set_recipient(&mut self, value: String) {
+                self.recipient = value;
+            }
+            fn set_amount(&mut self, value: String) {
+                self.amount = value;
+            }
+            fn set_op_return(&mut self, value: String) {
+                self.op_return = value;
+            }
+            fn set_tx_sub_mode(&mut self, mode: i32) {
+                self.tx_sub_mode = mode;
+            }
+            fn set_active_route(&mut self, route: i32) {
+                self.active_route = route;
+            }
+            fn toast(&mut self, message: &str, is_error: bool) {
+                self.toasts.push((message.to_string(), is_error));
+            }
+        }
+
+        let mut target = MockComposerTarget::default();
+        let mut pending: Option<String> = None;
+        assert!(!super::take_and_apply_pending_payment_uri(
+            &mut target,
+            &mut pending
+        ));
+        assert!(target.toasts.is_empty());
+
+        pending = Some(
+            "decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=1.5&op_return=00cafe".to_string(),
+        );
+        assert!(super::take_and_apply_pending_payment_uri(
+            &mut target,
+            &mut pending
+        ));
+        assert!(pending.is_none());
+        assert_eq!(target.recipient, "Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x");
+        assert_eq!(target.amount, "1.5");
+        assert_eq!(target.op_return, "00cafe");
+        assert_eq!(target.tx_sub_mode, 1);
+        assert_eq!(target.active_route, 1);
+
+        // Subsequent partial URI omitting amount and op_return must clear both stale fields.
+        super::apply_payment_uri_to_composer(
+            &mut target,
+            "decred:DsSecondAddressOnly111111111111111111",
+            "Loaded",
+        );
+        assert_eq!(target.recipient, "DsSecondAddressOnly111111111111111111");
+        assert_eq!(target.amount, "");
+        assert_eq!(target.op_return, "");
+    }
+
+    #[test]
+    fn payment_uri_ipc_forwards_authenticated_uri_and_rejects_bad_requests() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{SocketAddr, TcpStream};
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!(
+            "koban-uri-ipc-test-{}-{}",
+            std::process::id(),
+            super::SystemTime::now()
+                .duration_since(super::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = super::fs::remove_dir_all(&dir);
+        super::fs::create_dir_all(&dir).unwrap();
+
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_bg = Arc::clone(&received);
+        let guard = super::PaymentUriIpcGuard::start(&dir, move |uri| {
+            received_bg.lock().unwrap().push(uri);
+        })
+        .expect("start URI IPC guard");
+
+        // 1. Valid authenticated forwarding round-trip succeeds.
+        let valid_uri = "decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=2.25";
+        assert!(super::try_forward_payment_uri(&dir, valid_uri));
+        assert_eq!(
+            received.lock().unwrap().as_slice(),
+            &[valid_uri.to_string()]
+        );
+
+        // 2. Wrong token is rejected.
+        let addr = SocketAddr::from(([127, 0, 0, 1], guard.port));
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(format!("{} {valid_uri}\n", "0".repeat(64)).as_bytes())
+            .unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut resp = [0u8; 16];
+        let n = s.read(&mut resp).unwrap();
+        assert_eq!(&resp[..n], b"ERR\n");
+
+        // 3. Non-decred: URI with valid token is rejected.
+        let cookie = super::fs::read_to_string(dir.join(super::URI_IPC_COOKIE_FILE)).unwrap();
+        let (_, token) = super::parse_uri_ipc_cookie(&cookie).unwrap();
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.write_all(format!("{token} https://example.com\n").as_bytes())
+            .unwrap();
+        s2.shutdown(std::net::Shutdown::Write).unwrap();
+        let n2 = s2.read(&mut resp).unwrap();
+        assert_eq!(&resp[..n2], b"ERR\n");
+
+        // 4. Oversized payload (> 4 KiB) is rejected.
+        let mut s3 = TcpStream::connect(addr).unwrap();
+        let huge = format!("{token} decred:{}\n", "a".repeat(5000));
+        let _ = s3.write_all(huge.as_bytes());
+        let _ = s3.shutdown(std::net::Shutdown::Write);
+        let n3 = s3.read(&mut resp).unwrap_or(0);
+        assert_ne!(&resp[..n3], b"OK\n");
+
+        assert_eq!(
+            received.lock().unwrap().len(),
+            1,
+            "rejected IPC payloads must not invoke URI callback"
+        );
+
+        // 5. After drop, cookie is cleaned up and stale cookie falls back cleanly.
+        drop(guard);
+        assert!(!dir.join(super::URI_IPC_COOKIE_FILE).exists());
+        super::fs::write(
+            dir.join(super::URI_IPC_COOKIE_FILE),
+            format!("1 {}\n", "a".repeat(64)),
+        )
+        .unwrap();
+        assert!(!super::try_forward_payment_uri(&dir, valid_uri));
+
+        // 6. Unknown hardware vendor discovery returns empty without touching buses.
+        assert!(super::discover_devices_for_expected_vendor(Some("unknown")).is_empty());
+
+        let _ = super::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -58,6 +58,17 @@ impl HardwareVendor {
         }
     }
 
+    /// Parses a persisted lowercase vendor identifier (e.g. `"trezor"`, `"ledger"`, `"mock"`).
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "trezor" => Some(Self::Trezor),
+            "ledger" => Some(Self::Ledger),
+            "mock" => Some(Self::VirtualMock),
+            _ => None,
+        }
+    }
+
     /// Human-readable display label.
     #[must_use]
     pub const fn display_name(self) -> &'static str {
@@ -359,12 +370,31 @@ pub trait HardwareSigner: Send + Sync {
 }
 
 /// Enumerates all connected **Trezor** (Bridge + USB HID) and **Ledger**
-/// (USB HID + optional `KOBAN_LEDGER_SPECULOS` emulator) hardware wallets.
+/// (USB HID + optional `KOBAN_LEDGER_SPECULOS` emulator) hardware wallets,
+/// probing device features/versions for display in the Launcher scanner.
 #[must_use]
 pub fn enumerate_devices() -> Vec<HardwareDeviceInfo> {
     let mut devices = Vec::new();
     devices.extend(trezor::enumerate_trezor_devices());
     devices.extend(ledger::enumerate_ledger_devices());
+    devices
+}
+
+/// Discovers connected hardware wallets without opening active device sessions
+/// or probing firmware versions, optionally restricted to a single
+/// [`HardwareVendor`] so signing/verification never touches unrelated buses.
+#[must_use]
+pub fn discover_devices(vendor_filter: Option<HardwareVendor>) -> Vec<HardwareDeviceInfo> {
+    let mut devices = Vec::new();
+    match vendor_filter {
+        Some(HardwareVendor::Trezor) => devices.extend(trezor::discover_trezor_devices()),
+        Some(HardwareVendor::Ledger) => devices.extend(ledger::discover_ledger_devices()),
+        Some(HardwareVendor::VirtualMock) => {}
+        None => {
+            devices.extend(trezor::discover_trezor_devices());
+            devices.extend(ledger::discover_ledger_devices());
+        }
+    }
     devices
 }
 
@@ -606,5 +636,23 @@ mod tests {
         with_sighash.push(SIGHASH_ALL_BYTE);
         let script2 = build_p2pkh_script_sig(&with_sighash, &pubkey);
         assert_eq!(script, script2);
+    }
+
+    #[test]
+    fn hardware_vendor_from_id_and_mock_discovery_filter() {
+        assert_eq!(
+            HardwareVendor::from_id("trezor"),
+            Some(HardwareVendor::Trezor)
+        );
+        assert_eq!(
+            HardwareVendor::from_id("LEDGER"),
+            Some(HardwareVendor::Ledger)
+        );
+        assert_eq!(
+            HardwareVendor::from_id("mock"),
+            Some(HardwareVendor::VirtualMock)
+        );
+        assert_eq!(HardwareVendor::from_id("unknown"), None);
+        assert!(discover_devices(Some(HardwareVendor::VirtualMock)).is_empty());
     }
 }
