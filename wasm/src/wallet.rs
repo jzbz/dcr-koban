@@ -55,8 +55,8 @@ pub const INSECURE_PUB_PASSPHRASE: &[u8] = b"public";
 /// Initial external/internal address gap buffer derived per account.
 pub const DEFAULT_ADDR_GAP_LIMIT: u32 = 20;
 
-/// Maximum standard `OP_RETURN` data push size on Decred (`163` bytes).
-pub const MAX_OP_RETURN_BYTES: usize = 163;
+/// Maximum standard `OP_RETURN` data push size on Decred (`256` bytes, `MaxDataCarrierSizeV0`).
+pub const MAX_OP_RETURN_BYTES: usize = dcroxide_txscript::stdscript::MAX_DATA_CARRIER_SIZE_V0;
 
 /// Internal error bridge for `purse_store::Store::update` / `Store::view`.
 #[derive(Debug)]
@@ -272,6 +272,8 @@ pub struct ParsedPaymentUri {
     pub amount: Option<String>,
     /// Optional `op_return` payload string.
     pub op_return: Option<String>,
+    /// Optional UTF-8 text memo from `?memo=<text>`.
+    pub memo: Option<String>,
     /// Optional human label.
     pub label: Option<String>,
 }
@@ -851,7 +853,9 @@ impl WasmWallet {
     /// Returns an error if the account cannot be read or derived.
     pub fn receive_address(&self, account: u32, advance: bool) -> Result<String, String> {
         if advance {
-            return Ok(self.next_branch_address(account, EXTERNAL_BRANCH)?.to_string());
+            return Ok(self
+                .next_branch_address(account, EXTERNAL_BRANCH)?
+                .to_string());
         }
         let current_idx = {
             let mut r = self
@@ -869,7 +873,9 @@ impl WasmWallet {
             }
         };
         let Some(idx) = current_idx else {
-            return Ok(self.next_branch_address(account, EXTERNAL_BRANCH)?.to_string());
+            return Ok(self
+                .next_branch_address(account, EXTERNAL_BRANCH)?
+                .to_string());
         };
         let mut r = self
             .store
@@ -953,7 +959,10 @@ impl WasmWallet {
             let total_in: i64 = utxos.iter().map(|u| u.amount.0).sum();
             let est_size = 12
                 + utxos.len() * 166
-                + outputs.iter().map(|o| 11 + o.pk_script.len()).sum::<usize>();
+                + outputs
+                    .iter()
+                    .map(|o| 11 + o.pk_script.len())
+                    .sum::<usize>();
             let fee = fee_for_size(est_size);
             let send_amt = total_in.saturating_sub(fee);
             if send_amt <= 6030 {
@@ -1044,7 +1053,10 @@ impl WasmWallet {
             let total_in: i64 = utxos.iter().map(|u| u.amount.0).sum();
             let est_size = 12
                 + utxos.len() * 166
-                + outputs.iter().map(|o| 11 + o.pk_script.len()).sum::<usize>();
+                + outputs
+                    .iter()
+                    .map(|o| 11 + o.pk_script.len())
+                    .sum::<usize>();
             let fee = fee_for_size(est_size);
             let send_amt = total_in.saturating_sub(fee);
             if send_amt <= 6030 {
@@ -1494,11 +1506,14 @@ impl WasmWallet {
         op_return_input: &str,
     ) -> Result<(Address, Vec<TxOut>, usize), String> {
         let trimmed = recipient.trim();
-        let addr_str = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("decred:") {
-            parse_decred_uri(trimmed).address
+        let parsed = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("decred:") {
+            Some(parse_decred_uri(trimmed))
         } else {
-            trimmed.to_string()
+            None
         };
+        let addr_str = parsed
+            .as_ref()
+            .map_or_else(|| trimmed.to_string(), |p| p.address.clone());
         let dest_addr = decode_address(&addr_str, &self.params)
             .map_err(|_| "Invalid Decred recipient address for the active network".to_string())?;
         if !sweep_all && amount_atoms <= 6030 {
@@ -1510,9 +1525,51 @@ impl WasmWallet {
             version: ver,
             pk_script,
         }];
+        let uri_op_ret = match parsed.as_ref().and_then(|p| p.op_return.as_deref()) {
+            Some(raw) if !raw.trim().is_empty() => Some(parse_op_return_input(raw)?),
+            _ => None,
+        };
+        let uri_memo = match parsed.as_ref().and_then(|p| p.memo.as_deref()) {
+            Some(raw) if !raw.trim().is_empty() => {
+                let bytes = raw.trim().as_bytes().to_vec();
+                if bytes.len() > MAX_OP_RETURN_BYTES {
+                    return Err(format!(
+                        "OP_RETURN memo exceeds {MAX_OP_RETURN_BYTES}-byte Decred standard limit ({} bytes)",
+                        bytes.len()
+                    ));
+                }
+                Some(bytes)
+            }
+            _ => None,
+        };
+        let from_uri = match (uri_op_ret, uri_memo) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(
+                    "Conflicting ?op_return= and ?memo= parameters in decred: URI".to_string(),
+                );
+            }
+            (Some(a), _) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let from_field = if op_return_input.trim().is_empty() {
+            None
+        } else {
+            Some(parse_op_return_input(op_return_input)?)
+        };
+        let resolved_payload = match (from_uri, from_field) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(
+                    "Conflicting OP_RETURN data in URI and OP_RETURN field — clear one before sending"
+                        .to_string(),
+                );
+            }
+            (_, Some(b)) => Some(b),
+            (Some(a), None) => Some(a),
+            (None, None) => None,
+        };
         let mut op_ret_len = 0usize;
-        if !op_return_input.trim().is_empty() {
-            let payload = parse_op_return_input(op_return_input)?;
+        if let Some(payload) = resolved_payload {
             op_ret_len = payload.len();
             let script = build_op_return_script(&payload)?;
             outputs.push(TxOut {
@@ -1774,7 +1831,11 @@ pub fn validate_address_info(
         });
     }
 
-    for candidate_net in [NetworkKind::Mainnet, NetworkKind::Testnet3, NetworkKind::Simnet] {
+    for candidate_net in [
+        NetworkKind::Mainnet,
+        NetworkKind::Testnet3,
+        NetworkKind::Simnet,
+    ] {
         let params = candidate_net.params();
         if let Ok(decoded) = decode_address(trimmed, &params) {
             let matches_net = candidate_net == active_net;
@@ -1873,15 +1934,21 @@ pub fn decode_raw_transaction(
     })
 }
 
-/// Parses a `decred:` payment URI (`decred:<addr>?amount=<dcr>&op_return=<hex>&label=<txt>`).
+/// Parses a `decred:` payment URI (`decred:<addr>?amount=<dcr>&op_return=<hex>&memo=<txt>&label=<txt>`).
 #[must_use]
 pub fn parse_decred_uri(raw: &str) -> ParsedPaymentUri {
     let trimmed = raw.trim();
-    let body = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("decred:") {
-        &trimmed[7..]
-    } else {
-        trimmed
+    let without_fragment = match trimmed.split_once('#') {
+        Some((before, _)) => before,
+        None => trimmed,
     };
+    let body =
+        if without_fragment.len() >= 7 && without_fragment[..7].eq_ignore_ascii_case("decred:") {
+            let rest = &without_fragment[7..];
+            rest.strip_prefix("//").unwrap_or(rest)
+        } else {
+            without_fragment
+        };
     let (addr, query) = match body.split_once('?') {
         Some((a, q)) => (a.trim(), Some(q)),
         None => (body.trim(), None),
@@ -1896,12 +1963,15 @@ pub fn parse_decred_uri(raw: &str) -> ParsedPaymentUri {
                 continue;
             };
             let decoded = percent_decode(v);
+            let val = decoded.trim();
+            if val.is_empty() {
+                continue;
+            }
             match k.to_ascii_lowercase().as_str() {
-                "amount" if !decoded.is_empty() => parsed.amount = Some(decoded),
-                "op_return" | "opreturn" if !decoded.is_empty() => {
-                    parsed.op_return = Some(decoded);
-                }
-                "label" if !decoded.is_empty() => parsed.label = Some(decoded),
+                "amount" => parsed.amount = Some(val.to_string()),
+                "op_return" | "opreturn" => parsed.op_return = Some(val.to_string()),
+                "memo" => parsed.memo = Some(val.to_string()),
+                "label" => parsed.label = Some(val.to_string()),
                 _ => {}
             }
         }
@@ -1930,7 +2000,7 @@ pub fn build_receive_payment_uri(address: &str, amount: &str, op_return: &str) -
 /// Parses user `OP_RETURN` input (`0x...` or `hex:...` hex bytes, or plain UTF-8 text).
 ///
 /// # Errors
-/// Returns an error if the payload exceeds 163 bytes or contains invalid hex.
+/// Returns an error if the payload exceeds 256 bytes or contains invalid hex.
 pub fn parse_op_return_input(raw: &str) -> Result<Vec<u8>, String> {
     let trimmed = raw.trim();
     let bytes = if let Some(hex_str) = trimmed
@@ -1938,6 +2008,9 @@ pub fn parse_op_return_input(raw: &str) -> Result<Vec<u8>, String> {
         .or_else(|| trimmed.strip_prefix("0X"))
         .or_else(|| trimmed.strip_prefix("hex:"))
     {
+        if hex_str.is_empty() {
+            return Err("OP_RETURN data cannot be empty".to_string());
+        }
         if hex_str.len() % 2 != 0 {
             return Err("OP_RETURN hex must have an even number of characters".to_string());
         }
@@ -1980,23 +2053,40 @@ pub fn build_op_return_script(payload: &[u8]) -> Result<Vec<u8>, String> {
 /// Extracts a human-readable UTF-8 or `0x`-hex string from an `OP_RETURN` pkScript.
 #[must_use]
 pub fn extract_op_return_payload(script: &[u8]) -> Option<String> {
-    if script.first() != Some(&OP_RETURN) || script.len() < 2 {
-        return None;
-    }
-    let payload = match script[1] {
-        n @ 1..=75 => script.get(2..2 + usize::from(n))?,
-        0x4c => {
-            let n = *script.get(2)?;
-            script.get(3..3 + usize::from(n))?
+    let payload: Vec<u8> = match script {
+        [OP_RETURN] | [OP_RETURN, 0x00] => Vec::new(),
+        [OP_RETURN, 0x4f] => vec![0x81],
+        [OP_RETURN, op @ 0x51..=0x60] => vec![op - 0x50],
+        [OP_RETURN, len @ 0x01..=0x4b, rest @ ..] if rest.len() == usize::from(*len) => {
+            rest.to_vec()
+        }
+        [OP_RETURN, 0x4c, len, rest @ ..] if rest.len() == usize::from(*len) => rest.to_vec(),
+        [OP_RETURN, 0x4d, lo, hi, rest @ ..]
+            if rest.len() == usize::from(u16::from_le_bytes([*lo, *hi])) =>
+        {
+            rest.to_vec()
         }
         _ => return None,
     };
-    if let Ok(text) = std::str::from_utf8(payload)
-        && text.chars().all(|c| !c.is_control() || c == '\t')
+    if payload.is_empty() {
+        return Some(String::new());
+    }
+    if let Ok(text) = std::str::from_utf8(&payload)
+        && text.chars().all(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
     {
         return Some(text.to_string());
     }
-    Some(format!("0x{}", encode_hex_lower(payload)))
+    Some(format!("0x{}", encode_hex_lower(&payload)))
 }
 
 /// Renders a crisp inline SVG QR code (`EcLevel::H`) for `content`.
@@ -2042,7 +2132,7 @@ fn percent_decode(s: &str) -> String {
             i += 3;
             continue;
         }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        out.push(bytes[i]);
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()

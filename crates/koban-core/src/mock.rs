@@ -541,9 +541,34 @@ impl MockWalletEngine {
         recipient_raw: &str,
         op_return_raw: &str,
     ) -> Result<(Atoms, Atoms, String), String> {
+        self.max_sendable_amount_with_mode(
+            source_account,
+            recipient_raw,
+            op_return_raw,
+            crate::OpReturnInputMode::Hex,
+        )
+    }
+
+    /// Computes the exact maximum spendable DCR amount after network fee in Demo
+    /// Mode with `op_return_raw` parsed according to `op_return_mode`.
+    ///
+    /// # Errors
+    /// Returns an error if the `OP_RETURN` payload is invalid or the chosen
+    /// account has insufficient spendable funds to cover the network fee.
+    pub fn max_sendable_amount_with_mode(
+        &self,
+        source_account: Option<u32>,
+        recipient_raw: &str,
+        op_return_raw: &str,
+        op_return_mode: crate::OpReturnInputMode,
+    ) -> Result<(Atoms, Atoms, String), String> {
         let parsed = crate::parse_decred_uri(recipient_raw);
-        let op_return =
-            crate::resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
+        let op_return = crate::resolve_op_return_payload_with_mode(
+            parsed.op_return_hex.as_deref(),
+            parsed.memo.as_deref(),
+            op_return_raw,
+            op_return_mode,
+        )?;
         let extra_fee = op_return
             .as_ref()
             .map_or(0, |d| ((12 + d.len()) as i64) * 10);
@@ -569,6 +594,28 @@ impl MockWalletEngine {
         op_return_raw: &str,
         source_account: Option<u32>,
     ) -> Result<String, String> {
+        self.send_dcr_from_account_with_mode(
+            recipient,
+            amount_str,
+            op_return_raw,
+            crate::OpReturnInputMode::Hex,
+            source_account,
+        )
+    }
+
+    /// Simulates sending DCR from a specific source account with an optional
+    /// `OP_RETURN` parsed according to `op_return_mode`.
+    ///
+    /// # Errors
+    /// Returns a user-facing validation error if locked, invalid, or insufficient balance.
+    pub fn send_dcr_from_account_with_mode(
+        &mut self,
+        recipient: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        op_return_mode: crate::OpReturnInputMode,
+        source_account: Option<u32>,
+    ) -> Result<String, String> {
         if self.snapshot.locked {
             return Err("Unlock wallet before sending DCR".to_string());
         }
@@ -585,8 +632,12 @@ impl MockWalletEngine {
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
-        let op_return =
-            crate::resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
+        let op_return = crate::resolve_op_return_payload_with_mode(
+            parsed.op_return_hex.as_deref(),
+            parsed.memo.as_deref(),
+            op_return_raw,
+            op_return_mode,
+        )?;
         let extra_fee = op_return
             .as_ref()
             .map_or(0, |d| ((12 + d.len()) as i64) * 10);
@@ -1070,6 +1121,28 @@ impl MockWalletEngine {
         op_return_raw: &str,
         source_account: Option<u32>,
     ) -> Result<crate::SendPreview, String> {
+        self.preview_send_from_account_with_mode(
+            recipient,
+            amount_str,
+            op_return_raw,
+            crate::OpReturnInputMode::Hex,
+            source_account,
+        )
+    }
+
+    /// Builds a send preview from `source_account` with `op_return_raw` parsed
+    /// according to `op_return_mode` (`Hex` or `Text`).
+    ///
+    /// # Errors
+    /// Returns a validation error if locked, address/`OP_RETURN` invalid, or insufficient balance.
+    pub fn preview_send_from_account_with_mode(
+        &self,
+        recipient: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        op_return_mode: crate::OpReturnInputMode,
+        source_account: Option<u32>,
+    ) -> Result<crate::SendPreview, String> {
         if self.snapshot.locked {
             return Err("Unlock wallet before sending DCR".to_string());
         }
@@ -1085,8 +1158,12 @@ impl MockWalletEngine {
         if amount.0 <= 0 {
             return Err("Amount must be greater than zero".to_string());
         }
-        let op_return =
-            crate::resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
+        let op_return = crate::resolve_op_return_payload_with_mode(
+            parsed.op_return_hex.as_deref(),
+            parsed.memo.as_deref(),
+            op_return_raw,
+            op_return_mode,
+        )?;
         let extra_fee = op_return
             .as_ref()
             .map_or(0, |d| ((12 + d.len()) as i64) * 10);
@@ -1114,6 +1191,9 @@ impl MockWalletEngine {
             source_account,
             source_account_name,
             op_return_hex: op_return.as_deref().map(crate::encode_hex_lower),
+            op_return_text: op_return
+                .as_deref()
+                .and_then(crate::decode_printable_op_return_utf8),
         })
     }
 
@@ -1638,5 +1718,50 @@ mod tests {
                 .counterparty
                 .contains("OP_RETURN")
         );
+
+        // UTF-8 ?memo= URI and Text mode preview must expose decoded op_return_text and canonical hex.
+        let memo_uri =
+            "decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=1.25&memo==:BTC.BTC:bc1qtest";
+        let memo_preview = engine
+            .preview_send_from_account_with_mode(
+                memo_uri,
+                "",
+                "",
+                crate::OpReturnInputMode::Text,
+                None,
+            )
+            .expect("preview URI with ?memo=");
+        assert_eq!(
+            memo_preview.op_return_text.as_deref(),
+            Some("=:BTC.BTC:bc1qtest")
+        );
+        assert_eq!(
+            memo_preview.op_return_hex.as_deref(),
+            Some(crate::encode_hex_lower(b"=:BTC.BTC:bc1qtest").as_str())
+        );
+
+        // Explicit text memo in Text mode encodes identically and computes adjusted max sendable.
+        let text_preview = engine
+            .preview_send_from_account_with_mode(
+                "Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x",
+                "1.0",
+                "=:ETH.ETH:0x1234",
+                crate::OpReturnInputMode::Text,
+                None,
+            )
+            .expect("preview explicit UTF-8 memo");
+        assert_eq!(
+            text_preview.op_return_text.as_deref(),
+            Some("=:ETH.ETH:0x1234")
+        );
+        let (_, fee_with_memo, _) = engine
+            .max_sendable_amount_with_mode(
+                None,
+                "Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x",
+                "=:ETH.ETH:0x1234",
+                crate::OpReturnInputMode::Text,
+            )
+            .expect("max_sendable_amount_with_mode text");
+        assert!(fee_with_memo.0 > 12_000);
     }
 }

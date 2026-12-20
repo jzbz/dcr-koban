@@ -38,14 +38,17 @@ pub use session::{
 pub use settings::AppSettings;
 pub use types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
-    GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ParsedPaymentUri,
-    ProposalStatus, SendPreview, StakingConfig, StakingHoverSample, StakingRangeChart,
-    StakingRewardSeries, SyncBackendMode, ThemeMode, TicketRecord, TicketStatus, TimestampRecord,
-    TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord, UtxoConsolidationMode, VoteChoice,
-    VspOption, WalletSnapshot, build_op_return_script, build_receive_payment_uri, encode_hex_lower,
-    extract_op_return_payload, format_byte_size, format_short_utc_date, format_transactions_csv,
-    format_utc_timestamp, format_with_commas, parse_decred_uri, parse_op_return_hex,
-    resolve_op_return_payload, resolve_send_amount,
+    GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, OpReturnInputMode,
+    ParsedPaymentUri, ProposalStatus, SendPreview, StakingConfig, StakingHoverSample,
+    StakingRangeChart, StakingRewardSeries, SyncBackendMode, ThemeMode, TicketRecord, TicketStatus,
+    TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord,
+    UtxoConsolidationMode, VoteChoice, VspOption, WalletSnapshot, build_op_return_script,
+    build_receive_payment_uri, decode_printable_op_return_utf8, encode_hex_lower,
+    extract_op_return_payload, format_byte_size, format_op_return_input_status,
+    format_short_utc_date, format_transactions_csv, format_utc_timestamp, format_with_commas,
+    parse_decred_uri, parse_op_return_hex, parse_op_return_input, parse_op_return_text,
+    resolve_op_return_payload, resolve_op_return_payload_with_mode, resolve_send_amount,
+    resolve_uri_op_return,
 };
 pub use wallets::{
     BIRTHDAY_DATE_SAFETY_SECS, BIRTHDAY_HEIGHT_SAFETY_BLOCKS, GeneratedSeed,

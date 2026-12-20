@@ -838,6 +838,36 @@ pub struct AccountSummary {
     pub hidden: bool,
 }
 
+/// Encoding mode for the Send composer's optional `OP_RETURN` payload input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpReturnInputMode {
+    /// Hexadecimal byte string (with optional `0x` / `0X` prefix), e.g. binary bridge payloads.
+    #[default]
+    Hex,
+    /// Plain UTF-8 text memo, e.g. Maya Protocol / THORChain swap memos (`=:BTC.BTC:bc1q...`).
+    Text,
+}
+
+impl OpReturnInputMode {
+    /// Converts this mode into its Slint UI selector integer (`0 = Hex`, `1 = Text Memo`).
+    #[must_use]
+    pub const fn to_ui_code(self) -> i32 {
+        match self {
+            Self::Hex => 0,
+            Self::Text => 1,
+        }
+    }
+
+    /// Converts a Slint UI selector integer back into an [`OpReturnInputMode`].
+    #[must_use]
+    pub const fn from_ui_code(code: i32) -> Self {
+        match code {
+            1 => Self::Text,
+            _ => Self::Hex,
+        }
+    }
+}
+
 /// Preview of a pending send transaction prior to final user confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendPreview {
@@ -853,6 +883,8 @@ pub struct SendPreview {
     pub source_account_name: String,
     /// Optional canonical lowercase hex payload for an attached 0-DCR `OP_RETURN` output.
     pub op_return_hex: Option<String>,
+    /// Optional decoded printable UTF-8 memo preview of `op_return_hex` for user verification.
+    pub op_return_text: Option<String>,
 }
 
 /// Parsed `decred:` payment URI or plain Decred address.
@@ -864,6 +896,8 @@ pub struct ParsedPaymentUri {
     pub amount: Option<String>,
     /// Optional raw hex payload from `?op_return=<hex>`.
     pub op_return_hex: Option<String>,
+    /// Optional UTF-8 text memo from `?memo=<text>`.
+    pub memo: Option<String>,
 }
 
 fn percent_decode_uri_value(raw: &str) -> String {
@@ -907,7 +941,7 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Parses either a plain Decred address (`Ds...`, `Ts...`) or a BIP-21-style
-/// `decred:<address>?amount=<dcr>&op_return=<hex>` payment URI.
+/// `decred:<address>?amount=<dcr>&op_return=<hex>&memo=<text>` payment URI.
 #[must_use]
 pub fn parse_decred_uri(raw: &str) -> ParsedPaymentUri {
     let trimmed = raw.trim();
@@ -932,6 +966,7 @@ pub fn parse_decred_uri(raw: &str) -> ParsedPaymentUri {
     };
     let mut amount = None;
     let mut op_return_hex = None;
+    let mut memo = None;
     if let Some(q) = query_part {
         for pair in q.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
@@ -942,8 +977,11 @@ pub fn parse_decred_uri(raw: &str) -> ParsedPaymentUri {
                 }
                 if k.eq_ignore_ascii_case("amount") {
                     amount = Some(val.to_string());
-                } else if k.eq_ignore_ascii_case("op_return") {
+                } else if k.eq_ignore_ascii_case("op_return") || k.eq_ignore_ascii_case("opreturn")
+                {
                     op_return_hex = Some(val.to_string());
+                } else if k.eq_ignore_ascii_case("memo") {
+                    memo = Some(val.to_string());
                 }
             }
         }
@@ -952,6 +990,7 @@ pub fn parse_decred_uri(raw: &str) -> ParsedPaymentUri {
         address: addr_part.trim().to_string(),
         amount,
         op_return_hex,
+        memo,
     }
 }
 
@@ -1004,21 +1043,146 @@ pub fn parse_op_return_hex(hex_raw: &str) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(out))
 }
 
-/// Resolves an optional `OP_RETURN` payload from both a parsed `decred:` URI
-/// and an explicit input field, rejecting conflicting non-empty values.
+/// Parses and validates an optional UTF-8 `OP_RETURN` text memo against Decred's
+/// 256-byte standard null-data carrier limit (`MaxDataCarrierSizeV0`).
+///
+/// Empty or whitespace-only input returns `Ok(None)`.
 ///
 /// # Errors
-/// Returns an error if either hex string is invalid or if both are provided
-/// with different decoded payloads.
-pub fn resolve_op_return_payload(
-    uri_op_return: Option<&str>,
-    explicit_op_return: &str,
+/// Returns a user-facing error if the UTF-8 byte length exceeds 256 bytes.
+pub fn parse_op_return_text(text_raw: &str) -> Result<Option<Vec<u8>>, String> {
+    let trimmed = text_raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let max_bytes = dcroxide_txscript::stdscript::MAX_DATA_CARRIER_SIZE_V0;
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "OP_RETURN memo exceeds Decred's {max_bytes}-byte standard limit ({} bytes)",
+            bytes.len()
+        ));
+    }
+    Ok(Some(bytes.to_vec()))
+}
+
+/// Parses an optional `OP_RETURN` input string using the selected [`OpReturnInputMode`].
+///
+/// # Errors
+/// Returns a user-facing error if the payload is malformed or exceeds 256 bytes.
+pub fn parse_op_return_input(
+    raw: &str,
+    mode: OpReturnInputMode,
 ) -> Result<Option<Vec<u8>>, String> {
-    let from_uri = match uri_op_return {
+    match mode {
+        OpReturnInputMode::Hex => parse_op_return_hex(raw),
+        OpReturnInputMode::Text => parse_op_return_text(raw),
+    }
+}
+
+/// Returns a printable UTF-8 preview of `OP_RETURN` payload bytes if the payload
+/// is non-empty valid UTF-8 free of control and Unicode bidi-override characters.
+#[must_use]
+pub fn decode_printable_op_return_utf8(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let safe = text.chars().all(|c| {
+        !c.is_control()
+            && !matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    });
+    safe.then(|| text.to_string())
+}
+
+/// Formats a compact live byte-counter / validation status string for the Send
+/// composer's `OP_RETURN` input field, returning `(label, is_error)`.
+#[must_use]
+pub fn format_op_return_input_status(raw: &str, mode: OpReturnInputMode) -> (String, bool) {
+    let max_bytes = dcroxide_txscript::stdscript::MAX_DATA_CARRIER_SIZE_V0;
+    match parse_op_return_input(raw, mode) {
+        Ok(None) => (format!("0 / {max_bytes} B"), false),
+        Ok(Some(bytes)) => (format!("{} / {max_bytes} B", bytes.len()), false),
+        Err(_) => match mode {
+            OpReturnInputMode::Text => (
+                format!("{} / {max_bytes} B · exceeds limit", raw.trim().len()),
+                true,
+            ),
+            OpReturnInputMode::Hex => {
+                let trimmed = raw.trim();
+                let stripped = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                    .unwrap_or(trimmed);
+                if stripped.is_empty() {
+                    ("Empty after 0x".to_string(), true)
+                } else if !stripped.len().is_multiple_of(2) {
+                    ("Invalid hex (odd digits)".to_string(), true)
+                } else if !stripped.bytes().all(|b| hex_nibble(b).is_some()) {
+                    ("Invalid hex".to_string(), true)
+                } else {
+                    (
+                        format!("{} / {max_bytes} B · exceeds limit", stripped.len() / 2),
+                        true,
+                    )
+                }
+            }
+        },
+    }
+}
+
+/// Resolves an `OP_RETURN` payload encoded inside a `decred:` payment URI's
+/// `?op_return=<hex>` and/or `?memo=<text>` parameters, failing closed if both
+/// are present and decode to different bytes.
+///
+/// # Errors
+/// Returns a user-facing error if either parameter is invalid or if both are
+/// present with conflicting payload bytes.
+pub fn resolve_uri_op_return(
+    uri_op_return_hex: Option<&str>,
+    uri_memo: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
+    let from_hex = match uri_op_return_hex {
         Some(raw) => parse_op_return_hex(raw)?,
         None => None,
     };
-    let from_field = parse_op_return_hex(explicit_op_return)?;
+    let from_memo = match uri_memo {
+        Some(raw) => parse_op_return_text(raw)?,
+        None => None,
+    };
+    match (from_hex, from_memo) {
+        (Some(a), Some(b)) if a != b => Err(
+            "Conflicting ?op_return= and ?memo= parameters in decred: URI — keep only one"
+                .to_string(),
+        ),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Resolves an optional `OP_RETURN` payload from a parsed `decred:` URI
+/// (`?op_return=` / `?memo=`) and an explicit input field parsed with `mode`,
+/// rejecting conflicting non-empty payloads.
+///
+/// # Errors
+/// Returns an error if any payload is malformed, exceeds 256 bytes, or if the
+/// URI and explicit field specify different payload bytes.
+pub fn resolve_op_return_payload_with_mode(
+    uri_op_return_hex: Option<&str>,
+    uri_memo: Option<&str>,
+    explicit_op_return: &str,
+    mode: OpReturnInputMode,
+) -> Result<Option<Vec<u8>>, String> {
+    let from_uri = resolve_uri_op_return(uri_op_return_hex, uri_memo)?;
+    let from_field = parse_op_return_input(explicit_op_return, mode)?;
     match (from_uri, from_field) {
         (Some(a), Some(b)) if a != b => Err(
             "Conflicting OP_RETURN data in URI and OP_RETURN field — clear one before sending"
@@ -1028,6 +1192,24 @@ pub fn resolve_op_return_payload(
         (Some(a), None) => Ok(Some(a)),
         (None, None) => Ok(None),
     }
+}
+
+/// Resolves an optional `OP_RETURN` hex payload from both a parsed `decred:` URI
+/// and an explicit hex input field, rejecting conflicting non-empty values.
+///
+/// # Errors
+/// Returns an error if either hex string is invalid or if both are provided
+/// with different decoded payloads.
+pub fn resolve_op_return_payload(
+    uri_op_return: Option<&str>,
+    explicit_op_return: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    resolve_op_return_payload_with_mode(
+        uri_op_return,
+        None,
+        explicit_op_return,
+        OpReturnInputMode::Hex,
+    )
 }
 
 /// Resolves a Decred send amount from both an optional `decred:` URI `?amount=`
@@ -1806,6 +1988,113 @@ mod tests {
         );
         assert!(resolve_send_amount(Some("1,2"), "").is_err());
         assert!(resolve_send_amount(Some("1,234"), "").is_err());
+    }
+
+    #[test]
+    fn parse_decred_uri_memo_and_utf8_op_return_modes_work() {
+        // Maya / THORChain swap memo (raw =: and percent-encoded %3D%3A) and add-liquidity +:
+        let swap_uri = "decred:DsVault1234567890?amount=5.5&memo==:BTC.BTC:bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+        let parsed = parse_decred_uri(swap_uri);
+        assert_eq!(parsed.address, "DsVault1234567890");
+        assert_eq!(parsed.amount.as_deref(), Some("5.5"));
+        assert_eq!(parsed.op_return_hex, None);
+        assert_eq!(
+            parsed.memo.as_deref(),
+            Some("=:BTC.BTC:bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh")
+        );
+
+        let encoded_uri = "decred:DsVault1234567890?amount=2&memo=%3D%3AETH.ETH%3A0xabc123%3A1000";
+        let encoded_parsed = parse_decred_uri(encoded_uri);
+        assert_eq!(
+            encoded_parsed.memo.as_deref(),
+            Some("=:ETH.ETH:0xabc123:1000")
+        );
+
+        // '+' must remain literal '+' for Maya/THOR add-liquidity memos (+:DCR.DCR:...)
+        let lp_uri = "decred:DsVault1234567890?amount=10&memo=+:DCR.DCR:maya1abc123";
+        let lp_parsed = parse_decred_uri(lp_uri);
+        assert_eq!(lp_parsed.memo.as_deref(), Some("+:DCR.DCR:maya1abc123"));
+
+        // Text mode parsing up to 256 bytes and rejecting 257 bytes
+        let max_memo = "a".repeat(256);
+        assert_eq!(
+            parse_op_return_input(&max_memo, OpReturnInputMode::Text).unwrap(),
+            Some(max_memo.as_bytes().to_vec())
+        );
+        assert!(parse_op_return_input(&"a".repeat(257), OpReturnInputMode::Text).is_err());
+        assert_eq!(
+            parse_op_return_input("   ", OpReturnInputMode::Text).unwrap(),
+            None
+        );
+
+        // Matching URI ?memo= and explicit hex (or matching ?op_return= and ?memo=) succeed; conflicts reject
+        let memo_str = "=:BTC.BTC:bc1qtest";
+        let memo_hex = encode_hex_lower(memo_str.as_bytes());
+        assert_eq!(
+            resolve_op_return_payload_with_mode(
+                Some(&memo_hex),
+                Some(memo_str),
+                "",
+                OpReturnInputMode::Text,
+            )
+            .unwrap(),
+            Some(memo_str.as_bytes().to_vec())
+        );
+        assert_eq!(
+            resolve_op_return_payload_with_mode(
+                None,
+                Some(memo_str),
+                &memo_hex,
+                OpReturnInputMode::Hex,
+            )
+            .unwrap(),
+            Some(memo_str.as_bytes().to_vec())
+        );
+        assert!(
+            resolve_op_return_payload_with_mode(
+                Some("00cafe"),
+                Some(memo_str),
+                "",
+                OpReturnInputMode::Text,
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_op_return_payload_with_mode(
+                None,
+                Some(memo_str),
+                "=:ETH.ETH:0xother",
+                OpReturnInputMode::Text,
+            )
+            .is_err()
+        );
+
+        // Printable UTF-8 detection allows swap memos and rejects binary / bidi-override spoofing
+        assert_eq!(
+            decode_printable_op_return_utf8(memo_str.as_bytes()).as_deref(),
+            Some(memo_str)
+        );
+        assert_eq!(decode_printable_op_return_utf8(&[0x00, 0xca, 0xfe]), None);
+        assert_eq!(
+            decode_printable_op_return_utf8("=:BTC.BTC:\u{202E}spoof".as_bytes()),
+            None
+        );
+
+        // Live byte status formatting
+        assert_eq!(
+            format_op_return_input_status("", OpReturnInputMode::Text),
+            ("0 / 256 B".to_string(), false)
+        );
+        assert_eq!(
+            format_op_return_input_status(memo_str, OpReturnInputMode::Text),
+            (format!("{} / 256 B", memo_str.len()), false)
+        );
+        assert!(format_op_return_input_status(&"x".repeat(257), OpReturnInputMode::Text).1);
+        assert_eq!(
+            format_op_return_input_status("0x00cafe", OpReturnInputMode::Hex),
+            ("3 / 256 B".to_string(), false)
+        );
+        assert!(format_op_return_input_status("0x00caf", OpReturnInputMode::Hex).1);
     }
 
     #[test]

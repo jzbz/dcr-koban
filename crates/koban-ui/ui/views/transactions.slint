@@ -32,6 +32,7 @@ export component TransactionsView inherits ScrollView {
     callback preview-send(string, string, string);
     callback select-send-account(int);
     callback fill-max-send(string, string);
+    callback op-return-changed(string, int);
     callback new-receive-address();
     callback copy-address();
     callback save-receive-qr();
@@ -46,6 +47,10 @@ export component TransactionsView inherits ScrollView {
     in-out property <string> recipient-input: "";
     in-out property <string> amount-input: "";
     in-out property <string> op-return-input: "";
+    /// OP_RETURN input encoding mode: 0 = Hex, 1 = Text Memo
+    in-out property <int> op-return-mode: 1;
+    in property <string> op-return-status: "0 / 256 B";
+    in property <bool> op-return-is-error: false;
     in-out property <string> search-query: "";
     in-out property <int> active-filter: 0; // 0=All, 1=Sent, 2=Received, 3=Staking, 4=Mixes
     in-out property <int> selected-tx-index: -1;
@@ -161,7 +166,7 @@ export component TransactionsView inherits ScrollView {
                     KobanInput {
                         text <=> root.recipient-input;
                         monospace: true;
-                        placeholder: "Ds... / Ts... or decred:<addr>?amount=...&op_return=...";
+                        placeholder: "Ds... / Ts... or decred:<addr>?amount=...&memo=...";
                     }
                 }
 
@@ -236,21 +241,65 @@ export component TransactionsView inherits ScrollView {
 
                         if show-advanced || root.op-return-input != "" : VerticalLayout {
                             spacing: 6px;
-                            Text {
-                                text: "OP_RETURN Data (optional hex, ≤ 256 bytes)";
-                                color: Theme.text-secondary;
-                                font-size: 11px;
-                                font-weight: 500;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+                                Text {
+                                    text: "OP_RETURN Data (optional, ≤ 256 bytes)";
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    FilterChip {
+                                        label: "Text Memo";
+                                        active: root.op-return-mode == 1;
+                                        clicked => {
+                                            root.op-return-mode = 1;
+                                            root.op-return-changed(root.op-return-input, 1);
+                                        }
+                                    }
+                                    FilterChip {
+                                        label: "Hex";
+                                        active: root.op-return-mode == 0;
+                                        clicked => {
+                                            root.op-return-mode = 0;
+                                            root.op-return-changed(root.op-return-input, 0);
+                                        }
+                                    }
+                                }
                             }
                             KobanInput {
                                 text <=> root.op-return-input;
                                 monospace: true;
-                                placeholder: "Optional hex payload (auto-filled from ?op_return=...)";
+                                placeholder: root.op-return-mode == 1
+                                    ? "UTF-8 memo, e.g. =:BTC.BTC:bc1q... (auto-filled from ?memo=...)"
+                                    : "Optional hex payload (auto-filled from ?op_return=...)";
+                                edited(v) => { root.op-return-changed(v, root.op-return-mode); }
+                            }
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+                                Text {
+                                    text: root.op-return-mode == 1
+                                        ? "UTF-8 text memo (Maya / THORChain swaps, notes)"
+                                        : "Raw hexadecimal bytes (Rosen Bridge, custom scripts)";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                }
+                                Text {
+                                    text: root.op-return-status;
+                                    color: root.op-return-is-error ? Theme.accent-danger : Theme.text-muted;
+                                    font-family: Theme.font-mono;
+                                    font-size: 11px;
+                                }
                             }
                         }
 
                         if show-advanced : Text {
-                            text: "Supports decred: payment URIs (auto-parses ?amount= and ?op_return=), automatic change routing to Unmixed when Privacy is enabled, and pre-sign fee estimation.";
+                            text: "Supports decred: payment URIs (auto-parses ?amount=, ?memo=, and ?op_return=), automatic change routing to Unmixed when Privacy is enabled, and pre-sign fee estimation.";
                             color: Theme.text-muted;
                             font-size: 11px;
                             wrap: word-wrap;

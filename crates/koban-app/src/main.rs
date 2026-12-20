@@ -25,13 +25,14 @@ use crossbeam_channel::{Sender, bounded};
 use koban_core::{
     AccountRole, AppSettings, BlockExplorer, CompletedPoliteiaVote, DcrtimeAnchorState,
     DcrtimeDigestReport, GeneratedSeed, HardwareDeviceInfo, HardwareSigner, HardwareVendor,
-    HashedTarget, MixEpochStage, MockWalletEngine, NetworkKind, PoliteiaProposal, ProposalStatus,
-    PurseSession, SeedFormat, SendPreview, SyncBackendMode, ThemeMode, TicketStatus,
-    TimestampRecord, TimestampStatus, TorMode, TxKind, UtxoConsolidationMode, VoteChoice,
-    WalletEntry, WalletRegistry, WalletSnapshot, build_receive_payment_uri, discover_devices,
-    encode_hex_lower, enumerate_devices, fetch_dcr_usd_cents, format_byte_size,
-    format_transactions_csv, format_with_commas, normalize_sha256_hex, open_device,
-    parse_birthday_input, parse_decred_uri, resolve_target_digest, short_hex_id, timestamp_digests,
+    HashedTarget, MixEpochStage, MockWalletEngine, NetworkKind, OpReturnInputMode,
+    PoliteiaProposal, ProposalStatus, PurseSession, SeedFormat, SendPreview, SyncBackendMode,
+    ThemeMode, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind,
+    UtxoConsolidationMode, VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot,
+    build_receive_payment_uri, discover_devices, encode_hex_lower, enumerate_devices,
+    fetch_dcr_usd_cents, format_byte_size, format_op_return_input_status, format_transactions_csv,
+    format_with_commas, normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
+    resolve_target_digest, resolve_uri_op_return, short_hex_id, timestamp_digests,
     try_read_proof_json_input, verify_digests,
 };
 use koban_ui::{
@@ -602,6 +603,8 @@ trait SendComposerTarget {
     fn set_recipient(&mut self, value: String);
     fn set_amount(&mut self, value: String);
     fn set_op_return(&mut self, value: String);
+    fn set_op_return_mode(&mut self, mode: OpReturnInputMode);
+    fn set_op_return_status(&mut self, status: String, is_error: bool);
     fn set_tx_sub_mode(&mut self, mode: i32);
     fn set_active_route(&mut self, route: i32);
     fn toast(&mut self, message: &str, is_error: bool);
@@ -618,6 +621,15 @@ impl SendComposerTarget for MainWindow {
 
     fn set_op_return(&mut self, value: String) {
         MainWindow::set_send_op_return_input(self, value.into());
+    }
+
+    fn set_op_return_mode(&mut self, mode: OpReturnInputMode) {
+        MainWindow::set_send_op_return_mode(self, mode.to_ui_code());
+    }
+
+    fn set_op_return_status(&mut self, status: String, is_error: bool) {
+        MainWindow::set_send_op_return_status(self, status.into());
+        MainWindow::set_send_op_return_is_error(self, is_error);
     }
 
     fn set_tx_sub_mode(&mut self, mode: i32) {
@@ -641,9 +653,28 @@ fn apply_payment_uri_to_composer<T: SendComposerTarget>(
     let parsed = parse_decred_uri(raw_uri);
     target.set_recipient(parsed.address);
     target.set_amount(parsed.amount.unwrap_or_default());
-    target.set_op_return(parsed.op_return_hex.unwrap_or_default());
     target.set_tx_sub_mode(1);
     target.set_active_route(1);
+    if let Err(err) = resolve_uri_op_return(parsed.op_return_hex.as_deref(), parsed.memo.as_deref())
+    {
+        target.set_op_return(String::new());
+        target.set_op_return_mode(OpReturnInputMode::Text);
+        let (status, is_err) = format_op_return_input_status("", OpReturnInputMode::Text);
+        target.set_op_return_status(status, is_err);
+        target.toast(&err, true);
+        return;
+    }
+    let (op_val, mode) = if let Some(memo) = parsed.memo {
+        (memo, OpReturnInputMode::Text)
+    } else if let Some(op_hex) = parsed.op_return_hex {
+        (op_hex, OpReturnInputMode::Hex)
+    } else {
+        (String::new(), OpReturnInputMode::Text)
+    };
+    let (status, is_err) = format_op_return_input_status(&op_val, mode);
+    target.set_op_return_mode(mode);
+    target.set_op_return(op_val);
+    target.set_op_return_status(status, is_err);
     target.toast(toast_msg, false);
 }
 
@@ -1985,6 +2016,20 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
+    // Live OP_RETURN byte-length & validation counter
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_op_return_changed(move |raw, mode_code| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mode = OpReturnInputMode::from_ui_code(mode_code);
+            let (status, is_err) = format_op_return_input_status(raw.as_str(), mode);
+            w.set_send_op_return_status(status.into());
+            w.set_send_op_return_is_error(is_err);
+        });
+    }
+
     // Fill Exact Fee-Subtracted Max Sendable DCR for Active Source Account
     {
         let ui_weak = ui.as_weak();
@@ -1998,12 +2043,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 let idx = w.get_send_source_account();
                 (idx >= 0).then_some(idx as u32)
             };
+            let op_mode = OpReturnInputMode::from_ui_code(w.get_send_op_return_mode());
             let res = match &s.backend {
                 ActiveBackend::Demo(mock) => {
-                    mock.max_sendable_amount(src, addr.as_str(), op_ret.as_str())
+                    mock.max_sendable_amount_with_mode(src, addr.as_str(), op_ret.as_str(), op_mode)
                 }
                 ActiveBackend::Live(live) => {
-                    live.max_sendable_amount(src, addr.as_str(), op_ret.as_str())
+                    live.max_sendable_amount_with_mode(src, addr.as_str(), op_ret.as_str(), op_mode)
                 }
                 ActiveBackend::None => return,
             };
@@ -2038,17 +2084,20 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 let idx = w.get_send_source_account();
                 (idx >= 0).then_some(idx as u32)
             };
+            let op_mode = OpReturnInputMode::from_ui_code(w.get_send_op_return_mode());
             let preview_res = match &s.backend {
-                ActiveBackend::Demo(mock) => mock.preview_send_from_account(
+                ActiveBackend::Demo(mock) => mock.preview_send_from_account_with_mode(
                     addr.as_str(),
                     amt.as_str(),
                     op_ret.as_str(),
+                    op_mode,
                     src,
                 ),
-                ActiveBackend::Live(live) => live.preview_send_from_account(
+                ActiveBackend::Live(live) => live.preview_send_from_account_with_mode(
                     addr.as_str(),
                     amt.as_str(),
                     op_ret.as_str(),
+                    op_mode,
                     src,
                 ),
                 ActiveBackend::None => return,
@@ -2062,11 +2111,19 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         format!("{} DCR", p.estimated_fee.format_precise()).into(),
                     );
                     w.set_confirm_send_account(p.source_account_name.clone().into());
-                    let op_display = match &p.op_return_hex {
-                        Some(hex) => format!("{} B · {hex}", hex.len() / 2),
-                        None => String::new(),
-                    };
-                    w.set_confirm_send_op_return(op_display.into());
+                    let (op_text_display, op_hex_display) =
+                        match (&p.op_return_text, &p.op_return_hex) {
+                            (Some(text), Some(hex)) => (
+                                text.clone(),
+                                format!("{} B (UTF-8) · hex {hex}", hex.len() / 2),
+                            ),
+                            (None, Some(hex)) => {
+                                (String::new(), format!("{} B · {hex}", hex.len() / 2))
+                            }
+                            _ => (String::new(), String::new()),
+                        };
+                    w.set_confirm_send_op_return_text(op_text_display.into());
+                    w.set_confirm_send_op_return(op_hex_display.into());
                     s.pending_send = Some((p, amt_exact));
                     w.set_show_send_confirm(true);
                 }
@@ -2118,6 +2175,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     w.set_send_amount_input(SharedString::new());
                     w.set_send_op_return_input(SharedString::new());
                     w.set_confirm_send_op_return(SharedString::new());
+                    w.set_confirm_send_op_return_text(SharedString::new());
+                    w.set_send_op_return_status("0 / 256 B".into());
+                    w.set_send_op_return_is_error(false);
                     show_toast(&w, &msg, false);
                 }
                 Err(err) => show_toast(&w, &err, true),
@@ -5486,24 +5546,31 @@ mod tests {
         let app = include_str!("../../koban-ui/ui/app.slint");
         assert!(
             app.contains("in property <string> confirm-send-op-return")
+                && app.contains("in property <string> confirm-send-op-return-text")
                 && app.contains("in-out property <string> send-op-return-input")
+                && app.contains("in-out property <int> send-op-return-mode")
                 && app.contains("Attached OP_RETURN Data (0 DCR)"),
-            "MainWindow must wire OP_RETURN send input and confirmation modal display"
+            "MainWindow must wire OP_RETURN send input, mode, and confirmation modal display"
         );
         let txs = include_str!("../../koban-ui/ui/views/transactions.slint");
         assert!(
             txs.contains("callback preview-send(string, string, string)")
                 && txs.contains("in-out property <string> op-return-input")
+                && txs.contains("in-out property <int> op-return-mode")
+                && txs.contains("Text Memo")
                 && txs.contains("OP_RETURN Data"),
-            "TransactionsView must expose the 3-arg preview-send callback and OP_RETURN field"
+            "TransactionsView must expose the 3-arg preview-send callback, Text Memo toggle, and OP_RETURN field"
         );
 
-        // Behavioral tests for SendComposerTarget prefill, no-op, and stale-field clearing.
+        // Behavioral tests for SendComposerTarget prefill, mode selection, conflict handling, and stale-field clearing.
         #[derive(Default)]
         struct MockComposerTarget {
             recipient: String,
             amount: String,
             op_return: String,
+            op_return_mode: koban_core::OpReturnInputMode,
+            op_return_status: String,
+            op_return_is_error: bool,
             tx_sub_mode: i32,
             active_route: i32,
             toasts: Vec<(String, bool)>,
@@ -5517,6 +5584,13 @@ mod tests {
             }
             fn set_op_return(&mut self, value: String) {
                 self.op_return = value;
+            }
+            fn set_op_return_mode(&mut self, mode: koban_core::OpReturnInputMode) {
+                self.op_return_mode = mode;
+            }
+            fn set_op_return_status(&mut self, status: String, is_error: bool) {
+                self.op_return_status = status;
+                self.op_return_is_error = is_error;
             }
             fn set_tx_sub_mode(&mut self, mode: i32) {
                 self.tx_sub_mode = mode;
@@ -5548,8 +5622,33 @@ mod tests {
         assert_eq!(target.recipient, "Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x");
         assert_eq!(target.amount, "1.5");
         assert_eq!(target.op_return, "00cafe");
+        assert_eq!(target.op_return_mode, koban_core::OpReturnInputMode::Hex);
+        assert_eq!(target.op_return_status, "3 / 256 B");
+        assert!(!target.op_return_is_error);
         assert_eq!(target.tx_sub_mode, 1);
         assert_eq!(target.active_route, 1);
+
+        // Maya / THORChain ?memo= URI automatically selects Text mode and populates byte counter.
+        super::apply_payment_uri_to_composer(
+            &mut target,
+            "decred:DsVaultAddr1111111111111111111111?amount=5&memo==:BTC.BTC:bc1qtest",
+            "Loaded",
+        );
+        assert_eq!(target.recipient, "DsVaultAddr1111111111111111111111");
+        assert_eq!(target.amount, "5");
+        assert_eq!(target.op_return, "=:BTC.BTC:bc1qtest");
+        assert_eq!(target.op_return_mode, koban_core::OpReturnInputMode::Text);
+        assert_eq!(target.op_return_status, "18 / 256 B");
+        assert!(!target.op_return_is_error);
+
+        // Conflicting ?op_return= and ?memo= in the same URI must clear payload and emit error toast.
+        super::apply_payment_uri_to_composer(
+            &mut target,
+            "decred:DsVaultAddr1111111111111111111111?op_return=00cafe&memo==:BTC.BTC:bc1qtest",
+            "Loaded",
+        );
+        assert_eq!(target.op_return, "");
+        assert!(target.toasts.last().is_some_and(|(_, is_err)| *is_err));
 
         // Subsequent partial URI omitting amount and op_return must clear both stale fields.
         super::apply_payment_uri_to_composer(
@@ -5560,6 +5659,7 @@ mod tests {
         assert_eq!(target.recipient, "DsSecondAddressOnly111111111111111111");
         assert_eq!(target.amount, "");
         assert_eq!(target.op_return, "");
+        assert_eq!(target.op_return_status, "0 / 256 B");
     }
 
     #[test]

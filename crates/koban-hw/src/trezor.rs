@@ -1334,6 +1334,40 @@ mod tests {
         small_req.outputs[0].script_pk = small_int_script;
         small_req.outputs[0].op_return_data = Some(vec![0x05]);
         assert!(build_tx_ack_payload(&small_req, &tx_req).is_err());
+
+        // Realistic Maya / THORChain UTF-8 swap memos (<76 B direct push and >=76 B OP_PUSHDATA1)
+        // must match Trezor's compiled OP_RETURN script and Ledger's raw prefix serialization.
+        for memo in [
+            "=:BTC.BTC:bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+            "=:ETH.ETH:0x71C7656EC7ab88b098defB751B7401B5f6d8976F:1000000000:thor1affiliate:50",
+        ] {
+            let memo_bytes = memo.as_bytes().to_vec();
+            let memo_script =
+                dcroxide_txscript::stdscript::provably_pruneable_script_v0(&memo_bytes).unwrap();
+            let memo_req = HardwareSignTxRequest {
+                network: HardwareNetwork::Mainnet,
+                tx_version: 1,
+                lock_time: 0,
+                expiry: 0,
+                inputs: Vec::new(),
+                outputs: vec![crate::HardwareTxOutput {
+                    amount: 0,
+                    script_pk: memo_script.clone(),
+                    script_version: 0,
+                    address: None,
+                    change_derivation: None,
+                    op_return_data: Some(memo_bytes.clone()),
+                }],
+            };
+            let memo_ack = build_tx_ack_payload(&memo_req, &tx_req).unwrap();
+            let memo_tx_type = pb_find_bytes(&memo_ack, 1).expect("TxAck.tx");
+            let memo_tx_out = pb_find_bytes(&memo_tx_type, 5).expect("TransactionType.outputs");
+            assert_eq!(pb_find_varint(&memo_tx_out, 4), Some(SCRIPT_PAYTOOPRETURN));
+            assert_eq!(pb_find_bytes(&memo_tx_out, 6), Some(memo_bytes));
+
+            let ledger_unsigned = crate::build_unsigned_msg_tx(&memo_req);
+            assert_eq!(ledger_unsigned.tx_out[0].pk_script, memo_script);
+        }
     }
 
     #[test]

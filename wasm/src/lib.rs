@@ -132,7 +132,11 @@ impl KobanEngine {
     ///
     /// # Errors
     /// Returns an error if the `.redb` image is corrupt or mismatched for `network_str`.
-    pub fn open_memory_wallet(&mut self, network_str: &str, bytes: Vec<u8>) -> Result<Value, String> {
+    pub fn open_memory_wallet(
+        &mut self,
+        network_str: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Value, String> {
         let network = NetworkKind::parse(network_str);
         let mem = MemoryStorageBackend::from_bytes(bytes);
         let w = WasmWallet::open_on_backend(mem.clone(), Some(mem), network)?;
@@ -203,9 +207,10 @@ impl KobanEngine {
         let _ = crate::storage::set_bulk_sync_mode(false);
         match &self.mode {
             ActiveMode::Live(w) => w.export_verified_backup(now_unix_secs),
-            ActiveMode::Demo(_) => {
-                Err("Demo Wallet does not have a real .redb file — create a wallet to export backups".to_string())
-            }
+            ActiveMode::Demo(_) => Err(
+                "Demo Wallet does not have a real .redb file — create a wallet to export backups"
+                    .to_string(),
+            ),
             ActiveMode::None => Err("No wallet open".to_string()),
         }
     }
@@ -330,7 +335,10 @@ impl KobanEngine {
             }
             "validate_seed" => {
                 let phrase = p.get("phrase").and_then(Value::as_str).unwrap_or("");
-                let bip39_pass = p.get("bip39_passphrase").and_then(Value::as_str).unwrap_or("");
+                let bip39_pass = p
+                    .get("bip39_passphrase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let (_, kind) = decode_restore_seed(phrase, bip39_pass)?;
                 Ok(json!({ "valid": true, "format": kind }))
             }
@@ -358,11 +366,19 @@ impl KobanEngine {
                 Ok(self.snapshot(now_ms))
             }
             "change_passphrase" => {
-                let old_p = p.get("old_passphrase").and_then(Value::as_str).unwrap_or("");
-                let new_p = p.get("new_passphrase").and_then(Value::as_str).unwrap_or("");
+                let old_p = p
+                    .get("old_passphrase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let new_p = p
+                    .get("new_passphrase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 match &self.mode {
                     ActiveMode::Live(w) => w.change_passphrase(old_p, new_p)?,
-                    ActiveMode::Demo(_) => return Err("Passphrase change is disabled in Demo Mode".to_string()),
+                    ActiveMode::Demo(_) => {
+                        return Err("Passphrase change is disabled in Demo Mode".to_string());
+                    }
                     ActiveMode::None => return Err("No wallet open".to_string()),
                 }
                 Ok(json!({ "changed": true }))
@@ -389,7 +405,9 @@ impl KobanEngine {
                             unconfirmed_atoms: 0,
                             external_count: 1,
                             internal_count: 0,
-                            xpub: format!("dpubZFUmmG3186mDemoCustomAccount{num}00000000000000000000000000"),
+                            xpub: format!(
+                                "dpubZFUmmG3186mDemoCustomAccount{num}00000000000000000000000000"
+                            ),
                         });
                         Ok(json!({ "account": num, "snapshot": self.snapshot(now_ms) }))
                     }
@@ -485,21 +503,33 @@ impl KobanEngine {
                         let res = w.consolidate_utxos(acct, max_inputs, now_secs)?;
                         Ok(json!({ "signed": res, "snapshot": self.snapshot(now_ms) }))
                     }
-                    ActiveMode::Demo(_) => Err("Demo wallet UTXOs are already consolidated".to_string()),
+                    ActiveMode::Demo(_) => {
+                        Err("Demo wallet UTXOs are already consolidated".to_string())
+                    }
                     ActiveMode::None => Err("No wallet open".to_string()),
                 }
             }
             "export_csv" => match &self.mode {
                 ActiveMode::Live(w) => Ok(json!({ "csv": w.export_transactions_csv()? })),
                 ActiveMode::Demo(d) => {
-                    let mut csv = String::from("txid,kind,net_atoms,fee_atoms,confirmations,height,timestamp,account,address,op_return\n");
+                    let mut csv = String::from(
+                        "txid,kind,net_atoms,fee_atoms,confirmations,height,timestamp,account,address,op_return\n",
+                    );
                     for t in &d.transactions {
                         use std::fmt::Write as _;
                         let _ = writeln!(
                             &mut csv,
                             "{},{},{},{},{},{},{},{},{},\"{}\"",
-                            t.txid, t.kind, t.net_atoms, t.fee_atoms, t.confirmations, t.height,
-                            t.timestamp, t.account, t.address, t.op_return.replace('"', "\"\""),
+                            t.txid,
+                            t.kind,
+                            t.net_atoms,
+                            t.fee_atoms,
+                            t.confirmations,
+                            t.height,
+                            t.timestamp,
+                            t.account,
+                            t.address,
+                            t.op_return.replace('"', "\"\""),
                         );
                     }
                     Ok(json!({ "csv": csv }))
@@ -535,14 +565,18 @@ impl KobanEngine {
                         }
                         Ok(info)
                     }
-                    ActiveMode::None => Ok(validate_address_info(None, NetworkKind::Mainnet, address)),
+                    ActiveMode::None => {
+                        Ok(validate_address_info(None, NetworkKind::Mainnet, address))
+                    }
                 }
             }
             "verify_message" => {
                 let net = match &self.mode {
                     ActiveMode::Live(w) => w.network(),
                     _ => NetworkKind::parse(
-                        p.get("network").and_then(Value::as_str).unwrap_or("mainnet"),
+                        p.get("network")
+                            .and_then(Value::as_str)
+                            .unwrap_or("mainnet"),
                     ),
                 };
                 let address = p.get("address").and_then(Value::as_str).unwrap_or("");
@@ -555,7 +589,9 @@ impl KobanEngine {
                 let net = match &self.mode {
                     ActiveMode::Live(w) => w.network(),
                     _ => NetworkKind::parse(
-                        p.get("network").and_then(Value::as_str).unwrap_or("mainnet"),
+                        p.get("network")
+                            .and_then(Value::as_str)
+                            .unwrap_or("mainnet"),
                     ),
                 };
                 let hex = p.get("hex").and_then(Value::as_str).unwrap_or("");
@@ -604,8 +640,8 @@ impl KobanEngine {
             }
             "dcrtime_evaluate_digest" => {
                 let raw = p.get("digest_json").and_then(Value::as_str).unwrap_or("");
-                let vd: crate::dcrtime::DcrtimeVerifyDigest =
-                    serde_json::from_str(raw).map_err(|e| format!("invalid dcrtime digest JSON: {e}"))?;
+                let vd: crate::dcrtime::DcrtimeVerifyDigest = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid dcrtime digest JSON: {e}"))?;
                 let report = evaluate_verify_digest(&vd)?;
                 serde_json::to_value(report).map_err(|e| e.to_string())
             }
@@ -770,8 +806,9 @@ impl KobanEngine {
             return Err("No live wallet open".to_string());
         };
         let net = w.network().currency_net();
-        let (msg, _) = dcroxide_wire::read_message(frame, pver.min(dcroxide_wire::PROTOCOL_VERSION), net)
-            .map_err(|e| format!("invalid P2P wire frame: {e}"))?;
+        let (msg, _) =
+            dcroxide_wire::read_message(frame, pver.min(dcroxide_wire::PROTOCOL_VERSION), net)
+                .map_err(|e| format!("invalid P2P wire frame: {e}"))?;
 
         match msg {
             dcroxide_wire::Message::Headers(h) => {
@@ -887,7 +924,11 @@ mod wasm_api {
         }
 
         /// Opens an existing OPFS-backed `.redb` wallet and returns its JSON snapshot.
-        pub fn open_opfs_wallet(&mut self, handle_id: u32, network: &str) -> Result<String, JsValue> {
+        pub fn open_opfs_wallet(
+            &mut self,
+            handle_id: u32,
+            network: &str,
+        ) -> Result<String, JsValue> {
             let val = self
                 .inner
                 .open_opfs_wallet(handle_id, network)
@@ -1132,7 +1173,10 @@ mod tests {
         let addr1 = w1.receive_address(0, false).unwrap();
         let addr2 = w2.receive_address(0, false).unwrap();
         assert_eq!(addr1, addr2);
-        assert!(addr1.starts_with("Ds"), "expected mainnet P2PKH address, got {addr1}");
+        assert!(
+            addr1.starts_with("Ds"),
+            "expected mainnet P2PKH address, got {addr1}"
+        );
 
         // Generate & decode a 33-word Decred PGP seed.
         let pgp = generate_seed(SeedFormat::PgpWords33).unwrap();
@@ -1175,9 +1219,16 @@ mod tests {
         assert!(svg.starts_with("<svg "));
 
         // Sign & verify Decred message.
-        let sig = wallet.sign_message(&addr, "Hello Decred Koban Web!").unwrap();
-        assert!(verify_decred_message(NetworkKind::Mainnet, &addr, "Hello Decred Koban Web!", &sig).unwrap());
-        assert!(!verify_decred_message(NetworkKind::Mainnet, &addr, "Tampered message", &sig).unwrap());
+        let sig = wallet
+            .sign_message(&addr, "Hello Decred Koban Web!")
+            .unwrap();
+        assert!(
+            verify_decred_message(NetworkKind::Mainnet, &addr, "Hello Decred Koban Web!", &sig)
+                .unwrap()
+        );
+        assert!(
+            !verify_decred_message(NetworkKind::Mainnet, &addr, "Tampered message", &sig).unwrap()
+        );
 
         // Export verified live .redb backup and reopen it on a fresh backend.
         let backup_bytes = wallet.export_verified_backup(1_765_000_050).unwrap();
@@ -1238,11 +1289,18 @@ mod tests {
                 block_index: 0,
                 signature_script: vec![0x51],
             }],
-            tx_out: vec![TxOut {
-                value: 500_000_000, // 5.0 DCR
-                version: 0,
-                pk_script: my_pk_script.clone(),
-            }],
+            tx_out: vec![
+                TxOut {
+                    value: 300_000_000, // 3.0 DCR
+                    version: 0,
+                    pk_script: my_pk_script.clone(),
+                },
+                TxOut {
+                    value: 200_000_000, // 2.0 DCR (total 5.0 DCR across 2 confirmed UTXOs)
+                    version: 0,
+                    pk_script: my_pk_script.clone(),
+                },
+            ],
             lock_time: 0,
             expiry: 0,
         };
@@ -1322,13 +1380,17 @@ mod tests {
         assert_eq!(cf_res.matched_blocks[0].hash, block1_hash.to_string());
 
         // 4. Scan matched block -> credits 5.0 DCR spendable balance!
-        let scan_res = SpvCoordinator::ingest_matched_block_bytes(&wallet, &block1.serialize()).unwrap();
+        let scan_res =
+            SpvCoordinator::ingest_matched_block_bytes(&wallet, &block1.serialize()).unwrap();
         assert_eq!(scan_res.relevant_txs, 1);
         let bal = wallet.balances().unwrap();
         assert_eq!(bal.spendable_atoms, 500_000_000);
 
         // 5. Author & sign a real 1.25 DCR send with an OP_RETURN memo!
-        let dest = wallet.next_branch_address(1, EXTERNAL_BRANCH).unwrap().to_string();
+        let dest = wallet
+            .next_branch_address(1, EXTERNAL_BRANCH)
+            .unwrap()
+            .to_string();
         let preview = wallet
             .preview_send(0, &dest, 125_000_000, false, "koban-web-opreturn")
             .unwrap();
@@ -1337,7 +1399,14 @@ mod tests {
         assert_eq!(preview.op_return_bytes, "koban-web-opreturn".len());
 
         let signed = wallet
-            .author_and_sign_send(0, &dest, 125_000_000, false, "koban-web-opreturn", 1_765_000_120)
+            .author_and_sign_send(
+                0,
+                &dest,
+                125_000_000,
+                false,
+                "koban-web-opreturn",
+                1_765_000_120,
+            )
             .unwrap();
         let decoded = decode_raw_transaction(NetworkKind::Simnet, &signed.raw_tx_hex).unwrap();
         assert_eq!(decoded.txid, signed.txid);
@@ -1346,6 +1415,51 @@ mod tests {
                 .outputs
                 .iter()
                 .any(|o| o.op_return.as_deref() == Some("koban-web-opreturn"))
+        );
+
+        // 6. Verify 256-byte OP_RETURN (OP_PUSHDATA2) and ?memo= URI resolution (+: preserved).
+        assert_eq!(crate::wallet::MAX_OP_RETURN_BYTES, 256);
+        let max_memo = format!("=:BTC.BTC:{}", "a".repeat(246));
+        assert_eq!(max_memo.len(), 256);
+        let max_preview = wallet
+            .preview_send(0, &dest, 50_000_000, false, &max_memo)
+            .unwrap();
+        assert_eq!(max_preview.op_return_bytes, 256);
+        assert!(
+            wallet
+                .preview_send(0, &dest, 50_000_000, false, &"a".repeat(257))
+                .is_err()
+        );
+
+        let lp_uri = format!("decred:{dest}?amount=0.5&memo=+:DCR.DCR:maya1abc123");
+        let lp_parsed = parse_decred_uri(&lp_uri);
+        assert_eq!(lp_parsed.memo.as_deref(), Some("+:DCR.DCR:maya1abc123"));
+        let uri_signed = wallet
+            .author_and_sign_send(0, &lp_uri, 50_000_000, false, "", 1_765_000_130)
+            .unwrap();
+        let uri_decoded =
+            decode_raw_transaction(NetworkKind::Simnet, &uri_signed.raw_tx_hex).unwrap();
+        assert!(
+            uri_decoded
+                .outputs
+                .iter()
+                .any(|o| o.op_return.as_deref() == Some("+:DCR.DCR:maya1abc123"))
+        );
+
+        // Conflicting ?memo= and explicit op_return_input must fail closed.
+        assert!(
+            wallet
+                .preview_send(0, &lp_uri, 50_000_000, false, "=:BTC.BTC:other")
+                .is_err()
+        );
+
+        // 256-byte OP_PUSHDATA2 extraction round-trip.
+        let max_script = crate::wallet::build_op_return_script(max_memo.as_bytes()).unwrap();
+        assert_eq!(max_script[0], 0x6a);
+        assert_eq!(max_script[1], 0x4d);
+        assert_eq!(
+            crate::wallet::extract_op_return_payload(&max_script).as_deref(),
+            Some(max_memo.as_str())
         );
     }
 
@@ -1391,7 +1505,10 @@ mod tests {
         tampered.chain_information.merkle_root = "ff".repeat(32);
         let bad_report = evaluate_verify_digest(&tampered).unwrap();
         assert!(!bad_report.merkle_verified);
-        assert!(matches!(bad_report.state, DcrtimeAnchorState::InvalidProof { .. }));
+        assert!(matches!(
+            bad_report.state,
+            DcrtimeAnchorState::InvalidProof { .. }
+        ));
     }
 
     #[test]
@@ -1485,7 +1602,11 @@ mod tests {
             now_ms += 100;
         }
 
-        assert_eq!(completed_txids.len(), 4, "all 4 StakeShuffle peers must complete the CoinJoin");
+        assert_eq!(
+            completed_txids.len(),
+            4,
+            "all 4 StakeShuffle peers must complete the CoinJoin"
+        );
         assert!(
             completed_txids.iter().all(|id| id == &completed_txids[0]),
             "all 4 peers must agree on the exact same final CoinJoin txid"
@@ -1508,7 +1629,10 @@ mod tests {
         let recv = eng.dispatch_json("receive_address", r#"{}"#).unwrap();
         let demo_addr = recv["address"].as_str().unwrap();
         let good_addr = eng
-            .dispatch_json("validate_address", &serde_json::json!({"address": demo_addr}).to_string())
+            .dispatch_json(
+                "validate_address",
+                &serde_json::json!({"address": demo_addr}).to_string(),
+            )
             .unwrap();
         assert_eq!(good_addr["valid"], true);
         let _ = (NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX);

@@ -81,12 +81,13 @@ use crate::settings::AppSettings;
 
 use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
-    GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
-    SendPreview, StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode, TicketRecord,
-    TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord,
-    UtxoConsolidationMode, VoteChoice, VspOption, WalletSnapshot, build_op_return_script,
-    encode_hex_lower, extract_op_return_payload, format_transactions_csv, format_with_commas,
-    parse_decred_uri, resolve_op_return_payload, resolve_send_amount,
+    GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, OpReturnInputMode,
+    ProposalStatus, SendPreview, StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode,
+    TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind,
+    TxRecord, UtxoConsolidationMode, VoteChoice, VspOption, WalletSnapshot, build_op_return_script,
+    decode_printable_op_return_utf8, encode_hex_lower, extract_op_return_payload,
+    format_transactions_csv, format_with_commas, parse_decred_uri,
+    resolve_op_return_payload_with_mode, resolve_send_amount,
 };
 use crate::wallets::{
     BIRTHDAY_HEIGHT_SAFETY_BLOCKS, NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday,
@@ -2478,6 +2479,28 @@ impl PurseSession {
         recipient_raw: &str,
         op_return_raw: &str,
     ) -> Result<(Atoms, Atoms, String), String> {
+        self.max_sendable_amount_with_mode(
+            source_account,
+            recipient_raw,
+            op_return_raw,
+            OpReturnInputMode::Hex,
+        )
+    }
+
+    /// Computes the exact maximum spendable DCR amount after network fee with an
+    /// optional `OP_RETURN` payload parsed according to `op_return_mode`.
+    ///
+    /// # Errors
+    /// Returns an actionable error if watch-only, the recipient/`OP_RETURN` is
+    /// invalid, or the source account has no confirmed spendable outputs above
+    /// fee + dust.
+    pub fn max_sendable_amount_with_mode(
+        &self,
+        source_account: Option<u32>,
+        recipient_raw: &str,
+        op_return_raw: &str,
+        op_return_mode: OpReturnInputMode,
+    ) -> Result<(Atoms, Atoms, String), String> {
         if self.wallet.watching_only() && !self.is_hardware_wallet() {
             return Err("Watch-only wallets cannot sign or send transactions".to_string());
         }
@@ -2491,8 +2514,12 @@ impl PurseSession {
                 .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
             addr.payment_script()
         };
-        let op_return_bytes =
-            resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
+        let op_return_bytes = resolve_op_return_payload_with_mode(
+            parsed.op_return_hex.as_deref(),
+            parsed.memo.as_deref(),
+            op_return_raw,
+            op_return_mode,
+        )?;
         let mut fixed_outputs = Vec::new();
         if let Some(ref data) = op_return_bytes {
             let op_script = build_op_return_script(data)?;
@@ -2564,6 +2591,30 @@ impl PurseSession {
         op_return_raw: &str,
         source_account: Option<u32>,
     ) -> Result<SendPreview, String> {
+        self.preview_send_from_account_with_mode(
+            recipient_raw,
+            amount_str,
+            op_return_raw,
+            OpReturnInputMode::Hex,
+            source_account,
+        )
+    }
+
+    /// Authors an unsigned preview transaction from a specific BIP-44
+    /// `source_account` with `op_return_raw` parsed in `op_return_mode` (`Hex`
+    /// or `Text`), supporting `decred:` URIs carrying `?memo=` or `?op_return=`.
+    ///
+    /// # Errors
+    /// Returns an actionable error if locked, watch-only, invalid, or spendable
+    /// funds are insufficient.
+    pub fn preview_send_from_account_with_mode(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        op_return_mode: OpReturnInputMode,
+        source_account: Option<u32>,
+    ) -> Result<SendPreview, String> {
         if self.wallet.watching_only() && !self.is_hardware_wallet() {
             return Err("Watch-only wallets cannot sign or send transactions".to_string());
         }
@@ -2582,8 +2633,12 @@ impl PurseSession {
         if is_dust_p2pkh_like(amount.0, pk_script.len(), relay_fee) {
             return Err("Amount is below the Decred network dust threshold".to_string());
         }
-        let op_return_bytes =
-            resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
+        let op_return_bytes = resolve_op_return_payload_with_mode(
+            parsed.op_return_hex.as_deref(),
+            parsed.memo.as_deref(),
+            op_return_raw,
+            op_return_mode,
+        )?;
 
         let mut outputs = vec![TxOut {
             value: amount.0,
@@ -2591,7 +2646,7 @@ impl PurseSession {
             pk_script: pk_script.clone(),
         }];
         let mut op_return_only = Vec::new();
-        let op_return_hex = if let Some(ref data) = op_return_bytes {
+        let (op_return_hex, op_return_text) = if let Some(ref data) = op_return_bytes {
             let op_script = build_op_return_script(data)?;
             let op_out = TxOut {
                 value: 0,
@@ -2600,9 +2655,12 @@ impl PurseSession {
             };
             outputs.push(op_out.clone());
             op_return_only.push(op_out);
-            Some(encode_hex_lower(data))
+            (
+                Some(encode_hex_lower(data)),
+                decode_printable_op_return_utf8(data),
+            )
         } else {
-            None
+            (None, None)
         };
         let (acct_idx, acct_name) = self.resolve_spend_account(source_account)?;
         let mut rng = ProcessRandom;
@@ -2665,6 +2723,7 @@ impl PurseSession {
             source_account: acct_idx,
             source_account_name: acct_name,
             op_return_hex,
+            op_return_text,
         })
     }
 
@@ -2706,6 +2765,28 @@ impl PurseSession {
         op_return_raw: &str,
         source_account: Option<u32>,
     ) -> Result<String, String> {
+        self.send_dcr_from_account_with_mode(
+            recipient_raw,
+            amount_str,
+            op_return_raw,
+            OpReturnInputMode::Hex,
+            source_account,
+        )
+    }
+
+    /// Signs, records, and broadcasts a DCR transfer with `op_return_raw` parsed
+    /// according to `op_return_mode` (`Hex` or `Text`).
+    ///
+    /// # Errors
+    /// Returns an actionable error if locked, offline, invalid, or broadcast fails.
+    pub fn send_dcr_from_account_with_mode(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        op_return_mode: OpReturnInputMode,
+        source_account: Option<u32>,
+    ) -> Result<String, String> {
         if self.wallet.watching_only() {
             return Err("Watch-only wallets cannot send transactions".to_string());
         }
@@ -2724,8 +2805,12 @@ impl PurseSession {
         if is_dust_p2pkh_like(amount.0, pk_script.len(), relay_fee) {
             return Err("Amount is below the Decred network dust threshold".to_string());
         }
-        let op_return_bytes =
-            resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
+        let op_return_bytes = resolve_op_return_payload_with_mode(
+            parsed.op_return_hex.as_deref(),
+            parsed.memo.as_deref(),
+            op_return_raw,
+            op_return_mode,
+        )?;
         let mut outputs = vec![TxOut {
             value: amount.0,
             version,
@@ -2986,6 +3071,29 @@ impl PurseSession {
         op_return_raw: &str,
         source_account: Option<u32>,
     ) -> Result<(MsgTx, HardwareSignTxRequest, String, Atoms), String> {
+        self.build_hardware_sign_request_from_account_with_mode(
+            recipient_raw,
+            amount_str,
+            op_return_raw,
+            OpReturnInputMode::Hex,
+            source_account,
+        )
+    }
+
+    /// Authors an unsigned hardware signing request with `op_return_raw` parsed
+    /// according to `op_return_mode` (`Hex` or `Text`).
+    ///
+    /// # Errors
+    /// Returns an actionable error if the address/amount/`OP_RETURN` is invalid,
+    /// funds are insufficient, or input derivation paths cannot be resolved.
+    pub fn build_hardware_sign_request_from_account_with_mode(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        op_return_mode: OpReturnInputMode,
+        source_account: Option<u32>,
+    ) -> Result<(MsgTx, HardwareSignTxRequest, String, Atoms), String> {
         let parsed = parse_decred_uri(recipient_raw);
         let addr = decode_address(&parsed.address, &self.params)
             .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
@@ -2998,8 +3106,12 @@ impl PurseSession {
         if is_dust_p2pkh_like(amount.0, pk_script.len(), relay_fee) {
             return Err("Amount is below the Decred network dust threshold".to_string());
         }
-        let op_return_bytes =
-            resolve_op_return_payload(parsed.op_return_hex.as_deref(), op_return_raw)?;
+        let op_return_bytes = resolve_op_return_payload_with_mode(
+            parsed.op_return_hex.as_deref(),
+            parsed.memo.as_deref(),
+            op_return_raw,
+            op_return_mode,
+        )?;
         let mut outputs = vec![TxOut {
             value: amount.0,
             version,

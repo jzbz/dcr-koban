@@ -198,9 +198,14 @@ export component MainWindow inherits Window {
     in property <string> confirm-send-fee: "";
     in property <string> confirm-send-account: "";
     in property <string> confirm-send-op-return: "";
+    in property <string> confirm-send-op-return-text: "";
     in-out property <string> send-recipient-input: "";
     in-out property <string> send-amount-input: "";
     in-out property <string> send-op-return-input: "";
+    /// OP_RETURN input encoding mode: 0 = Hex, 1 = Text Memo
+    in-out property <int> send-op-return-mode: 1;
+    in property <string> send-op-return-status: "0 / 256 B";
+    in property <bool> send-op-return-is-error: false;
     in property <[WalletListItem]> available-wallets;
     in property <[HardwareDeviceItem]> hardware-devices;
     in property <string> hardware-device-label: "";
@@ -361,6 +366,7 @@ export component MainWindow inherits Window {
     callback preview-send(string, string, string);
     callback select-send-account(int);
     callback fill-max-send(string, string);
+    callback op-return-changed(string, int);
     callback confirm-send();
     callback new-receive-address();
     callback copy-address();
@@ -1316,10 +1322,14 @@ export component MainWindow inherits Window {
                         recipient-input <=> root.send-recipient-input;
                         amount-input <=> root.send-amount-input;
                         op-return-input <=> root.send-op-return-input;
+                        op-return-mode <=> root.send-op-return-mode;
+                        op-return-status: root.send-op-return-status;
+                        op-return-is-error: root.send-op-return-is-error;
                         transactions: root.transactions;
                         preview-send(addr, amt, op-ret) => { root.preview-send(addr, amt, op-ret); }
                         select-send-account(idx) => { root.select-send-account(idx); }
                         fill-max-send(addr, op-ret) => { root.fill-max-send(addr, op-ret); }
+                        op-return-changed(raw, mode) => { root.op-return-changed(raw, mode); }
                         new-receive-address => { root.new-receive-address(); }
                         copy-address => { root.copy-address(); }
                         save-receive-qr => { root.save-receive-qr(); }
@@ -1569,9 +1579,17 @@ export component MainWindow inherits Window {
                             spacing: 4px;
                             Rectangle { height: 1px; background: Theme.border-subtle; }
                             Text { text: "Attached OP_RETURN Data (0 DCR)"; color: Theme.text-muted; font-size: 11px; font-weight: 600; }
+                            if root.confirm-send-op-return-text != "" : Text {
+                                text: root.confirm-send-op-return-text;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                font-weight: 600;
+                                wrap: char-wrap;
+                            }
                             Text {
                                 text: root.confirm-send-op-return;
-                                color: Theme.accent-gold;
+                                color: root.confirm-send-op-return-text != "" ? Theme.text-muted : Theme.accent-gold;
                                 font-family: Theme.font-mono;
                                 font-size: 11px;
                                 wrap: char-wrap;
