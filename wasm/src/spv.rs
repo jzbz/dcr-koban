@@ -551,8 +551,9 @@ impl SpvCoordinator {
             NetworkKind::Simnet => 0,
         };
         if i64::from(height) >= i64::from(dcp0005_height) {
-            dcp0005_merkle_root(block)
-                .map_err(|err| format!("block {height} failed DCP-0005 merkle verification: {err}"))?;
+            dcp0005_merkle_root(block).map_err(|err| {
+                format!("block {height} failed DCP-0005 merkle verification: {err}")
+            })?;
         } else {
             merkle_roots(block)
                 .map_err(|err| format!("block {height} failed merkle root verification: {err}"))?;
@@ -576,10 +577,7 @@ impl SpvCoordinator {
                     .map(|c| (Hash(c.outpoint.hash.0), c.outpoint.index, c.outpoint.tree))
                     .collect();
 
-                let all_txs = block
-                    .stransactions
-                    .iter()
-                    .chain(block.transactions.iter());
+                let all_txs = block.stransactions.iter().chain(block.transactions.iter());
 
                 for msg_tx in all_txs {
                     let spends_mine = msg_tx.tx_in.iter().any(|inp| {
@@ -597,7 +595,8 @@ impl SpvCoordinator {
                         dcroxide_txscript::stdaddr::Address,
                     )> = Vec::new();
                     for (vout, out) in msg_tx.tx_out.iter().enumerate() {
-                        let (_, addrs) = extract_addrs(out.version, &out.pk_script, wallet.params());
+                        let (_, addrs) =
+                            extract_addrs(out.version, &out.pk_script, wallet.params());
                         for addr in addrs {
                             if let Ok(acct) = wallet.manager().addr_account(tx, &addr) {
                                 let is_change = wallet
@@ -627,9 +626,14 @@ impl SpvCoordinator {
                     }
 
                     for (vout, acct, is_change, addr) in matching_outputs {
-                        wallet
-                            .txstore()
-                            .add_credit(tx, &rec, Some(&block_meta), vout, is_change, acct)?;
+                        wallet.txstore().add_credit(
+                            tx,
+                            &rec,
+                            Some(&block_meta),
+                            vout,
+                            is_change,
+                            acct,
+                        )?;
                         let tree = if rec.tx_type() == StakeTxType::Regular {
                             dcroxide_wire::TX_TREE_REGULAR
                         } else {

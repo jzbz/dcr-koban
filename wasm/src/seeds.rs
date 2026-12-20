@@ -213,10 +213,15 @@ pub fn validate_and_derive_bip39_seed(
 ///
 /// # Errors
 /// Returns a clear user-facing error if the format or checksum is invalid.
-pub fn decode_restore_seed(raw_input: &str, bip39_passphrase: &str) -> Result<(SecretBytes, &'static str), String> {
+pub fn decode_restore_seed(
+    raw_input: &str,
+    bip39_passphrase: &str,
+) -> Result<(SecretBytes, &'static str), String> {
     let trimmed = raw_input.trim();
     if trimmed.is_empty() {
-        return Err("Enter a 24-word BIP-39 phrase, 33-word Decred PGP phrase, or hex seed".to_string());
+        return Err(
+            "Enter a 24-word BIP-39 phrase, 33-word Decred PGP phrase, or hex seed".to_string(),
+        );
     }
     let words: Vec<&str> = trimmed.split_whitespace().collect();
     if matches!(words.len(), 12 | 15 | 18 | 21 | 24) {
@@ -246,12 +251,18 @@ pub fn decode_restore_seed(raw_input: &str, bip39_passphrase: &str) -> Result<(S
 ///
 /// # Errors
 /// Returns an error if the input is non-empty and neither a valid height nor `YYYY-MM-DD`.
-pub fn parse_birthday_input(raw: &str, now_unix_secs: i64) -> Result<Option<WalletBirthday>, String> {
+pub fn parse_birthday_input(
+    raw: &str,
+    now_unix_secs: i64,
+) -> Result<Option<WalletBirthday>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.bytes().all(|b| b.is_ascii_digit() || b == b',' || b == b'_') {
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b',' || b == b'_')
+    {
         let clean: String = trimmed.chars().filter(char::is_ascii_digit).collect();
         let height: u32 = clean
             .parse()

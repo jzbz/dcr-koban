@@ -271,11 +271,10 @@ impl DemoWallet {
         let mut h160 = [0u8; 20];
         h160.copy_from_slice(&digest[..20]);
         let params = NetworkKind::Mainnet.params();
-        let addr = dcroxide_txscript::stdaddr::new_address_pub_key_hash_ecdsa_secp256k1_v0(
-            &h160, &params,
-        )
-        .map_err(|err| format!("demo address encode failed: {err}"))?
-        .to_string();
+        let addr =
+            dcroxide_txscript::stdaddr::new_address_pub_key_hash_ecdsa_secp256k1_v0(&h160, &params)
+                .map_err(|err| format!("demo address encode failed: {err}"))?
+                .to_string();
         let uri = build_receive_payment_uri(&addr, amount, op_return);
         let qr_svg = render_qr_svg(&uri)?;
         Ok((addr, uri, qr_svg))

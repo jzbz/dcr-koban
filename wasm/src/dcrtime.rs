@@ -526,8 +526,8 @@ pub fn parse_and_verify_proof_json(raw_json: &str) -> Result<DcrtimeDigestReport
         return evaluate_verify_digest(first);
     }
 
-    let single: DcrtimeVerifyDigest = serde_json::from_str(raw_json)
-        .map_err(|e| format!("invalid .dcrtime.json proof: {e}"))?;
+    let single: DcrtimeVerifyDigest =
+        serde_json::from_str(raw_json).map_err(|e| format!("invalid .dcrtime.json proof: {e}"))?;
     evaluate_verify_digest(&single)
 }
 

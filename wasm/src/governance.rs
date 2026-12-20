@@ -94,10 +94,12 @@ pub fn sign_politeia_ballot(
     }
 
     let votebit_hex = format!("{vote_bit:x}");
-    let signed_votes = wallet.sign_eligible_politeia_tickets(clean_token, eligible_tickets, &votebit_hex)?;
+    let signed_votes =
+        wallet.sign_eligible_politeia_tickets(clean_token, eligible_tickets, &votebit_hex)?;
     if signed_votes.is_empty() {
         return Err(
-            "This wallet has no live tickets eligible to vote on this Politeia proposal".to_string(),
+            "This wallet has no live tickets eligible to vote on this Politeia proposal"
+                .to_string(),
         );
     }
 

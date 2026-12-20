@@ -19,8 +19,8 @@ use dcroxide_txscript::SIG_HASH_ALL;
 use dcroxide_txscript::sign::{SignatureType, signature_script};
 use dcroxide_wire::{
     CurrencyNet, InvType, Message as WireMessage, MixPairReqUTXO, MsgGetData, MsgMixCiphertexts,
-    MsgMixConfirm, MsgMixDCNet, MsgMixKeyExchange, MsgMixPairReq, MsgMixSecrets,
-    MsgMixSlotReserve, MsgTx, OutPoint, PROTOCOL_VERSION, TxOut, read_message, write_message,
+    MsgMixConfirm, MsgMixDCNet, MsgMixKeyExchange, MsgMixPairReq, MsgMixSecrets, MsgMixSlotReserve,
+    MsgTx, OutPoint, PROTOCOL_VERSION, TxOut, read_message, write_message,
 };
 use purse_mixclient::blame::BlamedIdentities;
 use purse_mixclient::coinjoin::{
@@ -710,7 +710,10 @@ impl WasmMixDriver {
         };
 
         const MIN_MIX_DENOM: i64 = 1 << 18;
-        let Some(chosen) = utxos.into_iter().find(|u| u.amount.0 >= MIN_MIX_DENOM + 5_000) else {
+        let Some(chosen) = utxos
+            .into_iter()
+            .find(|u| u.amount.0 >= MIN_MIX_DENOM + 5_000)
+        else {
             return Ok(None);
         };
 
@@ -761,9 +764,15 @@ impl WasmMixDriver {
         let kx = Kx::from_prng(&mut prng).map_err(|err| format!("Kx keygen failed: {err}"))?;
 
         let seen_prs: Vec<Hash> = sess.prs.iter().filter_map(|p| p.mix_hash().ok()).collect();
-        let commitment =
-            secrets_commitment(sess.id_pub, sess.sid, sess.run, *sess.seed, Vec::new(), Vec::new())
-                .0;
+        let commitment = secrets_commitment(
+            sess.id_pub,
+            sess.sid,
+            sess.run,
+            *sess.seed,
+            Vec::new(),
+            Vec::new(),
+        )
+        .0;
 
         let mut ke = MsgMixKeyExchange {
             signature: [0u8; 64],
@@ -777,8 +786,8 @@ impl WasmMixDriver {
             commitment,
             seen_prs,
         };
-        let id_sk = PrivateKey::from_bytes(&sess.id_priv)
-            .ok_or_else(|| "invalid id key".to_string())?;
+        let id_sk =
+            PrivateKey::from_bytes(&sess.id_priv).ok_or_else(|| "invalid id key".to_string())?;
         sign_message(&mut ke, &id_sk).map_err(|err| format!("sign KE failed: {err}"))?;
 
         sess.kx = Some(kx);
@@ -819,8 +828,8 @@ impl WasmMixDriver {
             ciphertexts: cts,
             seen_key_exchanges,
         };
-        let id_sk = PrivateKey::from_bytes(&sess.id_priv)
-            .ok_or_else(|| "invalid id key".to_string())?;
+        let id_sk =
+            PrivateKey::from_bytes(&sess.id_priv).ok_or_else(|| "invalid id key".to_string())?;
         sign_message(&mut ct_msg, &id_sk).map_err(|err| format!("sign CT failed: {err}"))?;
 
         sess.cts.insert(sess.my_pos, ct_msg.clone());
@@ -894,8 +903,8 @@ impl WasmMixDriver {
             dc_mix: int_vectors_to_bytes(&dcmix),
             seen_ciphertexts,
         };
-        let id_sk = PrivateKey::from_bytes(&sess.id_priv)
-            .ok_or_else(|| "invalid id key".to_string())?;
+        let id_sk =
+            PrivateKey::from_bytes(&sess.id_priv).ok_or_else(|| "invalid id key".to_string())?;
         sign_message(&mut sr_msg, &id_sk).map_err(|err| format!("sign SR failed: {err}"))?;
 
         sess.srs.insert(sess.my_pos, sr_msg.clone());
@@ -973,8 +982,8 @@ impl WasmMixDriver {
             dc_net: dc_net_vecs,
             seen_slot_reserves,
         };
-        let id_sk = PrivateKey::from_bytes(&sess.id_priv)
-            .ok_or_else(|| "invalid id key".to_string())?;
+        let id_sk =
+            PrivateKey::from_bytes(&sess.id_priv).ok_or_else(|| "invalid id key".to_string())?;
         sign_message(&mut dc_msg, &id_sk).map_err(|err| format!("sign DC failed: {err}"))?;
 
         sess.dcs.insert(sess.my_pos, dc_msg.clone());
@@ -1021,11 +1030,8 @@ impl WasmMixDriver {
         }
         cj.sort();
 
-        let expected_scripts: Vec<Vec<u8>> = sess
-            .my_mixed_hashes
-            .iter()
-            .map(p2pkh_script)
-            .collect();
+        let expected_scripts: Vec<Vec<u8>> =
+            sess.my_mixed_hashes.iter().map(p2pkh_script).collect();
         constant_time_output_search(cj.tx(), sess.mix_amount, 0, &expected_scripts)
             .map_err(|err| format!("own mixed output missing from CoinJoin: {err}"))?;
 
@@ -1046,8 +1052,8 @@ impl WasmMixDriver {
             mix: cj.tx().clone(),
             seen_dc_nets,
         };
-        let id_sk = PrivateKey::from_bytes(&sess.id_priv)
-            .ok_or_else(|| "invalid id key".to_string())?;
+        let id_sk =
+            PrivateKey::from_bytes(&sess.id_priv).ok_or_else(|| "invalid id key".to_string())?;
         sign_message(&mut cm_msg, &id_sk).map_err(|err| format!("sign CM failed: {err}"))?;
 
         sess.coinjoin = Some(cj);
@@ -1114,8 +1120,8 @@ impl WasmMixDriver {
             dc_net_msgs: sess.my_mixed_hashes.clone(),
             seen_secrets: Vec::new(),
         };
-        let id_sk = PrivateKey::from_bytes(&sess.id_priv)
-            .ok_or_else(|| "invalid id key".to_string())?;
+        let id_sk =
+            PrivateKey::from_bytes(&sess.id_priv).ok_or_else(|| "invalid id key".to_string())?;
         sign_message(&mut rs, &id_sk).map_err(|err| format!("sign RS failed: {err}"))?;
         sess.secrets.insert(sess.my_pos, rs.clone());
         sess.stage = MixStage::BlameRecovery;

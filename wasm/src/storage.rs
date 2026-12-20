@@ -234,8 +234,12 @@ mod opfs {
 
     fn at_opts(offset: u64) -> Result<Object, io::Error> {
         let obj = Object::new();
-        Reflect::set(&obj, &JsValue::from_str("at"), &JsValue::from_f64(offset as f64))
-            .map_err(|e| js_err("options", e))?;
+        Reflect::set(
+            &obj,
+            &JsValue::from_str("at"),
+            &JsValue::from_f64(offset as f64),
+        )
+        .map_err(|e| js_err("options", e))?;
         Ok(obj)
     }
 
@@ -267,9 +271,7 @@ mod opfs {
                     .map_err(|e| js_err("getSize lookup", e))?
                     .dyn_into::<Function>()
                     .map_err(|e| js_err("getSize not a function", e))?;
-                let val = get_size
-                    .call0(handle)
-                    .map_err(|e| js_err("getSize", e))?;
+                let val = get_size.call0(handle).map_err(|e| js_err("getSize", e))?;
                 let size = val
                     .as_f64()
                     .ok_or_else(|| io::Error::other("OPFS getSize returned non-number"))?;
