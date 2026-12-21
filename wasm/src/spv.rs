@@ -4,9 +4,10 @@
 
 //! Zero-address-leakage compact-filter Web-SPV synchronizer.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
-use dcroxide_chainhash::Hash;
+use dcroxide_chainhash::{Hash, hash_array_x8, hash_h};
 use dcroxide_gcs::{FilterV2, blockcf2};
 use dcroxide_stake::TxType as StakeTxType;
 use dcroxide_standalone::{compact_to_big, hash_to_big};
@@ -18,7 +19,7 @@ use dcroxide_wire::{
 };
 use purse_chain::{
     DCP0005_ACTIVE_HEIGHT_MAINNET, DCP0005_ACTIVE_HEIGHT_TESTNET3, bad_checkpoint,
-    cfilter_v2_header_commitment, dcp0005_merkle_root, merkle_roots,
+    cfilter_v2_header_commitments_batch, dcp0005_merkle_root, merkle_roots,
 };
 use purse_store::{BirthState, Hash32, HeaderBytes};
 use purse_udb::addrmgr::{EXTERNAL_BRANCH, INTERNAL_BRANCH};
@@ -295,13 +296,27 @@ impl SpvCoordinator {
         };
 
         let mut accepted = 0usize;
-        let mut pre_birthday_batch: Vec<(BlockHeader, Hash)> = Vec::new();
+        let mut pre_birthday_batch: Vec<([u8; MAX_BLOCK_HEADER_PAYLOAD], Hash)> = Vec::new();
         let mut resolved_birth_update: Option<BirthState> = None;
 
-        for hdr in headers {
-            if hdr.height < expected_height {
-                continue;
-            }
+        // Collect candidate headers >= expected_height, serialize each once, and compute
+        // block hashes 8 at a time with multi-buffer BLAKE-256.
+        let candidates: Vec<&BlockHeader> = headers
+            .iter()
+            .filter(|hdr| hdr.height >= expected_height)
+            .collect();
+        let raw_headers: Vec<[u8; MAX_BLOCK_HEADER_PAYLOAD]> =
+            candidates.iter().map(|hdr| hdr.serialize()).collect();
+        let mut block_hashes = Vec::with_capacity(raw_headers.len());
+        let (chunks, rem) = raw_headers.as_chunks::<8>();
+        for chunk in chunks {
+            block_hashes.extend_from_slice(&hash_array_x8(chunk));
+        }
+        for raw in rem {
+            block_hashes.push(hash_h(raw));
+        }
+
+        for ((hdr, raw), block_hash) in candidates.into_iter().zip(raw_headers).zip(block_hashes) {
             if hdr.height != expected_height {
                 return Err(format!(
                     "non-contiguous header height {} (expected {expected_height})",
@@ -315,14 +330,13 @@ impl SpvCoordinator {
                 ));
             }
 
-            let block_hash = hdr.block_hash();
             if bad_checkpoint(net, &block_hash, hdr.height as i32) {
                 return Err(format!(
                     "header {} ({block_hash}) violated hardcoded checkpoint",
                     hdr.height
                 ));
             }
-            verify_header_pow(hdr, wallet.network(), blake3_height)?;
+            verify_header_pow(hdr, &raw, block_hash, wallet.network(), blake3_height)?;
 
             if let Some(ref mut b) = birth
                 && b.set_from_time
@@ -343,7 +357,7 @@ impl SpvCoordinator {
             };
 
             if is_below_birthday && self.staged_headers.is_empty() {
-                pre_birthday_batch.push((*hdr, block_hash));
+                pre_birthday_batch.push((raw, block_hash));
             } else {
                 self.staged_headers.insert(hdr.height, (*hdr, block_hash));
                 self.staged_by_hash.insert(block_hash, hdr.height);
@@ -358,8 +372,8 @@ impl SpvCoordinator {
             wallet
                 .store()
                 .update(|tx| -> Result<(), StoreErr> {
-                    for (hdr, hash) in &pre_birthday_batch {
-                        let raw = HeaderBytes(hdr.serialize());
+                    for (raw_bytes, hash) in &pre_birthday_batch {
+                        let raw = HeaderBytes(*raw_bytes);
                         let h32 = Hash32(hash.0);
                         wallet.txstore().extend_main_chain(tx, &raw, &h32, None)?;
                     }
@@ -437,7 +451,7 @@ impl SpvCoordinator {
         let watch_scripts = wallet.collect_watch_scripts()?;
         let script_slices: Vec<&[u8]> = watch_scripts.iter().map(Vec::as_slice).collect();
 
-        let mut verified_entries: Vec<(u32, BlockHeader, Hash, Vec<u8>, bool)> =
+        let mut decoded: Vec<(u32, BlockHeader, &dcroxide_wire::MsgCFilterV2, FilterV2)> =
             Vec::with_capacity(cfilters.len());
 
         for cf in cfilters {
@@ -450,14 +464,23 @@ impl SpvCoordinator {
 
             let filter = FilterV2::from_bytes(blockcf2::B, blockcf2::M, &cf.data)
                 .map_err(|err| format!("corrupt GCS v2 filter at height {height}: {err}"))?;
+            decoded.push((height, hdr, cf, filter));
+        }
 
-            cfilter_v2_header_commitment(net, &hdr, &filter, cf.proof_index, &cf.proof_hashes)
-                .map_err(|err| {
-                    format!(
-                        "SECURITY: cfilter v2 header commitment proof failed at height {height}: {err}"
-                    )
-                })?;
+        let commitment_items: Vec<(&BlockHeader, &FilterV2, u32, &[Hash])> = decoded
+            .iter()
+            .map(|(_, hdr, cf, filter)| (hdr, filter, cf.proof_index, cf.proof_hashes.as_slice()))
+            .collect();
+        if let Err((idx, err)) = cfilter_v2_header_commitments_batch(net, &commitment_items) {
+            let height = decoded[idx].0;
+            return Err(format!(
+                "SECURITY: cfilter v2 header commitment proof failed at height {height}: {err}"
+            ));
+        }
 
+        let mut verified_entries: Vec<(u32, BlockHeader, Hash, Vec<u8>, bool)> =
+            Vec::with_capacity(decoded.len());
+        for (height, hdr, cf, filter) in decoded {
             let key = blockcf2::key(&hdr.merkle_root);
             let matched = !script_slices.is_empty() && filter.matches_any(key, &script_slices);
             verified_entries.push((height, hdr, cf.block_hash, cf.data.clone(), matched));
@@ -702,21 +725,32 @@ fn blake3_activation_height(network: NetworkKind) -> u32 {
 
 fn verify_header_pow(
     hdr: &BlockHeader,
+    raw_header: &[u8; MAX_BLOCK_HEADER_PAYLOAD],
+    block_hash: Hash,
     network: NetworkKind,
     blake3_height: u32,
 ) -> Result<(), String> {
     if hdr.height == 0 || network == NetworkKind::Simnet {
         return Ok(());
     }
+    let pow_hash = if hdr.height >= blake3_height {
+        BlockHeader::pow_hash_v2_of(raw_header)
+    } else {
+        block_hash
+    };
+    if let Some(target) = compact_to_u256_le(hdr.bits) {
+        if u256_le_cmp(hash_to_u256_le(&pow_hash), target) == Ordering::Greater {
+            return Err(format!(
+                "header {} PoW hash {pow_hash} exceeds target bits 0x{:08x}",
+                hdr.height, hdr.bits
+            ));
+        }
+        return Ok(());
+    }
     let target = compact_to_big(hdr.bits);
     if target.sign() != num_bigint::Sign::Plus {
         return Err(format!("header {} has non-positive PoW target", hdr.height));
     }
-    let pow_hash = if hdr.height >= blake3_height {
-        hdr.pow_hash_v2()
-    } else {
-        hdr.pow_hash_v1()
-    };
     if hash_to_big(&pow_hash) > target {
         return Err(format!(
             "header {} PoW hash {pow_hash} exceeds target bits 0x{:08x}",
@@ -724,4 +758,56 @@ fn verify_header_pow(
         ));
     }
     Ok(())
+}
+
+#[inline]
+fn hash_to_u256_le(hash: &Hash) -> [u64; 4] {
+    let b = &hash.0;
+    [
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+        u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+        u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+    ]
+}
+
+#[inline]
+fn u256_le_cmp(a: [u64; 4], b: [u64; 4]) -> Ordering {
+    a[3].cmp(&b[3])
+        .then_with(|| a[2].cmp(&b[2]))
+        .then_with(|| a[1].cmp(&b[1]))
+        .then_with(|| a[0].cmp(&b[0]))
+}
+
+#[inline]
+fn compact_to_u256_le(compact: u32) -> Option<[u64; 4]> {
+    if compact & 0x0080_0000 != 0 {
+        return None;
+    }
+    let mantissa = compact & 0x007f_ffff;
+    if mantissa == 0 {
+        return None;
+    }
+    let exponent = compact >> 24;
+    if exponent <= 3 {
+        let shift = 8u32.wrapping_mul(3u32.wrapping_sub(exponent));
+        let val = mantissa >> shift;
+        if val == 0 {
+            return None;
+        }
+        return Some([u64::from(val), 0, 0, 0]);
+    }
+    if exponent > 32 {
+        return None;
+    }
+    let bit_shift = 8u32.wrapping_mul(exponent.wrapping_sub(3));
+    let word = (bit_shift >> 6) as usize;
+    let rem = bit_shift & 63;
+    let mut out = [0u64; 4];
+    let m = u64::from(mantissa);
+    out[word] = m << rem;
+    if rem > 41 && word < 3 {
+        out[word.wrapping_add(1)] = m >> (64u32.wrapping_sub(rem));
+    }
+    Some(out)
 }
