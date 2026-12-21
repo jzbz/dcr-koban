@@ -3,7 +3,7 @@
 pkgname=dcr-koban
 pkgver=0.1.0
 pkgrel=1
-_dcroxide_rev=d079eda80c419c9b42d5c06f50ed1ff84c15e537
+_dcroxide_rev=ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e
 pkgdesc='Pure-Rust Decred desktop wallet with SPV, StakeShuffle privacy, automated staking, and built-in Tor'
 arch=('x86_64' 'aarch64')
 url='https://koban.dcr.pw/'
@@ -38,7 +38,7 @@ source=(
 # Pre-release template: replace the first 'SKIP' with the v0.1.0 tag tarball hash (`updpkgsums`) once tagged.
 sha256sums=(
   'SKIP'
-  '2ba4015d7be7d8315b67684dc2d994ead209a4416519d928d4510e1f0dc6caf9'
+  '441c9d00422dc2bb92ab9c38c910c3dd8935783176ad829d46780334427c6ed2'
 )
 
 prepare() {
