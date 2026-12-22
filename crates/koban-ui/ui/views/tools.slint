@@ -381,16 +381,29 @@ export component ToolsView inherits ScrollView {
                     background: Theme.bg-input;
                     border-width: 1px;
                     border-color: Theme.border-subtle;
-                    min-height: 320px;
+                    height: max(260px, root.visible-height - 220px);
+                    clip: true;
 
-                    VerticalLayout {
-                        padding: 14px;
-                        Text {
-                            text: root.diagnostic-logs;
-                            color: Theme.text-secondary;
-                            font-family: Theme.font-mono;
-                            font-size: 11px;
-                            wrap: word-wrap;
+                    log-scroll := ScrollView {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.visible-width;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            alignment: start;
+
+                            Text {
+                                width: max(0px, log-scroll.visible-width - 28px);
+                                text: root.diagnostic-logs;
+                                color: Theme.text-secondary;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
                         }
                     }
                 }

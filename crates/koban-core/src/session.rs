@@ -65,7 +65,7 @@ use purse_spv::{
 use purse_store::{BackupInfo, BirthState, Hash32};
 use purse_ticketbuyer::{Config as TicketBuyerConfig, TB};
 use purse_txauthor::{AuthoredTx, ChangeSource};
-use purse_udb::addrmgr::{IMPORTED_ADDR_ACCOUNT, INTERNAL_BRANCH};
+use purse_udb::addrmgr::{EXTERNAL_BRANCH, IMPORTED_ADDR_ACCOUNT, INTERNAL_BRANCH};
 use purse_udb::txstore::verify_backup as verify_udb_backup;
 use purse_wallet::{
     AccountsResult, Balances, BlockIdentifier, CONSOLIDATION_MIN_CONF, Config as PurseWalletConfig,
@@ -3852,55 +3852,119 @@ impl PurseSession {
         ))
     }
 
-    fn resolve_address_derivation(&self, addr: &Address) -> Result<DerivationPath, String> {
-        let hw_net = self.entry.network.to_hw_network();
-        if let Ok(known) = self.wallet.known_address(addr)
-            && let Some(index) = known.managed().index()
-        {
-            return Ok(DerivationPath::bip44_address(
-                hw_net,
-                known.managed().account(),
-                u32::from(known.managed().internal()),
-                index,
-            ));
+    fn find_wallet_address(&self, addr: &Address) -> Option<(u32, String, u32, u32, bool)> {
+        if let Ok(known) = self.wallet.known_address(addr) {
+            let account = known.managed().account();
+            let account_name = String::from_utf8_lossy(known.account_name()).into_owned();
+            let branch = if known.managed().internal() {
+                INTERNAL_BRANCH
+            } else {
+                EXTERNAL_BRANCH
+            };
+            let child = known.managed().index().unwrap_or(0);
+            return Some((account, account_name, branch, child, true));
         }
 
-        // Fallback for freshly derived addresses not yet persisted in addrmgr
-        // (such as index 0 returned by `current_address` on a new hardware wallet).
+        // Look ahead past each account's persisted `addrmgr` cursor so freshly
+        // displayed receive addresses (`current_address`, which does not persist
+        // its child index in `addrmgr` until issued/used) and unissued gap-limit
+        // addresses across all accounts are recognized as belonging to this wallet.
         let accounts = self
             .wallet
             .accounts()
             .map(|a| a.accounts)
             .unwrap_or_default();
-        let acct_nums: Vec<u32> = if accounts.is_empty() {
-            vec![0]
+        let acct_rows: Vec<(u32, String, u32, u32)> = if accounts.is_empty() {
+            vec![(0, "default".to_string(), u32::MAX, u32::MAX)]
         } else {
             accounts
                 .into_iter()
-                .map(|a| a.properties.account_number)
+                .filter(|a| a.properties.account_number != IMPORTED_ADDR_ACCOUNT)
+                .map(|a| {
+                    let props = a.properties;
+                    (
+                        props.account_number,
+                        String::from_utf8_lossy(&props.account_name).into_owned(),
+                        props.last_returned_external_index,
+                        props.last_returned_internal_index,
+                    )
+                })
                 .collect()
         };
-        for acct in acct_nums {
-            let Ok(acct_xpub) = self.wallet.account_xpub(acct) else {
-                continue;
-            };
-            for branch in 0u32..=1u32 {
-                let Ok(branch_key) = acct_xpub.child(branch) else {
-                    continue;
+
+        let gap_lookahead = self.wallet.gap_limit().max(20);
+        for (acct, acct_name, last_ext, last_int) in acct_rows {
+            let next_idxs = self.wallet.bip0044_branch_next_indexes(acct).ok();
+            let acct_xpub_fallback = self.wallet.account_xpub(acct).ok();
+            let branches = [
+                (
+                    EXTERNAL_BRANCH,
+                    last_ext,
+                    next_idxs.map_or(0, |(ext, _)| ext),
+                ),
+                (
+                    INTERNAL_BRANCH,
+                    last_int,
+                    next_idxs.map_or(0, |(_, int)| int),
+                ),
+            ];
+            for (branch, last_returned, next_idx) in branches {
+                let start = if last_returned == u32::MAX {
+                    0
+                } else {
+                    last_returned.saturating_add(1)
                 };
-                for index in 0u32..64u32 {
-                    let Ok(child) = branch_key.child(index) else {
+                let window = if start == 0 {
+                    gap_lookahead.max(64)
+                } else {
+                    gap_lookahead.max(32)
+                };
+                let end = next_idx
+                    .max(start)
+                    .saturating_add(window)
+                    .min(start.saturating_add(128));
+
+                // Fast check of the account's active next index first.
+                if let Ok(cand) = self.wallet.address_at_idx(acct, branch, next_idx)
+                    && cand.address() == addr
+                {
+                    return Some((acct, acct_name, branch, next_idx, false));
+                }
+
+                let branch_key_fallback = acct_xpub_fallback
+                    .as_ref()
+                    .and_then(|xpub| xpub.child(branch).ok());
+                for idx in start..=end {
+                    if idx == next_idx {
                         continue;
-                    };
-                    let pkh = hash160(child.serialized_pub_key());
-                    if let Ok(cand) =
-                        new_address_pub_key_hash_ecdsa_secp256k1_v0(&pkh, &self.params)
-                        && cand == *addr
+                    }
+                    if let Ok(cand) = self.wallet.address_at_idx(acct, branch, idx) {
+                        if cand.address() == addr {
+                            return Some((acct, acct_name, branch, idx, false));
+                        }
+                        continue;
+                    }
+                    if let Some(ref bk) = branch_key_fallback
+                        && let Ok(child) = bk.child(idx)
                     {
-                        return Ok(DerivationPath::bip44_address(hw_net, acct, branch, index));
+                        let pkh = hash160(child.serialized_pub_key());
+                        if let Ok(cand) =
+                            new_address_pub_key_hash_ecdsa_secp256k1_v0(&pkh, &self.params)
+                            && cand == *addr
+                        {
+                            return Some((acct, acct_name, branch, idx, false));
+                        }
                     }
                 }
             }
+        }
+        None
+    }
+
+    fn resolve_address_derivation(&self, addr: &Address) -> Result<DerivationPath, String> {
+        let hw_net = self.entry.network.to_hw_network();
+        if let Some((acct, _, branch, index, _)) = self.find_wallet_address(addr) {
+            return Ok(DerivationPath::bip44_address(hw_net, acct, branch, index));
         }
         Err(format!(
             "Could not resolve BIP-44 derivation path for address {addr}"
@@ -4872,11 +4936,12 @@ impl PurseSession {
         let trimmed = raw.trim();
         let addr = decode_address(trimmed, &self.params)
             .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
-        let owned = self.wallet.known_address(&addr).is_ok();
-        let ownership = if owned {
-            "belongs to this wallet"
-        } else {
-            "external address"
+        let ownership = match self.find_wallet_address(&addr) {
+            Some((_, acct_name, _, _, _)) if !acct_name.is_empty() => {
+                format!("belongs to this wallet · {acct_name}")
+            }
+            Some(_) => "belongs to this wallet".to_string(),
+            None => "external address".to_string(),
         };
         Ok(format!(
             "Valid {} address ({ownership})",
@@ -4896,6 +4961,12 @@ impl PurseSession {
         }
         let addr = decode_address(addr_str.trim(), &self.params)
             .map_err(|_| "Invalid Decred address".to_string())?;
+        if let Some((acct, _, branch, child, false)) = self.find_wallet_address(&addr) {
+            let ctx = Ctx::background();
+            let _ = self
+                .wallet
+                .sync_last_returned_address(&ctx, acct, branch, child);
+        }
         let sig = self
             .wallet
             .sign_message(msg, &addr)
@@ -8375,6 +8446,86 @@ mod tests {
         );
 
         drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_address_and_sign_message_recognize_displayed_receive_addresses() {
+        let dir = std::env::temp_dir().join(format!("koban-addr-val-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed_a = GeneratedSeed::generate().unwrap();
+        let seed_b = GeneratedSeed::generate().unwrap();
+
+        let mut wallet_a = PurseSession::create_new(
+            &registry,
+            "Testnet Validator A",
+            NetworkKind::Testnet3,
+            seed_a.bytes.as_bytes(),
+            b"val-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+        let wallet_b = PurseSession::create_new(
+            &registry,
+            "Testnet Validator B",
+            NetworkKind::Testnet3,
+            seed_b.bytes.as_bytes(),
+            b"val-pass-456",
+            false,
+            None,
+        )
+        .unwrap();
+
+        // 1. Freshly displayed receive address (index 0, not yet persisted in addrmgr)
+        let displayed_0 = wallet_a.snapshot().receive_address;
+        let res_0 = wallet_a.validate_address(&displayed_0).unwrap();
+        assert!(
+            res_0.contains("belongs to this wallet"),
+            "fresh displayed receive address must be recognized as owned, got: {res_0}"
+        );
+
+        // 2. After clicking New Address, the newly displayed index 1 is also unpersisted
+        let _issued_0 = wallet_a.next_receive_address().unwrap();
+        let displayed_1 = wallet_a.snapshot().receive_address;
+        assert_ne!(displayed_0, displayed_1);
+        let res_1 = wallet_a.validate_address(&displayed_1).unwrap();
+        assert!(
+            res_1.contains("belongs to this wallet"),
+            "rotated displayed receive address must be recognized as owned, got: {res_1}"
+        );
+
+        // 3. Signing a message with an unpersisted displayed receive address works cleanly
+        wallet_a.unlock("val-pass-123").unwrap();
+        let sig = wallet_a
+            .sign_message(&displayed_1, "prove ownership")
+            .expect("sign_message with displayed receive address");
+        assert!(
+            wallet_a
+                .verify_message(&displayed_1, "prove ownership", &sig)
+                .unwrap()
+        );
+
+        // 4. After enabling Auto-Privacy, receive address from the `unmixed` account is recognized
+        wallet_a.toggle_auto_mix().unwrap();
+        let unmixed_addr = wallet_a.snapshot().receive_address;
+        let res_unmixed = wallet_a.validate_address(&unmixed_addr).unwrap();
+        assert!(
+            res_unmixed.contains("belongs to this wallet") && res_unmixed.contains("unmixed"),
+            "unmixed account receive address must be recognized as owned, got: {res_unmixed}"
+        );
+
+        // 5. An address from a different Testnet3 wallet is still classified as external
+        let foreign_addr = wallet_b.snapshot().receive_address;
+        let res_foreign = wallet_a.validate_address(&foreign_addr).unwrap();
+        assert!(
+            res_foreign.contains("external address"),
+            "foreign wallet address must be classified as external, got: {res_foreign}"
+        );
+
+        drop(wallet_b);
+        drop(wallet_a);
         let _ = fs::remove_dir_all(&dir);
     }
 }

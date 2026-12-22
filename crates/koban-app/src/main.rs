@@ -2427,11 +2427,17 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => live.next_receive_address(),
                 ActiveBackend::None => return,
             };
-            if let Some(snap) = s.snapshot() {
+            let displayed = if let Some(snap) = s.snapshot() {
                 sync_ui(&w, &snap, &mut s);
-            }
+                Some(snap.receive_address)
+            } else {
+                None
+            };
             match res {
-                Ok(addr) => show_toast(&w, &format!("Derived fresh address {addr}"), false),
+                Ok(addr) => {
+                    let shown = displayed.as_deref().unwrap_or(addr.as_str());
+                    show_toast(&w, &format!("Derived fresh address {shown}"), false);
+                }
                 Err(err) => show_toast(&w, &err, true),
             }
         });
@@ -6891,8 +6897,11 @@ mod tests {
         );
         let tools = include_str!("../../koban-ui/ui/views/tools.slint");
         assert!(
-            tools.contains("callback copy-logs()") && tools.contains("label: \"Copy Logs\""),
-            "ToolsView must expose Copy Logs button"
+            tools.contains("callback copy-logs()")
+                && tools.contains("label: \"Copy Logs\"")
+                && tools.contains("log-scroll := ScrollView")
+                && tools.contains("clip: true;"),
+            "ToolsView must expose Copy Logs button and clip diagnostic logs inside a bounded ScrollView"
         );
         let app = include_str!("../../koban-ui/ui/app.slint");
         let toast_section = app
