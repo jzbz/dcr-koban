@@ -524,6 +524,28 @@ export component MainWindow inherits Window {
         }
     }
 
+    // Hidden non-focusable clipboard bridge using Slint's persistent native
+    // Wayland (smithay-clipboard / wl_data_device) and OS clipboard backend.
+    clipboard-helper := TextInput {
+        x: -100px;
+        y: -100px;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+        visible: false;
+        enabled: false;
+        read-only: true;
+        single-line: false;
+    }
+
+    public function write-clipboard(value: string) {
+        clipboard-helper.text = value;
+        clipboard-helper.select-all();
+        clipboard-helper.copy();
+        clipboard-helper.clear-selection();
+        clipboard-helper.text = "";
+    }
+
     // Global keyboard shortcut & modal-escape scope
     key-scope := FocusScope {
         width: parent.width;

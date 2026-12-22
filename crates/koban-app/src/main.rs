@@ -515,6 +515,7 @@ struct AppState {
     rate_refresh_in_flight: bool,
     timestamp_preview_seq: u64,
     politeia_events: Arc<Mutex<Vec<PoliteiaBgEvent>>>,
+    clipboard: Option<arboard::Clipboard>,
     backend: ActiveBackend,
     spv_notify_tx: Sender<()>,
 }
@@ -549,6 +550,7 @@ impl AppState {
             rate_refresh_in_flight: false,
             timestamp_preview_seq: 0,
             politeia_events: Arc::new(Mutex::new(Vec::new())),
+            clipboard: None,
             backend: ActiveBackend::None,
             spv_notify_tx,
         }
@@ -1052,11 +1054,61 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.run()
 }
 
-fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    let mut cb =
-        arboard::Clipboard::new().map_err(|err| format!("Clipboard unavailable: {err}"))?;
-    cb.set_text(text.to_string())
-        .map_err(|err| format!("Failed to write clipboard: {err}"))
+fn is_native_wayland_session() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let forced_x11 = std::env::var("WINIT_UNIX_BACKEND")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("x11"))
+            || std::env::var("SLINT_BACKEND").is_ok_and(|v| v.to_ascii_lowercase().contains("x11"));
+        has_wayland && !forced_x11
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        false
+    }
+}
+
+fn copy_to_clipboard(w: &MainWindow, state: &mut AppState, text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("Nothing to copy to clipboard".to_string());
+    }
+    // On Wayland, write through Slint's persistent native Wayland clipboard
+    // (`smithay-clipboard` over core `wl_data_device`) so the very first click
+    // succeeds across KDE Plasma, GNOME, wlroots, and Flatpak sandboxes without
+    // opening a transient XWayland selection window.
+    if is_native_wayland_session() {
+        w.invoke_write_clipboard(text.into());
+        return Ok(());
+    }
+    // On X11, macOS, and Windows, keep a single persistent `arboard::Clipboard`
+    // in `AppState` for the lifetime of the process so X11 selection ownership
+    // is never torn down right after writing.
+    if state.clipboard.is_none() {
+        match arboard::Clipboard::new() {
+            Ok(cb) => state.clipboard = Some(cb),
+            Err(_) => {
+                w.invoke_write_clipboard(text.into());
+                return Ok(());
+            }
+        }
+    }
+    if let Some(cb) = state.clipboard.as_mut() {
+        if cb.set_text(text.to_string()).is_ok() {
+            return Ok(());
+        }
+        state.clipboard = None;
+    }
+    match arboard::Clipboard::new() {
+        Ok(mut cb) => {
+            let res = cb
+                .set_text(text.to_string())
+                .map_err(|err| format!("Failed to write clipboard: {err}"));
+            state.clipboard = Some(cb);
+            res
+        }
+        Err(err) => Err(format!("Clipboard unavailable: {err}")),
+    }
 }
 
 fn render_qr_image(payload: &str, theme: ThemeMode) -> Image {
@@ -1482,16 +1534,19 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_copy_generated_seed(move || {
-            let s = st.borrow();
+            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let Some(ref seed) = s.pending_seed else {
+            let Some(formatted) = s
+                .pending_seed
+                .as_ref()
+                .map(GeneratedSeed::format_clipboard_backup)
+            else {
                 show_toast(&w, "Seed generator unavailable", true);
                 return;
             };
-            let formatted = seed.format_clipboard_backup();
-            match copy_to_clipboard(formatted.as_str()) {
+            match copy_to_clipboard(&w, &mut s, formatted.as_str()) {
                 Ok(()) => show_toast(&w, "Recovery seed & birthday copied to clipboard", false),
                 Err(err) => show_toast(&w, &err, true),
             }
@@ -2305,8 +2360,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            if let Some(snap) = st.borrow().snapshot() {
-                match copy_to_clipboard(&snap.receive_address) {
+            let mut s = st.borrow_mut();
+            if let Some(snap) = s.snapshot() {
+                match copy_to_clipboard(&w, &mut s, &snap.receive_address) {
                     Ok(()) => show_toast(&w, "Receive address copied to clipboard", false),
                     Err(err) => show_toast(&w, &err, true),
                 }
@@ -2315,9 +2371,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     }
     {
         let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
         ui.on_copy_text(move |text, toast_label| {
             if let Some(w) = ui_weak.upgrade() {
-                match copy_to_clipboard(text.as_str()) {
+                let mut s = st.borrow_mut();
+                match copy_to_clipboard(&w, &mut s, text.as_str()) {
                     Ok(()) => show_toast(&w, toast_label.as_str(), false),
                     Err(err) => show_toast(&w, &err, true),
                 }
@@ -3196,6 +3254,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     }
     {
         let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
         ui.on_copy_xpub(move |acct_name, xpub_full| {
             let Some(w) = ui_weak.upgrade() else {
                 return;
@@ -3204,7 +3263,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 show_toast(&w, &format!("No xpub available for \"{acct_name}\""), true);
                 return;
             }
-            match copy_to_clipboard(xpub_full.as_str()) {
+            let mut s = st.borrow_mut();
+            match copy_to_clipboard(&w, &mut s, xpub_full.as_str()) {
                 Ok(()) => show_toast(
                     &w,
                     &format!("Copied extended public key for \"{acct_name}\" to clipboard"),
@@ -5722,6 +5782,20 @@ mod tests {
                 && app.contains("callback notify-toast-shown()"),
             "MainWindow must wire toast hover-pause, countdown progress bar, and reset callback"
         );
+        assert!(
+            app.contains("public function write-clipboard(value: string)")
+                && app.contains("clipboard-helper := TextInput")
+                && app.contains("single-line: false;")
+                && app.contains("clipboard-helper.text = \"\";"),
+            "MainWindow must expose a multiline hidden clipboard bridge that clears secret text after copying"
+        );
+        let main_src = include_str!("main.rs");
+        let main_code = main_src.split("#[cfg(test)]").next().unwrap_or(main_src);
+        assert!(
+            main_code.contains("clipboard: Option<arboard::Clipboard>")
+                && main_code.contains("invoke_write_clipboard"),
+            "koban-app must keep arboard::Clipboard persistent on AppState and route Wayland through Slint's native clipboard"
+        );
 
         let gov = include_str!("../../koban-ui/ui/views/governance.slint");
         let action_idx = gov
@@ -6396,6 +6470,7 @@ mod tests {
             rate_refresh_in_flight: false,
             timestamp_preview_seq: 0,
             politeia_events: super::Arc::new(super::Mutex::new(Vec::new())),
+            clipboard: None,
             backend: super::ActiveBackend::Demo(Box::new(mock)),
             spv_notify_tx: spv_tx,
         }));
