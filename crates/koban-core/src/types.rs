@@ -421,8 +421,10 @@ pub struct TicketRecord {
     pub status: TicketStatus,
     /// Purchase price in atoms.
     pub purchase_price: Atoms,
-    /// Assigned VSP hostname (or `"Solo"`).
+    /// Assigned VSP hostname (or `"No VSP"` when unregistered on Mainnet/Testnet, or `"Solo"` on Simnet).
     pub vsp_host: String,
+    /// Whether this ticket is registered with a VSP (or legitimately solo on Simnet).
+    pub vsp_registered: bool,
     /// Whether VSP fee payment is confirmed.
     pub fee_paid: bool,
     /// Human-readable age (e.g. `"4d"`).
@@ -679,8 +681,20 @@ pub struct StakingConfig {
     pub active_vsp_fee: String,
     /// VSP uptime string (e.g. `"99.98%"`).
     pub active_vsp_uptime: String,
+    /// Whether an active VSP client is currently connected and ready for tickets.
+    pub active_vsp_connected: bool,
     /// Whether Koban automatically chooses the healthiest low-fee VSP.
     pub auto_vsp: bool,
+    /// Total live tickets across the entire wallet (not capped by display rows).
+    pub live_ticket_count: u32,
+    /// Total immature / unmined tickets across the entire wallet (not capped by display rows).
+    pub immature_ticket_count: u32,
+    /// Total active (live + immature) tickets with a paid or confirmed VSP fee.
+    pub active_fee_paid_count: u32,
+    /// Total active (live + immature) tickets that have no VSP registered (non-Simnet).
+    pub active_unregistered_count: u32,
+    /// Total tickets recorded in the wallet across all statuses.
+    pub total_ticket_count: u32,
     /// Discovered public Decred VSPs (and any custom VSP) selectable by the user.
     pub available_vsps: Vec<VspOption>,
     /// Real historical staking reward curves for `30D`, `90D`, `1Y`, and `ALL`.

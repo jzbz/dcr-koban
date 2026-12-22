@@ -86,7 +86,13 @@ impl MockWalletEngine {
                 active_vsp_host: "dcrvsp.com".to_string(),
                 active_vsp_fee: "1.5%".to_string(),
                 active_vsp_uptime: "99.98%".to_string(),
+                active_vsp_connected: true,
                 auto_vsp: true,
+                live_ticket_count: 3,
+                immature_ticket_count: 1,
+                active_fee_paid_count: 4,
+                active_unregistered_count: 0,
+                total_ticket_count: 5,
                 available_vsps: vec![
                     VspOption {
                         url: "https://dcrvsp.com".to_string(),
@@ -266,6 +272,7 @@ impl MockWalletEngine {
                     status: TicketStatus::Live,
                     purchase_price: Atoms::from_dcr_cents(224, 30),
                     vsp_host: "dcrvsp.com".to_string(),
+                    vsp_registered: true,
                     fee_paid: true,
                     age: "4d".to_string(),
                 },
@@ -276,6 +283,7 @@ impl MockWalletEngine {
                     status: TicketStatus::Live,
                     purchase_price: Atoms::from_dcr_cents(224, 30),
                     vsp_host: "stakey.net".to_string(),
+                    vsp_registered: true,
                     fee_paid: true,
                     age: "12d".to_string(),
                 },
@@ -286,6 +294,7 @@ impl MockWalletEngine {
                     status: TicketStatus::Immature,
                     purchase_price: Atoms::from_dcr_cents(224, 35),
                     vsp_host: "dcrvsp.com".to_string(),
+                    vsp_registered: true,
                     fee_paid: true,
                     age: "1d".to_string(),
                 },
@@ -296,6 +305,7 @@ impl MockWalletEngine {
                     status: TicketStatus::Live,
                     purchase_price: Atoms::from_dcr_cents(223, 85),
                     vsp_host: "dcrpool.io".to_string(),
+                    vsp_registered: true,
                     fee_paid: true,
                     age: "28d".to_string(),
                 },
@@ -306,6 +316,7 @@ impl MockWalletEngine {
                     status: TicketStatus::Voted,
                     purchase_price: Atoms::from_dcr_cents(221, 90),
                     vsp_host: "stakey.net".to_string(),
+                    vsp_registered: true,
                     fee_paid: true,
                     age: "35d".to_string(),
                 },
@@ -1011,10 +1022,23 @@ impl MockWalletEngine {
                     status: TicketStatus::Immature,
                     purchase_price: price,
                     vsp_host: self.snapshot.staking.active_vsp_host.clone(),
+                    vsp_registered: true,
                     fee_paid: true,
                     age: "Just now".to_string(),
                 },
             );
+            self.snapshot.staking.immature_ticket_count = self
+                .snapshot
+                .staking
+                .immature_ticket_count
+                .saturating_add(1);
+            self.snapshot.staking.active_fee_paid_count = self
+                .snapshot
+                .staking
+                .active_fee_paid_count
+                .saturating_add(1);
+            self.snapshot.staking.total_ticket_count =
+                self.snapshot.staking.total_ticket_count.saturating_add(1);
             self.snapshot.transactions.insert(
                 0,
                 TxRecord {
@@ -1049,6 +1073,48 @@ impl MockWalletEngine {
                 self.snapshot.staking.active_vsp_host
             ))
         }
+    }
+
+    /// Simulates registering or retrying VSP fee payment for a ticket.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet is locked or the ticket hash is not found.
+    pub fn retry_ticket_fee(&mut self, full_hash: &str) -> Result<String, String> {
+        if self.snapshot.locked {
+            return Err("Unlock wallet before registering or retrying a VSP fee".to_string());
+        }
+        let active_vsp = self.snapshot.staking.active_vsp_host.clone();
+        let Some(ticket) = self
+            .snapshot
+            .tickets
+            .iter_mut()
+            .find(|t| t.full_hash.eq_ignore_ascii_case(full_hash))
+        else {
+            return Err("Ticket not found in wallet".to_string());
+        };
+        let was_unregistered = !ticket.vsp_registered;
+        let was_unpaid = !ticket.fee_paid;
+        ticket.vsp_host = active_vsp.clone();
+        ticket.vsp_registered = true;
+        ticket.fee_paid = true;
+        let short = ticket.short_hash.clone();
+        if was_unregistered {
+            self.snapshot.staking.active_unregistered_count = self
+                .snapshot
+                .staking
+                .active_unregistered_count
+                .saturating_sub(1);
+        }
+        if was_unpaid {
+            self.snapshot.staking.active_fee_paid_count = self
+                .snapshot
+                .staking
+                .active_fee_paid_count
+                .saturating_add(1);
+        }
+        Ok(format!(
+            "Registered ticket {short} with {active_vsp} (fee paid)"
+        ))
     }
 
     /// Casts a vote across all eligible tickets for the selected Politeia proposal.

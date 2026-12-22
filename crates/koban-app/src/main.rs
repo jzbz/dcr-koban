@@ -26,15 +26,15 @@ use koban_core::{
     AccountRole, AppSettings, BlockExplorer, CompletedPoliteiaVote, DcrtimeAnchorState,
     DcrtimeDigestReport, GeneratedSeed, HardwareDeviceInfo, HardwareSigner, HardwareVendor,
     HashedTarget, MAX_MANUAL_TICKET_COUNT, MixEpochStage, MockWalletEngine, NetworkKind,
-    OpReturnInputMode, PoliteiaProposal, ProposalStatus, PurseSession, SeedFormat, SendPreview,
-    SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketStatus, TimestampRecord,
-    TimestampStatus, TorMode, TxKind, UtxoConsolidationMode, VoteChoice, WalletEntry,
-    WalletRegistry, WalletSnapshot, build_receive_payment_uri, discover_devices, encode_hex_lower,
-    enumerate_devices, fetch_dcr_usd_cents, format_byte_size, format_op_return_input_status,
-    format_transactions_csv, format_with_commas, normalize_sha256_hex, open_device,
-    parse_birthday_input, parse_decred_uri, parse_formatted_seed_backup, parse_ticket_count,
-    resolve_target_digest, resolve_uri_op_return, short_hex_id, timestamp_digests,
-    try_read_proof_json_input, verify_digests,
+    OpReturnInputMode, PoliteiaProposal, PreparedVspTicketSync, ProposalStatus, PurseSession,
+    SeedFormat, SendPreview, StakingTaskCancel, SyncBackendMode, ThemeMode, TicketPurchaseOutcome,
+    TicketPurchasePreview, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind,
+    UtxoConsolidationMode, VoteChoice, VspSyncOutcome, WalletEntry, WalletRegistry, WalletSnapshot,
+    build_receive_payment_uri, discover_devices, encode_hex_lower, enumerate_devices,
+    fetch_dcr_usd_cents, format_byte_size, format_op_return_input_status, format_transactions_csv,
+    format_with_commas, normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
+    parse_formatted_seed_backup, parse_ticket_count, resolve_target_digest, resolve_uri_op_return,
+    short_hex_id, timestamp_digests, try_read_proof_json_input, verify_digests,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
@@ -461,6 +461,15 @@ fn build_command_palette_entries(
     dynamic
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VspSyncPurpose {
+    AutoRestore,
+    ManualSync,
+    EnableAutoVsp,
+    CustomVsp,
+    EnableAutoStaking,
+}
+
 enum PoliteiaBgEvent {
     SyncFinished {
         wallet_key: String,
@@ -492,6 +501,27 @@ enum PoliteiaBgEvent {
         server_host: String,
         result: Result<Vec<DcrtimeDigestReport>, String>,
     },
+    StakingStatus {
+        wallet_key: String,
+        status: String,
+    },
+    VspSyncFinished {
+        wallet_key: String,
+        purpose: VspSyncPurpose,
+        result: Result<VspSyncOutcome, String>,
+    },
+    VspTicketSyncFinished {
+        wallet_key: String,
+        synced_count: usize,
+    },
+    TicketPurchaseFinished {
+        wallet_key: String,
+        result: Result<TicketPurchaseOutcome, String>,
+    },
+    TicketFeeRetryFinished {
+        wallet_key: String,
+        result: Result<(String, Option<VspSyncOutcome>), String>,
+    },
 }
 
 struct AppState {
@@ -513,6 +543,11 @@ struct AppState {
     politeia_sync_wallet: Option<String>,
     politeia_vote_in_flight: bool,
     rate_refresh_in_flight: bool,
+    vsp_sync_wallet: Option<String>,
+    vsp_auto_restore_tried: Option<String>,
+    staking_op_wallet: Option<String>,
+    staking_status_text: String,
+    staking_cancel: Option<StakingTaskCancel>,
     timestamp_preview_seq: u64,
     politeia_events: Arc<Mutex<Vec<PoliteiaBgEvent>>>,
     clipboard: Option<arboard::Clipboard>,
@@ -548,12 +583,27 @@ impl AppState {
             politeia_sync_wallet: None,
             politeia_vote_in_flight: false,
             rate_refresh_in_flight: false,
+            vsp_sync_wallet: None,
+            vsp_auto_restore_tried: None,
+            staking_op_wallet: None,
+            staking_status_text: String::new(),
+            staking_cancel: None,
             timestamp_preview_seq: 0,
             politeia_events: Arc::new(Mutex::new(Vec::new())),
             clipboard: None,
             backend: ActiveBackend::None,
             spv_notify_tx,
         }
+    }
+
+    fn clear_staking_tasks(&mut self) {
+        if let Some(cancel) = self.staking_cancel.take() {
+            cancel.cancel();
+        }
+        self.staking_op_wallet = None;
+        self.vsp_sync_wallet = None;
+        self.vsp_auto_restore_tried = None;
+        self.staking_status_text.clear();
     }
 
     fn save_settings(&self) -> Result<(), String> {
@@ -1024,6 +1074,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(snap) = s.snapshot() {
                     sync_ui(&win, &snap, &mut s);
                 }
+                maybe_auto_restore_vsp(&ui_weak, &win, &mut s);
             }
             if let Ok(uri) = ipc_uri_rx.try_recv()
                 && let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade())
@@ -1051,7 +1102,9 @@ fn main() -> Result<(), slint::PlatformError> {
         },
     );
 
-    ui.run()
+    let res = ui.run();
+    state.borrow_mut().clear_staking_tasks();
+    res
 }
 
 fn is_native_wayland_session() -> bool {
@@ -1449,6 +1502,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let st = Rc::clone(state);
         ui.on_open_demo(move || {
             let mut s = st.borrow_mut();
+            s.clear_staking_tasks();
             s.backend = ActiveBackend::Demo(Box::new(MockWalletEngine::new()));
             s.pending_send = None;
             s.pending_ticket_purchase = None;
@@ -1483,6 +1537,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(entry) = entry else {
                 return;
             };
+            s.clear_staking_tasks();
             s.backend = ActiveBackend::None;
             s.pending_send = None;
             s.pending_ticket_purchase = None;
@@ -1501,6 +1556,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         if let Some(snap) = s.snapshot() {
                             sync_ui(&w, &snap, &mut s);
                         }
+                        maybe_auto_restore_vsp(&ui_weak, &w, &mut s);
                         w.set_has_active_wallet(true);
                         w.set_launcher_error(SharedString::new());
                         w.set_send_source_account(-1);
@@ -1643,6 +1699,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
 
                 let net = NetworkKind::from_ui_code(net_code);
                 let notify = Some(s.spv_notify_tx.clone());
+                s.clear_staking_tasks();
                 s.backend = ActiveBackend::None;
 
                 match PurseSession::create_new(
@@ -1739,6 +1796,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 let mut s = st.borrow_mut();
                 let net = NetworkKind::from_ui_code(net_code);
                 let notify = Some(s.spv_notify_tx.clone());
+                s.clear_staking_tasks();
                 s.backend = ActiveBackend::None;
 
                 match PurseSession::restore_from_seed_with_options(
@@ -1803,6 +1861,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             let net = NetworkKind::from_ui_code(net_code);
             let notify = Some(s.spv_notify_tx.clone());
+            s.clear_staking_tasks();
             s.backend = ActiveBackend::None;
 
             match PurseSession::create_watch_only(
@@ -1914,6 +1973,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             let net = NetworkKind::from_ui_code(net_code);
             let notify = Some(s.spv_notify_tx.clone());
+            s.clear_staking_tasks();
             s.backend = ActiveBackend::None;
 
             match PurseSession::create_hardware_wallet(
@@ -2065,6 +2125,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         w.set_show_unlock_modal(true);
                     } else {
                         let msg = live.lock();
+                        s.clear_staking_tasks();
                         s.pending_send = None;
                         s.pending_ticket_purchase = None;
                         w.set_show_send_confirm(false);
@@ -2098,6 +2159,28 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     w.set_show_unlock_modal(false);
                     if let Some(snap) = s.snapshot() {
                         sync_ui(&w, &snap, &mut s);
+                    }
+                    // Restore saved/Auto-VSP off-thread (or sync unprocessed
+                    // tickets if the VSP was already connected while locked).
+                    if let ActiveBackend::Live(live) = &s.backend {
+                        let wallet_key = live.entry().storage_key();
+                        if live.requires_vsp() && !live.has_active_vsp() {
+                            s.vsp_auto_restore_tried = None;
+                            spawn_bg_vsp_sync(
+                                &ui_weak,
+                                &w,
+                                &mut s,
+                                VspSyncPurpose::AutoRestore,
+                                None,
+                            );
+                        } else if let Some(ticket_sync) = live.prepare_vsp_ticket_sync() {
+                            spawn_vsp_ticket_sync(
+                                &ui_weak,
+                                wallet_key,
+                                ticket_sync,
+                                Arc::clone(&s.politeia_events),
+                            );
+                        }
                     }
                     show_toast(&w, msg, false);
                 }
@@ -2458,7 +2541,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Staking callbacks (live Auto-Staking, Auto-VSP registry, manual purchase, custom VSP)
+    // Staking callbacks (off-thread VSP discovery/sync, manual purchases, fee retries, cancellation)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -2467,6 +2550,28 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            let needs_bg_vsp = matches!(
+                &s.backend,
+                ActiveBackend::Live(live)
+                    if !live.is_auto_staking_enabled()
+                        && !live.entry().watch_only
+                        && !live.is_locked()
+                        && live.requires_vsp()
+                        && !live.has_active_vsp()
+            );
+            if needs_bg_vsp {
+                if let Some(snap) = s.snapshot() {
+                    sync_ui(&w, &snap, &mut s);
+                }
+                spawn_bg_vsp_sync(
+                    &ui_weak,
+                    &w,
+                    &mut s,
+                    VspSyncPurpose::EnableAutoStaking,
+                    None,
+                );
+                return;
+            }
             let res = match &mut s.backend {
                 ActiveBackend::Demo(mock) => Ok(mock.toggle_auto_staking().to_string()),
                 ActiveBackend::Live(live) => live.toggle_auto_staking(),
@@ -2612,26 +2717,216 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(preview) = s.pending_ticket_purchase.take() else {
                 return;
             };
-            let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => mock.buy_tickets_now(preview.count),
-                ActiveBackend::Live(live) => live.buy_tickets_now(preview.count),
-                ActiveBackend::None => return,
-            };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => {
-                    w.set_buy_ticket_count("1".into());
-                    w.set_confirm_ticket_count_input("1".into());
-                    show_toast(&w, &msg, false);
-                }
-                Err(err) => {
-                    if err.contains("Unlock wallet") {
-                        w.set_show_unlock_modal(true);
+            let op_busy = s.staking_op_wallet.is_some();
+            match &mut s.backend {
+                ActiveBackend::Demo(mock) => {
+                    let res = mock.buy_tickets_now(preview.count);
+                    if let Some(snap) = s.snapshot() {
+                        sync_ui(&w, &snap, &mut s);
                     }
-                    show_toast(&w, &err, true);
+                    match res {
+                        Ok(msg) => {
+                            w.set_buy_ticket_count("1".into());
+                            w.set_confirm_ticket_count_input("1".into());
+                            show_toast(&w, &msg, false);
+                        }
+                        Err(err) => {
+                            if err.contains("Unlock wallet") {
+                                w.set_show_unlock_modal(true);
+                            }
+                            show_toast(&w, &err, true);
+                        }
+                    }
                 }
+                ActiveBackend::Live(live) => {
+                    if op_busy {
+                        show_toast(&w, "A staking operation is already in progress", true);
+                        return;
+                    }
+                    let wallet_key = live.entry().storage_key();
+                    match live.prepare_buy_tickets(preview.count) {
+                        Ok((prepared, cancel)) => {
+                            let initial_status = if preview.mixing_enabled {
+                                format!(
+                                    "Preparing mixed purchase of {} ticket(s) (waiting for StakeShuffle++ epoch)...",
+                                    preview.count
+                                )
+                            } else {
+                                format!("Purchasing {} staking ticket(s)...", preview.count)
+                            };
+                            s.staking_op_wallet = Some(wallet_key.clone());
+                            s.staking_cancel = Some(cancel);
+                            s.staking_status_text = initial_status.clone();
+                            sync_staking_status(&w, &s);
+                            show_toast(&w, &initial_status, false);
+
+                            let events = Arc::clone(&s.politeia_events);
+                            let ui_cb = ui_weak.clone();
+                            let wk_spawn = wallet_key.clone();
+                            if let Err(err) = thread::Builder::new()
+                                .name("koban-buy-tickets".to_string())
+                                .spawn(move || {
+                                    let events_stage = Arc::clone(&events);
+                                    let ui_stage = ui_cb.clone();
+                                    let wk_stage = wk_spawn.clone();
+                                    let result = prepared.execute(move |stage| {
+                                        if let Ok(mut g) = events_stage.lock() {
+                                            g.push(PoliteiaBgEvent::StakingStatus {
+                                                wallet_key: wk_stage.clone(),
+                                                status: stage.to_string(),
+                                            });
+                                        }
+                                        let ui_wake = ui_stage.clone();
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(win) = ui_wake.upgrade() {
+                                                win.invoke_drain_politeia_events();
+                                            }
+                                        });
+                                    });
+                                    if let Ok(mut g) = events.lock() {
+                                        g.push(PoliteiaBgEvent::TicketPurchaseFinished {
+                                            wallet_key: wk_spawn,
+                                            result,
+                                        });
+                                    }
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if let Some(win) = ui_cb.upgrade() {
+                                            win.invoke_drain_politeia_events();
+                                        }
+                                    });
+                                })
+                            {
+                                s.staking_op_wallet = None;
+                                s.staking_cancel = None;
+                                s.staking_status_text.clear();
+                                sync_staking_status(&w, &s);
+                                show_toast(
+                                    &w,
+                                    &format!("Failed to start ticket purchase worker: {err}"),
+                                    true,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if err.contains("Unlock wallet") {
+                                w.set_show_unlock_modal(true);
+                            }
+                            show_toast(&w, &err, true);
+                        }
+                    }
+                }
+                ActiveBackend::None => {}
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_cancel_staking_action(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            if let Some(cancel) = s.staking_cancel.take() {
+                cancel.cancel();
+                s.staking_status_text = "Canceling staking operation...".to_string();
+                sync_staking_status(&w, &s);
+                show_toast(&w, "Canceling staking operation...", false);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_retry_ticket_fee(move |full_hash| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let op_busy = s.staking_op_wallet.is_some();
+            match &mut s.backend {
+                ActiveBackend::Demo(mock) => {
+                    let res = mock.retry_ticket_fee(full_hash.as_str());
+                    if let Some(snap) = s.snapshot() {
+                        sync_ui(&w, &snap, &mut s);
+                    }
+                    match res {
+                        Ok(msg) => show_toast(&w, &msg, false),
+                        Err(err) => show_toast(&w, &err, true),
+                    }
+                }
+                ActiveBackend::Live(live) => {
+                    if op_busy {
+                        show_toast(&w, "A staking operation is already in progress", true);
+                        return;
+                    }
+                    let wallet_key = live.entry().storage_key();
+                    match live.prepare_retry_ticket_fee(full_hash.as_str()) {
+                        Ok((prepared, cancel)) => {
+                            let initial_status =
+                                "Registering ticket & submitting VSP fee...".to_string();
+                            s.staking_op_wallet = Some(wallet_key.clone());
+                            s.staking_cancel = Some(cancel);
+                            s.staking_status_text = initial_status.clone();
+                            sync_staking_status(&w, &s);
+                            show_toast(&w, &initial_status, false);
+
+                            let events = Arc::clone(&s.politeia_events);
+                            let ui_cb = ui_weak.clone();
+                            let wk_spawn = wallet_key.clone();
+                            if let Err(err) = thread::Builder::new()
+                                .name("koban-ticket-fee".to_string())
+                                .spawn(move || {
+                                    let events_stage = Arc::clone(&events);
+                                    let ui_stage = ui_cb.clone();
+                                    let wk_stage = wk_spawn.clone();
+                                    let result = prepared.execute(move |stage| {
+                                        if let Ok(mut g) = events_stage.lock() {
+                                            g.push(PoliteiaBgEvent::StakingStatus {
+                                                wallet_key: wk_stage.clone(),
+                                                status: stage.to_string(),
+                                            });
+                                        }
+                                        let ui_wake = ui_stage.clone();
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(win) = ui_wake.upgrade() {
+                                                win.invoke_drain_politeia_events();
+                                            }
+                                        });
+                                    });
+                                    if let Ok(mut g) = events.lock() {
+                                        g.push(PoliteiaBgEvent::TicketFeeRetryFinished {
+                                            wallet_key: wk_spawn,
+                                            result,
+                                        });
+                                    }
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if let Some(win) = ui_cb.upgrade() {
+                                            win.invoke_drain_politeia_events();
+                                        }
+                                    });
+                                })
+                            {
+                                s.staking_op_wallet = None;
+                                s.staking_cancel = None;
+                                s.staking_status_text.clear();
+                                sync_staking_status(&w, &s);
+                                show_toast(
+                                    &w,
+                                    &format!("Failed to start VSP registration worker: {err}"),
+                                    true,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if err.contains("Unlock wallet") {
+                                w.set_show_unlock_modal(true);
+                            }
+                            show_toast(&w, &err, true);
+                        }
+                    }
+                }
+                ActiveBackend::None => {}
             }
         });
     }
@@ -2643,17 +2938,18 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => Ok(mock.sync_vsps()),
-                ActiveBackend::Live(live) => live.sync_vsps(),
-                ActiveBackend::None => return,
-            };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => show_toast(&w, &err, true),
+            match &mut s.backend {
+                ActiveBackend::Demo(mock) => {
+                    let msg = mock.sync_vsps();
+                    if let Some(snap) = s.snapshot() {
+                        sync_ui(&w, &snap, &mut s);
+                    }
+                    show_toast(&w, &msg, false);
+                }
+                ActiveBackend::Live(_) => {
+                    spawn_bg_vsp_sync(&ui_weak, &w, &mut s, VspSyncPurpose::ManualSync, None);
+                }
+                ActiveBackend::None => {}
             }
         });
     }
@@ -2668,17 +2964,38 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Ok(index) = usize::try_from(idx) else {
                 return;
             };
-            let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => mock.select_vsp(index),
-                ActiveBackend::Live(live) => live.select_vsp(index),
-                ActiveBackend::None => return,
-            };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => show_toast(&w, &err, true),
+            match &mut s.backend {
+                ActiveBackend::Demo(mock) => {
+                    let res = mock.select_vsp(index);
+                    if let Some(snap) = s.snapshot() {
+                        sync_ui(&w, &snap, &mut s);
+                    }
+                    match res {
+                        Ok(msg) => show_toast(&w, &msg, false),
+                        Err(err) => show_toast(&w, &err, true),
+                    }
+                }
+                ActiveBackend::Live(live) => {
+                    let wallet_key = live.entry().storage_key();
+                    match live.select_vsp_local(index) {
+                        Ok((msg, ticket_sync)) => {
+                            if let Some(snap) = s.snapshot() {
+                                sync_ui(&w, &snap, &mut s);
+                            }
+                            if let Some(job) = ticket_sync {
+                                spawn_vsp_ticket_sync(
+                                    &ui_weak,
+                                    wallet_key,
+                                    job,
+                                    Arc::clone(&s.politeia_events),
+                                );
+                            }
+                            show_toast(&w, &msg, false);
+                        }
+                        Err(err) => show_toast(&w, &err, true),
+                    }
+                }
+                ActiveBackend::None => {}
             }
         });
     }
@@ -2690,17 +3007,47 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => Ok(mock.enable_auto_vsp()),
-                ActiveBackend::Live(live) => live.enable_auto_vsp(),
-                ActiveBackend::None => return,
-            };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => show_toast(&w, &err, true),
+            match &mut s.backend {
+                ActiveBackend::Demo(mock) => {
+                    let msg = mock.enable_auto_vsp();
+                    if let Some(snap) = s.snapshot() {
+                        sync_ui(&w, &snap, &mut s);
+                    }
+                    show_toast(&w, &msg, false);
+                }
+                ActiveBackend::Live(live) => {
+                    let wallet_key = live.entry().storage_key();
+                    match live.enable_auto_vsp_local() {
+                        Ok(Some((msg, ticket_sync))) => {
+                            if let Some(snap) = s.snapshot() {
+                                sync_ui(&w, &snap, &mut s);
+                            }
+                            if let Some(job) = ticket_sync {
+                                spawn_vsp_ticket_sync(
+                                    &ui_weak,
+                                    wallet_key,
+                                    job,
+                                    Arc::clone(&s.politeia_events),
+                                );
+                            }
+                            show_toast(&w, &msg, false);
+                        }
+                        Ok(None) => {
+                            if let Some(snap) = s.snapshot() {
+                                sync_ui(&w, &snap, &mut s);
+                            }
+                            spawn_bg_vsp_sync(
+                                &ui_weak,
+                                &w,
+                                &mut s,
+                                VspSyncPurpose::EnableAutoVsp,
+                                None,
+                            );
+                        }
+                        Err(err) => show_toast(&w, &err, true),
+                    }
+                }
+                ActiveBackend::None => {}
             }
         });
     }
@@ -2712,17 +3059,27 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => mock.set_custom_vsp(url.as_str()),
-                ActiveBackend::Live(live) => live.set_custom_vsp(url.as_str()),
-                ActiveBackend::None => return,
-            };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => show_toast(&w, &err, true),
+            match &mut s.backend {
+                ActiveBackend::Demo(mock) => {
+                    let res = mock.set_custom_vsp(url.as_str());
+                    if let Some(snap) = s.snapshot() {
+                        sync_ui(&w, &snap, &mut s);
+                    }
+                    match res {
+                        Ok(msg) => show_toast(&w, &msg, false),
+                        Err(err) => show_toast(&w, &err, true),
+                    }
+                }
+                ActiveBackend::Live(_) => {
+                    spawn_bg_vsp_sync(
+                        &ui_weak,
+                        &w,
+                        &mut s,
+                        VspSyncPurpose::CustomVsp,
+                        Some(url.to_string()),
+                    );
+                }
+                ActiveBackend::None => {}
             }
         });
     }
@@ -2974,6 +3331,215 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 }
                             }
                             Err(err) => show_toast(&w, &err, true),
+                        }
+                    }
+                    PoliteiaBgEvent::StakingStatus { wallet_key, status } => {
+                        let matching_live = matches!(
+                            &s.backend,
+                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
+                        );
+                        if matching_live {
+                            s.staking_status_text = status;
+                            sync_staking_status(&w, &s);
+                        }
+                    }
+                    PoliteiaBgEvent::VspSyncFinished {
+                        wallet_key,
+                        purpose,
+                        result,
+                    } => {
+                        if s.vsp_sync_wallet.as_deref() == Some(wallet_key.as_str()) {
+                            s.vsp_sync_wallet = None;
+                            if s.staking_op_wallet.is_none() {
+                                s.staking_status_text.clear();
+                            }
+                        }
+                        let matching_live = matches!(
+                            &s.backend,
+                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
+                        );
+                        if !matching_live {
+                            sync_staking_status(&w, &s);
+                            continue;
+                        }
+                        match result {
+                            Ok(outcome) => {
+                                let applied = match &mut s.backend {
+                                    ActiveBackend::Live(sess) => sess.apply_vsp_sync(outcome),
+                                    _ => continue,
+                                };
+                                match applied {
+                                    Ok((vsp_msg, ticket_sync)) => {
+                                        if let Some(job) = ticket_sync {
+                                            spawn_vsp_ticket_sync(
+                                                &ui_weak,
+                                                wallet_key.clone(),
+                                                job,
+                                                Arc::clone(&s.politeia_events),
+                                            );
+                                        }
+                                        let final_res =
+                                            if purpose == VspSyncPurpose::EnableAutoStaking {
+                                                match &mut s.backend {
+                                                    ActiveBackend::Live(sess) => {
+                                                        sess.enable_auto_staking_ready()
+                                                    }
+                                                    _ => Ok(vsp_msg),
+                                                }
+                                            } else {
+                                                Ok(vsp_msg)
+                                            };
+                                        if let Some(snap) = s.snapshot() {
+                                            sync_ui(&w, &snap, &mut s);
+                                        }
+                                        match final_res {
+                                            Ok(msg) => {
+                                                if purpose != VspSyncPurpose::AutoRestore {
+                                                    show_toast(&w, &msg, false);
+                                                } else if matches!(
+                                                    &s.backend,
+                                                    ActiveBackend::Live(sess)
+                                                        if sess.is_auto_staking_enabled()
+                                                            && !sess.is_locked()
+                                                ) {
+                                                    show_toast(
+                                                        &w,
+                                                        &format!("{msg} · Auto-Staking active"),
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                            Err(err) => show_toast(&w, &err, true),
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if let Some(snap) = s.snapshot() {
+                                            sync_ui(&w, &snap, &mut s);
+                                        }
+                                        show_toast(&w, &err, true);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(snap) = s.snapshot() {
+                                    sync_ui(&w, &snap, &mut s);
+                                }
+                                let auto_waiting = matches!(
+                                    &s.backend,
+                                    ActiveBackend::Live(sess)
+                                        if sess.is_auto_staking_enabled() && !sess.is_locked()
+                                );
+                                match purpose {
+                                    VspSyncPurpose::AutoRestore if !auto_waiting => {}
+                                    VspSyncPurpose::AutoRestore => show_toast(
+                                        &w,
+                                        &format!("Auto-Staking paused until VSP connects: {err}"),
+                                        true,
+                                    ),
+                                    VspSyncPurpose::EnableAutoStaking => show_toast(
+                                        &w,
+                                        &format!(
+                                            "Cannot enable Auto-Staking without a VSP — {err}"
+                                        ),
+                                        true,
+                                    ),
+                                    _ => show_toast(&w, &err, true),
+                                }
+                            }
+                        }
+                    }
+                    PoliteiaBgEvent::VspTicketSyncFinished {
+                        wallet_key,
+                        synced_count,
+                    } => {
+                        let matching_live = matches!(
+                            &s.backend,
+                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
+                        );
+                        if matching_live
+                            && synced_count > 0
+                            && let Some(snap) = s.snapshot()
+                        {
+                            sync_ui(&w, &snap, &mut s);
+                        }
+                    }
+                    PoliteiaBgEvent::TicketPurchaseFinished { wallet_key, result } => {
+                        if s.staking_op_wallet.as_deref() == Some(wallet_key.as_str()) {
+                            s.staking_op_wallet = None;
+                            s.staking_cancel = None;
+                            if s.vsp_sync_wallet.is_none() {
+                                s.staking_status_text.clear();
+                            }
+                        }
+                        let matching_live = matches!(
+                            &s.backend,
+                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
+                        );
+                        if !matching_live {
+                            sync_staking_status(&w, &s);
+                            continue;
+                        }
+                        match result {
+                            Ok(outcome) => {
+                                let msg = match &mut s.backend {
+                                    ActiveBackend::Live(sess) => {
+                                        sess.apply_ticket_purchase(outcome)
+                                    }
+                                    _ => continue,
+                                };
+                                if let Some(snap) = s.snapshot() {
+                                    sync_ui(&w, &snap, &mut s);
+                                }
+                                w.set_buy_ticket_count("1".into());
+                                w.set_confirm_ticket_count_input("1".into());
+                                show_toast(&w, &msg, false);
+                            }
+                            Err(err) => {
+                                if let Some(snap) = s.snapshot() {
+                                    sync_ui(&w, &snap, &mut s);
+                                }
+                                if err.contains("Unlock wallet") {
+                                    w.set_show_unlock_modal(true);
+                                }
+                                show_toast(&w, &err, !err.contains("canceled"));
+                            }
+                        }
+                    }
+                    PoliteiaBgEvent::TicketFeeRetryFinished { wallet_key, result } => {
+                        if s.staking_op_wallet.as_deref() == Some(wallet_key.as_str()) {
+                            s.staking_op_wallet = None;
+                            s.staking_cancel = None;
+                            if s.vsp_sync_wallet.is_none() {
+                                s.staking_status_text.clear();
+                            }
+                        }
+                        let matching_live = matches!(
+                            &s.backend,
+                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
+                        );
+                        if !matching_live {
+                            sync_staking_status(&w, &s);
+                            continue;
+                        }
+                        match result {
+                            Ok((msg, resolved_vsp)) => {
+                                if let ActiveBackend::Live(sess) = &mut s.backend {
+                                    sess.apply_ticket_fee_retry(resolved_vsp);
+                                }
+                                if let Some(snap) = s.snapshot() {
+                                    sync_ui(&w, &snap, &mut s);
+                                }
+                                show_toast(&w, &msg, false);
+                            }
+                            Err(err) => {
+                                if let Some(snap) = s.snapshot() {
+                                    sync_ui(&w, &snap, &mut s);
+                                }
+                                if err.contains("Unlock wallet") {
+                                    w.set_show_unlock_modal(true);
+                                }
+                                show_toast(&w, &err, !err.contains("canceled"));
+                            }
                         }
                     }
                 }
@@ -4512,6 +5078,161 @@ fn refresh_ticket_confirm_modal(w: &MainWindow, s: &mut AppState, raw: &str) {
     }
 }
 
+fn sync_staking_status(ui: &MainWindow, state: &AppState) {
+    let active_key = match &state.backend {
+        ActiveBackend::Live(live) => Some(live.entry().storage_key()),
+        _ => None,
+    };
+    let busy = active_key.is_some()
+        && (state.staking_op_wallet == active_key || state.vsp_sync_wallet == active_key);
+    let can_cancel = active_key.is_some()
+        && state.staking_op_wallet == active_key
+        && state.staking_cancel.is_some();
+    let status_text = if busy {
+        state.staking_status_text.clone()
+    } else if let ActiveBackend::Live(live) = &state.backend
+        && live.is_auto_staking_enabled()
+        && !live.is_locked()
+        && live.requires_vsp()
+        && !live.has_active_vsp()
+    {
+        "Auto-Staking is waiting for a VSP connection before buying tickets — click Refresh Directory or Choose VSP.".to_string()
+    } else {
+        String::new()
+    };
+    ui.set_staking_busy(busy);
+    ui.set_staking_can_cancel(can_cancel);
+    ui.set_staking_status_text(status_text.into());
+}
+
+fn spawn_vsp_ticket_sync(
+    ui_weak: &slint::Weak<MainWindow>,
+    wallet_key: String,
+    job: PreparedVspTicketSync,
+    events: Arc<Mutex<Vec<PoliteiaBgEvent>>>,
+) {
+    let ui_cb = ui_weak.clone();
+    let _ = thread::Builder::new()
+        .name("koban-vsp-tickets".to_string())
+        .spawn(move || {
+            let synced_count = job.execute();
+            if let Ok(mut g) = events.lock() {
+                g.push(PoliteiaBgEvent::VspTicketSyncFinished {
+                    wallet_key,
+                    synced_count,
+                });
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = ui_cb.upgrade() {
+                    win.invoke_drain_politeia_events();
+                }
+            });
+        });
+}
+
+fn spawn_bg_vsp_sync(
+    ui_weak: &slint::Weak<MainWindow>,
+    w: &MainWindow,
+    s: &mut AppState,
+    purpose: VspSyncPurpose,
+    custom_url: Option<String>,
+) {
+    let ActiveBackend::Live(live) = &s.backend else {
+        return;
+    };
+    let wallet_key = live.entry().storage_key();
+    if s.vsp_sync_wallet.as_deref() == Some(wallet_key.as_str()) {
+        if purpose != VspSyncPurpose::AutoRestore {
+            show_toast(w, "VSP sync is already in progress...", false);
+        }
+        return;
+    }
+    let prepared_res = match custom_url.as_deref() {
+        Some(url) => live.prepare_custom_vsp(url),
+        None => live.prepare_vsp_sync(),
+    };
+    let prepared = match prepared_res {
+        Ok(p) => p,
+        Err(err) => {
+            if purpose != VspSyncPurpose::AutoRestore {
+                show_toast(w, &err, true);
+            }
+            return;
+        }
+    };
+    let status_msg = match purpose {
+        VspSyncPurpose::AutoRestore => "Restoring VSP connection...".to_string(),
+        VspSyncPurpose::ManualSync => "Refreshing Decred VSP directory...".to_string(),
+        VspSyncPurpose::EnableAutoVsp => "Connecting recommended Auto-VSP...".to_string(),
+        VspSyncPurpose::CustomVsp => "Connecting custom VSP endpoint...".to_string(),
+        VspSyncPurpose::EnableAutoStaking => {
+            "Connecting VSP before enabling Auto-Staking...".to_string()
+        }
+    };
+    s.vsp_sync_wallet = Some(wallet_key.clone());
+    if s.staking_op_wallet.is_none() {
+        s.staking_status_text = status_msg.clone();
+    }
+    sync_staking_status(w, s);
+    if purpose != VspSyncPurpose::AutoRestore {
+        show_toast(w, &status_msg, false);
+    }
+
+    let events = Arc::clone(&s.politeia_events);
+    let ui_cb = ui_weak.clone();
+    let wk_spawn = wallet_key.clone();
+    if let Err(err) = thread::Builder::new()
+        .name("koban-vsp-sync".to_string())
+        .spawn(move || {
+            let result = prepared.execute();
+            if let Ok(mut g) = events.lock() {
+                g.push(PoliteiaBgEvent::VspSyncFinished {
+                    wallet_key: wk_spawn,
+                    purpose,
+                    result,
+                });
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = ui_cb.upgrade() {
+                    win.invoke_drain_politeia_events();
+                }
+            });
+        })
+    {
+        s.vsp_sync_wallet = None;
+        if s.staking_op_wallet.is_none() {
+            s.staking_status_text.clear();
+        }
+        sync_staking_status(w, s);
+        if purpose != VspSyncPurpose::AutoRestore {
+            show_toast(w, &format!("Failed to start VSP sync worker: {err}"), true);
+        }
+    }
+}
+
+fn maybe_auto_restore_vsp(ui_weak: &slint::Weak<MainWindow>, w: &MainWindow, s: &mut AppState) {
+    let should_restore = match &s.backend {
+        ActiveBackend::Live(live) => {
+            let wk = live.entry().storage_key();
+            if live.requires_vsp()
+                && !live.has_active_vsp()
+                && live.is_tor_ready()
+                && s.vsp_sync_wallet.as_deref() != Some(wk.as_str())
+                && s.vsp_auto_restore_tried.as_deref() != Some(wk.as_str())
+            {
+                Some(wk)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(wk) = should_restore {
+        s.vsp_auto_restore_tried = Some(wk);
+        spawn_bg_vsp_sync(ui_weak, w, s, VspSyncPurpose::AutoRestore, None);
+    }
+}
+
 fn sync_launcher(ui: &MainWindow, state: &AppState) {
     let items: Vec<WalletListItem> = state
         .wallets
@@ -4751,18 +5472,20 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         .into(),
     );
 
-    // Staking
-    let live_count = snap
-        .tickets
-        .iter()
-        .filter(|t| t.status == TicketStatus::Live || t.status == TicketStatus::Immature)
-        .count();
+    // Staking (using true wallet-wide uncapped ticket counts)
+    let active_ticket_count = snap
+        .staking
+        .live_ticket_count
+        .saturating_add(snap.staking.immature_ticket_count);
+    let fee_paid_count = snap.staking.active_fee_paid_count;
+    let unregistered_count = snap.staking.active_unregistered_count;
     ui.set_auto_staking_enabled(snap.staking.auto_staking_enabled);
     ui.set_liquid_reserve_input(snap.staking.liquid_reserve.format_short().into());
     ui.set_liquid_reserve_label(
         format!("{} DCR", snap.staking.liquid_reserve.format_short()).into(),
     );
     ui.set_auto_vsp(snap.staking.auto_vsp);
+    ui.set_vsp_connected(snap.staking.active_vsp_connected);
     let vsp_prefix = if snap.staking.auto_vsp {
         format!("Auto-VSP ({})", snap.staking.active_vsp_host)
     } else {
@@ -4791,8 +5514,8 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         })
         .collect();
     ui.set_vsps(ModelRc::new(VecModel::from(vsp_rows)));
-    let live_count_label = format_with_commas(live_count as u64);
-    ui.set_live_tickets_label(live_count_label.clone().into());
+    let active_count_label = format_with_commas(u64::from(active_ticket_count));
+    ui.set_live_tickets_label(active_count_label.clone().into());
     ui.set_staked_locked_label(
         format!("{} DCR locked", snap.balances.staked.format_short()).into(),
     );
@@ -4837,31 +5560,45 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         points_all: to_hover_model(&r[3].hover_points),
     });
     ui.set_est_apy_label(format!("Est. {} APY", snap.staking.est_apy).into());
-    let fee_paid_count = snap
-        .tickets
-        .iter()
-        .filter(|t| {
-            (t.status == TicketStatus::Live || t.status == TicketStatus::Immature) && t.fee_paid
-        })
-        .count();
     ui.set_vsp_fee_summary(
         format!(
-            "{} / {live_count_label} Paid",
-            format_with_commas(fee_paid_count as u64)
+            "{} / {active_count_label} Paid",
+            format_with_commas(u64::from(fee_paid_count))
         )
         .into(),
     );
-    let vsp_fee_subtitle = if live_count == 0 {
+    let has_fee_warning = active_ticket_count > 0 && fee_paid_count < active_ticket_count;
+    ui.set_vsp_fee_warning(has_fee_warning);
+    let vsp_fee_subtitle = if active_ticket_count == 0 {
         "No live tickets".to_string()
-    } else if fee_paid_count == live_count {
-        format!("All {live_count_label} live tickets fee-paid")
+    } else if unregistered_count > 0 {
+        format!(
+            "{} missing VSP — click Register below",
+            format_with_commas(u64::from(unregistered_count))
+        )
+    } else if fee_paid_count == active_ticket_count {
+        format!("All {active_count_label} live tickets fee-paid")
     } else {
         format!(
-            "{} of {live_count_label} awaiting VSP fee",
-            format_with_commas((live_count - fee_paid_count) as u64)
+            "{} of {active_count_label} awaiting VSP fee",
+            format_with_commas(u64::from(
+                active_ticket_count.saturating_sub(fee_paid_count)
+            ))
         )
     };
     ui.set_vsp_fee_subtitle(vsp_fee_subtitle.into());
+    let total_tickets = snap.staking.total_ticket_count as usize;
+    let ticket_list_note = if total_tickets > snap.tickets.len() {
+        format!(
+            "Showing {} of {} tickets",
+            format_with_commas(snap.tickets.len() as u64),
+            format_with_commas(total_tickets as u64)
+        )
+    } else {
+        String::new()
+    };
+    ui.set_ticket_list_note(ticket_list_note.into());
+    sync_staking_status(ui, state);
 
     // Receive address + live QR code & optional ?amount= URI generation
     ui.set_receive_address(snap.receive_address.clone().into());
@@ -4988,6 +5725,21 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                 TicketStatus::Voted => ("Voted", 2),
                 TicketStatus::Revoked => ("Revoked", 3),
             };
+            let is_active = matches!(tk.status, TicketStatus::Live | TicketStatus::Immature);
+            let fee_action_label = if is_active && !tk.vsp_registered {
+                "Register"
+            } else if is_active && !tk.fee_paid {
+                "Retry"
+            } else {
+                ""
+            };
+            let fee_status_label = if tk.fee_paid {
+                "Paid ✓"
+            } else if !tk.vsp_registered {
+                "No VSP"
+            } else {
+                "Unpaid"
+            };
             TicketRow {
                 short_hash: tk.short_hash.clone().into(),
                 full_hash: tk.full_hash.clone().into(),
@@ -4995,7 +5747,10 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                 status_code,
                 price_label: format!("{} DCR", tk.purchase_price.format_short()).into(),
                 vsp_host: tk.vsp_host.clone().into(),
+                vsp_warning: !tk.vsp_registered,
                 fee_paid: tk.fee_paid,
+                fee_status_label: fee_status_label.into(),
+                fee_action_label: fee_action_label.into(),
                 age: tk.age.clone().into(),
             }
         })
@@ -6468,6 +7223,11 @@ mod tests {
             politeia_sync_wallet: None,
             politeia_vote_in_flight: false,
             rate_refresh_in_flight: false,
+            vsp_sync_wallet: None,
+            vsp_auto_restore_tried: None,
+            staking_op_wallet: None,
+            staking_status_text: String::new(),
+            staking_cancel: None,
             timestamp_preview_seq: 0,
             politeia_events: super::Arc::new(super::Mutex::new(Vec::new())),
             clipboard: None,
@@ -6538,5 +7298,46 @@ mod tests {
             },
         );
         slint::run_event_loop().expect("run preview loop");
+    }
+
+    #[test]
+    fn staking_vsp_and_ticket_purchase_run_off_ui_thread_with_status_and_retry_button() {
+        let staking = include_str!("../../koban-ui/ui/views/staking.slint");
+        assert!(
+            !staking.contains("Est. 6.4% APY"),
+            "StakingView must not hardcode Est. 6.4% APY"
+        );
+        assert!(
+            staking.contains("in property <bool> staking-busy")
+                && staking.contains("in property <string> staking-status-text")
+                && staking.contains("in property <bool> staking-can-cancel")
+                && staking.contains("callback cancel-staking-action()")
+                && staking.contains("callback retry-ticket-fee(string)")
+                && staking.contains("fee-btn-ta := TouchArea")
+                && staking.contains("t.vsp-warning"),
+            "StakingView must expose progress banner, cancel action, No VSP warning, and clickable Register/Retry button"
+        );
+
+        let main_src = include_str!("main.rs");
+        let main_code = main_src.split("#[cfg(test)]").next().unwrap_or(main_src);
+        assert!(
+            main_code.contains("\"koban-buy-tickets\"")
+                && main_code.contains("\"koban-ticket-fee\"")
+                && main_code.contains("\"koban-vsp-sync\"")
+                && main_code.contains("\"koban-vsp-tickets\"")
+                && main_code.contains("maybe_auto_restore_vsp")
+                && main_code.contains(".live_ticket_count")
+                && main_code.contains(".immature_ticket_count")
+                && main_code.contains(".active_fee_paid_count")
+                && main_code.contains(".active_unregistered_count"),
+            "koban-app must offload ticket buying, VSP sync, and fee retries off the UI thread and use uncapped wallet-wide ticket counts"
+        );
+        assert!(
+            !main_code.contains("live.buy_tickets_now(")
+                && !main_code.contains("live.sync_vsps()")
+                && !main_code.contains("live.select_vsp(")
+                && !main_code.contains("live.set_custom_vsp("),
+            "koban-app must never call blocking live ticket/VSP methods synchronously on the GUI thread"
+        );
     }
 }

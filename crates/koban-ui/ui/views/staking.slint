@@ -13,14 +13,20 @@ export component StakingView inherits ScrollView {
     in-out property <string> liquid-reserve-input: "500.00";
     in-out property <string> buy-ticket-count: "1";
     in property <string> vsp-badge-label: "Auto-VSP · 1.5% fee · 99.98% uptime";
+    in property <bool> vsp-connected: true;
     in property <string> live-tickets-label: "14";
     in property <string> staked-locked-label: "3,140.00 DCR locked";
     in property <string> ticket-price-label: "224.35 DCR";
     in property <string> next-window-label: "Next window in 4h 12m";
     in property <string> total-rewards-label: "+84.62 DCR";
-    in property <string> est-apy-label: "Est. 6.4% APY";
+    in property <string> est-apy-label: "Est. — APY";
     in property <string> vsp-fee-summary: "14 / 14 Paid";
     in property <string> vsp-fee-subtitle: "No live tickets";
+    in property <bool> vsp-fee-warning: false;
+    in property <bool> staking-busy: false;
+    in property <string> staking-status-text: "";
+    in property <bool> staking-can-cancel: false;
+    in property <string> ticket-list-note: "";
     in property <bool> hide-balances: false;
     in property <bool> auto-vsp: true;
     in property <[VspRow]> vsps;
@@ -34,6 +40,8 @@ export component StakingView inherits ScrollView {
     callback select-vsp(int);
     callback enable-auto-vsp();
     callback set-custom-vsp(string);
+    callback cancel-staking-action();
+    callback retry-ticket-fee(string);
 
     property <int> ticket-filter: 0; // 0=All, 1=Live, 2=Immature, 3=Voted, 4=Revoked
     property <bool> show-vsp-picker: false;
@@ -83,7 +91,7 @@ export component StakingView inherits ScrollView {
                             KobanPill {
                                 y: (parent.height - self.height) / 2;
                                 label: root.vsp-badge-label;
-                                tone: 2;
+                                tone: root.vsp-connected ? 2 : 3;
                                 show-dot: true;
 
                                 TouchArea {
@@ -214,13 +222,59 @@ export component StakingView inherits ScrollView {
                             }
                             KobanButton {
                                 y: 2px;
-                                label: "Buy Tickets";
+                                label: root.staking-busy ? "Working..." : "Buy Tickets";
                                 variant: 0;
                                 compact: true;
+                                enabled: !root.staking-busy;
                                 clicked => { root.preview-buy-tickets(root.buy-ticket-count); }
                             }
                         }
                         Text { text: "Opens confirmation screen before spending"; color: Theme.text-muted; font-size: 11px; }
+                    }
+                }
+
+                if root.staking-busy || root.staking-status-text != "" : Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.glass-track;
+                    border-width: 1px;
+                    border-color: root.staking-busy ? Theme.border-gold : Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 12px;
+                        padding-top: 9px;
+                        padding-bottom: 9px;
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 10px;
+
+                            SmoothCircle {
+                                width: 8px;
+                                height: 8px;
+                                y: (parent.height - self.height) / 2;
+                                fill-color: root.staking-busy ? Theme.accent-gold : Theme.accent-cobalt;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.staking-status-text;
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                font-weight: 500;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.staking-can-cancel : KobanButton {
+                            label: "Cancel";
+                            variant: 3;
+                            compact: true;
+                            clicked => { root.cancel-staking-action(); }
+                        }
                     }
                 }
             }
@@ -253,9 +307,10 @@ export component StakingView inherits ScrollView {
                             clicked => { root.enable-auto-vsp(); }
                         }
                         KobanButton {
-                            label: "Refresh Directory";
+                            label: root.staking-busy ? "Syncing..." : "Refresh Directory";
                             variant: 1;
                             compact: true;
+                            enabled: !root.staking-busy;
                             clicked => { root.sync-vsps(); }
                         }
                     }
@@ -445,7 +500,7 @@ export component StakingView inherits ScrollView {
                 title: "VSP Fee Status";
                 value: hide-balances ? "•• / •• Paid" : vsp-fee-summary;
                 subtitle: hide-balances ? "••••" : vsp-fee-subtitle;
-                highlight-mint: true;
+                highlight-mint: !root.vsp-fee-warning;
             }
         }
 
@@ -457,7 +512,16 @@ export component StakingView inherits ScrollView {
 
                 HorizontalLayout {
                     alignment: space-between;
-                    Text { text: "My Tickets"; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "My Tickets"; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                        if root.ticket-list-note != "" && !hide-balances : Text {
+                            text: root.ticket-list-note;
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
 
                     KobanSegmentedBar {
                         options: ["All", "Live", "Immature", "Voted", "Revoked"];
@@ -591,22 +655,55 @@ export component StakingView inherits ScrollView {
                                 width: parent.w * 0.20 - 8px;
                                 height: parent.height;
                                 text: t.vsp-host;
-                                color: Theme.text-secondary;
+                                color: t.vsp-warning ? Theme.accent-danger : Theme.text-secondary;
                                 font-size: 13px;
+                                font-weight: t.vsp-warning ? 600 : 400;
                                 overflow: elide;
                                 vertical-alignment: center;
                             }
-                            Text {
+                            if t.fee-action-label == "" : Text {
                                 x: 12px + parent.w * 0.74;
                                 y: 0px;
                                 width: parent.w * 0.14 - 8px;
                                 height: parent.height;
-                                text: t.fee-paid ? "Paid ✓" : "Retry";
-                                color: t.fee-paid ? Theme.accent-mint : Theme.accent-danger;
+                                text: t.fee-status-label;
+                                color: t.fee-paid ? Theme.accent-mint : Theme.text-muted;
                                 font-size: 12px;
                                 font-weight: 600;
                                 overflow: elide;
                                 vertical-alignment: center;
+                            }
+                            if t.fee-action-label != "" : Rectangle {
+                                x: 12px + parent.w * 0.74;
+                                y: (parent.height - 26px) / 2;
+                                width: min(88px, max(62px, parent.w * 0.14 - 10px));
+                                height: 26px;
+                                border-radius: Theme.radius-sm;
+                                background: fee-btn-ta.has-hover ? Theme.bar-danger-track : Theme.accent-danger-soft;
+                                border-width: 1px;
+                                border-color: Theme.border-danger;
+                                opacity: root.staking-busy ? 0.55 : 1.0;
+                                animate background { duration: 120ms; easing: ease-out; }
+
+                                fee-btn-ta := TouchArea {
+                                    enabled: !root.staking-busy;
+                                    mouse-cursor: root.staking-busy ? default : pointer;
+                                    clicked => { root.retry-ticket-fee(t.full-hash); }
+                                }
+
+                                Text {
+                                    x: 4px;
+                                    y: 0px;
+                                    width: parent.width - 8px;
+                                    height: parent.height;
+                                    text: t.fee-action-label;
+                                    color: Theme.accent-danger;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
                             }
                             Text {
                                 x: 12px + parent.w * 0.88;

@@ -196,6 +196,551 @@ pub fn init_persistent_logging(data_dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Cooperative cancellation handle for a background staking or VSP task.
+pub struct StakingTaskCancel(Cancel);
+
+impl StakingTaskCancel {
+    /// Signals the associated background task to abort promptly.
+    pub fn cancel(self) {
+        self.0.cancel();
+    }
+}
+
+/// Result of a background VSP directory or custom-endpoint fetch ready to apply
+/// to a [`PurseSession`].
+#[derive(Debug, Clone)]
+pub struct VspSyncOutcome {
+    /// Sorted public VSP listings (empty when a custom single VSP was queried directly).
+    pub listings: Vec<VspListing>,
+    /// Selected active VSP listing.
+    pub chosen: VspListing,
+    /// Whether this fetch targeted an explicit user-entered custom VSP URL.
+    pub is_custom: bool,
+}
+
+/// Owned, `Send`-safe VSP discovery request prepared from a [`PurseSession`]
+/// so VSP registry / `/api/v3/vspinfo` network I/O can execute off the GUI thread.
+pub struct PreparedVspSync {
+    network: String,
+    auto_vsp: bool,
+    preferred_vsp_url: Option<String>,
+    custom_url: Option<String>,
+    dial: Option<DialFn>,
+}
+
+impl PreparedVspSync {
+    /// Fetches public Decred VSP listings or a specific custom VSP endpoint.
+    ///
+    /// # Errors
+    /// Returns an error if the VSP directory and pinned endpoint are unreachable
+    /// or no healthy open VSP is available.
+    pub fn execute(self) -> Result<VspSyncOutcome, String> {
+        if let Some(custom_url) = self.custom_url {
+            let chosen = fetch_vsp_info(&custom_url, self.dial.as_ref())?;
+            return Ok(VspSyncOutcome {
+                listings: Vec::new(),
+                chosen,
+                is_custom: true,
+            });
+        }
+
+        let mut listings = match fetch_vsp_registry(&self.network, self.dial.as_ref()) {
+            Ok(mut list) => {
+                PurseSession::sort_vsp_listings(&mut list);
+                list
+            }
+            Err(reg_err) => {
+                if !self.auto_vsp
+                    && let Some(ref pinned) = self.preferred_vsp_url
+                    && let Ok(custom) = fetch_vsp_info(pinned, self.dial.as_ref())
+                {
+                    return Ok(VspSyncOutcome {
+                        listings: vec![custom.clone()],
+                        chosen: custom,
+                        is_custom: false,
+                    });
+                }
+                return Err(reg_err);
+            }
+        };
+
+        let chosen = if !self.auto_vsp
+            && let Some(ref pinned) = self.preferred_vsp_url
+        {
+            let pinned_clean = pinned
+                .trim()
+                .trim_end_matches('/')
+                .trim_start_matches("https://")
+                .trim_start_matches("http://");
+            if let Some(found) = listings.iter().find(|v| {
+                v.url.eq_ignore_ascii_case(pinned.trim_end_matches('/'))
+                    || v.host.eq_ignore_ascii_case(pinned_clean)
+            }) {
+                found.clone()
+            } else if let Ok(custom) = fetch_vsp_info(pinned, self.dial.as_ref()) {
+                listings.push(custom.clone());
+                custom
+            } else {
+                return Err(format!(
+                    "Pinned VSP {pinned} is unreachable or invalid — check network/Tor settings or switch to Auto-VSP"
+                ));
+            }
+        } else {
+            select_best_vsp(&listings)
+                .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
+                .clone()
+        };
+
+        Ok(VspSyncOutcome {
+            listings,
+            chosen,
+            is_custom: false,
+        })
+    }
+}
+
+/// Owned, `Send`-safe background ticket fee status sync handle for an active VSP.
+pub struct PreparedVspTicketSync {
+    wallet: Arc<Wallet>,
+    client: Arc<VspClient>,
+    on_update: Option<Sender<()>>,
+    ctx: Ctx,
+}
+
+impl PreparedVspTicketSync {
+    /// Queries managed ticket statuses and processes any unprocessed tickets
+    /// against the active VSP off the GUI thread.
+    pub fn execute(self) -> usize {
+        let mut synced_tickets = 0usize;
+        if let Ok(managed) = self.wallet.processed_tickets() {
+            synced_tickets += managed.len();
+            if !managed.is_empty() {
+                let _ = self.client.process_managed_tickets(&self.ctx, managed);
+            }
+        }
+        if !self.wallet.locked()
+            && let Ok(unprocessed) = self.wallet.unprocessed_tickets()
+        {
+            synced_tickets += unprocessed.len();
+            if !unprocessed.is_empty() {
+                self.client
+                    .process_unprocessed_tickets(&self.ctx, unprocessed);
+            }
+        }
+        if let Some(ref tx) = self.on_update {
+            let _ = tx.try_send(());
+        }
+        synced_tickets
+    }
+}
+
+/// Outcome of a completed background staking ticket purchase.
+#[derive(Debug, Clone)]
+pub struct TicketPurchaseOutcome {
+    /// User-facing status summary message.
+    pub message: String,
+    /// VSP resolved right before purchasing, if none was active yet.
+    pub resolved_vsp: Option<VspSyncOutcome>,
+    /// Number of tickets purchased.
+    pub bought: usize,
+}
+
+/// Owned, `Send`-safe manual staking ticket purchase prepared from a
+/// [`PurseSession`] so StakeShuffle++ mixing, trickle waits, and VSP fee I/O
+/// run off the GUI thread with user cancellation support.
+pub struct PreparedTicketPurchase {
+    wallet: Arc<Wallet>,
+    count: u32,
+    source_account: u32,
+    change_account: u32,
+    mixing: bool,
+    vsp_client: Option<Arc<VspClient>>,
+    requires_vsp: bool,
+    vsp_sync: Option<PreparedVspSync>,
+    ctx: Ctx,
+    on_update: Option<Sender<()>>,
+}
+
+impl PreparedTicketPurchase {
+    /// Runs the prepared ticket purchase (connecting a VSP first when required,
+    /// waiting on StakeShuffle++ mixing when enabled, publishing tickets, and
+    /// paying VSP fees).
+    ///
+    /// # Errors
+    /// Returns an error if canceled, no VSP can be connected on non-Simnet,
+    /// wallet sync/balance preconditions fail, or `Wallet::purchase_tickets` fails.
+    pub fn execute(
+        mut self,
+        mut on_stage: impl FnMut(&str),
+    ) -> Result<TicketPurchaseOutcome, String> {
+        if self.ctx.err().is_some() {
+            return Err("Ticket purchase canceled".to_string());
+        }
+
+        let mut resolved_vsp = None;
+        if self.vsp_client.is_none() && self.requires_vsp {
+            let Some(vsp_sync) = self.vsp_sync.take() else {
+                return Err(
+                    "Connect a VSP before purchasing tickets (voting is handled by a VSP)"
+                        .to_string(),
+                );
+            };
+            on_stage("Connecting to VSP before purchasing...");
+            let outcome = vsp_sync
+                .execute()
+                .map_err(|err| format!("Cannot purchase tickets without a VSP — {err}"))?;
+            if self.ctx.err().is_some() {
+                return Err("Ticket purchase canceled".to_string());
+            }
+            if !outcome.chosen.accepting_tickets {
+                return Err(format!(
+                    "Selected VSP {} is currently closed to new tickets — choose another VSP",
+                    outcome.chosen.host
+                ));
+            }
+            let cfg = VspClientConfig {
+                url: outcome.chosen.url.clone(),
+                pub_key: outcome.chosen.pub_key.clone(),
+                policy: VspPolicy {
+                    max_fee: Amount(5_000_000),
+                    change_acct: self.change_account,
+                    fee_acct: self.source_account,
+                },
+            };
+            let client = self
+                .wallet
+                .vsp(cfg)
+                .map_err(|err| format!("Failed to register VSP {}: {err}", outcome.chosen.host))?;
+            self.vsp_client = Some(client);
+            resolved_vsp = Some(outcome);
+        }
+
+        if self.requires_vsp && self.vsp_client.is_none() {
+            return Err(
+                "Connect a VSP before purchasing tickets (voting is handled by a VSP)".to_string(),
+            );
+        }
+
+        let backend = self.wallet.network_backend().map_err(|_| {
+            "Wallet must be synced to the network before purchasing tickets".to_string()
+        })?;
+        let stage_msg = if self.mixing {
+            if self.count == 1 {
+                "Waiting for StakeShuffle++ mix epoch to buy 1 ticket..."
+            } else {
+                "Waiting for StakeShuffle++ mix epoch to buy tickets..."
+            }
+        } else if self.count == 1 {
+            "Authoring & broadcasting ticket purchase..."
+        } else {
+            "Authoring & broadcasting ticket purchases..."
+        };
+        on_stage(stage_msg);
+
+        let mut req = PurchaseTicketsRequest {
+            count: i64::from(self.count),
+            source_account: self.source_account,
+            voting_account: 0,
+            change_account: self.change_account,
+            min_conf: 1,
+            expiry: 0,
+            dont_sign_tx: false,
+            mixing: self.mixing,
+            mixed_account: self.source_account,
+            mixed_account_branch: INTERNAL_BRANCH,
+            mixed_split_account: self.source_account,
+            vsp_client: self.vsp_client.clone(),
+            extra_split_output: None,
+        };
+        let resp = self
+            .wallet
+            .purchase_tickets(&self.ctx, &*backend, &mut req)
+            .map_err(|err| {
+                if self.ctx.err().is_some() {
+                    "Ticket purchase canceled".to_string()
+                } else {
+                    format!("Ticket purchase failed: {err}")
+                }
+            })?;
+
+        if let Some(ref tx) = self.on_update {
+            let _ = tx.try_send(());
+        }
+
+        let bought = resp.ticket_hashes.len();
+        if bought == 0 {
+            return Err("No tickets were purchased".to_string());
+        }
+        let hash_preview = resp
+            .ticket_hashes
+            .first()
+            .map(|h| truncate_middle(&h.to_string(), 8, 6))
+            .unwrap_or_else(|| "pending".to_string());
+        let requested = self.count as usize;
+        let message = if bought == 1 && requested == 1 {
+            format!("Purchased ticket {hash_preview}")
+        } else if bought < requested {
+            format!(
+                "Purchased {bought} of {requested} requested tickets (limited by available UTXOs; first: {hash_preview})"
+            )
+        } else {
+            format!("Purchased {bought} tickets (first: {hash_preview})")
+        };
+        Ok(TicketPurchaseOutcome {
+            message,
+            resolved_vsp,
+            bought,
+        })
+    }
+}
+
+/// Owned, `Send`-safe ticket VSP registration / fee retry request prepared from
+/// a [`PurseSession`] so VSP HTTP calls run off the GUI thread.
+pub struct PreparedTicketFeeRetry {
+    wallet: Arc<Wallet>,
+    ticket_hash: Hash,
+    short_hash: String,
+    existing_host: Option<String>,
+    existing_pub_key: Option<Vec<u8>>,
+    existing_fee_status: Option<u32>,
+    vsp_client: Option<Arc<VspClient>>,
+    fee_acct: u32,
+    change_acct: u32,
+    vsp_sync: Option<PreparedVspSync>,
+    ctx: Ctx,
+    on_update: Option<Sender<()>>,
+}
+
+impl PreparedTicketFeeRetry {
+    /// Registers an unregistered ticket with a VSP or retries an unpaid/errored
+    /// VSP fee payment off the GUI thread.
+    ///
+    /// # Errors
+    /// Returns an error if canceled, no VSP is reachable, or fee payment fails.
+    pub fn execute(
+        mut self,
+        mut on_stage: impl FnMut(&str),
+    ) -> Result<(String, Option<VspSyncOutcome>), String> {
+        if self.ctx.err().is_some() {
+            return Err("VSP registration canceled".to_string());
+        }
+
+        let mut resolved_vsp = None;
+        let mut client = None;
+
+        // If the ticket already has a VSP record, prefer that VSP's client when
+        // checking/confirming a paid fee or retrying an errored payment.
+        if let Some(ref host) = self.existing_host
+            && !host.is_empty()
+        {
+            if let Ok(existing) = self.wallet.lookup_vsp(host) {
+                client = Some(existing);
+            } else if let Some(ref pk) = self.existing_pub_key
+                && !pk.is_empty()
+                && self.existing_fee_status == Some(1)
+            {
+                let cfg = VspClientConfig {
+                    url: host.clone(),
+                    pub_key: BASE64_STD.encode(pk),
+                    policy: VspPolicy {
+                        max_fee: Amount(5_000_000),
+                        change_acct: self.change_acct,
+                        fee_acct: self.fee_acct,
+                    },
+                };
+                if let Ok(c) = self.wallet.vsp(cfg) {
+                    client = Some(c);
+                }
+            }
+        }
+
+        if client.is_none() {
+            if let Some(active) = self.vsp_client.take() {
+                client = Some(active);
+            } else if let Some(vsp_sync) = self.vsp_sync.take() {
+                on_stage("Connecting to VSP...");
+                let outcome = vsp_sync
+                    .execute()
+                    .map_err(|err| format!("Cannot register ticket without a VSP — {err}"))?;
+                if self.ctx.err().is_some() {
+                    return Err("VSP registration canceled".to_string());
+                }
+                if !outcome.chosen.accepting_tickets {
+                    return Err(format!(
+                        "Selected VSP {} is currently closed to new tickets — choose another VSP",
+                        outcome.chosen.host
+                    ));
+                }
+                let cfg = VspClientConfig {
+                    url: outcome.chosen.url.clone(),
+                    pub_key: outcome.chosen.pub_key.clone(),
+                    policy: VspPolicy {
+                        max_fee: Amount(5_000_000),
+                        change_acct: self.change_acct,
+                        fee_acct: self.fee_acct,
+                    },
+                };
+                let c = self.wallet.vsp(cfg).map_err(|err| {
+                    format!("Failed to register VSP {}: {err}", outcome.chosen.host)
+                })?;
+                client = Some(c);
+                resolved_vsp = Some(outcome);
+            }
+        }
+
+        let Some(client) = client else {
+            return Err("Connect a VSP before registering or retrying a ticket fee".to_string());
+        };
+
+        let host_label = client
+            .url()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string();
+        on_stage(&format!(
+            "Registering ticket {} with {host_label}...",
+            self.short_hash
+        ));
+
+        let vt = self
+            .wallet
+            .new_vsp_ticket(self.ticket_hash)
+            .map_err(|err| format!("Unable to load ticket {}: {err}", self.short_hash))?;
+        if vt.spent() || vt.expired() {
+            return Err(format!(
+                "Ticket {} is already spent or expired and cannot be registered with a VSP",
+                self.short_hash
+            ));
+        }
+
+        client
+            .process(&self.ctx, Arc::clone(&vt), None)
+            .map_err(|err| {
+                if self.ctx.err().is_some() {
+                    "VSP registration canceled".to_string()
+                } else {
+                    format!("VSP registration for {} failed: {err}", self.short_hash)
+                }
+            })?;
+
+        if let Some(ref tx) = self.on_update {
+            let _ = tx.try_send(());
+        }
+
+        match vt.vsp_ticket_info() {
+            Ok(info) if info.fee_tx_status == 3 => Ok((
+                format!("Ticket {} confirmed with {host_label}", self.short_hash),
+                resolved_vsp,
+            )),
+            Ok(info) if info.fee_tx_status == 1 => Ok((
+                format!(
+                    "Submitted VSP fee for ticket {} to {host_label}",
+                    self.short_hash
+                ),
+                resolved_vsp,
+            )),
+            Ok(_) => Err(format!(
+                "VSP fee payment for {} failed at {host_label} — verify wallet is synced, unlocked, and has spendable funds for the fee",
+                self.short_hash
+            )),
+            Err(err) => Err(format!(
+                "VSP registration for {} did not complete: {err}",
+                self.short_hash
+            )),
+        }
+    }
+}
+
+/// Estimates annualized Decred PoS staking APY from consensus block subsidy,
+/// network ticket pool size, and current ticket price.
+#[must_use]
+pub fn estimate_staking_apy(
+    params: &Params,
+    network: NetworkKind,
+    tip_height: i32,
+    pool_size: u32,
+    ticket_price: Atoms,
+) -> String {
+    if pool_size == 0
+        || ticket_price.0 <= 0
+        || i64::from(tip_height) < params.stake_validation_height
+        || params.tickets_per_block == 0
+        || params.div_subsidy <= 0
+        || params.subsidy_reduction_interval <= 0
+        || params.target_time_per_block_secs <= 0
+    {
+        return "—".to_string();
+    }
+
+    let height = i64::from(tip_height);
+    let mut block_subsidy = params.base_subsidy;
+    let intervals = height / params.subsidy_reduction_interval;
+    for _ in 0..intervals {
+        block_subsidy = block_subsidy.saturating_mul(params.mul_subsidy) / params.div_subsidy;
+        if block_subsidy == 0 {
+            break;
+        }
+    }
+    if block_subsidy <= 0 {
+        return "—".to_string();
+    }
+
+    // Decred PoS vote subsidy proportion (DCP0012 = 89%, DCP0010 = 80%, original = 30%).
+    let (stake_num, stake_den): (i64, i64) = match network {
+        NetworkKind::Mainnet if height >= 794_368 => (89, 100),
+        NetworkKind::Mainnet if height >= 657_280 => (80, 100),
+        NetworkKind::Testnet3 if height >= 1_132_544 => (89, 100),
+        NetworkKind::Testnet3 if height >= 962_928 => (80, 100),
+        _ => (
+            i64::from(params.stake_reward_proportion),
+            i64::from(params.total_subsidy_proportions()).max(1),
+        ),
+    };
+    let vote_subsidy =
+        (block_subsidy.saturating_mul(stake_num) / stake_den) / i64::from(params.tickets_per_block);
+    if vote_subsidy <= 0 {
+        return "—".to_string();
+    }
+
+    let tickets_per_block = f64::from(params.tickets_per_block);
+    let avg_cycle_blocks = f64::from(params.ticket_maturity)
+        + f64::from(pool_size) / tickets_per_block
+        + f64::from(params.coinbase_maturity);
+    if avg_cycle_blocks <= 0.0 {
+        return "—".to_string();
+    }
+
+    const SECS_PER_YEAR: f64 = 365.2425 * 86_400.0;
+    let blocks_per_year = SECS_PER_YEAR / (params.target_time_per_block_secs as f64);
+    let cycles_per_year = blocks_per_year / avg_cycle_blocks;
+    let return_per_cycle = (vote_subsidy as f64) / (ticket_price.0 as f64);
+    let compound_apy = ((1.0 + return_per_cycle).powf(cycles_per_year) - 1.0) * 100.0;
+    let apy = if compound_apy.is_finite() && (0.0..=999.9).contains(&compound_apy) {
+        compound_apy
+    } else {
+        let simple_apr = return_per_cycle * cycles_per_year * 100.0;
+        if !simple_apr.is_finite() || simple_apr <= 0.0 {
+            return "—".to_string();
+        }
+        if simple_apr > 999.9 {
+            return ">999%".to_string();
+        }
+        simple_apr
+    };
+    format!("~{apy:.1}%")
+}
+
+/// Uncapped wallet-wide ticket counts across all statuses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WalletTicketCounts {
+    live: u32,
+    immature: u32,
+    active_fee_paid: u32,
+    active_unregistered: u32,
+    total: u32,
+}
+
 /// Owned, `Send`-safe Politeia proposal sync request prepared from a
 /// [`PurseSession`] so network I/O can execute off the GUI thread.
 pub struct PreparedPoliteiaSync {
@@ -1421,13 +1966,26 @@ impl PurseSession {
         self.cached_passphrase = Some(secret);
 
         let mut resumed = Vec::new();
+        let mut waiting_for_vsp = false;
         if self.auto_mix_enabled && !self.mix_paused && self.start_mix_workers().is_ok() {
             resumed.push("StakeShuffle");
         }
-        if self.auto_staking_enabled && self.start_ticket_buyer().is_ok() {
-            resumed.push("Auto-Staking");
+        if self.auto_staking_enabled {
+            if self.requires_vsp() && self.active_vsp_client.is_none() {
+                waiting_for_vsp = true;
+            } else if self.start_ticket_buyer().is_ok() {
+                resumed.push("Auto-Staking");
+            }
         }
         self.invalidate_snapshot();
+        if waiting_for_vsp {
+            if resumed.is_empty() {
+                return Ok("Wallet unlocked — connecting VSP before resuming Auto-Staking");
+            }
+            return Ok(
+                "Wallet unlocked — StakeShuffle resumed; connecting VSP before Auto-Staking",
+            );
+        }
         if !resumed.is_empty() {
             return Ok("Wallet unlocked — background automation resumed");
         }
@@ -1473,99 +2031,164 @@ impl PurseSession {
         });
     }
 
-    fn sync_vsp_tickets(&self) -> usize {
-        let ctx = Ctx::background();
-        let mut synced_tickets = 0usize;
-        if let Some(ref client) = self.active_vsp_client {
-            if let Ok(managed) = self.wallet.processed_tickets() {
-                synced_tickets += managed.len();
-                if !managed.is_empty() {
-                    let _ = client.process_managed_tickets(&ctx, managed);
-                }
-            }
-            if !self.wallet.locked()
-                && let Ok(unprocessed) = self.wallet.unprocessed_tickets()
-            {
-                synced_tickets += unprocessed.len();
-                if !unprocessed.is_empty() {
-                    client.process_unprocessed_tickets(&ctx, unprocessed);
-                }
-            }
-        }
-        synced_tickets
+    /// Returns whether this wallet's network requires a VSP to vote tickets
+    /// (true on Mainnet and Testnet3; false on Simnet).
+    #[must_use]
+    pub fn requires_vsp(&self) -> bool {
+        self.entry.network != NetworkKind::Simnet
     }
 
-    /// Discovers public Decred VSPs from `https://api.decred.org/?c=vsp`,
-    /// preserves any user-pinned VSP or auto-selects the healthiest low-fee
-    /// provider when Auto-VSP is active, and syncs managed tickets.
+    /// Returns whether an active VSP client is currently connected.
+    #[must_use]
+    pub fn has_active_vsp(&self) -> bool {
+        self.active_vsp_client.is_some()
+    }
+
+    /// Returns whether Auto-Staking is enabled in wallet preferences.
+    #[must_use]
+    pub fn is_auto_staking_enabled(&self) -> bool {
+        self.auto_staking_enabled
+    }
+
+    /// Returns whether the wallet is currently locked.
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        self.wallet.locked()
+    }
+
+    /// Returns whether the wallet has finished initial sync.
+    #[must_use]
+    pub fn is_synced(&self) -> bool {
+        self.sync_state.lock().map(|g| g.synced).unwrap_or(false)
+    }
+
+    /// Returns whether configured Tor routing (if built-in Arti) is ready for HTTP requests.
+    #[must_use]
+    pub fn is_tor_ready(&self) -> bool {
+        if self.tor_mode != TorMode::BuiltInArti {
+            return true;
+        }
+        self.arti_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.status().ready)
+    }
+
+    /// Prepares a `Send`-safe background VSP directory/pinned-VSP sync handle.
     ///
     /// # Errors
-    /// Returns an error on Simnet (no public VSP registry) or network failure.
-    pub fn sync_vsps(&mut self) -> Result<String, String> {
-        if self.entry.network == NetworkKind::Simnet {
+    /// Returns an error on Simnet or if the configured Tor/SOCKS5 dialer cannot be built.
+    pub fn prepare_vsp_sync(&self) -> Result<PreparedVspSync, String> {
+        if !self.requires_vsp() {
             return Err(
                 "Simnet has no public VSP directory — enter a local vspd URL in Choose VSP"
                     .to_string(),
             );
         }
         let dial = self.active_dial_fn()?;
-        let mut listings = fetch_vsp_registry(self.entry.network.dir_name(), dial.as_ref())?;
-        Self::sort_vsp_listings(&mut listings);
-        self.discovered_vsps = listings;
-
-        let chosen = if !self.auto_vsp
-            && let Some(ref pinned) = self.entry.preferred_vsp_url
-        {
-            let pinned_clean = pinned
-                .trim()
-                .trim_end_matches('/')
-                .trim_start_matches("https://")
-                .trim_start_matches("http://");
-            if let Some(found) = self.discovered_vsps.iter().find(|v| {
-                v.url.eq_ignore_ascii_case(pinned.trim_end_matches('/'))
-                    || v.host.eq_ignore_ascii_case(pinned_clean)
-            }) {
-                found.clone()
-            } else if let Ok(custom) = fetch_vsp_info(pinned, dial.as_ref()) {
-                self.discovered_vsps.push(custom.clone());
-                custom
-            } else {
-                return Err(format!(
-                    "Pinned VSP {pinned} is unreachable or invalid — check network/Tor settings or switch to Auto-VSP"
-                ));
-            }
-        } else {
-            select_best_vsp(&self.discovered_vsps)
-                .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
-                .clone()
-        };
-
-        self.activate_vsp_listing(chosen.clone())?;
-        self.invalidate_snapshot();
-        let synced_tickets = self.sync_vsp_tickets();
-        let ticket_note = if synced_tickets > 0 {
-            format!(
-                " · synced {} ticket(s)",
-                format_with_commas(synced_tickets as u64)
-            )
-        } else {
-            String::new()
-        };
-        Ok(format!(
-            "Loaded {} Decred VSPs · Active: {} ({:.1}% fee · {:.2}% uptime){ticket_note}",
-            self.discovered_vsps.len(),
-            chosen.host,
-            chosen.fee_percent,
-            chosen.uptime * 100.0
-        ))
+        Ok(PreparedVspSync {
+            network: self.entry.network.dir_name().to_string(),
+            auto_vsp: self.auto_vsp,
+            preferred_vsp_url: self.entry.preferred_vsp_url.clone(),
+            custom_url: None,
+            dial,
+        })
     }
 
-    /// Selects a specific VSP from the discovered Decred VSP directory.
+    /// Prepares a `Send`-safe background custom VSP `/api/v3/vspinfo` probe.
+    ///
+    /// # Errors
+    /// Returns an error if the URL is empty or the dialer cannot be initialized.
+    pub fn prepare_custom_vsp(&self, vsp_url: &str) -> Result<PreparedVspSync, String> {
+        let trimmed = vsp_url.trim();
+        if trimmed.is_empty() {
+            return Err("Enter a VSP URL (e.g. https://your-vsp.example.org)".to_string());
+        }
+        let dial = self.active_dial_fn()?;
+        Ok(PreparedVspSync {
+            network: self.entry.network.dir_name().to_string(),
+            auto_vsp: false,
+            preferred_vsp_url: None,
+            custom_url: Some(trimmed.to_string()),
+            dial,
+        })
+    }
+
+    /// Prepares a background VSP ticket sync for the currently active VSP client.
+    #[must_use]
+    pub fn prepare_vsp_ticket_sync(&self) -> Option<PreparedVspTicketSync> {
+        let client = self.active_vsp_client.clone()?;
+        Some(PreparedVspTicketSync {
+            wallet: Arc::clone(&self.wallet),
+            client,
+            on_update: self.on_update.clone(),
+            ctx: Ctx::background(),
+        })
+    }
+
+    /// Applies the outcome of a background VSP sync to this session without doing
+    /// blocking network I/O on the calling thread, returning a user-facing summary
+    /// and an optional [`PreparedVspTicketSync`] job for background ticket fee sync.
+    ///
+    /// # Errors
+    /// Returns an error if local VSP client registration or metadata persistence fails.
+    pub fn apply_vsp_sync(
+        &mut self,
+        outcome: VspSyncOutcome,
+    ) -> Result<(String, Option<PreparedVspTicketSync>), String> {
+        let chosen = outcome.chosen;
+        let host = chosen.host.clone();
+        let fee = chosen.fee_percent;
+        let uptime = chosen.uptime * 100.0;
+
+        if outcome.is_custom {
+            self.activate_vsp_listing(chosen.clone())?;
+            self.auto_vsp = false;
+            self.entry.preferred_vsp_url = Some(chosen.url.clone());
+            if let Some(existing) = self
+                .discovered_vsps
+                .iter_mut()
+                .find(|v| v.host.eq_ignore_ascii_case(&host))
+            {
+                *existing = chosen;
+            } else {
+                self.discovered_vsps.push(chosen);
+            }
+            self.persist_meta()?;
+            self.invalidate_snapshot();
+            let ticket_sync = self.prepare_vsp_ticket_sync();
+            return Ok((
+                format!("Configured VSP {host} ({fee:.1}% fee)"),
+                ticket_sync,
+            ));
+        }
+
+        if !outcome.listings.is_empty() {
+            self.discovered_vsps = outcome.listings;
+        }
+        self.activate_vsp_listing(chosen)?;
+        self.invalidate_snapshot();
+        let ticket_sync = self.prepare_vsp_ticket_sync();
+        let msg = if self.discovered_vsps.len() > 1 {
+            format!(
+                "Loaded {} Decred VSPs · Active: {host} ({fee:.1}% fee · {uptime:.2}% uptime)",
+                self.discovered_vsps.len()
+            )
+        } else {
+            format!("Connected VSP {host} ({fee:.1}% fee · {uptime:.2}% uptime)")
+        };
+        Ok((msg, ticket_sync))
+    }
+
+    /// Selects a specific VSP locally and returns a background ticket-sync job
+    /// so the GUI thread does not block on VSP HTTP calls.
     ///
     /// # Errors
     /// Returns an error if the index is out of range, the VSP is closed, or
     /// client registration fails.
-    pub fn select_vsp(&mut self, index: usize) -> Result<String, String> {
+    pub fn select_vsp_local(
+        &mut self,
+        index: usize,
+    ) -> Result<(String, Option<PreparedVspTicketSync>), String> {
         let Some(listing) = self.discovered_vsps.get(index).cloned() else {
             return Err("Selected VSP not found — refresh the VSP directory".to_string());
         };
@@ -1583,10 +2206,77 @@ impl PurseSession {
         self.entry.preferred_vsp_url = Some(listing.url);
         self.persist_meta()?;
         self.invalidate_snapshot();
-        let _ = self.sync_vsp_tickets();
-        Ok(format!(
-            "Selected VSP {host} ({fee:.1}% fee · {uptime:.2}% uptime)"
+        let ticket_sync = self.prepare_vsp_ticket_sync();
+        Ok((
+            format!("Selected VSP {host} ({fee:.1}% fee · {uptime:.2}% uptime)"),
+            ticket_sync,
         ))
+    }
+
+    /// Re-enables Auto-VSP locally if listings are already loaded, or returns
+    /// `Ok(None)` when the caller should run [`Self::prepare_vsp_sync`] off-thread.
+    ///
+    /// # Errors
+    /// Returns an error if metadata persistence or VSP activation fails.
+    pub fn enable_auto_vsp_local(
+        &mut self,
+    ) -> Result<Option<(String, Option<PreparedVspTicketSync>)>, String> {
+        self.auto_vsp = true;
+        self.entry.preferred_vsp_url = None;
+        self.persist_meta()?;
+        self.invalidate_snapshot();
+        if self.discovered_vsps.is_empty() {
+            return Ok(None);
+        }
+        let best = select_best_vsp(&self.discovered_vsps)
+            .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
+            .clone();
+        self.activate_vsp_listing(best.clone())?;
+        self.invalidate_snapshot();
+        let ticket_sync = self.prepare_vsp_ticket_sync();
+        Ok(Some((
+            format!(
+                "Auto-VSP enabled: {} ({:.1}% fee · {:.2}% uptime)",
+                best.host,
+                best.fee_percent,
+                best.uptime * 100.0
+            ),
+            ticket_sync,
+        )))
+    }
+
+    /// Discovers public Decred VSPs from `https://api.decred.org/?c=vsp`,
+    /// preserves any user-pinned VSP or auto-selects the healthiest low-fee
+    /// provider when Auto-VSP is active, and syncs managed tickets.
+    ///
+    /// # Errors
+    /// Returns an error on Simnet (no public VSP registry) or network failure.
+    pub fn sync_vsps(&mut self) -> Result<String, String> {
+        let outcome = self.prepare_vsp_sync()?.execute()?;
+        let (msg, ticket_sync) = self.apply_vsp_sync(outcome)?;
+        let synced_tickets = ticket_sync.map_or(0, PreparedVspTicketSync::execute);
+        let ticket_note = if synced_tickets > 0 {
+            format!(
+                " · synced {} ticket(s)",
+                format_with_commas(synced_tickets as u64)
+            )
+        } else {
+            String::new()
+        };
+        Ok(format!("{msg}{ticket_note}"))
+    }
+
+    /// Selects a specific VSP from the discovered Decred VSP directory.
+    ///
+    /// # Errors
+    /// Returns an error if the index is out of range, the VSP is closed, or
+    /// client registration fails.
+    pub fn select_vsp(&mut self, index: usize) -> Result<String, String> {
+        let (msg, ticket_sync) = self.select_vsp_local(index)?;
+        if let Some(sync_job) = ticket_sync {
+            let _ = sync_job.execute();
+        }
+        Ok(msg)
     }
 
     /// Re-enables automatic selection of the healthiest low-fee Decred VSP.
@@ -1594,25 +2284,15 @@ impl PurseSession {
     /// # Errors
     /// Returns an error if the VSP registry cannot be reached or no open VSP exists.
     pub fn enable_auto_vsp(&mut self) -> Result<String, String> {
-        self.auto_vsp = true;
-        self.entry.preferred_vsp_url = None;
-        self.persist_meta()?;
-        self.invalidate_snapshot();
-        if self.discovered_vsps.is_empty() {
-            return self.sync_vsps();
+        match self.enable_auto_vsp_local()? {
+            Some((msg, ticket_sync)) => {
+                if let Some(sync_job) = ticket_sync {
+                    let _ = sync_job.execute();
+                }
+                Ok(msg)
+            }
+            None => self.sync_vsps(),
         }
-        let best = select_best_vsp(&self.discovered_vsps)
-            .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
-            .clone();
-        self.activate_vsp_listing(best.clone())?;
-        self.invalidate_snapshot();
-        let _ = self.sync_vsp_tickets();
-        Ok(format!(
-            "Auto-VSP enabled: {} ({:.1}% fee · {:.2}% uptime)",
-            best.host,
-            best.fee_percent,
-            best.uptime * 100.0
-        ))
     }
 
     /// Connects a user-specified custom VSP URL by querying `/api/v3/vspinfo`.
@@ -1620,25 +2300,12 @@ impl PurseSession {
     /// # Errors
     /// Returns an error if the VSP endpoint cannot be queried or registered.
     pub fn set_custom_vsp(&mut self, vsp_url: &str) -> Result<String, String> {
-        let dial = self.active_dial_fn()?;
-        let listing = fetch_vsp_info(vsp_url, dial.as_ref())?;
-        let host = listing.host.clone();
-        let fee = listing.fee_percent;
-        self.activate_vsp_listing(listing.clone())?;
-        self.auto_vsp = false;
-        self.entry.preferred_vsp_url = Some(listing.url.clone());
-        if let Some(existing) = self
-            .discovered_vsps
-            .iter_mut()
-            .find(|v| v.host.eq_ignore_ascii_case(&host))
-        {
-            *existing = listing;
-        } else {
-            self.discovered_vsps.push(listing);
+        let outcome = self.prepare_custom_vsp(vsp_url)?.execute()?;
+        let (msg, ticket_sync) = self.apply_vsp_sync(outcome)?;
+        if let Some(sync_job) = ticket_sync {
+            let _ = sync_job.execute();
         }
-        self.persist_meta()?;
-        self.invalidate_snapshot();
-        Ok(format!("Configured VSP {host} ({fee:.1}% fee)"))
+        Ok(msg)
     }
 
     fn activate_vsp_listing(&mut self, listing: VspListing) -> Result<(), String> {
@@ -1666,6 +2333,44 @@ impl PurseSession {
         Ok(())
     }
 
+    /// Enables Auto-Staking assuming any required VSP is already connected.
+    ///
+    /// # Errors
+    /// Returns an error if watch-only, locked, or a required VSP is not yet connected.
+    pub fn enable_auto_staking_ready(&mut self) -> Result<String, String> {
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets cannot buy staking tickets".to_string());
+        }
+        if self.wallet.locked() {
+            return Err("Unlock wallet to enable Auto-Staking".to_string());
+        }
+        if self.requires_vsp() && self.active_vsp_client.is_none() {
+            return Err(
+                "Connect a VSP before enabling Auto-Staking (Koban does not run a solo voter)"
+                    .to_string(),
+            );
+        }
+        self.auto_staking_enabled = true;
+        self.entry.auto_stake = true;
+        self.persist_meta()?;
+        if let Err(err) = self.start_ticket_buyer() {
+            self.auto_staking_enabled = false;
+            self.entry.auto_stake = false;
+            let _ = self.persist_meta();
+            return Err(err);
+        }
+        self.invalidate_snapshot();
+        let vsp_name = self
+            .active_vsp
+            .as_ref()
+            .map(|v| v.host.as_str())
+            .unwrap_or("Solo (Simnet)");
+        Ok(format!(
+            "Auto-Staking active (keeping {} DCR liquid · {vsp_name})",
+            self.liquid_reserve.format_short()
+        ))
+    }
+
     /// Toggles automated PoS ticket buying (`purse-ticketbuyer::TB`).
     ///
     /// # Errors
@@ -1685,23 +2390,11 @@ impl PurseSession {
         if self.wallet.locked() {
             return Err("Unlock wallet to enable Auto-Staking".to_string());
         }
-        if self.active_vsp_client.is_none() && self.entry.network != NetworkKind::Simnet {
-            let _ = self.sync_vsps();
+        if self.requires_vsp() && self.active_vsp_client.is_none() {
+            self.sync_vsps()
+                .map_err(|err| format!("Cannot enable Auto-Staking without a VSP — {err}"))?;
         }
-        self.auto_staking_enabled = true;
-        self.entry.auto_stake = true;
-        self.persist_meta()?;
-        self.start_ticket_buyer()?;
-        self.invalidate_snapshot();
-        let vsp_name = self
-            .active_vsp
-            .as_ref()
-            .map(|v| v.host.as_str())
-            .unwrap_or("Solo / Pending VSP");
-        Ok(format!(
-            "Auto-Staking active (keeping {} DCR liquid · {vsp_name})",
-            self.liquid_reserve.format_short()
-        ))
+        self.enable_auto_staking_ready()
     }
 
     /// Updates the spendable DCR reserve maintained by Auto-Staking.
@@ -1783,14 +2476,15 @@ impl PurseSession {
             Some(v) => format!("{} ({:.1}% fee)", v.host, v.fee_percent),
             None => {
                 if let Some(ref url) = self.entry.preferred_vsp_url {
-                    url.trim_start_matches("https://")
+                    let host = url
+                        .trim_start_matches("https://")
                         .trim_start_matches("http://")
-                        .trim_end_matches('/')
-                        .to_string()
-                } else if self.entry.network == NetworkKind::Simnet {
+                        .trim_end_matches('/');
+                    format!("{host} (connecting before purchase)")
+                } else if !self.requires_vsp() {
                     "Solo (Simnet)".to_string()
                 } else {
-                    "Auto-VSP (selected on purchase)".to_string()
+                    "Auto-VSP (connecting before purchase)".to_string()
                 }
             }
         };
@@ -1807,20 +2501,16 @@ impl PurseSession {
         })
     }
 
-    /// Purchases a single staking ticket immediately via `Wallet::purchase_tickets`.
-    ///
-    /// # Errors
-    /// Returns an error if locked, watch-only, offline, or balance is below ticket price.
-    pub fn buy_ticket_now(&mut self) -> Result<String, String> {
-        self.buy_tickets_now(1)
-    }
-
-    /// Purchases `count` staking tickets immediately via `Wallet::purchase_tickets`.
+    /// Prepares a `Send`-safe background ticket purchase and cancellation handle
+    /// so StakeShuffle++ mixing, trickle waits, and VSP fee I/O never block the GUI.
     ///
     /// # Errors
     /// Returns an error if locked, watch-only, offline, `count` is invalid, or
-    /// balance is insufficient.
-    pub fn buy_tickets_now(&mut self, count: u32) -> Result<String, String> {
+    /// the VSP dialer cannot be prepared.
+    pub fn prepare_buy_tickets(
+        &self,
+        count: u32,
+    ) -> Result<(PreparedTicketPurchase, StakingTaskCancel), String> {
         if self.wallet.watching_only() {
             return Err("Watch-only wallets cannot purchase tickets".to_string());
         }
@@ -1835,61 +2525,143 @@ impl PurseSession {
                 "Maximum {MAX_MANUAL_TICKET_COUNT} tickets per manual purchase"
             ));
         }
-        if self.active_vsp_client.is_none() && self.entry.network != NetworkKind::Simnet {
-            let _ = self.sync_vsps();
-        }
-        let (source_account, _) = self.default_staking_account();
-        let change_account = self.default_change_account(source_account);
-        let backend = self.wallet.network_backend().map_err(|_| {
+        let _backend = self.wallet.network_backend().map_err(|_| {
             "Wallet must be synced to the network before purchasing tickets".to_string()
         })?;
-        let mut req = PurchaseTicketsRequest {
-            count: i64::from(count),
-            source_account,
-            voting_account: 0,
-            change_account,
-            min_conf: 1,
-            expiry: 0,
-            dont_sign_tx: false,
-            mixing: self.auto_mix_enabled,
-            mixed_account: source_account,
-            mixed_account_branch: INTERNAL_BRANCH,
-            mixed_split_account: source_account,
-            vsp_client: self.active_vsp_client.clone(),
-            extra_split_output: None,
-        };
-        let ctx = Ctx::background();
-        let resp = self
-            .wallet
-            .purchase_tickets(&ctx, &*backend, &mut req)
-            .map_err(|err| format!("Ticket purchase failed: {err}"))?;
-        self.invalidate_snapshot();
-        let bought = resp.ticket_hashes.len();
-        if bought == 0 {
-            return Err("No tickets were purchased".to_string());
-        }
-        let hash_preview = resp
-            .ticket_hashes
-            .first()
-            .map(|h| truncate_middle(&h.to_string(), 8, 6))
-            .unwrap_or_else(|| "pending".to_string());
-        let requested = count as usize;
-        if bought == 1 && requested == 1 {
-            Ok(format!("Purchased ticket {hash_preview}"))
-        } else if bought < requested {
-            Ok(format!(
-                "Purchased {bought} of {requested} requested tickets (limited by available UTXOs; first: {hash_preview})"
-            ))
+        let vsp_sync = if self.requires_vsp() && self.active_vsp_client.is_none() {
+            Some(self.prepare_vsp_sync()?)
         } else {
-            Ok(format!(
-                "Purchased {bought} tickets (first: {hash_preview})"
-            ))
+            None
+        };
+        let (source_account, _) = self.default_staking_account();
+        let change_account = self.default_change_account(source_account);
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        Ok((
+            PreparedTicketPurchase {
+                wallet: Arc::clone(&self.wallet),
+                count,
+                source_account,
+                change_account,
+                mixing: self.auto_mix_enabled,
+                vsp_client: self.active_vsp_client.clone(),
+                requires_vsp: self.requires_vsp(),
+                vsp_sync,
+                ctx,
+                on_update: self.on_update.clone(),
+            },
+            StakingTaskCancel(cancel),
+        ))
+    }
+
+    /// Applies the completed outcome of a background [`PreparedTicketPurchase`].
+    pub fn apply_ticket_purchase(&mut self, outcome: TicketPurchaseOutcome) -> String {
+        if let Some(vsp_outcome) = outcome.resolved_vsp {
+            let _ = self.apply_vsp_sync(vsp_outcome);
         }
+        self.invalidate_snapshot();
+        outcome.message
+    }
+
+    /// Applies any newly resolved VSP from a background [`PreparedTicketFeeRetry`]
+    /// and invalidates the cached wallet snapshot.
+    pub fn apply_ticket_fee_retry(&mut self, resolved_vsp: Option<VspSyncOutcome>) {
+        if let Some(vsp_outcome) = resolved_vsp {
+            let _ = self.apply_vsp_sync(vsp_outcome);
+        }
+        self.invalidate_snapshot();
+    }
+
+    /// Prepares a `Send`-safe background VSP registration / fee retry request for
+    /// a single ticket hash.
+    ///
+    /// # Errors
+    /// Returns an error if watch-only, locked, the hash is invalid, or the
+    /// ticket is already spent/expired.
+    pub fn prepare_retry_ticket_fee(
+        &self,
+        full_hash: &str,
+    ) -> Result<(PreparedTicketFeeRetry, StakingTaskCancel), String> {
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets cannot sign VSP fee transactions".to_string());
+        }
+        if self.wallet.locked() {
+            return Err("Unlock wallet before registering or retrying a VSP fee".to_string());
+        }
+        let ticket_hash = Hash::from_str(full_hash.trim())
+            .map_err(|err| format!("Invalid ticket hash: {err}"))?;
+        let short_hash = truncate_middle(full_hash.trim(), 6, 4);
+        let vt = self
+            .wallet
+            .new_vsp_ticket(ticket_hash)
+            .map_err(|err| format!("Ticket {short_hash} not found in wallet: {err}"))?;
+        if vt.spent() || vt.expired() {
+            return Err(format!(
+                "Ticket {short_hash} is already spent or expired and cannot be registered with a VSP"
+            ));
+        }
+        let (existing_host, existing_pub_key, existing_fee_status) = match vt.vsp_ticket_info() {
+            Ok(info) => (
+                Some(info.host),
+                Some(info.pub_key),
+                Some(info.fee_tx_status),
+            ),
+            Err(_) => (None, None, None),
+        };
+        let vsp_sync = if self.active_vsp_client.is_none() && self.requires_vsp() {
+            Some(self.prepare_vsp_sync()?)
+        } else {
+            None
+        };
+        let (fee_acct, _) = self.default_staking_account();
+        let change_acct = self.default_change_account(fee_acct);
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        Ok((
+            PreparedTicketFeeRetry {
+                wallet: Arc::clone(&self.wallet),
+                ticket_hash,
+                short_hash,
+                existing_host,
+                existing_pub_key,
+                existing_fee_status,
+                vsp_client: self.active_vsp_client.clone(),
+                fee_acct,
+                change_acct,
+                vsp_sync,
+                ctx,
+                on_update: self.on_update.clone(),
+            },
+            StakingTaskCancel(cancel),
+        ))
+    }
+
+    /// Purchases a single staking ticket immediately via `Wallet::purchase_tickets`.
+    ///
+    /// # Errors
+    /// Returns an error if locked, watch-only, offline, or balance is below ticket price.
+    pub fn buy_ticket_now(&mut self) -> Result<String, String> {
+        self.buy_tickets_now(1)
+    }
+
+    /// Purchases `count` staking tickets immediately via `Wallet::purchase_tickets`.
+    ///
+    /// # Errors
+    /// Returns an error if locked, watch-only, offline, `count` is invalid, no
+    /// VSP is reachable on Mainnet/Testnet, or balance is insufficient.
+    pub fn buy_tickets_now(&mut self, count: u32) -> Result<String, String> {
+        let (prepared, _cancel) = self.prepare_buy_tickets(count)?;
+        let outcome = prepared.execute(|_| {})?;
+        Ok(self.apply_ticket_purchase(outcome))
     }
 
     fn start_ticket_buyer(&mut self) -> Result<(), String> {
         if self.tb_cancel.is_some() {
             return Ok(());
+        }
+        if self.requires_vsp() && self.active_vsp_client.is_none() {
+            return Err(
+                "Connect a VSP before starting Auto-Staking (Koban does not run a solo voter)"
+                    .to_string(),
+            );
         }
         let Some(ref pass) = self.cached_passphrase else {
             return Err("Unlock wallet to start Auto-Staking".to_string());
@@ -4705,7 +5477,7 @@ impl PurseSession {
                 .unwrap_or(Atoms::ZERO)
         };
         let next_window_in = format_next_stake_window(tip_height, &self.params);
-        let (tickets, vote_rewards) = self.read_tickets_and_rewards();
+        let (tickets, vote_rewards, ticket_counts) = self.read_tickets_and_rewards();
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -4719,10 +5491,14 @@ impl PurseSession {
         );
         let agendas = self.read_agendas();
         let tspends = self.read_tspends(tip_height);
-        let live_ticket_count = tickets
-            .iter()
-            .filter(|t| t.status == TicketStatus::Live)
-            .count() as u32;
+        let live_ticket_count = ticket_counts.live;
+        let est_apy = estimate_staking_apy(
+            &self.params,
+            self.entry.network,
+            tip_height,
+            stake_info.pool_size,
+            ticket_price,
+        );
         let proposals = self
             .proposals
             .iter()
@@ -4862,15 +5638,17 @@ impl PurseSession {
                 current_ticket_price: ticket_price,
                 next_window_in,
                 total_rewards,
-                est_apy: if stake_info.pool_size > 0 {
-                    "~6.4%".to_string()
-                } else {
-                    "—".to_string()
-                },
+                est_apy,
                 active_vsp_host: vsp_host,
                 active_vsp_fee: vsp_fee,
                 active_vsp_uptime: vsp_uptime,
+                active_vsp_connected: self.active_vsp_client.is_some() || !self.requires_vsp(),
                 auto_vsp: self.auto_vsp,
+                live_ticket_count: ticket_counts.live,
+                immature_ticket_count: ticket_counts.immature,
+                active_fee_paid_count: ticket_counts.active_fee_paid,
+                active_unregistered_count: ticket_counts.active_unregistered,
+                total_ticket_count: ticket_counts.total,
                 available_vsps,
                 reward_series,
             },
@@ -4917,9 +5695,33 @@ impl PurseSession {
         snapshot
     }
 
-    fn read_tickets_and_rewards(&self) -> (Vec<TicketRecord>, Vec<(i64, i64)>) {
-        let mut out = Vec::new();
+    fn classify_ticket_vsp(&self, ticket_hash: Hash) -> (String, bool, bool) {
+        match self.wallet.new_vsp_ticket(ticket_hash) {
+            Ok(vt) => match vt.vsp_ticket_info() {
+                Ok(info) => (
+                    info.host
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .trim_end_matches('/')
+                        .to_string(),
+                    true,
+                    info.fee_tx_status == 1 || info.fee_tx_status == 3,
+                ),
+                Err(_) if !self.requires_vsp() => ("Solo".to_string(), true, true),
+                Err(_) => ("No VSP".to_string(), false, false),
+            },
+            Err(_) if !self.requires_vsp() => ("Solo".to_string(), true, true),
+            Err(_) => ("No VSP".to_string(), false, false),
+        }
+    }
+
+    fn read_tickets_and_rewards(&self) -> (Vec<TicketRecord>, Vec<(i64, i64)>, WalletTicketCounts) {
+        const MAX_DISPLAY_TICKETS: usize = 100;
+        let mut active_attention = Vec::new();
+        let mut active_paid = Vec::new();
+        let mut historical = Vec::new();
         let mut vote_rewards = Vec::new();
+        let mut counts = WalletTicketCounts::default();
         let _ = self.wallet.get_tickets(
             Some(BlockIdentifier::from_height(-1)),
             Some(BlockIdentifier::from_height(0)),
@@ -4945,9 +5747,6 @@ impl PurseSession {
                         }
                     }
 
-                    if out.len() >= 100 {
-                        continue;
-                    }
                     let status = match s.status {
                         PurseTicketStatus::Live | PurseTicketStatus::Unspent => TicketStatus::Live,
                         PurseTicketStatus::Immature | PurseTicketStatus::Unmined => {
@@ -4959,36 +5758,66 @@ impl PurseSession {
                         | PurseTicketStatus::Revoked
                         | PurseTicketStatus::Unknown => TicketStatus::Revoked,
                     };
+                    counts.total = counts.total.saturating_add(1);
+                    let is_active = matches!(status, TicketStatus::Live | TicketStatus::Immature);
+                    match status {
+                        TicketStatus::Live => counts.live = counts.live.saturating_add(1),
+                        TicketStatus::Immature => {
+                            counts.immature = counts.immature.saturating_add(1);
+                        }
+                        TicketStatus::Voted | TicketStatus::Revoked => {}
+                    }
+
+                    let need_row = is_active || historical.len() < MAX_DISPLAY_TICKETS;
+                    if !need_row {
+                        continue;
+                    }
+
+                    let (vsp_host, vsp_registered, fee_paid) =
+                        self.classify_ticket_vsp(s.ticket.hash);
+                    if is_active {
+                        if fee_paid {
+                            counts.active_fee_paid = counts.active_fee_paid.saturating_add(1);
+                        }
+                        if !vsp_registered {
+                            counts.active_unregistered =
+                                counts.active_unregistered.saturating_add(1);
+                        }
+                    }
+
                     let full_hash = s.ticket.hash.to_string();
                     let short_hash = truncate_middle(&full_hash, 6, 4);
                     let price: i64 = s.ticket.my_outputs.first().map(|o| o.amount.0).unwrap_or(0);
-                    let (vsp_host, fee_paid) = match self.wallet.new_vsp_ticket(s.ticket.hash) {
-                        Ok(vt) => match vt.vsp_ticket_info() {
-                            Ok(info) => (
-                                info.host
-                                    .trim_start_matches("https://")
-                                    .trim_start_matches("http://")
-                                    .to_string(),
-                                info.fee_tx_status == 1 || info.fee_tx_status == 3,
-                            ),
-                            Err(_) => ("Solo".to_string(), true),
-                        },
-                        Err(_) => ("Solo".to_string(), true),
-                    };
-                    out.push(TicketRecord {
+                    let rec = TicketRecord {
                         short_hash,
                         full_hash,
                         status,
                         purchase_price: Atoms(price),
                         vsp_host,
+                        vsp_registered,
                         fee_paid,
                         age: format_unix_approx(s.ticket.timestamp),
-                    });
+                    };
+                    if is_active {
+                        if !vsp_registered || !fee_paid {
+                            active_attention.push(rec);
+                        } else if active_paid.len() < MAX_DISPLAY_TICKETS {
+                            active_paid.push(rec);
+                        }
+                    } else if historical.len() < MAX_DISPLAY_TICKETS {
+                        historical.push(rec);
+                    }
                 }
                 Ok(false)
             },
         );
-        (out, vote_rewards)
+
+        let mut out = active_attention;
+        let remaining = MAX_DISPLAY_TICKETS.saturating_sub(out.len());
+        out.extend(active_paid.into_iter().take(remaining));
+        let remaining = MAX_DISPLAY_TICKETS.saturating_sub(out.len());
+        out.extend(historical.into_iter().take(remaining));
+        (out, vote_rewards, counts)
     }
 
     fn default_receive_account(&self) -> u32 {
@@ -7355,6 +8184,195 @@ mod tests {
         let reloaded = PurseSession::load_timestamps(&session.entry().dir_path);
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].digest, d2);
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn testnet_refuses_ticket_buyer_without_vsp_and_resumes_after_vsp_restore() {
+        let dir = std::env::temp_dir().join(format!("koban-vsp-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Testnet VSP Guard",
+            NetworkKind::Testnet3,
+            seed.bytes.as_bytes(),
+            b"vsp-guard-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+
+        session.unlock("vsp-guard-pass-123").unwrap();
+        assert!(session.requires_vsp());
+        assert!(!session.has_active_vsp());
+        assert!(
+            session.enable_auto_staking_ready().is_err(),
+            "Testnet must refuse to enable Auto-Staking without an active VSP"
+        );
+        assert!(
+            session.start_ticket_buyer().is_err(),
+            "start_ticket_buyer must refuse to spawn TB with vsp: None on Testnet"
+        );
+        assert!(session.tb_cancel.is_none());
+
+        // Unregistered ticket on Testnet must report ("No VSP", false, false), never ("Solo", true, true)
+        assert_eq!(
+            session.classify_ticket_vsp(Hash::ZERO),
+            ("No VSP".to_string(), false, false)
+        );
+
+        // Simulate persisted auto_stake = true across restart (before VSP is restored)
+        session.auto_staking_enabled = true;
+        session.entry.auto_stake = true;
+        session.entry.preferred_vsp_url = Some("https://testnet-vsp.example.org".to_string());
+        session.persist_meta().unwrap();
+        let entry = session.entry().clone();
+        drop(session);
+
+        let mut reopened = PurseSession::open_existing(entry, false, None).unwrap();
+        let unlock_msg = reopened.unlock("vsp-guard-pass-123").unwrap();
+        assert!(
+            unlock_msg.contains("connecting VSP"),
+            "unlock with saved auto_stake and no VSP should report waiting on VSP, got: {unlock_msg}"
+        );
+        assert!(
+            reopened.tb_cancel.is_none(),
+            "reopened Testnet wallet must NOT start TB before VSP is restored"
+        );
+        assert!(!reopened.snapshot().staking.active_vsp_connected);
+
+        // Restoring the VSP via apply_vsp_sync automatically registers VspClient and starts TB
+        let fake_pubkey = BASE64_STD.encode([7u8; 32]);
+        let listing = VspListing {
+            url: "https://testnet-vsp.example.org".to_string(),
+            host: "testnet-vsp.example.org".to_string(),
+            pub_key: fake_pubkey,
+            fee_percent: 0.7,
+            uptime: 0.9957,
+            voting_tickets: 120,
+            network_share: 0.05,
+            accepting_tickets: true,
+        };
+        let (msg, _ticket_sync) = reopened
+            .apply_vsp_sync(VspSyncOutcome {
+                listings: vec![listing.clone()],
+                chosen: listing,
+                is_custom: false,
+            })
+            .unwrap();
+        assert!(msg.contains("testnet-vsp.example.org"));
+        assert!(reopened.has_active_vsp());
+        assert!(
+            reopened.tb_cancel.is_some(),
+            "ticket buyer must start automatically once VSP is restored on unlocked auto-staking wallet"
+        );
+        assert!(reopened.snapshot().staking.active_vsp_connected);
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn estimate_staking_apy_computes_live_chain_yield_across_networks() {
+        let main_params = NetworkKind::Mainnet.chain_params();
+        assert_eq!(
+            estimate_staking_apy(
+                &main_params,
+                NetworkKind::Mainnet,
+                1_070_000,
+                0,
+                Atoms(224 * 100_000_000)
+            ),
+            "—"
+        );
+        assert_eq!(
+            estimate_staking_apy(
+                &main_params,
+                NetworkKind::Mainnet,
+                1_070_000,
+                40_960,
+                Atoms::ZERO
+            ),
+            "—"
+        );
+        assert_eq!(
+            estimate_staking_apy(
+                &main_params,
+                NetworkKind::Mainnet,
+                100,
+                40_960,
+                Atoms(224 * 100_000_000)
+            ),
+            "—"
+        );
+
+        let apy_224 = estimate_staking_apy(
+            &main_params,
+            NetworkKind::Mainnet,
+            1_070_000,
+            40_960,
+            Atoms(224 * 100_000_000),
+        );
+        let apy_180 = estimate_staking_apy(
+            &main_params,
+            NetworkKind::Mainnet,
+            1_070_000,
+            40_960,
+            Atoms(180 * 100_000_000),
+        );
+        assert!(apy_224.starts_with('~') && apy_224.ends_with('%'));
+        assert_ne!(apy_224, "~6.4%", "APY must be computed live, not hardcoded");
+        let parse_pct = |s: &str| -> f64 {
+            s.trim_start_matches('~')
+                .trim_end_matches('%')
+                .parse()
+                .expect("numeric APY")
+        };
+        let v224 = parse_pct(&apy_224);
+        let v180 = parse_pct(&apy_180);
+        assert!(
+            (4.5..=6.0).contains(&v224),
+            "expected ~5.4% at height 1,070,000 / 224 DCR, got {apy_224}"
+        );
+        assert!(
+            v180 > v224,
+            "lower ticket price must yield higher APY ({apy_180} vs {apy_224})"
+        );
+
+        let test_params = NetworkKind::Testnet3.chain_params();
+        let test_apy = estimate_staking_apy(
+            &test_params,
+            NetworkKind::Testnet3,
+            1_500_000,
+            12_000,
+            Atoms(20 * 100_000_000),
+        );
+        assert!(
+            test_apy.starts_with('~') || test_apy == ">999%",
+            "Testnet3 live APY must format cleanly without NaN/inf, got {test_apy}"
+        );
+    }
+
+    #[test]
+    fn simnet_unregistered_ticket_remains_solo_and_cancel_aborts_purchase() {
+        let (dir, session, _backend, _mixed_acct, _unmixed_acct) =
+            setup_consolidation_test_wallet("simnet-solo-cancel");
+        assert!(!session.requires_vsp());
+        assert_eq!(
+            session.classify_ticket_vsp(Hash::ZERO),
+            ("Solo".to_string(), true, true)
+        );
+        let (prepared, cancel) = session.prepare_buy_tickets(1).unwrap();
+        cancel.cancel();
+        let err = prepared.execute(|_| {}).unwrap_err();
+        assert!(
+            err.contains("canceled"),
+            "canceled ticket purchase must abort cleanly, got: {err}"
+        );
 
         drop(session);
         let _ = fs::remove_dir_all(&dir);

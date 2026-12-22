@@ -303,6 +303,7 @@ export component MainWindow inherits Window {
     in-out property <string> buy-ticket-count: "1";
     in property <string> liquid-reserve-label: "500.00 DCR";
     in property <string> vsp-badge-label: "Auto-VSP";
+    in property <bool> vsp-connected: false;
     in property <bool> auto-vsp: true;
     in property <string> live-tickets-label: "0";
     in property <string> staked-locked-label: "0.00 DCR locked";
@@ -313,6 +314,11 @@ export component MainWindow inherits Window {
     in property <string> est-apy-label: "—";
     in property <string> vsp-fee-summary: "0 / 0 Paid";
     in property <string> vsp-fee-subtitle: "No live tickets";
+    in property <bool> vsp-fee-warning: false;
+    in property <bool> staking-busy: false;
+    in property <string> staking-status-text: "";
+    in property <bool> staking-can-cancel: false;
+    in property <string> ticket-list-note: "";
 
     // Transactions / Receive
     in-out property <int> selected-tx-index: -1;
@@ -402,6 +408,8 @@ export component MainWindow inherits Window {
     callback select-vsp(int);
     callback enable-auto-vsp();
     callback set-custom-vsp(string);
+    callback cancel-staking-action();
+    callback retry-ticket-fee(string);
     callback toggle-auto-mix();
     callback toggle-mix-pause();
     callback vote-proposal(int, int);
@@ -1434,6 +1442,7 @@ export component MainWindow inherits Window {
                         liquid-reserve-input <=> root.liquid-reserve-input;
                         buy-ticket-count <=> root.buy-ticket-count;
                         vsp-badge-label: root.vsp-badge-label;
+                        vsp-connected: root.vsp-connected;
                         live-tickets-label: root.live-tickets-label;
                         staked-locked-label: root.staked-locked-label;
                         ticket-price-label: root.ticket-price-label;
@@ -1442,6 +1451,11 @@ export component MainWindow inherits Window {
                         est-apy-label: root.est-apy-label;
                         vsp-fee-summary: root.vsp-fee-summary;
                         vsp-fee-subtitle: root.vsp-fee-subtitle;
+                        vsp-fee-warning: root.vsp-fee-warning;
+                        staking-busy: root.staking-busy;
+                        staking-status-text: root.staking-status-text;
+                        staking-can-cancel: root.staking-can-cancel;
+                        ticket-list-note: root.ticket-list-note;
                         hide-balances: root.hide-balances;
                         auto-vsp: root.auto-vsp;
                         vsps: root.vsps;
@@ -1454,6 +1468,8 @@ export component MainWindow inherits Window {
                         select-vsp(i) => { root.select-vsp(i); }
                         enable-auto-vsp => { root.enable-auto-vsp(); }
                         set-custom-vsp(u) => { root.set-custom-vsp(u); }
+                        cancel-staking-action => { root.cancel-staking-action(); }
+                        retry-ticket-fee(h) => { root.retry-ticket-fee(h); }
                     }
                 }
 
