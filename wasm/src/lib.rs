@@ -38,7 +38,10 @@ use crate::dcrtime::{
 };
 use crate::demo::DemoWallet;
 use crate::governance::sign_politeia_ballot;
-use crate::seeds::{SeedFormat, decode_restore_seed, generate_seed, parse_birthday_input};
+use crate::seeds::{
+    SeedFormat, decode_restore_seed, generate_seed, parse_birthday_input,
+    parse_formatted_seed_backup,
+};
 use crate::spv::SpvCoordinator;
 use crate::stakeshuffle::WasmMixDriver;
 use crate::storage::MemoryStorageBackend;
@@ -111,7 +114,13 @@ impl KobanEngine {
     ) -> Result<Value, String> {
         let network = NetworkKind::parse(network_str);
         let (seed, _) = decode_restore_seed(seed_input, bip39_passphrase)?;
-        let birthday = parse_birthday_input(birthday_input, now_unix_secs)?;
+        let inferred_bday = if birthday_input.trim().is_empty() {
+            parse_formatted_seed_backup(seed_input).and_then(|(_, b)| b)
+        } else {
+            None
+        };
+        let effective_bday = inferred_bday.as_deref().unwrap_or(birthday_input);
+        let birthday = parse_birthday_input(effective_bday, now_unix_secs)?;
         let mem = MemoryStorageBackend::new();
         let w = WasmWallet::create_on_backend(
             mem.clone(),
@@ -161,7 +170,13 @@ impl KobanEngine {
     ) -> Result<Value, String> {
         let network = NetworkKind::parse(network_str);
         let (seed, _) = decode_restore_seed(seed_input, bip39_passphrase)?;
-        let birthday = parse_birthday_input(birthday_input, now_unix_secs)?;
+        let inferred_bday = if birthday_input.trim().is_empty() {
+            parse_formatted_seed_backup(seed_input).and_then(|(_, b)| b)
+        } else {
+            None
+        };
+        let effective_bday = inferred_bday.as_deref().unwrap_or(birthday_input);
+        let birthday = parse_birthday_input(effective_bday, now_unix_secs)?;
         let backend = crate::storage::OpfsSyncBackend::new(handle_id);
         let w = WasmWallet::create_on_backend(
             backend,
@@ -340,7 +355,8 @@ impl KobanEngine {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let (_, kind) = decode_restore_seed(phrase, bip39_pass)?;
-                Ok(json!({ "valid": true, "format": kind }))
+                let birthday = parse_formatted_seed_backup(phrase).and_then(|(_, b)| b);
+                Ok(json!({ "valid": true, "format": kind, "birthday": birthday }))
             }
             "snapshot" => Ok(self.snapshot(now_ms)),
             "open_demo" => Ok(self.open_demo()),
@@ -1127,7 +1143,10 @@ mod tests {
         build_two_leaf_branch, encode_hex_lower, evaluate_verify_digest,
         parse_and_verify_proof_json,
     };
-    use crate::seeds::{SeedFormat, decode_restore_seed, generate_seed, parse_birthday_input};
+    use crate::seeds::{
+        SeedFormat, decode_restore_seed, generate_seed, parse_birthday_input,
+        parse_formatted_seed_backup,
+    };
     use crate::spv::SpvCoordinator;
     use crate::stakeshuffle::{MixInputSpec, WasmMixDriver};
     use crate::storage::MemoryStorageBackend;
@@ -1190,6 +1209,22 @@ mod tests {
         assert!(bh.is_some());
         let bd = parse_birthday_input("2026-01-15", 1_770_000_000).unwrap();
         assert!(bd.is_some());
+
+        // 3-column formatted backup with birthday round-trips cleanly for both formats.
+        for fmt in [SeedFormat::Bip39Words24, SeedFormat::PgpWords33] {
+            let generated = generate_seed(fmt).unwrap();
+            let formatted =
+                crate::seeds::format_seed_clipboard_backup(fmt, &generated.words, "2026-12-22");
+            assert!(formatted.contains("Wallet Birthday: 2026-12-22"));
+            let (parsed_phrase, parsed_bday) =
+                parse_formatted_seed_backup(&formatted).expect("parse 3-column backup");
+            assert_eq!(parsed_phrase, generated.phrase);
+            assert_eq!(parsed_bday.as_deref(), Some("2026-12-22"));
+            let (seed_direct, kind_direct) = decode_restore_seed(&generated.phrase, "").unwrap();
+            let (seed_backup, kind_backup) = decode_restore_seed(&formatted, "").unwrap();
+            assert_eq!(kind_backup, kind_direct);
+            assert_eq!(seed_backup.as_ref(), seed_direct.as_ref());
+        }
     }
 
     #[test]

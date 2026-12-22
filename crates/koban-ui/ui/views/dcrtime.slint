@@ -37,6 +37,7 @@ export component DcrtimeView inherits ScrollView {
     callback submit-verify(string);
     callback refresh-timestamps();
     callback export-timestamp-proof(string, string);
+    callback delete-timestamp(string);
     callback open-in-explorer(string);
     callback copy-text(string, string);
 
@@ -541,37 +542,49 @@ export component DcrtimeView inherits ScrollView {
 
                 HorizontalLayout {
                     spacing: 10px;
-                    alignment: end;
+                    alignment: space-between;
 
-                    if rec.txid != "" && !root.strict-privacy : KobanButton {
-                        label: "View on " + root.explorer-label + " ↗";
-                        variant: 1;
-                        compact: true;
-                        clicked => { root.open-in-explorer(rec.txid); }
-                    }
                     KobanButton {
-                        label: "Copy Hash";
-                        variant: 1;
+                        label: "Delete";
+                        variant: 3;
                         compact: true;
-                        clicked => { root.copy-text(rec.digest, "SHA-256 digest copied to clipboard"); }
+                        clicked => { root.delete-timestamp(rec.digest); }
                     }
-                    if rec.txid != "" : KobanButton {
-                        label: "Copy TxID";
-                        variant: 1;
-                        compact: true;
-                        clicked => { root.copy-text(rec.txid, "Anchor transaction hash copied to clipboard"); }
-                    }
-                    if rec.proof-json != "" : KobanButton {
-                        label: "Copy Proof JSON";
-                        variant: 1;
-                        compact: true;
-                        clicked => { root.copy-text(rec.proof-json, "dcrtime proof JSON copied to clipboard"); }
-                    }
-                    if rec.proof-json != "" : KobanButton {
-                        label: "Export Proof (.json)";
-                        variant: 0;
-                        compact: true;
-                        clicked => { root.export-timestamp-proof(rec.digest, rec.proof-json); }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: end;
+
+                        if rec.txid != "" && !root.strict-privacy : KobanButton {
+                            label: "View on " + root.explorer-label + " ↗";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.open-in-explorer(rec.txid); }
+                        }
+                        KobanButton {
+                            label: "Copy Hash";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.copy-text(rec.digest, "SHA-256 digest copied to clipboard"); }
+                        }
+                        if rec.txid != "" : KobanButton {
+                            label: "Copy TxID";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.copy-text(rec.txid, "Anchor transaction hash copied to clipboard"); }
+                        }
+                        if rec.proof-json != "" : KobanButton {
+                            label: "Copy Proof JSON";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.copy-text(rec.proof-json, "dcrtime proof JSON copied to clipboard"); }
+                        }
+                        if rec.proof-json != "" : KobanButton {
+                            label: "Export Proof (.json)";
+                            variant: 0;
+                            compact: true;
+                            clicked => { root.export-timestamp-proof(rec.digest, rec.proof-json); }
+                        }
                     }
                 }
             }
@@ -613,10 +626,10 @@ export component DcrtimeView inherits ScrollView {
                     }
                 }
 
-                // Proportional Table Header
+                // Proportional Table Header (reserves 38px right lane for row delete button)
                 Rectangle {
                     height: 20px;
-                    property <length> w: self.width - 24px;
+                    property <length> w: max(0px, self.width - 62px);
                     Text { x: 12px; width: parent.w * 0.30; height: parent.height; text: "File / SHA-256 Digest"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.30; width: parent.w * 0.18; height: parent.height; text: "Server Receipt"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.48; width: parent.w * 0.19; height: parent.height; text: "Chain Anchor"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
@@ -669,7 +682,7 @@ export component DcrtimeView inherits ScrollView {
                             y: 2px;
                             width: parent.width;
                             height: 54px;
-                            property <length> w: self.width - 24px;
+                            property <length> w: max(0px, self.width - 62px);
                             border-radius: Theme.radius-sm;
                             background: idx == root.selected-timestamp-index
                                 ? Theme.accent-gold-soft
@@ -757,6 +770,32 @@ export component DcrtimeView inherits ScrollView {
                                     y: (parent.height - self.height) / 2;
                                     label: item.status-label;
                                     tone: item.status-code == 0 ? 2 : item.status-code == 1 ? 1 : item.status-code == 3 ? 3 : 0;
+                                }
+                            }
+
+                            // Compact inline delete button (routed above row-ta so it doesn't toggle drawer)
+                            Rectangle {
+                                x: parent.width - 36px;
+                                y: (parent.height - self.height) / 2;
+                                width: 26px;
+                                height: 26px;
+                                border-radius: Theme.radius-sm;
+                                background: del-ta.has-hover ? Theme.accent-danger-soft : transparent;
+                                border-width: 1px;
+                                border-color: del-ta.has-hover ? Theme.border-danger : transparent;
+                                animate background, border-color { duration: 140ms; easing: ease-out; }
+
+                                del-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.delete-timestamp(item.digest); }
+                                }
+
+                                IconClose {
+                                    x: 6px;
+                                    y: 6px;
+                                    width: 14px;
+                                    height: 14px;
+                                    icon-color: del-ta.has-hover ? Theme.accent-danger : Theme.text-muted;
                                 }
                             }
                         }

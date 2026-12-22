@@ -868,6 +868,62 @@ impl OpReturnInputMode {
     }
 }
 
+/// Maximum number of tickets permitted in a single manual purchase request.
+pub const MAX_MANUAL_TICKET_COUNT: u32 = 100;
+
+/// Preview of a pending manual PoS ticket purchase prior to final user confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketPurchasePreview {
+    /// Number of tickets requested (`1..=MAX_MANUAL_TICKET_COUNT`).
+    pub count: u32,
+    /// Current per-ticket stake difficulty price in atoms.
+    pub ticket_price: Atoms,
+    /// Total ticket principal cost (`count * ticket_price`) in atoms.
+    pub total_ticket_cost: Atoms,
+    /// Source account index funding the purchase.
+    pub source_account: u32,
+    /// Source account display name (e.g. `"mixed"` or `"default"`).
+    pub source_account_name: String,
+    /// Spendable balance available in the source account in atoms.
+    pub available_balance: Atoms,
+    /// Maximum whole tickets currently affordable at `ticket_price` (capped at
+    /// [`MAX_MANUAL_TICKET_COUNT`]).
+    pub max_affordable: u32,
+    /// Active VSP label (e.g. `"dcrvsp.com (1.5% fee)"`, `"Auto-VSP"`, or `"Solo (Simnet)"`).
+    pub vsp_label: String,
+    /// Whether StakeShuffle mixed-funds routing is enabled for this purchase.
+    pub mixing_enabled: bool,
+}
+
+/// Parses and validates a user-entered ticket quantity (`1..=MAX_MANUAL_TICKET_COUNT`).
+///
+/// # Errors
+/// Returns a clear user-facing error if empty, non-numeric, zero, or above
+/// [`MAX_MANUAL_TICKET_COUNT`].
+pub fn parse_ticket_count(input: &str) -> Result<u32, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter the number of tickets to purchase".to_string());
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "Enter a whole number between 1 and {MAX_MANUAL_TICKET_COUNT}"
+        ));
+    }
+    let count = trimmed
+        .parse::<u32>()
+        .map_err(|_| format!("Maximum {MAX_MANUAL_TICKET_COUNT} tickets per manual purchase"))?;
+    if count == 0 {
+        return Err("Ticket count must be at least 1".to_string());
+    }
+    if count > MAX_MANUAL_TICKET_COUNT {
+        return Err(format!(
+            "Maximum {MAX_MANUAL_TICKET_COUNT} tickets per manual purchase"
+        ));
+    }
+    Ok(count)
+}
+
 /// Preview of a pending send transaction prior to final user confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendPreview {
@@ -1580,6 +1636,29 @@ pub fn format_byte_size(bytes: u64) -> String {
     }
 }
 
+/// Formats a positive UNIX timestamp (seconds) as a UTC ISO-8601 calendar date
+/// (`YYYY-MM-DD`) using Howard Hinnant's civil-from-days algorithm, or `"—"` when `<= 0`.
+#[must_use]
+pub fn format_utc_iso_date(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "—".to_string();
+    }
+    let days = unix_secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 /// Formats a positive UNIX timestamp (seconds) as `YYYY-MM-DD HH:MM UTC`
 /// using Howard Hinnant's civil-from-days algorithm, or `"—"` when `<= 0`.
 #[must_use]
@@ -2119,5 +2198,26 @@ mod tests {
             UtxoConsolidationMode::from_code(99),
             UtxoConsolidationMode::SameAddress
         );
+    }
+
+    #[test]
+    fn parse_ticket_count_and_utc_iso_date_validate_boundaries() {
+        assert_eq!(parse_ticket_count("1").unwrap(), 1);
+        assert_eq!(parse_ticket_count(" 12 ").unwrap(), 12);
+        assert_eq!(
+            parse_ticket_count(&MAX_MANUAL_TICKET_COUNT.to_string()).unwrap(),
+            MAX_MANUAL_TICKET_COUNT
+        );
+        assert!(parse_ticket_count("").is_err());
+        assert!(parse_ticket_count("0").is_err());
+        assert!(parse_ticket_count("-2").is_err());
+        assert!(parse_ticket_count("1.5").is_err());
+        assert!(parse_ticket_count("abc").is_err());
+        assert!(parse_ticket_count(&(MAX_MANUAL_TICKET_COUNT + 1).to_string()).is_err());
+
+        // 2026-12-22 00:00:00 UTC = 1_797_897_600
+        assert_eq!(format_utc_iso_date(1_797_897_600), "2026-12-22");
+        assert_eq!(format_utc_iso_date(1_454_889_600), "2016-02-08");
+        assert_eq!(format_utc_iso_date(0), "—");
     }
 }

@@ -25,13 +25,14 @@ use crossbeam_channel::{Sender, bounded};
 use koban_core::{
     AccountRole, AppSettings, BlockExplorer, CompletedPoliteiaVote, DcrtimeAnchorState,
     DcrtimeDigestReport, GeneratedSeed, HardwareDeviceInfo, HardwareSigner, HardwareVendor,
-    HashedTarget, MixEpochStage, MockWalletEngine, NetworkKind, OpReturnInputMode,
-    PoliteiaProposal, ProposalStatus, PurseSession, SeedFormat, SendPreview, SyncBackendMode,
-    ThemeMode, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind,
-    UtxoConsolidationMode, VoteChoice, WalletEntry, WalletRegistry, WalletSnapshot,
-    build_receive_payment_uri, discover_devices, encode_hex_lower, enumerate_devices,
-    fetch_dcr_usd_cents, format_byte_size, format_op_return_input_status, format_transactions_csv,
-    format_with_commas, normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
+    HashedTarget, MAX_MANUAL_TICKET_COUNT, MixEpochStage, MockWalletEngine, NetworkKind,
+    OpReturnInputMode, PoliteiaProposal, ProposalStatus, PurseSession, SeedFormat, SendPreview,
+    SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketStatus, TimestampRecord,
+    TimestampStatus, TorMode, TxKind, UtxoConsolidationMode, VoteChoice, WalletEntry,
+    WalletRegistry, WalletSnapshot, build_receive_payment_uri, discover_devices, encode_hex_lower,
+    enumerate_devices, fetch_dcr_usd_cents, format_byte_size, format_op_return_input_status,
+    format_transactions_csv, format_with_commas, normalize_sha256_hex, open_device,
+    parse_birthday_input, parse_decred_uri, parse_formatted_seed_backup, parse_ticket_count,
     resolve_target_digest, resolve_uri_op_return, short_hex_id, timestamp_digests,
     try_read_proof_json_input, verify_digests,
 };
@@ -141,13 +142,13 @@ fn build_command_palette_entries(
     }
 
     let ticket_sub = snap.map_or_else(
-        || "Purchase 1 PoS staking ticket".to_string(),
+        || "Choose quantity & confirm PoS ticket purchase".to_string(),
         |s| {
             if s.hide_balances {
-                "Purchase 1 PoS staking ticket".to_string()
+                "Choose quantity & confirm PoS ticket purchase".to_string()
             } else {
                 format!(
-                    "Staking · {} DCR ticket price",
+                    "Staking · {} DCR ticket price · confirm before buying",
                     s.staking.current_ticket_price.format_short()
                 )
             }
@@ -185,7 +186,7 @@ fn build_command_palette_entries(
         CommandEntry {
             item: CommandItem {
                 id: "buy-ticket".into(),
-                title: "Buy Staking Ticket Now".into(),
+                title: "Buy Staking Tickets".into(),
                 subtitle: ticket_sub.into(),
                 shortcut: SharedString::new(),
                 tone: 1,
@@ -501,6 +502,7 @@ struct AppState {
     seed_format: SeedFormat,
     pending_seed: Option<GeneratedSeed>,
     pending_send: Option<(SendPreview, String)>,
+    pending_ticket_purchase: Option<TicketPurchasePreview>,
     pending_payment_uri: Option<String>,
     tx_search_query: String,
     receive_request_amount: String,
@@ -534,6 +536,7 @@ impl AppState {
             seed_format,
             pending_seed,
             pending_send: None,
+            pending_ticket_purchase: None,
             pending_payment_uri,
             tx_search_query: String::new(),
             receive_request_amount: String::new(),
@@ -1395,8 +1398,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         ui.on_open_demo(move || {
             let mut s = st.borrow_mut();
             s.backend = ActiveBackend::Demo(Box::new(MockWalletEngine::new()));
+            s.pending_send = None;
+            s.pending_ticket_purchase = None;
             s.tx_search_query.clear();
             if let Some(w) = ui_weak.upgrade() {
+                w.set_show_send_confirm(false);
+                w.set_show_ticket_confirm(false);
+                w.set_buy_ticket_count("1".into());
                 if let Some(snap) = s.snapshot() {
                     sync_ui(&w, &snap, &mut s);
                 }
@@ -1424,6 +1432,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             s.backend = ActiveBackend::None;
+            s.pending_send = None;
+            s.pending_ticket_purchase = None;
             s.tx_search_query.clear();
             let notify = Some(s.spv_notify_tx.clone());
             match PurseSession::open_existing(entry, false, notify) {
@@ -1442,6 +1452,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         w.set_has_active_wallet(true);
                         w.set_launcher_error(SharedString::new());
                         w.set_send_source_account(-1);
+                        w.set_show_send_confirm(false);
+                        w.set_show_ticket_confirm(false);
+                        w.set_buy_ticket_count("1".into());
                         w.set_show_launcher(false);
                         let loaded_uri = apply_pending_payment_uri(&w, &mut s);
                         if let Some(err) = start_err {
@@ -1460,6 +1473,27 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         w.set_launcher_error(err.into());
                     }
                 }
+            }
+        });
+    }
+
+    // Copy Generated Recovery Seed + UTC Birthday in 3 Columns to OS Clipboard
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_copy_generated_seed(move || {
+            let s = st.borrow();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let Some(ref seed) = s.pending_seed else {
+                show_toast(&w, "Seed generator unavailable", true);
+                return;
+            };
+            let formatted = seed.format_clipboard_backup();
+            match copy_to_clipboard(formatted.as_str()) {
+                Ok(()) => show_toast(&w, "Recovery seed & birthday copied to clipboard", false),
+                Err(err) => show_toast(&w, &err, true),
             }
         });
     }
@@ -1631,7 +1665,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
-                let birthday = match parse_birthday_input(birthday_str.as_str(), now_secs) {
+                let inferred_bday = if birthday_str.trim().is_empty() {
+                    parse_formatted_seed_backup(seed_input.as_str()).and_then(|(_, b)| b)
+                } else {
+                    None
+                };
+                let effective_bday = inferred_bday.as_deref().unwrap_or(birthday_str.as_str());
+                let birthday = match parse_birthday_input(effective_bday, now_secs) {
                     Ok(b) => b,
                     Err(err) => {
                         if let Some(w) = ui_weak.upgrade() {
@@ -1846,6 +1886,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         w.set_has_active_wallet(true);
                         w.set_launcher_error(SharedString::new());
                         w.set_send_source_account(-1);
+                        w.set_show_send_confirm(false);
+                        w.set_show_ticket_confirm(false);
+                        w.set_buy_ticket_count("1".into());
                         w.set_show_launcher(false);
                         let loaded_uri = apply_pending_payment_uri(&w, &mut s);
                         if let Some(err) = start_err {
@@ -1953,6 +1996,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             match &mut s.backend {
                 ActiveBackend::Demo(mock) => {
                     let msg = mock.toggle_lock();
+                    s.pending_send = None;
+                    s.pending_ticket_purchase = None;
+                    w.set_show_send_confirm(false);
+                    w.set_show_ticket_confirm(false);
                     if let Some(snap) = s.snapshot() {
                         sync_ui(&w, &snap, &mut s);
                     }
@@ -1963,6 +2010,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         w.set_show_unlock_modal(true);
                     } else {
                         let msg = live.lock();
+                        s.pending_send = None;
+                        s.pending_ticket_purchase = None;
+                        w.set_show_send_confirm(false);
+                        w.set_show_ticket_confirm(false);
                         if let Some(snap) = s.snapshot() {
                             sync_ui(&w, &snap, &mut s);
                         }
@@ -2401,22 +2452,122 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     }
     {
         let ui_weak = ui.as_weak();
+        ui.on_step_buy_ticket_count(move |delta| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let next = step_ticket_count_str(w.get_buy_ticket_count().as_str(), delta);
+            w.set_buy_ticket_count(next.to_string().into());
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
-        ui.on_buy_ticket_now(move || {
+        ui.on_preview_buy_tickets(move |raw_count| {
             let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            let count = if raw_count.trim().is_empty() {
+                1
+            } else {
+                match parse_ticket_count(raw_count.as_str()) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        show_toast(&w, &err, true);
+                        return;
+                    }
+                }
+            };
+            let preview_res = match &s.backend {
+                ActiveBackend::Demo(mock) => mock.preview_buy_tickets(count),
+                ActiveBackend::Live(live) => live.preview_buy_tickets(count),
+                ActiveBackend::None => return,
+            };
+            match preview_res {
+                Ok(preview) => {
+                    let count_str = preview.count.to_string();
+                    w.set_buy_ticket_count(count_str.clone().into());
+                    w.set_confirm_ticket_count_input(count_str.into());
+                    apply_ticket_preview_to_ui(&w, &preview);
+                    s.pending_ticket_purchase = Some(preview);
+                    w.set_show_ticket_confirm(true);
+                }
+                Err(err) => {
+                    if err.contains("Unlock wallet") {
+                        w.set_show_unlock_modal(true);
+                    }
+                    show_toast(&w, &err, true);
+                }
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_update_ticket_confirm_count(move |raw| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            refresh_ticket_confirm_modal(&w, &mut s, raw.as_str());
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_step_ticket_confirm_count(move |delta| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let next = step_ticket_count_str(w.get_confirm_ticket_count_input().as_str(), delta);
+            let next_str = next.to_string();
+            w.set_confirm_ticket_count_input(next_str.clone().into());
+            refresh_ticket_confirm_modal(&w, &mut s, &next_str);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_set_max_ticket_confirm(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let max = u32::try_from(w.get_confirm_ticket_max().max(1))
+                .unwrap_or(1)
+                .clamp(1, MAX_MANUAL_TICKET_COUNT);
+            let max_str = max.to_string();
+            w.set_confirm_ticket_count_input(max_str.clone().into());
+            refresh_ticket_confirm_modal(&w, &mut s, &max_str);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_confirm_buy_tickets(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let Some(preview) = s.pending_ticket_purchase.take() else {
+                return;
+            };
             let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => mock.buy_ticket_now(),
-                ActiveBackend::Live(live) => live.buy_ticket_now(),
+                ActiveBackend::Demo(mock) => mock.buy_tickets_now(preview.count),
+                ActiveBackend::Live(live) => live.buy_tickets_now(preview.count),
                 ActiveBackend::None => return,
             };
             if let Some(snap) = s.snapshot() {
                 sync_ui(&w, &snap, &mut s);
             }
             match res {
-                Ok(msg) => show_toast(&w, &msg, false),
+                Ok(msg) => {
+                    w.set_buy_ticket_count("1".into());
+                    w.set_confirm_ticket_count_input("1".into());
+                    show_toast(&w, &msg, false);
+                }
                 Err(err) => {
                     if err.contains("Unlock wallet") {
                         w.set_show_unlock_modal(true);
@@ -3497,6 +3648,47 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             }
         });
     }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_delete_timestamp(move |digest| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let prev_selected_digest = usize::try_from(w.get_selected_timestamp_index())
+                .ok()
+                .and_then(|idx| {
+                    s.last_snapshot
+                        .as_ref()
+                        .and_then(|snap| snap.timestamps.get(idx))
+                        .map(|r| r.digest.clone())
+                });
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => mock.delete_timestamp(digest.as_str()),
+                ActiveBackend::Live(live) => live.delete_timestamp(digest.as_str()),
+                ActiveBackend::None => return,
+            };
+            if let Some(snap) = s.snapshot() {
+                let next_selected = prev_selected_digest
+                    .as_deref()
+                    .filter(|d| !d.eq_ignore_ascii_case(digest.as_str()))
+                    .and_then(|d| {
+                        snap.timestamps
+                            .iter()
+                            .position(|r| r.digest.eq_ignore_ascii_case(d))
+                    })
+                    .and_then(|idx| i32::try_from(idx).ok())
+                    .unwrap_or(-1);
+                w.set_selected_timestamp_index(next_selected);
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
 
     // Security & Tools: Live Verified Backup, Validate, Sign, Verify, Passphrase, Consolidate
     {
@@ -4146,7 +4338,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 }
                 CommandPaletteAction::BuyTicket => {
                     w.set_active_route(3);
-                    w.invoke_buy_ticket_now();
+                    let count_str = w.get_buy_ticket_count();
+                    w.invoke_preview_buy_tickets(count_str);
                 }
                 CommandPaletteAction::ToggleMask => {
                     w.invoke_toggle_hide_balances();
@@ -4177,6 +4370,85 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 }
             }
         });
+    }
+}
+
+fn step_ticket_count_str(raw: &str, delta: i32) -> u32 {
+    let cur = parse_ticket_count(raw).unwrap_or(1);
+    let next = if delta < 0 {
+        cur.saturating_sub(delta.unsigned_abs())
+    } else {
+        cur.saturating_add(delta.unsigned_abs())
+    };
+    next.clamp(1, MAX_MANUAL_TICKET_COUNT)
+}
+
+fn apply_ticket_preview_to_ui(w: &MainWindow, preview: &TicketPurchasePreview) {
+    w.set_confirm_ticket_count(preview.count as i32);
+    w.set_confirm_ticket_price(format!("{} DCR each", preview.ticket_price.format_short()).into());
+    w.set_confirm_ticket_total(format!("{} DCR", preview.total_ticket_cost.format_short()).into());
+    w.set_confirm_ticket_account(preview.source_account_name.clone().into());
+    w.set_confirm_ticket_available(
+        format!("{} DCR", preview.available_balance.format_short()).into(),
+    );
+    w.set_confirm_ticket_vsp(preview.vsp_label.clone().into());
+    w.set_confirm_ticket_max(preview.max_affordable as i32);
+    w.set_confirm_ticket_mixing(preview.mixing_enabled);
+    if preview.total_ticket_cost.0 > preview.available_balance.0 {
+        let err_msg = if preview.max_affordable == 0 {
+            format!(
+                "Insufficient spendable balance in \"{}\" ({} DCR available, {} DCR needed per ticket)",
+                preview.source_account_name,
+                preview.available_balance.format_short(),
+                preview.ticket_price.format_short(),
+            )
+        } else {
+            format!(
+                "Insufficient spendable balance in \"{}\" for {} tickets — up to {} affordable ({} DCR available)",
+                preview.source_account_name,
+                preview.count,
+                preview.max_affordable,
+                preview.available_balance.format_short(),
+            )
+        };
+        w.set_confirm_ticket_error(err_msg.into());
+        w.set_confirm_ticket_valid(false);
+    } else {
+        w.set_confirm_ticket_error(SharedString::new());
+        w.set_confirm_ticket_valid(true);
+    }
+}
+
+fn refresh_ticket_confirm_modal(w: &MainWindow, s: &mut AppState, raw: &str) {
+    let count = match parse_ticket_count(raw) {
+        Ok(c) => c,
+        Err(msg) => {
+            w.set_confirm_ticket_count(0);
+            w.set_confirm_ticket_total("—".into());
+            w.set_confirm_ticket_error(msg.into());
+            w.set_confirm_ticket_valid(false);
+            s.pending_ticket_purchase = None;
+            return;
+        }
+    };
+    let preview_res = match &s.backend {
+        ActiveBackend::Demo(mock) => mock.preview_buy_tickets(count),
+        ActiveBackend::Live(live) => live.preview_buy_tickets(count),
+        ActiveBackend::None => return,
+    };
+    match preview_res {
+        Ok(preview) => {
+            w.set_buy_ticket_count(preview.count.to_string().into());
+            apply_ticket_preview_to_ui(w, &preview);
+            s.pending_ticket_purchase = Some(preview);
+        }
+        Err(err) => {
+            w.set_confirm_ticket_count(0);
+            w.set_confirm_ticket_total("—".into());
+            w.set_confirm_ticket_error(err.into());
+            w.set_confirm_ticket_valid(false);
+            s.pending_ticket_purchase = None;
+        }
     }
 }
 
@@ -4213,11 +4485,13 @@ fn sync_launcher(ui: &MainWindow, state: &AppState) {
         ui.set_seed_col_1(ModelRc::new(VecModel::from(c1)));
         ui.set_seed_col_2(ModelRc::new(VecModel::from(c2)));
         ui.set_seed_col_3(ModelRc::new(VecModel::from(c3)));
+        ui.set_seed_birthday(seed.birthday_date.clone().into());
     } else {
         ui.set_generated_mnemonic(SharedString::new());
         ui.set_seed_col_1(ModelRc::new(VecModel::<SeedWordItem>::default()));
         ui.set_seed_col_2(ModelRc::new(VecModel::<SeedWordItem>::default()));
         ui.set_seed_col_3(ModelRc::new(VecModel::<SeedWordItem>::default()));
+        ui.set_seed_birthday(SharedString::new());
     }
 }
 
@@ -5463,8 +5737,18 @@ mod tests {
         assert!(
             staking.contains("in property <[VspRow]> vsps")
                 && staking.contains("callback select-vsp(int)")
-                && staking.contains("callback enable-auto-vsp()"),
-            "StakingView must expose the Decred VSP directory picker and callbacks"
+                && staking.contains("callback enable-auto-vsp()")
+                && staking.contains("in-out property <string> buy-ticket-count")
+                && staking.contains("callback preview-buy-tickets(string)")
+                && staking.contains("callback step-buy-ticket-count(int)"),
+            "StakingView must expose the Decred VSP directory picker and manual ticket count/confirmation callbacks"
+        );
+        assert!(
+            app.contains("in-out property <bool> show-ticket-confirm")
+                && app.contains("callback preview-buy-tickets(string)")
+                && app.contains("callback confirm-buy-tickets()")
+                && app.contains("Confirm Ticket Purchase"),
+            "MainWindow must wire the Confirm Ticket Purchase modal and callbacks"
         );
 
         let launcher = include_str!("../../koban-ui/ui/views/launcher.slint");
@@ -5472,10 +5756,12 @@ mod tests {
             launcher.contains("seed-col-1")
                 && launcher.contains("seed-col-2")
                 && launcher.contains("seed-col-3")
+                && launcher.contains("seed-birthday")
+                && launcher.contains("callback copy-generated-seed()")
                 && launcher.contains("create-bip39-pass")
                 && launcher.contains("restore-bip39-pass")
                 && launcher.contains("YYYY-MM-DD"),
-            "LauncherView must render 3 numbered seed columns, BIP-39 passphrase fields, and flexible date/height birthday input"
+            "LauncherView must render 3 numbered seed columns, seed birthday, copy-seed button, BIP-39 passphrase fields, and flexible date/height birthday input"
         );
     }
 
@@ -5507,8 +5793,10 @@ mod tests {
                 && dcrtime_view.contains("callback pick-timestamp-file()")
                 && dcrtime_view.contains("callback pick-verify-file()")
                 && dcrtime_view.contains("callback refresh-timestamps()")
-                && dcrtime_view.contains("callback export-timestamp-proof(string, string)"),
-            "DcrtimeView must expose file picker, timestamp, verify, refresh, and proof export callbacks"
+                && dcrtime_view.contains("callback export-timestamp-proof(string, string)")
+                && dcrtime_view.contains("callback delete-timestamp(string)")
+                && app.contains("callback delete-timestamp(string)"),
+            "DcrtimeView and MainWindow must expose file picker, timestamp, verify, refresh, proof export, and delete callbacks"
         );
     }
 
@@ -6095,6 +6383,7 @@ mod tests {
             seed_format: super::SeedFormat::Bip39Words24,
             pending_seed: None,
             pending_send: None,
+            pending_ticket_purchase: None,
             pending_payment_uri: None,
             tx_search_query: String::new(),
             receive_request_amount: "25.00".to_string(),

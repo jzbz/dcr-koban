@@ -20,10 +20,10 @@ use koban_services::dcrtime::{
 
 use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
-    GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
-    StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode, TicketRecord, TicketStatus,
-    TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice,
-    VspOption, WalletSnapshot,
+    GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MixEpochStage, MixStatus, NetworkPrivacyConfig,
+    ProposalStatus, StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode,
+    TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode,
+    TreasurySpend, TxKind, TxRecord, VoteChoice, VspOption, WalletSnapshot,
 };
 
 const RECEIVE_ADDR_POOL: &[&str] = &[
@@ -895,56 +895,160 @@ impl MockWalletEngine {
         Ok(format!("Configured custom VSP {host} (1.5% fee)"))
     }
 
+    /// Builds a confirmation preview for purchasing `count` staking tickets in
+    /// the interactive demo engine.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet is locked or `count` is out of range.
+    pub fn preview_buy_tickets(&self, count: u32) -> Result<TicketPurchasePreview, String> {
+        if self.snapshot.locked {
+            return Err("Unlock wallet before purchasing tickets".to_string());
+        }
+        if count == 0 {
+            return Err("Ticket count must be at least 1".to_string());
+        }
+        if count > MAX_MANUAL_TICKET_COUNT {
+            return Err(format!(
+                "Maximum {MAX_MANUAL_TICKET_COUNT} tickets per manual purchase"
+            ));
+        }
+        let ticket_price = self.snapshot.staking.current_ticket_price;
+        if ticket_price.0 <= 0 {
+            return Err("Current ticket price is unavailable".to_string());
+        }
+        let total_ticket_cost = Atoms(
+            ticket_price
+                .0
+                .checked_mul(i64::from(count))
+                .ok_or_else(|| "Total ticket cost overflows range".to_string())?,
+        );
+        let available_balance = Atoms(self.snapshot.balances.spendable.0.max(0));
+        let max_affordable = u32::try_from(available_balance.0 / ticket_price.0)
+            .unwrap_or(MAX_MANUAL_TICKET_COUNT)
+            .min(MAX_MANUAL_TICKET_COUNT);
+        let vsp_label = format!(
+            "{} ({} fee)",
+            self.snapshot.staking.active_vsp_host, self.snapshot.staking.active_vsp_fee
+        );
+        Ok(TicketPurchasePreview {
+            count,
+            ticket_price,
+            total_ticket_cost,
+            source_account: 1,
+            source_account_name: if self.snapshot.mix.enabled {
+                "Mixed".to_string()
+            } else {
+                "default".to_string()
+            },
+            available_balance,
+            max_affordable,
+            vsp_label,
+            mixing_enabled: self.snapshot.mix.enabled,
+        })
+    }
+
     /// Simulates purchasing one staking ticket immediately.
     ///
     /// # Errors
     /// Returns an error if the wallet is locked or spendable balance is below
     /// the current ticket price.
     pub fn buy_ticket_now(&mut self) -> Result<String, String> {
+        self.buy_tickets_now(1)
+    }
+
+    /// Simulates purchasing `count` staking tickets immediately.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet is locked, `count` is invalid, or
+    /// spendable balance is below the total ticket cost.
+    pub fn buy_tickets_now(&mut self, count: u32) -> Result<String, String> {
         if self.snapshot.locked {
             return Err("Unlock wallet to purchase tickets".to_string());
         }
-        let price = self.snapshot.staking.current_ticket_price;
-        if self.snapshot.balances.spendable.0 < price.0 {
-            return Err("Spendable balance is below current ticket price".to_string());
+        if count == 0 {
+            return Err("Ticket count must be at least 1".to_string());
         }
-        self.snapshot.balances.spendable.0 -= price.0;
-        self.snapshot.balances.staked.0 += price.0;
-        self.tx_counter += 1;
-        let short_hash = format!("f{:03x}a2...{:04x}", self.tx_counter, self.tx_counter * 13);
-        self.snapshot.tickets.insert(
-            0,
-            TicketRecord {
-                short_hash: short_hash.clone(),
-                full_hash: format!("{short_hash}0000000000000000000000000000000000000000000000"),
-                status: TicketStatus::Immature,
-                purchase_price: price,
-                vsp_host: self.snapshot.staking.active_vsp_host.clone(),
-                fee_paid: true,
-                age: "Just now".to_string(),
-            },
+        if count > MAX_MANUAL_TICKET_COUNT {
+            return Err(format!(
+                "Maximum {MAX_MANUAL_TICKET_COUNT} tickets per manual purchase"
+            ));
+        }
+        let price = self.snapshot.staking.current_ticket_price;
+        let total = Atoms(
+            price
+                .0
+                .checked_mul(i64::from(count))
+                .ok_or_else(|| "Total ticket cost overflows range".to_string())?,
         );
-        self.snapshot.transactions.insert(
-            0,
-            TxRecord {
-                txid: format!("{short_hash}0000000000000000000000000000000000000000000000"),
-                short_txid: short_hash.clone(),
-                kind: TxKind::TicketPurchase,
-                amount: Atoms(-price.0),
-                fee: Atoms(32_000),
-                timestamp: "Just now".to_string(),
-                account: "Mixed".to_string(),
-                confirmations: 0,
-                block_height: None,
-                address: String::new(),
-                counterparty: format!("VSP: {}", self.snapshot.staking.active_vsp_host),
-            },
-        );
-        Ok(format!(
-            "Ticket purchased for {} DCR via {}",
-            price.format_short(),
-            self.snapshot.staking.active_vsp_host
-        ))
+        if self.snapshot.balances.spendable.0 < total.0 {
+            let max_aff = if price.0 > 0 {
+                (self.snapshot.balances.spendable.0.max(0) / price.0) as u32
+            } else {
+                0
+            };
+            return Err(if count == 1 {
+                "Spendable balance is below current ticket price".to_string()
+            } else {
+                format!(
+                    "Insufficient spendable balance for {count} tickets ({} DCR needed, {} DCR available — max {max_aff})",
+                    total.format_short(),
+                    self.snapshot.balances.spendable.format_short()
+                )
+            });
+        }
+        self.snapshot.balances.spendable.0 -= total.0;
+        self.snapshot.balances.staked.0 += total.0;
+        for _ in 0..count {
+            self.tx_counter += 1;
+            let short_hash = format!("f{:03x}a2...{:04x}", self.tx_counter, self.tx_counter * 13);
+            self.snapshot.tickets.insert(
+                0,
+                TicketRecord {
+                    short_hash: short_hash.clone(),
+                    full_hash: format!(
+                        "{short_hash}0000000000000000000000000000000000000000000000"
+                    ),
+                    status: TicketStatus::Immature,
+                    purchase_price: price,
+                    vsp_host: self.snapshot.staking.active_vsp_host.clone(),
+                    fee_paid: true,
+                    age: "Just now".to_string(),
+                },
+            );
+            self.snapshot.transactions.insert(
+                0,
+                TxRecord {
+                    txid: format!("{short_hash}0000000000000000000000000000000000000000000000"),
+                    short_txid: short_hash.clone(),
+                    kind: TxKind::TicketPurchase,
+                    amount: Atoms(-price.0),
+                    fee: Atoms(32_000),
+                    timestamp: "Just now".to_string(),
+                    account: if self.snapshot.mix.enabled {
+                        "Mixed".to_string()
+                    } else {
+                        "default".to_string()
+                    },
+                    confirmations: 0,
+                    block_height: None,
+                    address: String::new(),
+                    counterparty: format!("VSP: {}", self.snapshot.staking.active_vsp_host),
+                },
+            );
+        }
+        if count == 1 {
+            Ok(format!(
+                "Ticket purchased for {} DCR via {}",
+                price.format_short(),
+                self.snapshot.staking.active_vsp_host
+            ))
+        } else {
+            Ok(format!(
+                "Purchased {count} tickets for {} DCR via {}",
+                total.format_short(),
+                self.snapshot.staking.active_vsp_host
+            ))
+        }
     }
 
     /// Casts a vote across all eligible tickets for the selected Politeia proposal.
@@ -1496,6 +1600,24 @@ impl MockWalletEngine {
         }
     }
 
+    /// Removes a tracked `dcrtime` entry by SHA-256 digest in Demo Mode.
+    ///
+    /// # Errors
+    /// Returns an error if the digest is not found in the ledger.
+    pub fn delete_timestamp(&mut self, digest: &str) -> Result<String, String> {
+        let needle = digest.trim();
+        let Some(pos) = self
+            .snapshot
+            .timestamps
+            .iter()
+            .position(|r| r.digest.eq_ignore_ascii_case(needle))
+        else {
+            return Err("Timestamp entry not found in ledger".to_string());
+        };
+        let removed = self.snapshot.timestamps.remove(pos);
+        Ok(format!("Removed \"{}\" from timestamp list", removed.label))
+    }
+
     /// Exports a `dcrtime` JSON proof file to the system temp directory in Demo Mode.
     ///
     /// # Errors
@@ -1595,8 +1717,21 @@ mod tests {
     fn mock_buy_ticket_and_tor_switch() {
         let mut engine = MockWalletEngine::new();
         let before_tickets = engine.snapshot().tickets.len();
+        let preview = engine.preview_buy_tickets(3).unwrap();
+        assert_eq!(preview.count, 3);
+        assert_eq!(preview.total_ticket_cost.0, preview.ticket_price.0 * 3);
+        assert!(preview.max_affordable >= 3);
+
+        let multi_msg = engine.buy_tickets_now(3).unwrap();
+        assert!(multi_msg.contains("3 tickets"));
+        assert_eq!(engine.snapshot().tickets.len(), before_tickets + 3);
+
         engine.buy_ticket_now().unwrap();
-        assert_eq!(engine.snapshot().tickets.len(), before_tickets + 1);
+        assert_eq!(engine.snapshot().tickets.len(), before_tickets + 4);
+
+        assert!(engine.buy_tickets_now(0).is_err());
+        assert!(engine.buy_tickets_now(MAX_MANUAL_TICKET_COUNT + 1).is_err());
+        assert!(engine.buy_tickets_now(50).is_err());
 
         let tor_msg = engine.set_tor_mode(TorMode::BuiltInArti);
         assert!(tor_msg.contains("Arti"));
@@ -1683,6 +1818,12 @@ mod tests {
         assert_eq!(offline.status, TimestampStatus::UnverifiedAnchor);
         assert!(offline.merkle_verified);
         assert!(offline.status_detail.contains("not verified on-chain"));
+
+        // Deleting a tracked timestamp removes it from the ledger.
+        let del_msg = engine.delete_timestamp(&digest).expect("delete timestamp");
+        assert!(del_msg.contains("Removed"));
+        assert_eq!(engine.snapshot().timestamps.len(), 3);
+        assert!(engine.delete_timestamp(&digest).is_err());
     }
 
     #[test]

@@ -11,6 +11,7 @@ import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, KpiCard, Fi
 export component StakingView inherits ScrollView {
     in-out property <bool> auto-staking-enabled: true;
     in-out property <string> liquid-reserve-input: "500.00";
+    in-out property <string> buy-ticket-count: "1";
     in property <string> vsp-badge-label: "Auto-VSP · 1.5% fee · 99.98% uptime";
     in property <string> live-tickets-label: "14";
     in property <string> staked-locked-label: "3,140.00 DCR locked";
@@ -27,7 +28,8 @@ export component StakingView inherits ScrollView {
 
     callback toggle-auto-staking();
     callback apply-liquid-reserve(string);
-    callback buy-ticket-now();
+    callback preview-buy-tickets(string);
+    callback step-buy-ticket-count(int);
     callback sync-vsps();
     callback select-vsp(int);
     callback enable-auto-vsp();
@@ -106,13 +108,6 @@ export component StakingView inherits ScrollView {
                                     }
                                 }
                             }
-
-                            KobanButton {
-                                label: "Buy Ticket Now";
-                                variant: 0;
-                                compact: true;
-                                clicked => { root.buy-ticket-now(); }
-                            }
                         }
                     }
                 }
@@ -166,6 +161,66 @@ export component StakingView inherits ScrollView {
                             }
                         }
                         Text { text: "Keep this amount spendable; stake the rest"; color: Theme.text-muted; font-size: 11px; }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                HorizontalLayout {
+                    spacing: 24px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        alignment: center;
+                        Text { text: "Manual Ticket Purchase"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
+                        Text {
+                            text: "Choose how many PoS tickets to purchase immediately and review details before broadcasting.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text { text: "Tickets to Buy"; color: Theme.text-secondary; font-size: 11px; font-weight: 600; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            KobanButton {
+                                width: 34px;
+                                y: 2px;
+                                label: "−";
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.step-buy-ticket-count(-1); }
+                            }
+                            KobanInput {
+                                width: 72px;
+                                height: 36px;
+                                monospace: true;
+                                text <=> root.buy-ticket-count;
+                                placeholder: "1";
+                                accepted(v) => { root.preview-buy-tickets(v); }
+                            }
+                            KobanButton {
+                                width: 34px;
+                                y: 2px;
+                                label: "+";
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.step-buy-ticket-count(1); }
+                            }
+                            KobanButton {
+                                y: 2px;
+                                label: "Buy Tickets";
+                                variant: 0;
+                                compact: true;
+                                clicked => { root.preview-buy-tickets(root.buy-ticket-count); }
+                            }
+                        }
+                        Text { text: "Opens confirmation screen before spending"; color: Theme.text-muted; font-size: 11px; }
                     }
                 }
             }

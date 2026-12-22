@@ -81,13 +81,13 @@ use crate::settings::AppSettings;
 
 use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
-    GovernanceProposal, MixEpochStage, MixStatus, NetworkPrivacyConfig, OpReturnInputMode,
-    ProposalStatus, SendPreview, StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode,
-    TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind,
-    TxRecord, UtxoConsolidationMode, VoteChoice, VspOption, WalletSnapshot, build_op_return_script,
-    decode_printable_op_return_utf8, encode_hex_lower, extract_op_return_payload,
-    format_transactions_csv, format_with_commas, parse_decred_uri,
-    resolve_op_return_payload_with_mode, resolve_send_amount,
+    GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MixEpochStage, MixStatus, NetworkPrivacyConfig,
+    OpReturnInputMode, ProposalStatus, SendPreview, StakingConfig, StakingRewardSeries,
+    SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord,
+    TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord, UtxoConsolidationMode, VoteChoice,
+    VspOption, WalletSnapshot, build_op_return_script, decode_printable_op_return_utf8,
+    encode_hex_lower, extract_op_return_payload, format_transactions_csv, format_with_commas,
+    parse_decred_uri, resolve_op_return_payload_with_mode, resolve_send_amount,
 };
 use crate::wallets::{
     BIRTHDAY_HEIGHT_SAFETY_BLOCKS, NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday,
@@ -1724,16 +1724,116 @@ impl PurseSession {
         ))
     }
 
-    /// Purchases a single staking ticket immediately via `Wallet::purchase_tickets`.
+    /// Builds a confirmation preview for purchasing `count` staking tickets at
+    /// the current network ticket price.
     ///
     /// # Errors
-    /// Returns an error if locked, watch-only, offline, or balance is below ticket price.
-    pub fn buy_ticket_now(&mut self) -> Result<String, String> {
+    /// Returns an error if locked, watch-only, offline, `count` is out of range,
+    /// or the current ticket price is not yet available.
+    pub fn preview_buy_tickets(&self, count: u32) -> Result<TicketPurchasePreview, String> {
         if self.wallet.watching_only() {
             return Err("Watch-only wallets cannot purchase tickets".to_string());
         }
         if self.wallet.locked() {
             return Err("Unlock wallet before purchasing tickets".to_string());
+        }
+        if count == 0 {
+            return Err("Ticket count must be at least 1".to_string());
+        }
+        if count > MAX_MANUAL_TICKET_COUNT {
+            return Err(format!(
+                "Maximum {MAX_MANUAL_TICKET_COUNT} tickets per manual purchase"
+            ));
+        }
+        let _backend = self.wallet.network_backend().map_err(|_| {
+            "Wallet must be synced to the network before purchasing tickets".to_string()
+        })?;
+        let stake_info = self.wallet.stake_info().unwrap_or_default();
+        let ticket_price = if stake_info.sdiff.0 > 0 {
+            Atoms(stake_info.sdiff.0)
+        } else {
+            self.wallet
+                .next_stake_difficulty()
+                .map(|a| Atoms(a.0))
+                .unwrap_or(Atoms::ZERO)
+        };
+        if ticket_price.0 <= 0 {
+            return Err(
+                "Current ticket price is unavailable — wait for sync to finish".to_string(),
+            );
+        }
+        let total_ticket_cost = Atoms(
+            ticket_price
+                .0
+                .checked_mul(i64::from(count))
+                .ok_or_else(|| "Total ticket cost overflows range".to_string())?,
+        );
+        let (source_account, source_account_name) = self.default_staking_account();
+        let available_balance = self
+            .wallet
+            .account_balances(1)
+            .ok()
+            .and_then(|bals| bals.into_iter().find(|b| b.account == source_account))
+            .map(|b| Atoms(b.spendable.0.max(0)))
+            .unwrap_or(Atoms::ZERO);
+        let max_affordable = u32::try_from(available_balance.0 / ticket_price.0)
+            .unwrap_or(MAX_MANUAL_TICKET_COUNT)
+            .min(MAX_MANUAL_TICKET_COUNT);
+        let vsp_label = match &self.active_vsp {
+            Some(v) => format!("{} ({:.1}% fee)", v.host, v.fee_percent),
+            None => {
+                if let Some(ref url) = self.entry.preferred_vsp_url {
+                    url.trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .trim_end_matches('/')
+                        .to_string()
+                } else if self.entry.network == NetworkKind::Simnet {
+                    "Solo (Simnet)".to_string()
+                } else {
+                    "Auto-VSP (selected on purchase)".to_string()
+                }
+            }
+        };
+        Ok(TicketPurchasePreview {
+            count,
+            ticket_price,
+            total_ticket_cost,
+            source_account,
+            source_account_name,
+            available_balance,
+            max_affordable,
+            vsp_label,
+            mixing_enabled: self.auto_mix_enabled,
+        })
+    }
+
+    /// Purchases a single staking ticket immediately via `Wallet::purchase_tickets`.
+    ///
+    /// # Errors
+    /// Returns an error if locked, watch-only, offline, or balance is below ticket price.
+    pub fn buy_ticket_now(&mut self) -> Result<String, String> {
+        self.buy_tickets_now(1)
+    }
+
+    /// Purchases `count` staking tickets immediately via `Wallet::purchase_tickets`.
+    ///
+    /// # Errors
+    /// Returns an error if locked, watch-only, offline, `count` is invalid, or
+    /// balance is insufficient.
+    pub fn buy_tickets_now(&mut self, count: u32) -> Result<String, String> {
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets cannot purchase tickets".to_string());
+        }
+        if self.wallet.locked() {
+            return Err("Unlock wallet before purchasing tickets".to_string());
+        }
+        if count == 0 {
+            return Err("Ticket count must be at least 1".to_string());
+        }
+        if count > MAX_MANUAL_TICKET_COUNT {
+            return Err(format!(
+                "Maximum {MAX_MANUAL_TICKET_COUNT} tickets per manual purchase"
+            ));
         }
         if self.active_vsp_client.is_none() && self.entry.network != NetworkKind::Simnet {
             let _ = self.sync_vsps();
@@ -1744,7 +1844,7 @@ impl PurseSession {
             "Wallet must be synced to the network before purchasing tickets".to_string()
         })?;
         let mut req = PurchaseTicketsRequest {
-            count: 1,
+            count: i64::from(count),
             source_account,
             voting_account: 0,
             change_account,
@@ -1764,12 +1864,27 @@ impl PurseSession {
             .purchase_tickets(&ctx, &*backend, &mut req)
             .map_err(|err| format!("Ticket purchase failed: {err}"))?;
         self.invalidate_snapshot();
+        let bought = resp.ticket_hashes.len();
+        if bought == 0 {
+            return Err("No tickets were purchased".to_string());
+        }
         let hash_preview = resp
             .ticket_hashes
             .first()
             .map(|h| truncate_middle(&h.to_string(), 8, 6))
             .unwrap_or_else(|| "pending".to_string());
-        Ok(format!("Purchased ticket {hash_preview}"))
+        let requested = count as usize;
+        if bought == 1 && requested == 1 {
+            Ok(format!("Purchased ticket {hash_preview}"))
+        } else if bought < requested {
+            Ok(format!(
+                "Purchased {bought} of {requested} requested tickets (limited by available UTXOs; first: {hash_preview})"
+            ))
+        } else {
+            Ok(format!(
+                "Purchased {bought} tickets (first: {hash_preview})"
+            ))
+        }
     }
 
     fn start_ticket_buyer(&mut self) -> Result<(), String> {
@@ -4256,6 +4371,32 @@ impl PurseSession {
             "Checked {} timestamp(s) · {anchored} anchored · {pending} pending",
             reports.len()
         ))
+    }
+
+    /// Removes a tracked `dcrtime` entry by SHA-256 digest and persists `timestamps.json`.
+    ///
+    /// This only removes the item from the wallet's local ledger; any anchor already
+    /// recorded on the Decred blockchain remains intact and verifiable.
+    ///
+    /// # Errors
+    /// Returns an error if the digest is not present in this wallet's ledger or if
+    /// persisting `timestamps.json` fails.
+    pub fn delete_timestamp(&mut self, digest: &str) -> Result<String, String> {
+        let needle = digest.trim();
+        let Some(pos) = self
+            .timestamps
+            .iter()
+            .position(|r| r.digest.eq_ignore_ascii_case(needle))
+        else {
+            return Err("Timestamp entry not found in ledger".to_string());
+        };
+        let removed = self.timestamps.remove(pos);
+        if let Err(err) = self.save_timestamps() {
+            self.timestamps.insert(pos, removed);
+            return Err(err);
+        }
+        self.invalidate_snapshot();
+        Ok(format!("Removed \"{}\" from timestamp list", removed.label))
     }
 
     /// Computes a local file's SHA-256 (or validates a 64-char hex digest) and
@@ -7170,6 +7311,50 @@ mod tests {
             Some(&placeholder_pkh[..]),
             "placeholder all-zero P2PKH must be replaced by derived change script"
         );
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_timestamp_removes_entry_and_persists_ledger() {
+        let (dir, mut session, _backend, _mixed_acct, _unmixed_acct) =
+            setup_consolidation_test_wallet("delete-timestamp");
+        let d1 = "a".repeat(64);
+        let d2 = "b".repeat(64);
+        let make_rec = |label: &str, digest: &str| TimestampRecord {
+            label: label.to_string(),
+            digest: digest.to_string(),
+            short_digest: short_hex_id(digest),
+            file_size_label: "1.0 KiB".to_string(),
+            status: TimestampStatus::PendingAnchor,
+            status_detail: "Queued".to_string(),
+            server_timestamp_label: "2026-12-22 00:00 UTC".to_string(),
+            chain_timestamp_label: "Pending".to_string(),
+            txid: String::new(),
+            short_txid: String::new(),
+            merkle_root: String::new(),
+            merkle_verified: false,
+            num_leaves: 0,
+            server_host: "time.decred.org:49152".to_string(),
+            proof_json: String::new(),
+        };
+        session
+            .apply_timestamp_record(make_rec("first.pdf", &d1))
+            .unwrap();
+        session
+            .apply_timestamp_record(make_rec("second.pdf", &d2))
+            .unwrap();
+        assert_eq!(session.tracked_timestamp_digests().len(), 2);
+
+        let msg = session.delete_timestamp(&d1).expect("delete first.pdf");
+        assert!(msg.contains("first.pdf"));
+        assert_eq!(session.tracked_timestamp_digests(), vec![d2.clone()]);
+        assert!(session.delete_timestamp(&d1).is_err());
+
+        let reloaded = PurseSession::load_timestamps(&session.entry().dir_path);
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].digest, d2);
 
         drop(session);
         let _ = fs::remove_dir_all(&dir);

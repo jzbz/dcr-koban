@@ -16,6 +16,7 @@ export component LauncherView inherits ScrollView {
     in property <[SeedWordItem]> seed-col-1;
     in property <[SeedWordItem]> seed-col-2;
     in property <[SeedWordItem]> seed-col-3;
+    in property <string> seed-birthday: "";
     in property <int> verify-idx-1: 4;
     in property <int> verify-idx-2: 19;
     in property <string> status-error: "";
@@ -23,6 +24,7 @@ export component LauncherView inherits ScrollView {
 
     callback open-wallet(int);
     callback open-demo();
+    callback copy-generated-seed();
     callback regenerate-seed();
     callback set-seed-format(int);
     /// (name, network_code, word1, word2, bip39_pass, bip39_pass_confirm, pass, confirm_pass)
@@ -309,6 +311,12 @@ export component LauncherView inherits ScrollView {
                                     HorizontalLayout {
                                         spacing: 8px;
                                         KobanButton {
+                                            label: "Copy Seed";
+                                            variant: 1;
+                                            compact: true;
+                                            clicked => { root.copy-generated-seed(); }
+                                        }
+                                        KobanButton {
                                             label: root.show-create-advanced ? "Advanced ▴" : "Advanced ▾";
                                             variant: 2;
                                             compact: true;
@@ -430,6 +438,26 @@ export component LauncherView inherits ScrollView {
                                                 }
                                             }
                                         }
+                                    }
+                                }
+
+                                if root.seed-birthday != "" : Rectangle { height: 1px; background: Theme.border-subtle; }
+                                if root.seed-birthday != "" : HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 10px;
+                                    Text {
+                                        text: "Wallet Birthday: " + root.seed-birthday + " (UTC)";
+                                        color: Theme.text-secondary;
+                                        font-family: Theme.font-mono;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: "Included when copying · speeds up future SPV restore";
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
                                     }
                                 }
                             }

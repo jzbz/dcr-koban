@@ -199,6 +199,18 @@ export component MainWindow inherits Window {
     in property <string> confirm-send-account: "";
     in property <string> confirm-send-op-return: "";
     in property <string> confirm-send-op-return-text: "";
+    in-out property <bool> show-ticket-confirm: false;
+    in-out property <string> confirm-ticket-count-input: "1";
+    in property <int> confirm-ticket-count: 1;
+    in property <string> confirm-ticket-price: "";
+    in property <string> confirm-ticket-total: "";
+    in property <string> confirm-ticket-account: "";
+    in property <string> confirm-ticket-available: "";
+    in property <string> confirm-ticket-vsp: "";
+    in property <int> confirm-ticket-max: 0;
+    in property <string> confirm-ticket-error: "";
+    in property <bool> confirm-ticket-valid: false;
+    in property <bool> confirm-ticket-mixing: false;
     in-out property <string> send-recipient-input: "";
     in-out property <string> send-amount-input: "";
     in-out property <string> send-op-return-input: "";
@@ -214,6 +226,7 @@ export component MainWindow inherits Window {
     in property <[SeedWordItem]> seed-col-1;
     in property <[SeedWordItem]> seed-col-2;
     in property <[SeedWordItem]> seed-col-3;
+    in property <string> seed-birthday: "";
     in property <int> verify-idx-1: 4;
     in property <int> verify-idx-2: 19;
     in property <string> launcher-error: "";
@@ -287,6 +300,7 @@ export component MainWindow inherits Window {
     // Staking
     in-out property <bool> auto-staking-enabled: false;
     in-out property <string> liquid-reserve-input: "500.00";
+    in-out property <string> buy-ticket-count: "1";
     in property <string> liquid-reserve-label: "500.00 DCR";
     in property <string> vsp-badge-label: "Auto-VSP";
     in property <bool> auto-vsp: true;
@@ -349,6 +363,7 @@ export component MainWindow inherits Window {
     // Launcher callbacks
     callback open-wallet(int);
     callback open-demo();
+    callback copy-generated-seed();
     callback regenerate-seed();
     callback set-seed-format(int);
     callback create-wallet(string, int, string, string, string, string, string, string);
@@ -377,7 +392,12 @@ export component MainWindow inherits Window {
     callback abandon-tx(string);
     callback toggle-auto-staking();
     callback apply-liquid-reserve(string);
-    callback buy-ticket-now();
+    callback preview-buy-tickets(string);
+    callback step-buy-ticket-count(int);
+    callback update-ticket-confirm-count(string);
+    callback step-ticket-confirm-count(int);
+    callback set-max-ticket-confirm();
+    callback confirm-buy-tickets();
     callback sync-vsps();
     callback select-vsp(int);
     callback enable-auto-vsp();
@@ -399,6 +419,7 @@ export component MainWindow inherits Window {
     callback submit-verify(string);
     callback refresh-timestamps();
     callback export-timestamp-proof(string, string);
+    callback delete-timestamp(string);
     callback run-verified-backup();
     callback validate-address(string);
     callback sign-message(string, string);
@@ -451,7 +472,13 @@ export component MainWindow inherits Window {
     }
 
     changed show-send-confirm => {
-        if !self.show-send-confirm && !self.show-command-palette && !self.show-unlock-modal {
+        if !self.show-send-confirm && !self.show-ticket-confirm && !self.show-command-palette && !self.show-unlock-modal {
+            key-scope.focus();
+        }
+    }
+
+    changed show-ticket-confirm => {
+        if !self.show-ticket-confirm && !self.show-send-confirm && !self.show-command-palette && !self.show-unlock-modal {
             key-scope.focus();
         }
     }
@@ -572,6 +599,11 @@ export component MainWindow inherits Window {
                     self.focus();
                     return accept;
                 }
+                if root.show-ticket-confirm {
+                    root.show-ticket-confirm = false;
+                    self.focus();
+                    return accept;
+                }
                 if root.show-unlock-modal {
                     root.unlock-pass-input = "";
                     root.show-unlock-modal = false;
@@ -599,6 +631,7 @@ export component MainWindow inherits Window {
 
             if !root.show-launcher
                 && !root.show-send-confirm
+                && !root.show-ticket-confirm
                 && !root.show-unlock-modal
                 && (event.modifiers.control || event.modifiers.meta)
                 && !event.modifiers.alt
@@ -717,12 +750,14 @@ export component MainWindow inherits Window {
         seed-col-1: root.seed-col-1;
         seed-col-2: root.seed-col-2;
         seed-col-3: root.seed-col-3;
+        seed-birthday: root.seed-birthday;
         verify-idx-1: root.verify-idx-1;
         verify-idx-2: root.verify-idx-2;
         status-error: root.launcher-error;
         has-active-wallet: root.has-active-wallet;
         open-wallet(i) => { root.open-wallet(i); }
         open-demo => { root.open-demo(); }
+        copy-generated-seed => { root.copy-generated-seed(); }
         regenerate-seed => { root.regenerate-seed(); }
         set-seed-format(f) => { root.set-seed-format(f); }
         create-wallet(n, net, w1, w2, bp1, bp2, p1, p2) => { root.create-wallet(n, net, w1, w2, bp1, bp2, p1, p2); }
@@ -1293,7 +1328,6 @@ export component MainWindow inherits Window {
                             root.tx-sub-mode = m;
                             root.active-route = 1;
                         }
-                        buy-ticket-now => { root.buy-ticket-now(); }
                     }
                 }
 
@@ -1376,6 +1410,7 @@ export component MainWindow inherits Window {
                         height: parent.height;
                         auto-staking-enabled <=> root.auto-staking-enabled;
                         liquid-reserve-input <=> root.liquid-reserve-input;
+                        buy-ticket-count <=> root.buy-ticket-count;
                         vsp-badge-label: root.vsp-badge-label;
                         live-tickets-label: root.live-tickets-label;
                         staked-locked-label: root.staked-locked-label;
@@ -1391,7 +1426,8 @@ export component MainWindow inherits Window {
                         tickets: root.tickets;
                         toggle-auto-staking => { root.toggle-auto-staking(); }
                         apply-liquid-reserve(v) => { root.apply-liquid-reserve(v); }
-                        buy-ticket-now => { root.buy-ticket-now(); }
+                        preview-buy-tickets(c) => { root.preview-buy-tickets(c); }
+                        step-buy-ticket-count(d) => { root.step-buy-ticket-count(d); }
                         sync-vsps => { root.sync-vsps(); }
                         select-vsp(i) => { root.select-vsp(i); }
                         enable-auto-vsp => { root.enable-auto-vsp(); }
@@ -1454,6 +1490,7 @@ export component MainWindow inherits Window {
                         submit-verify(v) => { root.submit-verify(v); }
                         refresh-timestamps => { root.refresh-timestamps(); }
                         export-timestamp-proof(d, j) => { root.export-timestamp-proof(d, j); }
+                        delete-timestamp(d) => { root.delete-timestamp(d); }
                         open-in-explorer(txid) => { root.open-in-explorer(txid); }
                         copy-text(t, m) => { root.copy-text(t, m); }
                     }
@@ -1614,6 +1651,230 @@ export component MainWindow inherits Window {
                         clicked => {
                             root.show-send-confirm = false;
                             root.confirm-send();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // GLASSY CONFIRM TICKET PURCHASE MODAL (smooth fade + gentle lift)
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.bg-scrim;
+        opacity: show-ticket-confirm ? 1.0 : 0.0;
+        visible: root.show-ticket-confirm || self.opacity > 0.01;
+        animate opacity { duration: 200ms; easing: ease-in-out; }
+
+        TouchArea {
+            clicked => { root.show-ticket-confirm = false; }
+        }
+
+        KobanCard {
+            width: 492px;
+            height: max(360px, self.preferred-height);
+            x: (parent.width - self.width) / 2;
+            y: show-ticket-confirm
+                ? (parent.height - self.height) / 2
+                : (parent.height - self.height) / 2 + 12px;
+            gold-accent: true;
+            animate y { duration: 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 3px;
+                    Text {
+                        text: "Confirm Ticket Purchase";
+                        color: Theme.text-primary;
+                        font-size: 18px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "Review ticket count, total cost, and VSP before signing and broadcasting.";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // Interactive Ticket Quantity Selector
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+                        Text {
+                            text: "Number of Tickets";
+                            color: Theme.text-primary;
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: root.hide-balances
+                                ? "Balance hidden"
+                                : (root.confirm-ticket-max > 0
+                                    ? ("Up to " + root.confirm-ticket-max + " affordable now")
+                                    : "Insufficient spendable balance");
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+
+                        KobanButton {
+                            width: 34px;
+                            y: 2px;
+                            label: "−";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.step-ticket-confirm-count(-1); }
+                        }
+                        KobanInput {
+                            width: 68px;
+                            height: 36px;
+                            monospace: true;
+                            text <=> root.confirm-ticket-count-input;
+                            placeholder: "1";
+                            edited(v) => { root.update-ticket-confirm-count(v); }
+                            accepted(v) => {
+                                root.update-ticket-confirm-count(v);
+                                if root.confirm-ticket-valid {
+                                    root.show-ticket-confirm = false;
+                                    root.confirm-buy-tickets();
+                                }
+                            }
+                        }
+                        KobanButton {
+                            width: 34px;
+                            y: 2px;
+                            label: "+";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.step-ticket-confirm-count(1); }
+                        }
+                        if root.confirm-ticket-max > 1 : KobanButton {
+                            y: 2px;
+                            label: root.hide-balances ? "Max" : ("Max (" + root.confirm-ticket-max + ")");
+                            variant: 2;
+                            compact: true;
+                            clicked => { root.set-max-ticket-confirm(); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Tickets"; color: Theme.text-muted; font-size: 12px; }
+                            Text {
+                                text: root.confirm-ticket-count <= 0
+                                    ? "—"
+                                    : (root.confirm-ticket-count == 1 ? "1 ticket" : (root.confirm-ticket-count + " tickets"));
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Ticket Price"; color: Theme.text-muted; font-size: 12px; }
+                            Text { text: root.confirm-ticket-price; color: Theme.text-secondary; font-size: 12px; }
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Estimated Total"; color: Theme.text-muted; font-size: 12px; }
+                            Text { text: root.confirm-ticket-total; color: Theme.accent-gold; font-size: 14px; font-weight: 700; }
+                        }
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Source Account"; color: Theme.text-muted; font-size: 12px; }
+                            Text { text: root.confirm-ticket-account; color: Theme.accent-mint; font-size: 12px; font-weight: 600; }
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Available Spendable"; color: Theme.text-muted; font-size: 12px; }
+                            Text {
+                                text: root.hide-balances ? "•••• DCR" : root.confirm-ticket-available;
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Voting Service Provider"; color: Theme.text-muted; font-size: 12px; }
+                            Text { text: root.confirm-ticket-vsp; color: Theme.text-primary; font-size: 12px; overflow: elide; }
+                        }
+                        if root.confirm-ticket-mixing : HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Privacy Routing"; color: Theme.text-muted; font-size: 12px; }
+                            Text { text: "StakeShuffle mixed funds"; color: Theme.accent-mint; font-size: 12px; font-weight: 600; }
+                        }
+                    }
+                }
+
+                if root.confirm-ticket-error != "" : Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.accent-danger-soft;
+                    border-width: 1px;
+                    border-color: Theme.accent-danger;
+                    HorizontalLayout {
+                        padding: 10px;
+                        Text {
+                            text: root.confirm-ticket-error;
+                            color: Theme.accent-danger;
+                            font-size: 12px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Plus standard mining and VSP fees. Ticket funds lock until voted (~28 days avg) or expired (~142 days max).";
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    KobanButton {
+                        label: "Cancel";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.show-ticket-confirm = false; }
+                    }
+                    KobanButton {
+                        label: root.confirm-ticket-count <= 1
+                            ? "Confirm & Buy 1 Ticket"
+                            : ("Confirm & Buy " + root.confirm-ticket-count + " Tickets");
+                        variant: 0;
+                        compact: true;
+                        enabled: root.confirm-ticket-valid;
+                        clicked => {
+                            root.show-ticket-confirm = false;
+                            root.confirm-buy-tickets();
                         }
                     }
                 }

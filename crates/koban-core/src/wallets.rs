@@ -8,6 +8,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dcroxide_chaincfg::{Params, mainnet_params, simnet_params, testnet3_params};
 use koban_hw::HardwareNetwork;
@@ -17,9 +18,10 @@ use purse_seed::walletseed::{
 };
 use purse_seed::{SecretBytes, SeedErrorExt};
 use purse_store::STORE_FILE_NAME;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::bip39::{SeedFormat, entropy_to_bip39_words, validate_and_derive_bip39_seed};
+use crate::types::format_utc_iso_date;
 
 /// Safety lookback subtracted from user-entered birthday block heights (~24h at
 /// Decred's 5-minute block interval) so slightly earlier transactions are never
@@ -173,6 +175,8 @@ pub struct GeneratedSeed {
     pub words: Vec<String>,
     /// Two 1-based word indices selected for quick backup verification.
     pub verify_indices: (usize, usize),
+    /// UTC calendar birthday (`YYYY-MM-DD`) stamped when this seed was generated.
+    pub birthday_date: String,
 }
 
 impl GeneratedSeed {
@@ -214,13 +218,26 @@ impl GeneratedSeed {
                 (mnemonic, words, (idx1, idx2))
             }
         };
+        let birthday_date = current_utc_date();
         Ok(Self {
             format,
             bytes,
             mnemonic,
             words,
             verify_indices,
+            birthday_date,
         })
+    }
+
+    /// Formats this generated seed and its UTC wallet birthday into a 3-column
+    /// vertical-reading plain-text backup matching the on-screen display.
+    #[must_use]
+    pub fn format_clipboard_backup(&self) -> Zeroizing<String> {
+        Zeroizing::new(format_seed_clipboard_backup(
+            self.format,
+            &self.words,
+            &self.birthday_date,
+        ))
     }
 
     /// Derives the final master seed bytes passed to `dcr-purse` for wallet
@@ -282,9 +299,205 @@ pub fn decode_seed_input(input: &str) -> Result<SecretBytes, String> {
     })
 }
 
+/// Returns today's UTC calendar date formatted as `YYYY-MM-DD`.
+#[must_use]
+pub fn current_utc_date() -> String {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_utc_iso_date(now_secs)
+}
+
+/// Formats a recovery seed and its UTC wallet birthday into a clean 3-column
+/// vertical-reading plain-text layout matching the wallet creation screen
+/// (`01..08 | 09..16 | 17..24` for 24-word BIP-39, `01..11 | 12..22 | 23..33`
+/// for 33-word Decred PGP).
+#[must_use]
+pub fn format_seed_clipboard_backup(
+    format: SeedFormat,
+    words: &[String],
+    birthday_date: &str,
+) -> String {
+    let format_label = match format {
+        SeedFormat::Bip39Words24 => "24-Word BIP-39",
+        SeedFormat::PgpWords33 => "33-Word Decred PGP",
+    };
+    let mut out = String::new();
+    out.push_str(&format!("Decred Koban Recovery Seed ({format_label})\n"));
+    let bday = birthday_date.trim();
+    if !bday.is_empty() && bday != "—" {
+        out.push_str(&format!("Wallet Birthday: {bday}\n"));
+    }
+    if words.is_empty() {
+        return out;
+    }
+    out.push('\n');
+
+    let per_col = words.len().div_ceil(3);
+    let max_word_len = words.iter().map(String::len).max().unwrap_or(8);
+    // Cell width = "01. " (4) + max_word_len + 3-space gutter between columns.
+    let col_stride = 4 + max_word_len + 3;
+
+    for row in 0..per_col {
+        let mut line = String::new();
+        for col in 0..3 {
+            let idx = col * per_col + row;
+            if idx >= words.len() {
+                continue;
+            }
+            let cell = format!("{:02}. {}", idx + 1, words[idx]);
+            let is_last_in_row = col == 2 || ((col + 1) * per_col + row) >= words.len();
+            line.push_str(&cell);
+            if !is_last_in_row {
+                let pad = col_stride.saturating_sub(cell.len()).max(2);
+                for _ in 0..pad {
+                    line.push(' ');
+                }
+            }
+        }
+        out.push_str(&line);
+        if row + 1 < per_col {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Attempts to parse a formatted numbered recovery seed backup (including the
+/// 3-column layout produced by [`format_seed_clipboard_backup`], whether
+/// newlines were preserved, collapsed to spaces, or stripped by a single-line
+/// input field).
+///
+/// Returns `Some((canonical_space_separated_phrase, optional_birthday_str))`
+/// when numbered words form a complete `1..=N` set (`N ∈ {12, 15, 18, 21, 24, 33}`).
+#[must_use]
+pub fn parse_formatted_seed_backup(input: &str) -> Option<(String, Option<String>)> {
+    let bytes = input.as_bytes();
+    let (birthday, bday_range) = extract_backup_birthday_with_range(input);
+
+    let mut pairs: Vec<(usize, &str)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if let Some((b_start, b_end)) = bday_range
+            && pos >= b_start
+            && pos < b_end
+        {
+            pos = b_end;
+            continue;
+        }
+        if !bytes[pos].is_ascii_digit() {
+            pos += 1;
+            continue;
+        }
+        let at_bday_end = bday_range.is_some_and(|(_, b_end)| pos == b_end);
+        if !at_bday_end && pos > 0 && (bytes[pos - 1].is_ascii_digit() || bytes[pos - 1] == b'-') {
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            continue;
+        }
+        let d_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let d_end = pos;
+        if d_end - d_start == 0 || d_end - d_start > 2 {
+            continue;
+        }
+        if pos >= bytes.len() || !matches!(bytes[pos], b'.' | b')' | b':') {
+            continue;
+        }
+        let Ok(idx) = input[d_start..d_end].parse::<usize>() else {
+            continue;
+        };
+        if !(1..=33).contains(&idx) {
+            continue;
+        }
+        pos += 1; // skip '.', ')', or ':'
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let w_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+            pos += 1;
+        }
+        let w_end = pos;
+        if w_end - w_start < 2 {
+            continue;
+        }
+        pairs.push((idx, &input[w_start..w_end]));
+    }
+
+    let n = pairs.len();
+    if !matches!(n, 12 | 15 | 18 | 21 | 24 | 33) {
+        return None;
+    }
+    let mut ordered: Vec<Option<&str>> = vec![None; n];
+    for (idx, word) in pairs {
+        if idx == 0 || idx > n || ordered[idx - 1].is_some() {
+            return None;
+        }
+        ordered[idx - 1] = Some(word);
+    }
+    let mut phrase = String::new();
+    for (i, w) in ordered.into_iter().enumerate() {
+        let word = w?;
+        if i > 0 {
+            phrase.push(' ');
+        }
+        phrase.push_str(word);
+    }
+    Some((phrase, birthday))
+}
+
+fn extract_backup_birthday_with_range(input: &str) -> (Option<String>, Option<(usize, usize)>) {
+    let lower = input.to_ascii_lowercase();
+    let Some(label_idx) = lower.find("birthday:") else {
+        return (None, None);
+    };
+    let bytes = input.as_bytes();
+    let mut pos = label_idx + "birthday:".len();
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return (None, None);
+    }
+    // Check `YYYY-MM-DD` or `YYYY/MM/DD` (10 ASCII bytes).
+    if pos + 10 <= bytes.len() {
+        let s = &bytes[pos..pos + 10];
+        let sep = s[4];
+        if (sep == b'-' || sep == b'/')
+            && s[7] == sep
+            && s[0..4].iter().all(u8::is_ascii_digit)
+            && s[5..7].iter().all(u8::is_ascii_digit)
+            && s[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return (
+                Some(input[pos..pos + 10].to_string()),
+                Some((pos, pos + 10)),
+            );
+        }
+    }
+    // Fallback: optional '#' followed by block height digits/separators.
+    let start = pos;
+    if bytes[pos] == b'#' {
+        pos += 1;
+    }
+    let digits_start = pos;
+    while pos < bytes.len() && (bytes[pos].is_ascii_digit() || matches!(bytes[pos], b',' | b'_')) {
+        pos += 1;
+    }
+    if pos > digits_start {
+        return (Some(input[start..pos].to_string()), Some((start, pos)));
+    }
+    (None, None)
+}
+
 /// Auto-detects and decodes a restore seed entered as a `12..=24`-word BIP-39
 /// English mnemonic (with optional `bip39_passphrase`), a 33-word Decred PGP
-/// mnemonic, or a raw hex seed.
+/// mnemonic, a formatted 3-column numbered backup, or a raw hex seed.
 ///
 /// Returns `(master_seed_bytes, is_bip39)` where `is_bip39 == true` indicates
 /// the wallet should immediately derive SLIP-0044 (`m/44'/42'/0'`).
@@ -296,16 +509,20 @@ pub fn decode_restore_seed_input(
     input: &str,
     bip39_passphrase: &str,
 ) -> Result<(SecretBytes, bool), String> {
-    let word_count = input.split_whitespace().count();
+    let parsed_backup =
+        parse_formatted_seed_backup(input).map(|(phrase, _)| Zeroizing::new(phrase));
+    let effective = parsed_backup.as_deref().map_or(input, String::as_str);
+
+    let word_count = effective.split_whitespace().count();
     if word_count == 0 {
         return Err("Enter a recovery seed phrase or hex seed".to_string());
     }
     if matches!(word_count, 12 | 15 | 18 | 21 | 24) {
-        match validate_and_derive_bip39_seed(input, bip39_passphrase) {
+        match validate_and_derive_bip39_seed(effective, bip39_passphrase) {
             Ok(seed) => return Ok((seed, true)),
             Err(bip39_err) => {
                 if bip39_passphrase.is_empty()
-                    && let Ok(pgp_seed) = decode_seed_input(input)
+                    && let Ok(pgp_seed) = decode_seed_input(effective)
                 {
                     return Ok((pgp_seed, false));
                 }
@@ -318,7 +535,7 @@ pub fn decode_restore_seed_input(
             "BIP-39 seed passphrases only apply to 12–24 word BIP-39 seeds (33-word PGP and hex seeds do not use a BIP-39 passphrase)".to_string(),
         );
     }
-    decode_seed_input(input).map(|s| (s, false))
+    decode_seed_input(effective).map(|s| (s, false))
 }
 
 /// Parses an optional wallet birthday entered as either a block height (e.g.
@@ -893,6 +1110,72 @@ mod tests {
             decode_restore_seed_input(&pgp.mnemonic, "unexpected-pass").is_err(),
             "PGP seed must reject a BIP-39 passphrase"
         );
+    }
+
+    #[test]
+    fn formatted_3_column_seed_backup_includes_birthday_and_roundtrips() {
+        for format in [SeedFormat::Bip39Words24, SeedFormat::PgpWords33] {
+            let seed = GeneratedSeed::generate_with_format(format).unwrap();
+            let formatted = format_seed_clipboard_backup(format, &seed.words, "2026-12-22");
+            assert!(formatted.contains("Wallet Birthday: 2026-12-22"));
+            let body_lines: Vec<&str> = formatted.lines().skip(3).collect();
+            let expected_rows = if format == SeedFormat::Bip39Words24 {
+                8
+            } else {
+                11
+            };
+            assert_eq!(body_lines.len(), expected_rows);
+            assert!(body_lines[0].starts_with(&format!("01. {}", seed.words[0])));
+            assert!(body_lines[0].contains(&format!(
+                "{:02}. {}",
+                expected_rows + 1,
+                seed.words[expected_rows]
+            )));
+            assert!(body_lines[0].contains(&format!(
+                "{:02}. {}",
+                expected_rows * 2 + 1,
+                seed.words[expected_rows * 2]
+            )));
+            // Columns align vertically across rows.
+            let col2_pos = body_lines[0]
+                .find(&format!("{:02}. ", expected_rows + 1))
+                .unwrap();
+            let col3_pos = body_lines[0]
+                .find(&format!("{:02}. ", expected_rows * 2 + 1))
+                .unwrap();
+            for (r, line) in body_lines.iter().enumerate() {
+                assert_eq!(
+                    line.find(&format!("{:02}. ", expected_rows + 1 + r)),
+                    Some(col2_pos),
+                    "column 2 must align on row {r}: {line}"
+                );
+                assert_eq!(
+                    line.find(&format!("{:02}. ", expected_rows * 2 + 1 + r)),
+                    Some(col3_pos),
+                    "column 3 must align on row {r}: {line}"
+                );
+                assert!(!line.ends_with(' '), "line must not have trailing spaces");
+            }
+
+            // Round-trip: multiline, space-collapsed, and newline-stripped (single-line paste).
+            for variant in [
+                formatted.clone(),
+                formatted.replace('\n', " "),
+                formatted.replace('\n', ""),
+            ] {
+                let (phrase, bday) =
+                    parse_formatted_seed_backup(&variant).expect("parse 3-column backup");
+                assert_eq!(phrase, seed.mnemonic);
+                assert_eq!(bday.as_deref(), Some("2026-12-22"));
+                let (decoded, is_bip39) =
+                    decode_restore_seed_input(&variant, "").expect("decode formatted backup");
+                assert_eq!(is_bip39, format == SeedFormat::Bip39Words24);
+                assert_eq!(
+                    decoded.as_bytes(),
+                    seed.derive_wallet_seed("").unwrap().as_bytes()
+                );
+            }
+        }
     }
 
     #[test]
