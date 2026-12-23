@@ -4922,7 +4922,24 @@ impl PurseSession {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let path = exports_dir.join(format!("koban-history-{now_secs}.csv"));
-        let csv = format_transactions_csv(&self.snapshot().transactions);
+        let (_, tip_height) = self.wallet.main_chain_tip();
+        let acct_names: HashMap<u32, String> = self
+            .wallet
+            .accounts()
+            .map(|ar| {
+                ar.accounts
+                    .into_iter()
+                    .map(|a| {
+                        (
+                            a.properties.account_number,
+                            String::from_utf8_lossy(&a.properties.account_name).into_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let all_txs = self.read_recent_transactions(tip_height, &acct_names, None);
+        let csv = format_transactions_csv(&all_txs);
         fs::write(&path, csv).map_err(|err| format!("Failed to write CSV export: {err}"))?;
         Ok(path)
     }
@@ -5530,7 +5547,7 @@ impl PurseSession {
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "Syncing address...".to_string());
 
-        let transactions = self.read_recent_transactions(tip_height, &acct_names);
+        let transactions = self.read_recent_transactions(tip_height, &acct_names, Some(100));
 
         let block_height = sync
             .block_height
@@ -6068,6 +6085,7 @@ impl PurseSession {
         &self,
         tip_height: i32,
         acct_names: &std::collections::HashMap<u32, String>,
+        limit: Option<usize>,
     ) -> Vec<TxRecord> {
         let mut out = Vec::new();
         let _ = self.wallet.get_transactions(
@@ -6075,6 +6093,11 @@ impl PurseSession {
             Some(BlockIdentifier::from_height(0)),
             |block| {
                 let block_height = block.header.as_ref().map(|h| h.height);
+                let block_timestamp = block
+                    .header
+                    .as_ref()
+                    .map(|h| i64::from(h.timestamp))
+                    .filter(|&t| t > 0);
                 let confirmations = block_height.map_or(0, |h| {
                     let h_i32 = i32::try_from(h).unwrap_or(0);
                     if tip_height >= h_i32 {
@@ -6085,7 +6108,7 @@ impl PurseSession {
                 });
 
                 for tx in block.transactions {
-                    if out.len() >= 100 {
+                    if limit.is_some_and(|max| out.len() >= max) {
                         break;
                     }
                     let total_in: i64 = tx.my_inputs.iter().map(|i| i.previous_amount.0).sum();
@@ -6278,13 +6301,15 @@ impl PurseSession {
                         .unwrap_or_else(|| "default".to_string());
                     let txid = tx.hash.to_string();
                     let short_txid = truncate_middle(&txid, 6, 4);
+                    let tx_timestamp = block_timestamp.unwrap_or(tx.timestamp);
                     out.push(TxRecord {
                         txid,
                         short_txid,
                         kind,
                         amount: display_amount,
                         fee: Atoms(tx.fee.0),
-                        timestamp: format_unix_approx(tx.timestamp),
+                        timestamp: format_unix_approx(tx_timestamp),
+                        timestamp_unix: tx_timestamp,
                         account,
                         confirmations,
                         block_height,
@@ -6292,7 +6317,7 @@ impl PurseSession {
                         counterparty,
                     });
                 }
-                Ok(out.len() >= 100)
+                Ok(limit.is_some_and(|max| out.len() >= max))
             },
         );
         out
@@ -7314,7 +7339,35 @@ mod tests {
             "newest transaction (block 105) must appear first instead of stopping at oldest 100"
         );
         assert_eq!(txs[0].block_height, Some(105));
+        assert_eq!(txs[0].timestamp_unix, 1_700_000_000 + 105 * 60);
         assert_eq!(txs[99].block_height, Some(6));
+
+        let csv_path = session.export_history_csv().unwrap();
+        let csv = fs::read_to_string(&csv_path).unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(
+            lines.len(),
+            106,
+            "CSV export must include header plus all 105 transactions (not capped at UI 100)"
+        );
+        assert_eq!(
+            lines[0],
+            "timestamp,txid,type,account,amount_dcr,fee_dcr,confirmations,block_height,counterparty"
+        );
+        assert!(
+            lines[1].starts_with(&format!("2023-11-14T23:58:20Z,{newest_txid},")),
+            "newest exported CSV row must carry real ISO-8601 UTC block timestamp, got: {}",
+            lines[1]
+        );
+        assert!(
+            lines[105].starts_with("2023-11-14T22:14:20Z,"),
+            "oldest exported CSV row (block 1) must be present with real ISO-8601 UTC timestamp, got: {}",
+            lines[105]
+        );
+        assert!(
+            !csv.contains(" ago,"),
+            "CSV export must never emit relative 'ago' timestamps"
+        );
 
         drop(session);
         let _ = fs::remove_dir_all(&dir);

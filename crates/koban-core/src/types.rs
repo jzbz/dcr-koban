@@ -383,8 +383,10 @@ pub struct TxRecord {
     pub amount: Atoms,
     /// Transaction fee in atoms.
     pub fee: Atoms,
-    /// Human-readable timestamp.
+    /// Human-readable relative or display timestamp shown in the UI ledger.
     pub timestamp: String,
+    /// Canonical UNIX timestamp in seconds (mined block timestamp, or local received time while unmined).
+    pub timestamp_unix: i64,
     /// Associated account label (`Mixed`, `Unmixed`, `Staking`, `Default`).
     pub account: String,
     /// Confirmation count (`0` means unconfirmed/pending).
@@ -1371,14 +1373,19 @@ pub fn format_transactions_csv(transactions: &[TxRecord]) -> String {
         let block = tx
             .block_height
             .map_or_else(|| "unmined".to_string(), |h| h.to_string());
+        let ts = if tx.timestamp_unix > 0 {
+            format_utc_iso8601(tx.timestamp_unix)
+        } else {
+            tx.timestamp.clone()
+        };
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{},{}\n",
-            csv_escape(&tx.timestamp),
+            csv_escape(&ts),
             csv_escape(&tx.txid),
             kind,
             csv_escape(&tx.account),
-            tx.amount.format_ledger().replace(',', ""),
-            tx.fee.format_ledger().replace(',', ""),
+            tx.amount.format_precise().replace(',', ""),
+            tx.fee.format_precise().replace(',', ""),
             tx.confirmations,
             block,
             csv_escape(&tx.counterparty),
@@ -1700,6 +1707,35 @@ pub fn format_utc_timestamp(unix_secs: i64) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
+/// Formats a positive UNIX timestamp (seconds) as an RFC 3339 / ISO-8601 UTC
+/// timestamp (`YYYY-MM-DDTHH:MM:SSZ`) for machine-readable exports such as CSV,
+/// or an empty string when `<= 0`.
+#[must_use]
+pub fn format_utc_iso8601(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return String::new();
+    }
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 /// Formats a UNIX timestamp (seconds) as a compact UTC calendar label for chart
 /// tooltips (`"Nov 28"` when `include_year` is false, `"Nov 28, 2026"` when true).
 #[must_use]
@@ -1892,20 +1928,50 @@ mod tests {
         assert_eq!(plain.address, "Dsf8k2Q9mL4p");
         assert_eq!(plain.amount, None);
 
-        let csv = format_transactions_csv(&[TxRecord {
-            txid: "abc123".to_string(),
-            short_txid: "abc123".to_string(),
-            kind: TxKind::Received,
-            amount: Atoms::from_dcr_cents(10, 0),
-            fee: Atoms(10_000),
-            timestamp: "Today, 14:22".to_string(),
-            account: "Mixed".to_string(),
-            confirmations: 6,
-            block_height: Some(100),
-            address: "Ds...1".to_string(),
-            counterparty: "Ds...1".to_string(),
-        }]);
-        assert!(csv.contains("\"Today, 14:22\",abc123,received,Mixed,10.0000,0.0001,6,100,Ds...1"));
+        let csv = format_transactions_csv(&[
+            TxRecord {
+                txid: "abc123".to_string(),
+                short_txid: "abc123".to_string(),
+                kind: TxKind::Received,
+                amount: Atoms::from_dcr_cents(10, 0),
+                fee: Atoms(10_000),
+                timestamp: "2h ago".to_string(),
+                timestamp_unix: 1_700_000_000,
+                account: "Mixed".to_string(),
+                confirmations: 6,
+                block_height: Some(100),
+                address: "Ds...1".to_string(),
+                counterparty: "Ds...1".to_string(),
+            },
+            TxRecord {
+                txid: "def456".to_string(),
+                short_txid: "def456".to_string(),
+                kind: TxKind::Sent,
+                amount: Atoms(-780_000),
+                fee: Atoms(5_140),
+                timestamp: "Today, 14:22".to_string(),
+                timestamp_unix: 0,
+                account: "default".to_string(),
+                confirmations: 0,
+                block_height: None,
+                address: "Ds...2".to_string(),
+                counterparty: "Ds...2".to_string(),
+            },
+        ]);
+        assert!(
+            csv.contains("2023-11-14T22:13:20Z,abc123,received,Mixed,10.0000,0.0001,6,100,Ds...1"),
+            "CSV must format real ISO-8601 UTC timestamp instead of relative age, got:\n{csv}"
+        );
+        assert!(
+            !csv.contains("2h ago"),
+            "CSV must not emit relative timestamps when unix seconds are present"
+        );
+        assert!(
+            csv.contains("\"Today, 14:22\",def456,sent,default,-0.0078,0.0000514,0,unmined,Ds...2"),
+            "CSV must preserve full precision for small fees and fall back only when unix_secs == 0, got:\n{csv}"
+        );
+        assert_eq!(format_utc_iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(format_utc_iso8601(0), "");
 
         assert_eq!(
             BlockExplorer::DataDcrPw

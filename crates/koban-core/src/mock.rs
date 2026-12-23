@@ -10,6 +10,7 @@
 //! `purse-vsp`, `purse-ticketbuyer`).
 
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use koban_services::dcrtime::{
     DCRTIME_MAINNET_HOST, DcrtimeAnchorState, DcrtimeChainInfo, DcrtimeDigestReport,
@@ -201,6 +202,7 @@ impl MockWalletEngine {
                     amount: Atoms::from_dcr_cents(125, 0),
                     fee: Atoms(11_400),
                     timestamp: "Today, 14:22".to_string(),
+                    timestamp_unix: 1_766_413_320,
                     account: "Unmixed".to_string(),
                     confirmations: 14,
                     block_height: Some(1_126_394),
@@ -215,6 +217,7 @@ impl MockWalletEngine {
                     amount: Atoms::from_dcr_cents(0, 48),
                     fee: Atoms::ZERO,
                     timestamp: "Today, 09:15".to_string(),
+                    timestamp_unix: 1_766_394_900,
                     account: "Staking".to_string(),
                     confirmations: 62,
                     block_height: Some(1_126_346),
@@ -229,6 +232,7 @@ impl MockWalletEngine {
                     amount: Atoms::from_dcr_cents(64, 0),
                     fee: Atoms(18_200),
                     timestamp: "Yesterday, 21:04".to_string(),
+                    timestamp_unix: 1_766_351_040,
                     account: "Mixed".to_string(),
                     confirmations: 218,
                     block_height: Some(1_126_190),
@@ -243,6 +247,7 @@ impl MockWalletEngine {
                     amount: Atoms(-Atoms::from_dcr_cents(224, 30).0),
                     fee: Atoms(32_000),
                     timestamp: "Yesterday, 11:40".to_string(),
+                    timestamp_unix: 1_766_317_200,
                     account: "Mixed".to_string(),
                     confirmations: 312,
                     block_height: Some(1_126_096),
@@ -257,6 +262,7 @@ impl MockWalletEngine {
                     amount: Atoms(-Atoms::from_dcr_cents(25, 0).0),
                     fee: Atoms(12_000),
                     timestamp: "Dec 10, 19:40".to_string(),
+                    timestamp_unix: 1_765_395_600,
                     account: "Mixed".to_string(),
                     confirmations: 540,
                     block_height: Some(1_125_868),
@@ -718,6 +724,10 @@ impl MockWalletEngine {
                 amount: Atoms(-amount.0),
                 fee,
                 timestamp: "Just now".to_string(),
+                timestamp_unix: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
                 account: acct_name.clone(),
                 confirmations: 0,
                 block_height: None,
@@ -1048,6 +1058,10 @@ impl MockWalletEngine {
                     amount: Atoms(-price.0),
                     fee: Atoms(32_000),
                     timestamp: "Just now".to_string(),
+                    timestamp_unix: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0),
                     account: if self.snapshot.mix.enabled {
                         "Mixed".to_string()
                     } else {
