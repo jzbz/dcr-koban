@@ -427,6 +427,8 @@ export component MainWindow inherits Window {
     callback submit-verify(string);
     callback refresh-timestamps();
     callback export-timestamp-proof(string, string);
+    callback export-timestamps-csv();
+    callback export-timestamps-json();
     callback delete-timestamp(string);
     callback run-verified-backup();
     callback validate-address(string);
@@ -1528,6 +1530,8 @@ export component MainWindow inherits Window {
                         submit-verify(v) => { root.submit-verify(v); }
                         refresh-timestamps => { root.refresh-timestamps(); }
                         export-timestamp-proof(d, j) => { root.export-timestamp-proof(d, j); }
+                        export-timestamps-csv => { root.export-timestamps-csv(); }
+                        export-timestamps-json => { root.export-timestamps-json(); }
                         delete-timestamp(d) => { root.delete-timestamp(d); }
                         open-in-explorer(txid) => { root.open-in-explorer(txid); }
                         copy-text(t, m) => { root.copy-text(t, m); }

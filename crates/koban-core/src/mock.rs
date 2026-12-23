@@ -24,7 +24,8 @@ use crate::types::{
     GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MixEpochStage, MixStatus, NetworkPrivacyConfig,
     ProposalStatus, StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode,
     TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode,
-    TreasurySpend, TxKind, TxRecord, VoteChoice, VspOption, WalletSnapshot,
+    TreasurySpend, TxKind, TxRecord, VoteChoice, VspOption, WalletSnapshot, format_timestamps_csv,
+    format_timestamps_json,
 };
 
 const RECEIVE_ADDR_POOL: &[&str] = &[
@@ -1771,6 +1772,49 @@ impl MockWalletEngine {
         }
         Err("Failed to allocate a unique demo proof export filename".to_string())
     }
+
+    /// Exports the Demo Mode tracked `dcrtime` timestamp list as CSV into `exports_dir`.
+    ///
+    /// # Errors
+    /// Returns an error if no timestamps are tracked or the file cannot be written.
+    pub fn export_timestamps_csv(&self, exports_dir: &std::path::Path) -> Result<PathBuf, String> {
+        if self.snapshot.timestamps.is_empty() {
+            return Err("No tracked timestamps to export".to_string());
+        }
+        std::fs::create_dir_all(exports_dir)
+            .map_err(|err| format!("Failed to create exports directory: {err}"))?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = exports_dir.join(format!("koban-demo-timestamps-{now_secs}.csv"));
+        let csv = format_timestamps_csv(&self.snapshot.timestamps);
+        std::fs::write(&path, csv)
+            .map_err(|err| format!("Failed to write timestamps CSV export: {err}"))?;
+        Ok(path)
+    }
+
+    /// Exports the Demo Mode tracked `dcrtime` timestamp list (with embedded proofs)
+    /// as JSON into `exports_dir`.
+    ///
+    /// # Errors
+    /// Returns an error if no timestamps are tracked or the file cannot be written.
+    pub fn export_timestamps_json(&self, exports_dir: &std::path::Path) -> Result<PathBuf, String> {
+        if self.snapshot.timestamps.is_empty() {
+            return Err("No tracked timestamps to export".to_string());
+        }
+        std::fs::create_dir_all(exports_dir)
+            .map_err(|err| format!("Failed to create exports directory: {err}"))?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = exports_dir.join(format!("koban-demo-timestamps-{now_secs}.json"));
+        let json = format_timestamps_json(&self.snapshot.timestamps, now_secs as i64)?;
+        std::fs::write(&path, json)
+            .map_err(|err| format!("Failed to write timestamps JSON export: {err}"))?;
+        Ok(path)
+    }
 }
 
 #[cfg(test)]
@@ -1904,6 +1948,27 @@ mod tests {
         assert!(del_msg.contains("Removed"));
         assert_eq!(engine.snapshot().timestamps.len(), 3);
         assert!(engine.delete_timestamp(&digest).is_err());
+
+        // Exporting the demo timestamps list works in both CSV and JSON formats.
+        let export_dir =
+            std::env::temp_dir().join(format!("koban-mock-ts-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&export_dir);
+        let csv_path = engine
+            .export_timestamps_csv(&export_dir)
+            .expect("export demo timestamps csv");
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        assert_eq!(csv.lines().count(), 4);
+        assert!(csv.contains("decred-research-audit-2026.pdf"));
+        assert!(csv.contains("2026-12-13T06:03:03Z"));
+
+        let json_path = engine
+            .export_timestamps_json(&export_dir)
+            .expect("export demo timestamps json");
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(json["count"], 3);
+        assert!(json["timestamps"][0]["proof"]["digests"][0]["chaininformation"].is_object());
+        let _ = std::fs::remove_dir_all(&export_dir);
     }
 
     #[test]

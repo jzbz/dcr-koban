@@ -4283,6 +4283,56 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
+        ui.on_export_timestamps_csv(move || {
+            let s = st.borrow();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &s.backend {
+                ActiveBackend::Demo(mock) => {
+                    mock.export_timestamps_csv(&s.registry.root_dir().join("exports"))
+                }
+                ActiveBackend::Live(live) => live.export_timestamps_csv(),
+                ActiveBackend::None => return,
+            };
+            match res {
+                Ok(path) => show_toast(
+                    &w,
+                    &format!("Exported timestamps CSV to {}", path.display()),
+                    false,
+                ),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_export_timestamps_json(move || {
+            let s = st.borrow();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &s.backend {
+                ActiveBackend::Demo(mock) => {
+                    mock.export_timestamps_json(&s.registry.root_dir().join("exports"))
+                }
+                ActiveBackend::Live(live) => live.export_timestamps_json(),
+                ActiveBackend::None => return,
+            };
+            match res {
+                Ok(path) => show_toast(
+                    &w,
+                    &format!("Exported timestamps JSON to {}", path.display()),
+                    false,
+                ),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
         ui.on_delete_timestamp(move |digest| {
             let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
@@ -6622,6 +6672,7 @@ mod tests {
         );
 
         let dcrtime_view = include_str!("../../koban-ui/ui/views/dcrtime.slint");
+        let main_rs = include_str!("main.rs");
         assert!(
             dcrtime_view.contains("callback submit-timestamp(string)")
                 && dcrtime_view.contains("callback submit-verify(string)")
@@ -6629,9 +6680,17 @@ mod tests {
                 && dcrtime_view.contains("callback pick-verify-file()")
                 && dcrtime_view.contains("callback refresh-timestamps()")
                 && dcrtime_view.contains("callback export-timestamp-proof(string, string)")
+                && dcrtime_view.contains("callback export-timestamps-csv()")
+                && dcrtime_view.contains("callback export-timestamps-json()")
+                && dcrtime_view.contains("label: \"Export CSV\"")
+                && dcrtime_view.contains("label: \"Export JSON\"")
                 && dcrtime_view.contains("callback delete-timestamp(string)")
-                && app.contains("callback delete-timestamp(string)"),
-            "DcrtimeView and MainWindow must expose file picker, timestamp, verify, refresh, proof export, and delete callbacks"
+                && app.contains("callback export-timestamps-csv()")
+                && app.contains("callback export-timestamps-json()")
+                && app.contains("callback delete-timestamp(string)")
+                && main_rs.contains("ui.on_export_timestamps_csv")
+                && main_rs.contains("ui.on_export_timestamps_json"),
+            "DcrtimeView, MainWindow, and main.rs must wire file picker, timestamp, verify, refresh, proof export, CSV/JSON list export, and delete callbacks"
         );
     }
 

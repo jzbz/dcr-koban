@@ -1503,8 +1503,14 @@ pub struct TimestampRecord {
     pub status_detail: String,
     /// Formatted UTC server receipt bucket timestamp (or `"—"`).
     pub server_timestamp_label: String,
+    /// Server receipt bucket timestamp in UNIX seconds (`0` if unavailable).
+    #[serde(default)]
+    pub server_timestamp_unix: i64,
     /// Formatted UTC Decred block anchor timestamp (or `"Awaiting anchor"` / `"Confirming (2/6)"`).
     pub chain_timestamp_label: String,
+    /// Decred block anchor timestamp in UNIX seconds (`0` while pending/unanchored).
+    #[serde(default)]
+    pub chain_timestamp_unix: i64,
     /// Full 64-character Decred anchor transaction hash (`""` while queued).
     pub txid: String,
     /// Compact anchor TxID preview (`"5e1d0621…0960d160"` or `"—"`).
@@ -1519,6 +1525,20 @@ pub struct TimestampRecord {
     pub server_host: String,
     /// Pretty-printed canonical `dcrtime` `VerifyDigest` JSON proof.
     pub proof_json: String,
+}
+
+impl TimestampStatus {
+    /// Machine-readable snake_case identifier used in CSV and JSON exports.
+    #[must_use]
+    pub const fn as_export_str(self) -> &'static str {
+        match self {
+            Self::Anchored => "anchored",
+            Self::UnverifiedAnchor => "unverified_anchor",
+            Self::PendingAnchor => "pending_anchor",
+            Self::NotFound => "not_found",
+            Self::InvalidProof => "invalid_proof",
+        }
+    }
 }
 
 impl TimestampRecord {
@@ -1627,7 +1647,9 @@ impl TimestampRecord {
             status,
             status_detail,
             server_timestamp_label,
+            server_timestamp_unix: report.server_timestamp.max(0),
             chain_timestamp_label,
+            chain_timestamp_unix: report.chain_timestamp.max(0),
             txid: report.transaction.clone(),
             short_txid,
             merkle_root: report.merkle_root.clone(),
@@ -1637,6 +1659,179 @@ impl TimestampRecord {
             proof_json: report.proof_json.clone(),
         }
     }
+}
+
+fn parse_utc_label_to_iso8601(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    let core = trimmed
+        .strip_prefix("Unverified (")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed);
+    let bytes = core.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b' '
+        || bytes[13] != b':'
+        || &bytes[16..20] != b" UTC"
+    {
+        return None;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+        || !bytes[11..13].iter().all(u8::is_ascii_digit)
+        || !bytes[14..16].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    Some(format!("{}T{}:00Z", &core[0..10], &core[11..16]))
+}
+
+fn resolve_timestamp_export_times(
+    rec: &TimestampRecord,
+) -> (Option<i64>, Option<String>, Option<i64>, Option<String>) {
+    let proof_val = if rec.proof_json.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<serde_json::Value>(&rec.proof_json).ok()
+    };
+    let proof_digest = proof_val
+        .as_ref()
+        .and_then(|v| v.get("digests").and_then(|d| d.get(0)).or(Some(v)));
+    let proof_server_unix = proof_digest
+        .and_then(|v| v.get("servertimestamp"))
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&t| t > 0);
+    let proof_chain_unix = proof_digest
+        .and_then(|v| v.get("chaininformation"))
+        .and_then(|c| c.get("chaintimestamp"))
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&t| t > 0);
+
+    let server_unix = if rec.server_timestamp_unix > 0 {
+        Some(rec.server_timestamp_unix)
+    } else {
+        proof_server_unix
+    };
+    let server_iso = server_unix
+        .map(format_utc_iso8601)
+        .or_else(|| parse_utc_label_to_iso8601(&rec.server_timestamp_label));
+
+    let chain_unix = if rec.chain_timestamp_unix > 0 {
+        Some(rec.chain_timestamp_unix)
+    } else {
+        proof_chain_unix
+    };
+    let chain_iso = chain_unix
+        .map(format_utc_iso8601)
+        .or_else(|| parse_utc_label_to_iso8601(&rec.chain_timestamp_label));
+
+    (server_unix, server_iso, chain_unix, chain_iso)
+}
+
+/// Formats tracked `dcrtime` timestamps into an RFC-4180 CSV table with
+/// ISO-8601 UTC timestamps (`YYYY-MM-DDTHH:MM:SSZ`).
+#[must_use]
+pub fn format_timestamps_csv(records: &[TimestampRecord]) -> String {
+    let mut out = String::from(
+        "label,digest,status,server_timestamp,chain_timestamp,txid,merkle_root,merkle_verified,num_leaves,file_size,server_host\n",
+    );
+    for rec in records {
+        let (_, server_iso, _, chain_iso) = resolve_timestamp_export_times(rec);
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
+            csv_escape(&rec.label),
+            csv_escape(&rec.digest),
+            rec.status.as_export_str(),
+            csv_escape(server_iso.as_deref().unwrap_or("")),
+            csv_escape(chain_iso.as_deref().unwrap_or("")),
+            csv_escape(&rec.txid),
+            csv_escape(&rec.merkle_root),
+            rec.merkle_verified,
+            rec.num_leaves,
+            csv_escape(&rec.file_size_label),
+            csv_escape(&rec.server_host),
+        ));
+    }
+    out
+}
+
+#[derive(Serialize)]
+struct TimestampsExportDocument {
+    format: &'static str,
+    exported_at: Option<String>,
+    count: usize,
+    timestamps: Vec<TimestampExportEntry>,
+}
+
+#[derive(Serialize)]
+struct TimestampExportEntry {
+    label: String,
+    digest: String,
+    status: &'static str,
+    status_detail: String,
+    file_size: String,
+    server_timestamp: Option<String>,
+    server_timestamp_unix: Option<i64>,
+    chain_timestamp: Option<String>,
+    chain_timestamp_unix: Option<i64>,
+    txid: Option<String>,
+    merkle_root: Option<String>,
+    merkle_verified: bool,
+    num_leaves: u32,
+    server_host: String,
+    proof: Option<serde_json::Value>,
+}
+
+/// Formats tracked `dcrtime` timestamps and their embedded Merkle proofs into
+/// a pretty-printed JSON document with ISO-8601 UTC timestamps.
+///
+/// # Errors
+/// Returns an error if JSON serialization fails.
+pub fn format_timestamps_json(
+    records: &[TimestampRecord],
+    exported_at_unix: i64,
+) -> Result<String, String> {
+    let timestamps = records
+        .iter()
+        .map(|rec| {
+            let (server_unix, server_iso, chain_unix, chain_iso) =
+                resolve_timestamp_export_times(rec);
+            let proof = if rec.proof_json.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str::<serde_json::Value>(&rec.proof_json).ok()
+            };
+            TimestampExportEntry {
+                label: rec.label.clone(),
+                digest: rec.digest.clone(),
+                status: rec.status.as_export_str(),
+                status_detail: rec.status_detail.clone(),
+                file_size: rec.file_size_label.clone(),
+                server_timestamp: server_iso,
+                server_timestamp_unix: server_unix,
+                chain_timestamp: chain_iso,
+                chain_timestamp_unix: chain_unix,
+                txid: (!rec.txid.is_empty()).then(|| rec.txid.clone()),
+                merkle_root: (!rec.merkle_root.is_empty()).then(|| rec.merkle_root.clone()),
+                merkle_verified: rec.merkle_verified,
+                num_leaves: rec.num_leaves,
+                server_host: rec.server_host.clone(),
+                proof,
+            }
+        })
+        .collect();
+    let doc = TimestampsExportDocument {
+        format: "decred-koban-timestamps-v1",
+        exported_at: (exported_at_unix > 0).then(|| format_utc_iso8601(exported_at_unix)),
+        count: records.len(),
+        timestamps,
+    };
+    let mut json = serde_json::to_string_pretty(&doc)
+        .map_err(|err| format!("Failed to encode timestamps JSON: {err}"))?;
+    json.push('\n');
+    Ok(json)
 }
 
 /// Formats a byte count using human-readable IEC units (`B`, `KiB`, `MiB`, `GiB`).
@@ -1972,6 +2167,95 @@ mod tests {
         );
         assert_eq!(format_utc_iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(format_utc_iso8601(0), "");
+
+        let anchored_proof = r#"{"id":"dcr-koban","digests":[{"digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","servertimestamp":1700000000,"flushtimestamp":1700003600,"result":1,"chaininformation":{"chaintimestamp":1700003725,"transaction":"1111111111111111111111111111111111111111111111111111111111111111","merkleroot":"2222222222222222222222222222222222222222222222222222222222222222"}}]}"#;
+        let anchored_rec = TimestampRecord {
+            label: "contract, v2.pdf".to_string(),
+            digest: "a".repeat(64),
+            short_digest: "aaaaaaaa…aaaaaa".to_string(),
+            file_size_label: "1.50 MiB".to_string(),
+            status: TimestampStatus::Anchored,
+            status_detail: "Anchored on Decred".to_string(),
+            server_timestamp_label: format_utc_timestamp(1_700_000_000),
+            server_timestamp_unix: 0, // intentionally 0 to verify legacy proof_json fallback
+            chain_timestamp_label: format_utc_timestamp(1_700_003_725),
+            chain_timestamp_unix: 0,
+            txid: "1".repeat(64),
+            short_txid: "11111111…111111".to_string(),
+            merkle_root: "2".repeat(64),
+            merkle_verified: true,
+            num_leaves: 4,
+            server_host: "time.decred.org:49152".to_string(),
+            proof_json: anchored_proof.to_string(),
+        };
+        let pending_rec = TimestampRecord {
+            label: "draft.md".to_string(),
+            digest: "b".repeat(64),
+            short_digest: "bbbbbbbb…bbbbbb".to_string(),
+            file_size_label: "12.0 KiB".to_string(),
+            status: TimestampStatus::PendingAnchor,
+            status_detail: "Queued".to_string(),
+            server_timestamp_label: "2026-12-22 15:00 UTC".to_string(),
+            server_timestamp_unix: 0, // intentionally 0 to verify legacy label fallback
+            chain_timestamp_label: "Awaiting hourly anchor".to_string(),
+            chain_timestamp_unix: 0,
+            txid: String::new(),
+            short_txid: "—".to_string(),
+            merkle_root: String::new(),
+            merkle_verified: false,
+            num_leaves: 0,
+            server_host: "time.decred.org:49152".to_string(),
+            proof_json: String::new(),
+        };
+
+        let ts_csv = format_timestamps_csv(&[anchored_rec.clone(), pending_rec.clone()]);
+        let ts_lines: Vec<&str> = ts_csv.lines().collect();
+        assert_eq!(
+            ts_lines[0],
+            "label,digest,status,server_timestamp,chain_timestamp,txid,merkle_root,merkle_verified,num_leaves,file_size,server_host"
+        );
+        assert_eq!(
+            ts_lines[1],
+            format!(
+                "\"contract, v2.pdf\",{},anchored,2023-11-14T22:13:20Z,2023-11-14T23:15:25Z,{},{},true,4,1.50 MiB,time.decred.org:49152",
+                "a".repeat(64),
+                "1".repeat(64),
+                "2".repeat(64)
+            )
+        );
+        assert_eq!(
+            ts_lines[2],
+            format!(
+                "draft.md,{},pending_anchor,2026-12-22T15:00:00Z,,,,false,0,12.0 KiB,time.decred.org:49152",
+                "b".repeat(64)
+            )
+        );
+
+        let ts_json = format_timestamps_json(&[anchored_rec, pending_rec], 1_766_415_000).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&ts_json).unwrap();
+        assert_eq!(parsed["format"], "decred-koban-timestamps-v1");
+        assert_eq!(parsed["exported_at"], "2025-12-22T14:50:00Z");
+        assert_eq!(parsed["count"], 2);
+        assert_eq!(parsed["timestamps"][0]["status"], "anchored");
+        assert_eq!(
+            parsed["timestamps"][0]["chain_timestamp"],
+            "2023-11-14T23:15:25Z"
+        );
+        assert_eq!(
+            parsed["timestamps"][0]["chain_timestamp_unix"],
+            1_700_003_725
+        );
+        assert_eq!(
+            parsed["timestamps"][0]["proof"]["digests"][0]["chaininformation"]["chaintimestamp"],
+            1_700_003_725
+        );
+        assert_eq!(parsed["timestamps"][1]["status"], "pending_anchor");
+        assert_eq!(
+            parsed["timestamps"][1]["server_timestamp"],
+            "2026-12-22T15:00:00Z"
+        );
+        assert!(parsed["timestamps"][1]["chain_timestamp"].is_null());
+        assert!(parsed["timestamps"][1]["proof"].is_null());
 
         assert_eq!(
             BlockExplorer::DataDcrPw

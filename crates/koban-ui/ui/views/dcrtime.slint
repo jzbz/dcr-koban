@@ -37,6 +37,8 @@ export component DcrtimeView inherits ScrollView {
     callback submit-verify(string);
     callback refresh-timestamps();
     callback export-timestamp-proof(string, string);
+    callback export-timestamps-csv();
+    callback export-timestamps-json();
     callback delete-timestamp(string);
     callback open-in-explorer(string);
     callback copy-text(string, string);
@@ -600,29 +602,53 @@ export component DcrtimeView inherits ScrollView {
                     spacing: 12px;
                     alignment: space-between;
 
-                    HorizontalLayout {
-                        spacing: 12px;
+                    VerticalLayout {
+                        spacing: 2px;
+                        alignment: center;
+
                         Text {
                             text: "Timestamped Files & Proofs";
                             color: Theme.text-primary;
                             font-size: 16px;
                             font-weight: 600;
-                            vertical-alignment: center;
                         }
 
-                        KobanSegmentedBar {
-                            options: ["All", "Anchored", "Pending"];
-                            active-index <=> root.active-filter;
-                            item-width: 84px;
-                            compact: true;
+                        Text {
+                            text: timestamps.length + (timestamps.length == 1 ? " tracked item" : " tracked items");
+                            color: Theme.text-muted;
+                            font-size: 12px;
                         }
                     }
 
-                    Text {
-                        text: timestamps.length + (timestamps.length == 1 ? " tracked item" : " tracked items");
-                        color: Theme.text-muted;
-                        font-size: 12px;
-                        vertical-alignment: center;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        KobanSegmentedBar {
+                            y: (parent.height - self.height) / 2;
+                            options: ["All", "Anchored", "Pending"];
+                            active-index <=> root.active-filter;
+                            item-width: 78px;
+                            compact: true;
+                        }
+
+                        KobanButton {
+                            y: (parent.height - self.height) / 2;
+                            label: "Export CSV";
+                            variant: 1;
+                            compact: true;
+                            enabled: timestamps.length > 0;
+                            clicked => { root.export-timestamps-csv(); }
+                        }
+
+                        KobanButton {
+                            y: (parent.height - self.height) / 2;
+                            label: "Export JSON";
+                            variant: 1;
+                            compact: true;
+                            enabled: timestamps.length > 0;
+                            clicked => { root.export-timestamps-json(); }
+                        }
                     }
                 }
 

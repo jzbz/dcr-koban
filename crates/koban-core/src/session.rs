@@ -86,8 +86,9 @@ use crate::types::{
     SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord,
     TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord, UtxoConsolidationMode, VoteChoice,
     VspOption, WalletSnapshot, build_op_return_script, decode_printable_op_return_utf8,
-    encode_hex_lower, extract_op_return_payload, format_transactions_csv, format_with_commas,
-    parse_decred_uri, resolve_op_return_payload_with_mode, resolve_send_amount,
+    encode_hex_lower, extract_op_return_payload, format_timestamps_csv, format_timestamps_json,
+    format_transactions_csv, format_with_commas, parse_decred_uri,
+    resolve_op_return_payload_with_mode, resolve_send_amount,
 };
 use crate::wallets::{
     BIRTHDAY_HEIGHT_SAFETY_BLOCKS, NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday,
@@ -5133,6 +5134,9 @@ impl PurseSession {
             if record.server_timestamp_label == "—" && existing.server_timestamp_label != "—" {
                 record.server_timestamp_label = existing.server_timestamp_label;
             }
+            if record.server_timestamp_unix <= 0 && existing.server_timestamp_unix > 0 {
+                record.server_timestamp_unix = existing.server_timestamp_unix;
+            }
         }
         self.timestamps.insert(0, record);
     }
@@ -5211,10 +5215,14 @@ impl PurseSession {
                 );
                 let preserved_size = existing.file_size_label.clone();
                 let preserved_server_ts = existing.server_timestamp_label.clone();
+                let preserved_server_unix = existing.server_timestamp_unix;
                 *existing = updated;
                 existing.file_size_label = preserved_size;
                 if existing.server_timestamp_label == "—" && preserved_server_ts != "—" {
                     existing.server_timestamp_label = preserved_server_ts;
+                }
+                if existing.server_timestamp_unix <= 0 && preserved_server_unix > 0 {
+                    existing.server_timestamp_unix = preserved_server_unix;
                 }
                 match existing.status {
                     TimestampStatus::Anchored => anchored += 1,
@@ -5413,6 +5421,52 @@ impl PurseSession {
         let dest = proofs_dir.join(format!("{stem}.dcrtime.json"));
         fs::write(&dest, proof).map_err(|err| format!("Failed to write proof file: {err}"))?;
         Ok(dest)
+    }
+
+    /// Exports the full tracked `dcrtime` timestamp list as an RFC-4180 CSV file
+    /// under `<wallet-dir>/exports/`.
+    ///
+    /// # Errors
+    /// Returns an error if no timestamps are tracked or the file cannot be written.
+    pub fn export_timestamps_csv(&self) -> Result<PathBuf, String> {
+        if self.timestamps.is_empty() {
+            return Err("No tracked timestamps to export".to_string());
+        }
+        let exports_dir = self.entry.dir_path.join("exports");
+        fs::create_dir_all(&exports_dir)
+            .map_err(|err| format!("Failed to create exports directory: {err}"))?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = exports_dir.join(format!("koban-timestamps-{now_secs}.csv"));
+        let csv = format_timestamps_csv(&self.timestamps);
+        fs::write(&path, csv)
+            .map_err(|err| format!("Failed to write timestamps CSV export: {err}"))?;
+        Ok(path)
+    }
+
+    /// Exports the full tracked `dcrtime` timestamp list (including embedded
+    /// Merkle proofs) as a pretty-printed JSON file under `<wallet-dir>/exports/`.
+    ///
+    /// # Errors
+    /// Returns an error if no timestamps are tracked or the file cannot be written.
+    pub fn export_timestamps_json(&self) -> Result<PathBuf, String> {
+        if self.timestamps.is_empty() {
+            return Err("No tracked timestamps to export".to_string());
+        }
+        let exports_dir = self.entry.dir_path.join("exports");
+        fs::create_dir_all(&exports_dir)
+            .map_err(|err| format!("Failed to create exports directory: {err}"))?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = exports_dir.join(format!("koban-timestamps-{now_secs}.json"));
+        let json = format_timestamps_json(&self.timestamps, now_secs as i64)?;
+        fs::write(&path, json)
+            .map_err(|err| format!("Failed to write timestamps JSON export: {err}"))?;
+        Ok(path)
     }
 
     /// Reads a fresh, consistent [`WalletSnapshot`] directly from `wallet.redb`
@@ -8283,7 +8337,9 @@ mod tests {
             status: TimestampStatus::PendingAnchor,
             status_detail: "Queued".to_string(),
             server_timestamp_label: "2026-12-22 00:00 UTC".to_string(),
+            server_timestamp_unix: 1_797_897_600,
             chain_timestamp_label: "Pending".to_string(),
+            chain_timestamp_unix: 0,
             txid: String::new(),
             short_txid: String::new(),
             merkle_root: String::new(),
@@ -8292,6 +8348,9 @@ mod tests {
             server_host: "time.decred.org:49152".to_string(),
             proof_json: String::new(),
         };
+        assert!(session.export_timestamps_csv().is_err());
+        assert!(session.export_timestamps_json().is_err());
+
         session
             .apply_timestamp_record(make_rec("first.pdf", &d1))
             .unwrap();
@@ -8299,6 +8358,20 @@ mod tests {
             .apply_timestamp_record(make_rec("second.pdf", &d2))
             .unwrap();
         assert_eq!(session.tracked_timestamp_digests().len(), 2);
+
+        let csv_path = session.export_timestamps_csv().unwrap();
+        let csv_body = fs::read_to_string(&csv_path).unwrap();
+        assert!(csv_body.starts_with("label,digest,status,server_timestamp,chain_timestamp,"));
+        assert!(csv_body.contains(&format!("first.pdf,{d1},pending_anchor,")));
+        assert!(csv_body.contains(&format!("second.pdf,{d2},pending_anchor,")));
+
+        let json_path = session.export_timestamps_json().unwrap();
+        let json_body = fs::read_to_string(&json_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_body).unwrap();
+        assert_eq!(parsed["format"], "decred-koban-timestamps-v1");
+        assert_eq!(parsed["count"], 2);
+        assert_eq!(parsed["timestamps"][0]["digest"], d2);
+        assert_eq!(parsed["timestamps"][1]["digest"], d1);
 
         let msg = session.delete_timestamp(&d1).expect("delete first.pdf");
         assert!(msg.contains("first.pdf"));
