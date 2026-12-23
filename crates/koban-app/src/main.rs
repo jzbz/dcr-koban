@@ -499,6 +499,7 @@ enum PoliteiaBgEvent {
     TimestampRefreshFinished {
         wallet_key: String,
         server_host: String,
+        silent: bool,
         result: Result<Vec<DcrtimeDigestReport>, String>,
     },
     StakingStatus {
@@ -549,6 +550,9 @@ struct AppState {
     staking_status_text: String,
     staking_cancel: Option<StakingTaskCancel>,
     timestamp_preview_seq: u64,
+    timestamp_refresh_wallet: Option<String>,
+    last_timestamp_auto_refresh: Option<(String, Instant)>,
+    last_active_route: i32,
     politeia_events: Arc<Mutex<Vec<PoliteiaBgEvent>>>,
     clipboard: Option<arboard::Clipboard>,
     backend: ActiveBackend,
@@ -589,6 +593,9 @@ impl AppState {
             staking_status_text: String::new(),
             staking_cancel: None,
             timestamp_preview_seq: 0,
+            timestamp_refresh_wallet: None,
+            last_timestamp_auto_refresh: None,
+            last_active_route: 0,
             politeia_events: Arc::new(Mutex::new(Vec::new())),
             clipboard: None,
             backend: ActiveBackend::None,
@@ -604,6 +611,8 @@ impl AppState {
         self.vsp_sync_wallet = None;
         self.vsp_auto_restore_tried = None;
         self.staking_status_text.clear();
+        self.timestamp_refresh_wallet = None;
+        self.last_timestamp_auto_refresh = None;
     }
 
     fn save_settings(&self) -> Result<(), String> {
@@ -1069,12 +1078,18 @@ fn main() -> Result<(), slint::PlatformError> {
             while refresh_rx.try_recv().is_ok() {
                 dirty = true;
             }
-            if dirty && let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade()) {
+            if let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade()) {
                 let mut s = st.borrow_mut();
-                if let Some(snap) = s.snapshot() {
-                    sync_ui(&win, &snap, &mut s);
+                if dirty {
+                    if let Some(snap) = s.snapshot() {
+                        sync_ui(&win, &snap, &mut s);
+                    }
+                    maybe_auto_restore_vsp(&ui_weak, &win, &mut s);
                 }
-                maybe_auto_restore_vsp(&ui_weak, &win, &mut s);
+                let route = win.get_active_route();
+                let entered_timestamps = route == 6 && s.last_active_route != 6;
+                s.last_active_route = route;
+                maybe_auto_refresh_timestamps(&ui_weak, &mut s, entered_timestamps);
             }
             if let Ok(uri) = ipc_uri_rx.try_recv()
                 && let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade())
@@ -3274,6 +3289,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     show_toast(&w, &err, true);
                                     continue;
                                 }
+                                if rec.status != TimestampStatus::Anchored {
+                                    s.last_timestamp_auto_refresh =
+                                        Some((wallet_key.clone(), Instant::now()));
+                                }
                                 if let Some(snap) = s.snapshot() {
                                     sync_ui(&w, &snap, &mut s);
                                 }
@@ -3311,8 +3330,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     PoliteiaBgEvent::TimestampRefreshFinished {
                         wallet_key,
                         server_host,
+                        silent,
                         result,
                     } => {
+                        if s.timestamp_refresh_wallet.as_deref() == Some(wallet_key.as_str()) {
+                            s.timestamp_refresh_wallet = None;
+                        }
                         let matching_live = matches!(
                             &s.backend,
                             ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
@@ -3320,23 +3343,63 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         if !matching_live {
                             continue;
                         }
+                        s.last_timestamp_auto_refresh = Some((wallet_key, Instant::now()));
                         match result {
                             Ok(reports) => {
                                 let res = match &mut s.backend {
-                                    ActiveBackend::Live(sess) => {
-                                        sess.apply_refreshed_timestamps(&server_host, &reports)
-                                    }
+                                    ActiveBackend::Live(sess) => sess
+                                        .apply_refreshed_timestamps_detailed(&server_host, &reports),
                                     _ => continue,
                                 };
-                                if let Some(snap) = s.snapshot() {
-                                    sync_ui(&w, &snap, &mut s);
-                                }
                                 match res {
-                                    Ok(msg) => show_toast(&w, &msg, false),
-                                    Err(err) => show_toast(&w, &err, true),
+                                    Ok(summary) => {
+                                        if summary.changed
+                                            && let Some(snap) = s.snapshot()
+                                        {
+                                            sync_ui(&w, &snap, &mut s);
+                                        }
+                                        if silent {
+                                            match summary.newly_anchored_labels.as_slice() {
+                                                [] => {}
+                                                [only] => show_toast(
+                                                    &w,
+                                                    &format!("Timestamp anchored on Decred: {only}"),
+                                                    false,
+                                                ),
+                                                many => show_toast(
+                                                    &w,
+                                                    &format!(
+                                                        "{} timestamps anchored on Decred",
+                                                        many.len()
+                                                    ),
+                                                    false,
+                                                ),
+                                            }
+                                        } else {
+                                            show_toast(
+                                                &w,
+                                                &format!(
+                                                    "Checked {} timestamp(s) · {} anchored · {} pending",
+                                                    summary.checked,
+                                                    summary.anchored,
+                                                    summary.pending
+                                                ),
+                                                false,
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if !silent {
+                                            show_toast(&w, &err, true);
+                                        }
+                                    }
                                 }
                             }
-                            Err(err) => show_toast(&w, &err, true),
+                            Err(err) => {
+                                if !silent {
+                                    show_toast(&w, &err, true);
+                                }
+                            }
                         }
                     }
                     PoliteiaBgEvent::StakingStatus { wallet_key, status } => {
@@ -4215,8 +4278,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     let wallet_key = live.entry().storage_key();
                     let events = Arc::clone(&s.politeia_events);
                     let ui_bg = ui_weak.clone();
+                    s.timestamp_refresh_wallet = Some(wallet_key.clone());
+                    s.last_timestamp_auto_refresh = Some((wallet_key.clone(), Instant::now()));
                     show_toast(&w, "Refreshing tracked timestamps from dcrtime…", false);
-                    let _ = thread::Builder::new()
+                    let spawn_res = thread::Builder::new()
                         .name("koban-dcrtime-refresh".to_string())
                         .spawn(move || {
                             let result = (|| {
@@ -4234,6 +4299,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 g.push(PoliteiaBgEvent::TimestampRefreshFinished {
                                     wallet_key,
                                     server_host,
+                                    silent: false,
                                     result,
                                 });
                             }
@@ -4243,6 +4309,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 }
                             });
                         });
+                    if let Err(err) = spawn_res {
+                        s.timestamp_refresh_wallet = None;
+                        show_toast(&w, &format!("Failed to start refresh worker: {err}"), true);
+                    }
                 }
                 ActiveBackend::None => {}
             }
@@ -5263,6 +5333,83 @@ fn spawn_bg_vsp_sync(
         if purpose != VspSyncPurpose::AutoRestore {
             show_toast(w, &format!("Failed to start VSP sync worker: {err}"), true);
         }
+    }
+}
+
+const AUTO_TIMESTAMP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const TIMESTAMP_TAB_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
+
+/// Quietly polls `dcrtime` in the background for any tracked timestamps still
+/// awaiting hourly anchoring or confirmations, respecting Tor readiness and
+/// Strict Privacy Mode.
+fn maybe_auto_refresh_timestamps(
+    ui_weak: &slint::Weak<MainWindow>,
+    s: &mut AppState,
+    force_tab_check: bool,
+) {
+    let (wallet_key, server_url, server_host, dial, digests) = {
+        let ActiveBackend::Live(live) = &s.backend else {
+            return;
+        };
+        if !live.has_pending_timestamps() || !live.is_tor_ready() {
+            return;
+        }
+        let wallet_key = live.entry().storage_key();
+        if s.timestamp_refresh_wallet.as_deref() == Some(wallet_key.as_str()) {
+            return;
+        }
+        let min_interval = if force_tab_check {
+            TIMESTAMP_TAB_REFRESH_COOLDOWN
+        } else {
+            AUTO_TIMESTAMP_REFRESH_INTERVAL
+        };
+        if let Some((ref last_wk, last_at)) = s.last_timestamp_auto_refresh
+            && last_wk == &wallet_key
+            && last_at.elapsed() < min_interval
+        {
+            return;
+        }
+        let Ok((server_url, server_host, dial)) = live.prepare_dcrtime_context() else {
+            return;
+        };
+        let digests = live.pending_timestamp_digests();
+        if digests.is_empty() {
+            return;
+        }
+        (wallet_key, server_url, server_host, dial, digests)
+    };
+
+    let events = Arc::clone(&s.politeia_events);
+    let ui_bg = ui_weak.clone();
+    s.timestamp_refresh_wallet = Some(wallet_key.clone());
+    s.last_timestamp_auto_refresh = Some((wallet_key.clone(), Instant::now()));
+    if thread::Builder::new()
+        .name("koban-dcrtime-auto-refresh".to_string())
+        .spawn(move || {
+            let result = (|| {
+                let mut all_reports = Vec::with_capacity(digests.len());
+                for chunk in digests.chunks(64) {
+                    all_reports.extend(verify_digests(&server_url, chunk, dial.as_ref())?);
+                }
+                Ok(all_reports)
+            })();
+            if let Ok(mut g) = events.lock() {
+                g.push(PoliteiaBgEvent::TimestampRefreshFinished {
+                    wallet_key,
+                    server_host,
+                    silent: true,
+                    result,
+                });
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = ui_bg.upgrade() {
+                    win.invoke_drain_politeia_events();
+                }
+            });
+        })
+        .is_err()
+    {
+        s.timestamp_refresh_wallet = None;
     }
 }
 
@@ -6689,8 +6836,12 @@ mod tests {
                 && app.contains("callback export-timestamps-json()")
                 && app.contains("callback delete-timestamp(string)")
                 && main_rs.contains("ui.on_export_timestamps_csv")
-                && main_rs.contains("ui.on_export_timestamps_json"),
-            "DcrtimeView, MainWindow, and main.rs must wire file picker, timestamp, verify, refresh, proof export, CSV/JSON list export, and delete callbacks"
+                && main_rs.contains("ui.on_export_timestamps_json")
+                && main_rs.contains("maybe_auto_refresh_timestamps")
+                && main_rs.contains("pending_timestamp_digests")
+                && main_rs.contains("apply_refreshed_timestamps_detailed")
+                && main_rs.contains("\"koban-dcrtime-auto-refresh\""),
+            "DcrtimeView, MainWindow, and main.rs must wire file picker, timestamp, verify, refresh, automatic pending refresh, proof export, CSV/JSON list export, and delete callbacks"
         );
     }
 
@@ -7297,6 +7448,9 @@ mod tests {
             staking_status_text: String::new(),
             staking_cancel: None,
             timestamp_preview_seq: 0,
+            timestamp_refresh_wallet: None,
+            last_timestamp_auto_refresh: None,
+            last_active_route: 0,
             politeia_events: super::Arc::new(super::Mutex::new(Vec::new())),
             clipboard: None,
             backend: super::ActiveBackend::Demo(Box::new(mock)),

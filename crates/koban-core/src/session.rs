@@ -867,6 +867,21 @@ impl PreparedPoliteiaVote {
     }
 }
 
+/// Detailed outcome returned by [`PurseSession::apply_refreshed_timestamps_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimestampRefreshSummary {
+    /// Total verification records processed from `dcrtime`.
+    pub checked: usize,
+    /// Matched entries now in [`TimestampStatus::Anchored`].
+    pub anchored: usize,
+    /// Matched entries still in [`TimestampStatus::PendingAnchor`].
+    pub pending: usize,
+    /// Labels of entries that newly transitioned into [`TimestampStatus::Anchored`].
+    pub newly_anchored_labels: Vec<String>,
+    /// Whether any tracked [`TimestampRecord`] changed state or metadata.
+    pub changed: bool,
+}
+
 /// Active in-process `dcr-purse` wallet session with live SPV sync and
 /// one-click StakeShuffle privacy mixing.
 pub struct PurseSession {
@@ -5081,8 +5096,7 @@ impl PurseSession {
                     rec.status = TimestampStatus::PendingAnchor;
                     rec.chain_timestamp_label = "Awaiting hourly anchor".to_string();
                     rec.status_detail =
-                        "Received by dcrtime · click Refresh Pending to check Decred chain anchor"
-                            .to_string();
+                        "Received by dcrtime · awaiting hourly Decred chain anchor".to_string();
                 }
             }
         }
@@ -5120,7 +5134,7 @@ impl PurseSession {
         if let Some(pos) = self
             .timestamps
             .iter()
-            .position(|existing| existing.digest == record.digest)
+            .position(|existing| existing.digest.eq_ignore_ascii_case(&record.digest))
         {
             let existing = self.timestamps.remove(pos);
             if record.label.starts_with("SHA-256 ·") && !existing.label.starts_with("SHA-256 ·") {
@@ -5162,6 +5176,34 @@ impl PurseSession {
         self.timestamps.iter().map(|r| r.digest.clone()).collect()
     }
 
+    /// Returns `true` when at least one tracked `dcrtime` entry is awaiting
+    /// on-chain anchoring or live server verification.
+    #[must_use]
+    pub fn has_pending_timestamps(&self) -> bool {
+        self.timestamps.iter().any(|r| {
+            matches!(
+                r.status,
+                TimestampStatus::PendingAnchor | TimestampStatus::UnverifiedAnchor
+            )
+        })
+    }
+
+    /// Returns tracked `dcrtime` SHA-256 digests that are still pending anchor
+    /// confirmation or live server verification (excluding already-anchored entries).
+    #[must_use]
+    pub fn pending_timestamp_digests(&self) -> Vec<String> {
+        self.timestamps
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    TimestampStatus::PendingAnchor | TimestampStatus::UnverifiedAnchor
+                )
+            })
+            .map(|r| r.digest.clone())
+            .collect()
+    }
+
     /// Records and persists a timestamp result obtained off the UI thread.
     ///
     /// # Errors
@@ -5181,13 +5223,91 @@ impl PurseSession {
         if self
             .timestamps
             .iter()
-            .any(|existing| existing.digest == record.digest)
+            .any(|existing| existing.digest.eq_ignore_ascii_case(&record.digest))
         {
             self.upsert_timestamp(record.clone());
             self.save_timestamps()?;
             self.invalidate_snapshot();
         }
         Ok(())
+    }
+
+    /// Applies batch-refreshed `dcrtime` verification reports, persisting
+    /// `timestamps.json` only when at least one entry changed, and returns a
+    /// structured [`TimestampRefreshSummary`].
+    ///
+    /// Already-anchored, Merkle-verified proofs are never downgraded if a server
+    /// returns a transient non-anchored status.
+    ///
+    /// # Errors
+    /// Returns an error if persisting `timestamps.json` fails.
+    pub fn apply_refreshed_timestamps_detailed(
+        &mut self,
+        server_host: &str,
+        reports: &[DcrtimeDigestReport],
+    ) -> Result<TimestampRefreshSummary, String> {
+        let mut anchored = 0usize;
+        let mut pending = 0usize;
+        let mut newly_anchored_labels = Vec::new();
+        let mut changed = false;
+
+        for report in reports {
+            if let Some(existing) = self
+                .timestamps
+                .iter_mut()
+                .find(|r| r.digest.eq_ignore_ascii_case(&report.digest))
+            {
+                let was_anchored = existing.status == TimestampStatus::Anchored;
+                if was_anchored
+                    && existing.merkle_verified
+                    && report.state != DcrtimeAnchorState::Anchored
+                {
+                    anchored += 1;
+                    continue;
+                }
+
+                let mut updated = TimestampRecord::from_report(
+                    existing.label.clone(),
+                    None,
+                    server_host.to_string(),
+                    report,
+                );
+                updated.file_size_label = existing.file_size_label.clone();
+                if updated.server_timestamp_label == "—" && existing.server_timestamp_label != "—"
+                {
+                    updated.server_timestamp_label = existing.server_timestamp_label.clone();
+                }
+                if updated.server_timestamp_unix <= 0 && existing.server_timestamp_unix > 0 {
+                    updated.server_timestamp_unix = existing.server_timestamp_unix;
+                }
+
+                if *existing != updated {
+                    *existing = updated;
+                    changed = true;
+                }
+                if !was_anchored && existing.status == TimestampStatus::Anchored {
+                    newly_anchored_labels.push(existing.label.clone());
+                }
+                match existing.status {
+                    TimestampStatus::Anchored => anchored += 1,
+                    TimestampStatus::PendingAnchor => pending += 1,
+                    TimestampStatus::UnverifiedAnchor
+                    | TimestampStatus::NotFound
+                    | TimestampStatus::InvalidProof => {}
+                }
+            }
+        }
+        if changed {
+            self.save_timestamps()?;
+            self.invalidate_snapshot();
+        }
+        Ok(TimestampRefreshSummary {
+            checked: reports.len(),
+            anchored,
+            pending,
+            newly_anchored_labels,
+            changed,
+        })
     }
 
     /// Applies batch-refreshed `dcrtime` verification reports and persists `timestamps.json`.
@@ -5199,45 +5319,10 @@ impl PurseSession {
         server_host: &str,
         reports: &[DcrtimeDigestReport],
     ) -> Result<String, String> {
-        let mut anchored = 0usize;
-        let mut pending = 0usize;
-        for report in reports {
-            if let Some(existing) = self
-                .timestamps
-                .iter_mut()
-                .find(|r| r.digest == report.digest)
-            {
-                let updated = TimestampRecord::from_report(
-                    existing.label.clone(),
-                    None,
-                    server_host.to_string(),
-                    report,
-                );
-                let preserved_size = existing.file_size_label.clone();
-                let preserved_server_ts = existing.server_timestamp_label.clone();
-                let preserved_server_unix = existing.server_timestamp_unix;
-                *existing = updated;
-                existing.file_size_label = preserved_size;
-                if existing.server_timestamp_label == "—" && preserved_server_ts != "—" {
-                    existing.server_timestamp_label = preserved_server_ts;
-                }
-                if existing.server_timestamp_unix <= 0 && preserved_server_unix > 0 {
-                    existing.server_timestamp_unix = preserved_server_unix;
-                }
-                match existing.status {
-                    TimestampStatus::Anchored => anchored += 1,
-                    TimestampStatus::PendingAnchor => pending += 1,
-                    TimestampStatus::UnverifiedAnchor
-                    | TimestampStatus::NotFound
-                    | TimestampStatus::InvalidProof => {}
-                }
-            }
-        }
-        self.save_timestamps()?;
-        self.invalidate_snapshot();
+        let summary = self.apply_refreshed_timestamps_detailed(server_host, reports)?;
         Ok(format!(
-            "Checked {} timestamp(s) · {anchored} anchored · {pending} pending",
-            reports.len()
+            "Checked {} timestamp(s) · {} anchored · {} pending",
+            summary.checked, summary.anchored, summary.pending
         ))
     }
 
@@ -8381,6 +8466,82 @@ mod tests {
         let reloaded = PurseSession::load_timestamps(&session.entry().dir_path);
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].digest, d2);
+
+        // Pending timestamp helpers and detailed refresh transitions.
+        assert!(session.has_pending_timestamps());
+        assert_eq!(session.pending_timestamp_digests(), vec![d2.clone()]);
+
+        let pending_report = DcrtimeDigestReport {
+            digest: d2.clone(),
+            state: DcrtimeAnchorState::PendingServerFlush,
+            server_timestamp: 1_797_897_600,
+            flush_timestamp: 0,
+            chain_timestamp: 0,
+            transaction: String::new(),
+            merkle_root: String::new(),
+            merkle_verified: false,
+            anchor_verified: false,
+            num_leaves: 0,
+            proof_json: String::new(),
+        };
+        let first_refresh = session
+            .apply_refreshed_timestamps_detailed(
+                "time.decred.org:49152",
+                std::slice::from_ref(&pending_report),
+            )
+            .unwrap();
+        assert_eq!(first_refresh.pending, 1);
+        assert!(first_refresh.newly_anchored_labels.is_empty());
+        // Second identical pending poll must report no change (avoids churn).
+        let noop_refresh = session
+            .apply_refreshed_timestamps_detailed("time.decred.org:49152", &[pending_report])
+            .unwrap();
+        assert!(!noop_refresh.changed);
+
+        // Once anchored on-chain, refresh promotes the entry and clears pending state.
+        let anchored_report = DcrtimeDigestReport {
+            digest: d2.to_ascii_uppercase(),
+            state: DcrtimeAnchorState::Anchored,
+            server_timestamp: 1_797_897_600,
+            flush_timestamp: 1_797_901_210,
+            chain_timestamp: 1_797_901_350,
+            transaction: "9".repeat(64),
+            merkle_root: d2.clone(),
+            merkle_verified: true,
+            anchor_verified: true,
+            num_leaves: 3,
+            proof_json: "{\"digests\":[]}".to_string(),
+        };
+        let promoted = session
+            .apply_refreshed_timestamps_detailed("time.decred.org:49152", &[anchored_report])
+            .unwrap();
+        assert!(promoted.changed);
+        assert_eq!(promoted.anchored, 1);
+        assert_eq!(promoted.pending, 0);
+        assert_eq!(promoted.newly_anchored_labels, vec!["second.pdf"]);
+        assert!(!session.has_pending_timestamps());
+        assert!(session.pending_timestamp_digests().is_empty());
+
+        // Transient NotFound must never downgrade an already-anchored verified proof.
+        let transient_not_found = DcrtimeDigestReport {
+            digest: d2.clone(),
+            state: DcrtimeAnchorState::NotFound,
+            server_timestamp: 0,
+            flush_timestamp: 0,
+            chain_timestamp: 0,
+            transaction: String::new(),
+            merkle_root: String::new(),
+            merkle_verified: false,
+            anchor_verified: false,
+            num_leaves: 0,
+            proof_json: String::new(),
+        };
+        let guarded = session
+            .apply_refreshed_timestamps_detailed("time.decred.org:49152", &[transient_not_found])
+            .unwrap();
+        assert!(!guarded.changed);
+        assert_eq!(guarded.anchored, 1);
+        assert!(!session.has_pending_timestamps());
 
         drop(session);
         let _ = fs::remove_dir_all(&dir);
