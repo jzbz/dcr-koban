@@ -8,6 +8,7 @@ import "../assets/fonts/Sora-Bold.ttf";
 import "../assets/fonts/JetBrainsMono-Regular.ttf";
 import "../assets/fonts/JetBrainsMono-Medium.ttf";
 
+import { Palette } from "std-widgets.slint";
 import { Theme } from "tokens.slint";
 import {
     TxRow, TicketRow, VspRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem,
@@ -16,7 +17,7 @@ import {
 import {
     KobanLogo, IconOverview, IconTransactions, IconStaking, IconPrivacy,
     IconGovernance, IconAccounts, IconTimestamp, IconTools, IconSettings, IconLock, IconUnlock,
-    IconEye, IconEyeOff, IconClose, IconSearch, IconChevronsLeft, IconChevronsRight, SmoothCircle
+    IconEye, IconEyeOff, IconClose, IconSearch, IconPaste, IconChevronsLeft, IconChevronsRight, SmoothCircle
 } from "icons.slint";
 import { KobanCard, KobanButton, KobanInput, KobanPill, PulsingDot } from "components.slint";
 import { LauncherView } from "views/launcher.slint";
@@ -186,6 +187,14 @@ export component MainWindow inherits Window {
     preferred-height: 860px;
     background: Theme.bg-canvas;
     animate background { duration: 240ms; easing: ease-in-out; }
+
+    property <bool> light-theme-sync: Theme.light-mode;
+    changed light-theme-sync => {
+        Palette.color-scheme = root.light-theme-sync ? ColorScheme.light : ColorScheme.dark;
+    }
+    init => {
+        Palette.color-scheme = Theme.light-mode ? ColorScheme.light : ColorScheme.dark;
+    }
 
     // Launcher & Modal state
     in-out property <bool> show-launcher: true;
@@ -1786,6 +1795,7 @@ export component MainWindow inherits Window {
                             width: 68px;
                             height: 36px;
                             monospace: true;
+                            show-paste: false;
                             text <=> root.confirm-ticket-count-input;
                             placeholder: "1";
                             edited(v) => { root.update-ticket-confirm-count(v); }
@@ -2063,32 +2073,117 @@ export component MainWindow inherits Window {
                             font-size: 13px;
                             vertical-alignment: center;
                             x: 0px;
-                            height: parent.height;
-                        }
-
-                        cmd-ti := TextInput {
-                            x: 0px;
-                            y: 0px;
                             width: parent.width;
                             height: parent.height;
-                            text <=> root.command-query;
-                            color: Theme.text-primary;
-                            selection-background-color: Theme.accent-gold-soft;
-                            selection-foreground-color: Theme.text-primary;
-                            font-size: 13px;
-                            vertical-alignment: center;
-                            single-line: true;
-                            edited => {
-                                root.command-selected-index = 0;
-                                cmd-flick.content-y = 0px;
-                                root.command-query-changed(self.text);
-                            }
-                            accepted => {
-                                if root.command-items.length > 0 {
-                                    root.close-palette();
-                                    root.execute-command(root.command-selected-index);
+                            overflow: elide;
+                        }
+
+                        ContextMenuArea {
+                            width: parent.width;
+                            height: parent.height;
+
+                            Menu {
+                                MenuItem {
+                                    title: "Undo";
+                                    activated => { cmd-ti.undo(); }
+                                }
+                                MenuItem {
+                                    title: "Redo";
+                                    activated => { cmd-ti.redo(); }
+                                }
+                                MenuSeparator { }
+                                MenuItem {
+                                    title: "Cut";
+                                    enabled: cmd-ti.has-selection;
+                                    activated => { cmd-ti.cut(); }
+                                }
+                                MenuItem {
+                                    title: "Copy";
+                                    enabled: cmd-ti.has-selection;
+                                    activated => { cmd-ti.copy(); }
+                                }
+                                MenuItem {
+                                    title: "Paste";
+                                    activated => {
+                                        cmd-ti.focus();
+                                        cmd-ti.paste();
+                                    }
+                                }
+                                MenuSeparator { }
+                                MenuItem {
+                                    title: "Select All";
+                                    enabled: !root.command-query.is-empty;
+                                    activated => {
+                                        cmd-ti.focus();
+                                        cmd-ti.select-all();
+                                    }
                                 }
                             }
+
+                            cmd-ti := TextInput {
+                                property <length> computed-x;
+
+                                x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.computed-x));
+                                y: 0px;
+                                width: max(parent.width - self.text-cursor-width, self.preferred-width);
+                                height: parent.height;
+                                text <=> root.command-query;
+                                color: Theme.text-primary;
+                                selection-background-color: Theme.accent-gold-soft;
+                                selection-foreground-color: Theme.text-primary;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                single-line: true;
+                                cursor-position-changed(cursor-position) => {
+                                    if cursor-position.x + self.computed-x < 0px {
+                                        self.computed-x = -cursor-position.x;
+                                    } else if cursor-position.x + self.computed-x > parent.width - self.text-cursor-width {
+                                        self.computed-x = parent.width - cursor-position.x - self.text-cursor-width;
+                                    }
+                                }
+                                edited => {
+                                    root.command-selected-index = 0;
+                                    cmd-flick.content-y = 0px;
+                                    root.command-query-changed(self.text);
+                                }
+                                accepted => {
+                                    if root.command-items.length > 0 {
+                                        root.close-palette();
+                                        root.execute-command(root.command-selected-index);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 24px;
+                        height: 24px;
+                        border-radius: Theme.radius-sm;
+                        background: cmd-paste-ta.pressed
+                            ? Theme.accent-gold-soft
+                            : (cmd-paste-ta.has-hover ? Theme.bg-hover : transparent);
+                        border-width: 1px;
+                        border-color: cmd-paste-ta.has-hover ? Theme.border-subtle : transparent;
+                        animate background, border-color { duration: 140ms; easing: ease-out; }
+
+                        cmd-paste-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                if !cmd-ti.has-focus {
+                                    cmd-ti.focus();
+                                    cmd-ti.select-all();
+                                }
+                                cmd-ti.paste();
+                            }
+                        }
+
+                        IconPaste {
+                            x: 5px;
+                            y: 5px;
+                            width: 14px;
+                            height: 14px;
+                            icon-color: cmd-paste-ta.has-hover ? Theme.accent-gold : Theme.text-muted;
                         }
                     }
 

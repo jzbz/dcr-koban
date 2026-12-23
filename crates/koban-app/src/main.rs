@@ -7562,4 +7562,42 @@ mod tests {
             "koban-app must never call blocking live ticket/VSP methods synchronously on the GUI thread"
         );
     }
+
+    #[test]
+    fn inputs_expose_context_menu_and_inline_paste_button() {
+        let components = include_str!("../../koban-ui/ui/components.slint");
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        let icons = include_str!("../../koban-ui/ui/icons.slint");
+        let staking = include_str!("../../koban-ui/ui/views/staking.slint");
+        let launcher = include_str!("../../koban-ui/ui/views/launcher.slint");
+
+        assert!(
+            icons.contains("export component IconPaste")
+                && icons.contains("../assets/icons/paste.svg"),
+            "icons.slint must export IconPaste backed by paste.svg"
+        );
+        assert!(
+            components.contains("in property <bool> show-paste: true;")
+                && components.contains("ContextMenuArea {")
+                && components.contains("enabled: ti.has-selection && !root.password;")
+                && components.contains("ti.paste();")
+                && components.contains("ti.cut();")
+                && components.contains("ti.copy();")
+                && components.contains("ti.select-all();")
+                && components.contains("IconPaste {"),
+            "KobanInput must provide a right-click ContextMenuArea (protecting password fields from cut/copy) and inline IconPaste button"
+        );
+        assert!(
+            app.contains("Palette.color-scheme =")
+                && app.contains("cmd-ti.paste();")
+                && app.contains("cmd-paste-ta := TouchArea"),
+            "MainWindow must sync Palette.color-scheme for context menus and wire paste on the Ctrl+K command palette input"
+        );
+        assert!(
+            staking.contains("show-paste: false;")
+                && launcher.contains("show-paste: false;")
+                && app.contains("show-paste: false;"),
+            "Narrow ticket-count inputs and seed verification quiz boxes must opt out of the inline paste button while keeping right-click menus"
+        );
+    }
 }

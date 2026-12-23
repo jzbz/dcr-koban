@@ -545,13 +545,13 @@ export component LauncherView inherits ScrollView {
                                 horizontal-stretch: 1;
                                 spacing: 6px;
                                 Text { text: "Confirm Word #" + verify-idx-1; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
-                                KobanInput { text <=> root.verify-word-1; placeholder: "Type word #" + verify-idx-1; }
+                                KobanInput { text <=> root.verify-word-1; placeholder: "Type word #" + verify-idx-1; show-paste: false; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 spacing: 6px;
                                 Text { text: "Confirm Word #" + verify-idx-2; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
-                                KobanInput { text <=> root.verify-word-2; placeholder: "Type word #" + verify-idx-2; }
+                                KobanInput { text <=> root.verify-word-2; placeholder: "Type word #" + verify-idx-2; show-paste: false; }
                             }
                         }
 
