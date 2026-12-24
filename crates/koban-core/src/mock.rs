@@ -21,11 +21,11 @@ use koban_services::dcrtime::{
 
 use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
-    GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MixEpochStage, MixStatus, NetworkPrivacyConfig,
-    ProposalStatus, StakingConfig, StakingRewardSeries, SyncBackendMode, ThemeMode,
-    TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode,
-    TreasurySpend, TxKind, TxRecord, VoteChoice, VspOption, WalletSnapshot, format_timestamps_csv,
-    format_timestamps_json,
+    GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage,
+    MixStatus, NetworkPrivacyConfig, ProposalStatus, StakingConfig, StakingRewardSeries,
+    SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord,
+    TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, VspOption,
+    WalletSnapshot, format_timestamps_csv, format_timestamps_json,
 };
 
 const RECEIVE_ADDR_POOL: &[&str] = &[
@@ -944,10 +944,41 @@ impl MockWalletEngine {
                 .checked_mul(i64::from(count))
                 .ok_or_else(|| "Total ticket cost overflows range".to_string())?,
         );
+        let mixing_enabled = self.snapshot.mix.enabled;
+        let max_limit = if mixing_enabled {
+            MAX_MIXED_MANUAL_TICKET_COUNT
+        } else {
+            MAX_MANUAL_TICKET_COUNT
+        };
         let available_balance = Atoms(self.snapshot.balances.spendable.0.max(0));
         let max_affordable = u32::try_from(available_balance.0 / ticket_price.0)
-            .unwrap_or(MAX_MANUAL_TICKET_COUNT)
-            .min(MAX_MANUAL_TICKET_COUNT);
+            .unwrap_or(max_limit)
+            .min(max_limit);
+        let source_account_name = if mixing_enabled {
+            "Mixed".to_string()
+        } else {
+            "default".to_string()
+        };
+        let validation_error = if count > max_limit {
+            Some(format!(
+                "Maximum {MAX_MIXED_MANUAL_TICKET_COUNT} tickets per StakeShuffle mixed purchase"
+            ))
+        } else if total_ticket_cost.0 > available_balance.0 {
+            if max_affordable == 0 {
+                Some(format!(
+                    "Insufficient spendable balance in \"{source_account_name}\" ({} DCR available, {} DCR needed per ticket)",
+                    available_balance.format_short(),
+                    ticket_price.format_short(),
+                ))
+            } else {
+                Some(format!(
+                    "Insufficient spendable balance in \"{source_account_name}\" for {count} tickets — up to {max_affordable} affordable ({} DCR available)",
+                    available_balance.format_short(),
+                ))
+            }
+        } else {
+            None
+        };
         let vsp_label = format!(
             "{} ({} fee)",
             self.snapshot.staking.active_vsp_host, self.snapshot.staking.active_vsp_fee
@@ -957,15 +988,12 @@ impl MockWalletEngine {
             ticket_price,
             total_ticket_cost,
             source_account: 1,
-            source_account_name: if self.snapshot.mix.enabled {
-                "Mixed".to_string()
-            } else {
-                "default".to_string()
-            },
+            source_account_name,
             available_balance,
             max_affordable,
             vsp_label,
-            mixing_enabled: self.snapshot.mix.enabled,
+            mixing_enabled,
+            validation_error,
         })
     }
 
@@ -990,10 +1018,19 @@ impl MockWalletEngine {
         if count == 0 {
             return Err("Ticket count must be at least 1".to_string());
         }
-        if count > MAX_MANUAL_TICKET_COUNT {
-            return Err(format!(
-                "Maximum {MAX_MANUAL_TICKET_COUNT} tickets per manual purchase"
-            ));
+        let max_limit = if self.snapshot.mix.enabled {
+            MAX_MIXED_MANUAL_TICKET_COUNT
+        } else {
+            MAX_MANUAL_TICKET_COUNT
+        };
+        if count > max_limit {
+            return Err(if self.snapshot.mix.enabled {
+                format!(
+                    "Maximum {MAX_MIXED_MANUAL_TICKET_COUNT} tickets per StakeShuffle mixed purchase"
+                )
+            } else {
+                format!("Maximum {MAX_MANUAL_TICKET_COUNT} tickets per manual purchase")
+            });
         }
         let price = self.snapshot.staking.current_ticket_price;
         let total = Atoms(
@@ -1845,6 +1882,23 @@ mod tests {
         assert_eq!(preview.count, 3);
         assert_eq!(preview.total_ticket_cost.0, preview.ticket_price.0 * 3);
         assert!(preview.max_affordable >= 3);
+        assert!(preview.validation_error.is_none());
+
+        let over_mix_preview = engine
+            .preview_buy_tickets(MAX_MIXED_MANUAL_TICKET_COUNT + 1)
+            .unwrap();
+        assert_eq!(
+            over_mix_preview.max_affordable,
+            over_mix_preview
+                .max_affordable
+                .min(MAX_MIXED_MANUAL_TICKET_COUNT)
+        );
+        assert!(over_mix_preview.validation_error.is_some());
+        assert!(
+            engine
+                .buy_tickets_now(MAX_MIXED_MANUAL_TICKET_COUNT + 1)
+                .is_err()
+        );
 
         let multi_msg = engine.buy_tickets_now(3).unwrap();
         assert!(multi_msg.contains("3 tickets"));

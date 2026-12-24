@@ -887,10 +887,15 @@ impl OpReturnInputMode {
 /// Maximum number of tickets permitted in a single manual purchase request.
 pub const MAX_MANUAL_TICKET_COUNT: u32 = 100;
 
+/// Maximum number of tickets permitted in a single StakeShuffle mixed purchase
+/// request (`dcroxide_mixing::MAX_MCOUNT` / `dcrd/mixing.MaxMcount`).
+pub const MAX_MIXED_MANUAL_TICKET_COUNT: u32 = 16;
+
 /// Preview of a pending manual PoS ticket purchase prior to final user confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketPurchasePreview {
-    /// Number of tickets requested (`1..=MAX_MANUAL_TICKET_COUNT`).
+    /// Number of tickets requested (`1..=MAX_MANUAL_TICKET_COUNT`, or
+    /// `1..=MAX_MIXED_MANUAL_TICKET_COUNT` when mixing is enabled).
     pub count: u32,
     /// Current per-ticket stake difficulty price in atoms.
     pub ticket_price: Atoms,
@@ -900,15 +905,19 @@ pub struct TicketPurchasePreview {
     pub source_account: u32,
     /// Source account display name (e.g. `"mixed"` or `"default"`).
     pub source_account_name: String,
-    /// Spendable balance available in the source account in atoms.
+    /// Spendable unlocked balance available in the source account in atoms.
     pub available_balance: Atoms,
-    /// Maximum whole tickets currently affordable at `ticket_price` (capped at
-    /// [`MAX_MANUAL_TICKET_COUNT`]).
+    /// Maximum whole tickets currently affordable (capped at
+    /// [`MAX_MIXED_MANUAL_TICKET_COUNT`] when mixing, else [`MAX_MANUAL_TICKET_COUNT`]).
     pub max_affordable: u32,
     /// Active VSP label (e.g. `"dcrvsp.com (1.5% fee)"`, `"Auto-VSP"`, or `"Solo (Simnet)"`).
     pub vsp_label: String,
     /// Whether StakeShuffle mixed-funds routing is enabled for this purchase.
     pub mixing_enabled: bool,
+    /// Optional blocking validation message explaining why this purchase cannot
+    /// currently proceed (e.g. insufficient balance, locked UTXOs, count > 16
+    /// under mixing, or missing separate VSP-fee UTXO in `mixed`).
+    pub validation_error: Option<String>,
 }
 
 /// Parses and validates a user-entered ticket quantity (`1..=MAX_MANUAL_TICKET_COUNT`).

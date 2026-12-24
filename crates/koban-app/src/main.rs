@@ -25,17 +25,18 @@ use crossbeam_channel::{Sender, bounded};
 use koban_core::{
     AccountRole, AppSettings, BlockExplorer, CompletedPoliteiaVote, DcrtimeAnchorState,
     DcrtimeDigestReport, GeneratedSeed, HardwareDeviceInfo, HardwareSigner, HardwareVendor,
-    HashedTarget, MAX_MANUAL_TICKET_COUNT, MixEpochStage, MockWalletEngine, NetworkKind,
-    OpReturnInputMode, PoliteiaProposal, PreparedVspTicketSync, ProposalStatus, PurseSession,
-    SeedFormat, SendPreview, StakingTaskCancel, SyncBackendMode, ThemeMode, TicketPurchaseOutcome,
-    TicketPurchasePreview, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind,
-    UtxoConsolidationMode, VoteChoice, VspSyncOutcome, WalletEntry, WalletRegistry, WalletSnapshot,
-    build_receive_payment_uri, discover_devices, encode_hex_lower, enumerate_devices,
-    fetch_dcr_usd_cents, format_byte_size, format_op_return_input_status, format_transactions_csv,
-    format_with_commas, matches_wallet_delete_confirmation, normalize_sha256_hex, open_device,
-    parse_birthday_input, parse_decred_uri, parse_formatted_seed_backup, parse_ticket_count,
-    resolve_target_digest, resolve_uri_op_return, short_hex_id, timestamp_digests,
-    try_read_proof_json_input, verify_digests,
+    HashedTarget, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage,
+    MockWalletEngine, NetworkKind, OpReturnInputMode, PoliteiaProposal, PreparedVspTicketSync,
+    ProposalStatus, PurseSession, SeedFormat, SendPreview, StakingTaskCancel, SyncBackendMode,
+    ThemeMode, TicketPurchaseOutcome, TicketPurchasePreview, TicketStatus, TimestampRecord,
+    TimestampStatus, TorMode, TxKind, UtxoConsolidationMode, VoteChoice, VspSyncOutcome,
+    WalletEntry, WalletRegistry, WalletSnapshot, build_receive_payment_uri, discover_devices,
+    encode_hex_lower, enumerate_devices, fetch_dcr_usd_cents, format_byte_size,
+    format_op_return_input_status, format_transactions_csv, format_with_commas,
+    matches_wallet_delete_confirmation, normalize_sha256_hex, open_device, parse_birthday_input,
+    parse_decred_uri, parse_formatted_seed_backup, parse_ticket_count, resolve_target_digest,
+    resolve_uri_op_return, short_hex_id, timestamp_digests, try_read_proof_json_input,
+    verify_digests,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
@@ -2795,7 +2796,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let next = step_ticket_count_str(w.get_buy_ticket_count().as_str(), delta);
+            let max_cap = if w.get_auto_mix_enabled() {
+                MAX_MIXED_MANUAL_TICKET_COUNT
+            } else {
+                MAX_MANUAL_TICKET_COUNT
+            };
+            let next = step_ticket_count_str(w.get_buy_ticket_count().as_str(), delta, max_cap);
             w.set_buy_ticket_count(next.to_string().into());
         });
     }
@@ -2860,7 +2866,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let next = step_ticket_count_str(w.get_confirm_ticket_count_input().as_str(), delta);
+            let max_cap = if w.get_confirm_ticket_mixing() {
+                MAX_MIXED_MANUAL_TICKET_COUNT
+            } else {
+                MAX_MANUAL_TICKET_COUNT
+            };
+            let next =
+                step_ticket_count_str(w.get_confirm_ticket_count_input().as_str(), delta, max_cap);
             let next_str = next.to_string();
             w.set_confirm_ticket_count_input(next_str.clone().into());
             refresh_ticket_confirm_modal(&w, &mut s, &next_str);
@@ -2874,9 +2886,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            let max_cap = if w.get_confirm_ticket_mixing() {
+                MAX_MIXED_MANUAL_TICKET_COUNT
+            } else {
+                MAX_MANUAL_TICKET_COUNT
+            };
             let max = u32::try_from(w.get_confirm_ticket_max().max(1))
                 .unwrap_or(1)
-                .clamp(1, MAX_MANUAL_TICKET_COUNT);
+                .clamp(1, max_cap);
             let max_str = max.to_string();
             w.set_confirm_ticket_count_input(max_str.clone().into());
             refresh_ticket_confirm_modal(&w, &mut s, &max_str);
@@ -2893,6 +2910,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(preview) = s.pending_ticket_purchase.take() else {
                 return;
             };
+            if let Some(err) = preview.validation_error {
+                show_toast(&w, &err, true);
+                return;
+            }
             let op_busy = s.staking_op_wallet.is_some();
             match &mut s.backend {
                 ActiveBackend::Demo(mock) => {
@@ -5280,14 +5301,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     }
 }
 
-fn step_ticket_count_str(raw: &str, delta: i32) -> u32 {
+fn step_ticket_count_str(raw: &str, delta: i32, max_cap: u32) -> u32 {
     let cur = parse_ticket_count(raw).unwrap_or(1);
     let next = if delta < 0 {
         cur.saturating_sub(delta.unsigned_abs())
     } else {
         cur.saturating_add(delta.unsigned_abs())
     };
-    next.clamp(1, MAX_MANUAL_TICKET_COUNT)
+    next.clamp(1, max_cap.max(1))
 }
 
 fn apply_ticket_preview_to_ui(w: &MainWindow, preview: &TicketPurchasePreview) {
@@ -5301,7 +5322,10 @@ fn apply_ticket_preview_to_ui(w: &MainWindow, preview: &TicketPurchasePreview) {
     w.set_confirm_ticket_vsp(preview.vsp_label.clone().into());
     w.set_confirm_ticket_max(preview.max_affordable as i32);
     w.set_confirm_ticket_mixing(preview.mixing_enabled);
-    if preview.total_ticket_cost.0 > preview.available_balance.0 {
+    if let Some(ref err_msg) = preview.validation_error {
+        w.set_confirm_ticket_error(err_msg.clone().into());
+        w.set_confirm_ticket_valid(false);
+    } else if preview.total_ticket_cost.0 > preview.available_balance.0 {
         let err_msg = if preview.max_affordable == 0 {
             format!(
                 "Insufficient spendable balance in \"{}\" ({} DCR available, {} DCR needed per ticket)",

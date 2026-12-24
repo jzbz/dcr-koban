@@ -81,14 +81,14 @@ use crate::settings::AppSettings;
 
 use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
-    GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MixEpochStage, MixStatus, NetworkPrivacyConfig,
-    OpReturnInputMode, ProposalStatus, SendPreview, StakingConfig, StakingRewardSeries,
-    SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord,
-    TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord, UtxoConsolidationMode, VoteChoice,
-    VspOption, WalletSnapshot, build_op_return_script, decode_printable_op_return_utf8,
-    encode_hex_lower, extract_op_return_payload, format_timestamps_csv, format_timestamps_json,
-    format_transactions_csv, format_with_commas, parse_decred_uri,
-    resolve_op_return_payload_with_mode, resolve_send_amount,
+    GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage,
+    MixStatus, NetworkPrivacyConfig, OpReturnInputMode, ProposalStatus, SendPreview, StakingConfig,
+    StakingRewardSeries, SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketRecord,
+    TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord,
+    UtxoConsolidationMode, VoteChoice, VspOption, WalletSnapshot, build_op_return_script,
+    decode_printable_op_return_utf8, encode_hex_lower, extract_op_return_payload,
+    format_timestamps_csv, format_timestamps_json, format_transactions_csv, format_with_commas,
+    parse_decred_uri, resolve_op_return_payload_with_mode, resolve_send_amount,
 };
 use crate::wallets::{
     BIRTHDAY_HEIGHT_SAFETY_BLOCKS, NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday,
@@ -335,6 +335,258 @@ impl PreparedVspTicketSync {
     }
 }
 
+/// Default maximum VSP fee accepted by Koban (0.20 DCR, matching `dcrwallet`
+/// and `purse_config::DEFAULT_VSP_MAX_FEE`).
+const VSP_MAX_FEE_ATOMS: i64 = 20_000_000;
+
+/// Worst-case serialized size of a 1-input, 3-output `SStx` ticket transaction
+/// (`purse_wallet::needed_per_ticket` / `wallet/createtx.go:1219-1242`).
+const TICKET_TX_EST_SIZE: i64 = 298;
+
+/// Conservative minimum UTXO value required to fund a single VSP fee output
+/// plus 1-in/1-out relay fee (6,030-atom dust floor + 2,170-atom mining fee).
+const MIN_VSP_FEE_UTXO_ATOMS: i64 = 8_200;
+
+/// Returns a [`VspClient`] for `(url, pub_key)` whose [`VspPolicy`] matches
+/// `(fee_acct, change_acct, VSP_MAX_FEE_ATOMS)`.
+///
+/// `Wallet::vsp` caches the first client created for a canonical URL forever
+/// (matching Go's `vspclientloader`). When privacy settings change after a VSP
+/// was already registered (e.g. enabling Auto-Privacy moves staking from
+/// `default` to `mixed` and change to `unmixed`), this helper falls back to
+/// `Wallet::new_vsp_client` so fee payments and change always honor the active
+/// account policy. Returns `(client, is_unregistered_owned)`.
+fn build_vsp_client_for_policy(
+    wallet: &Arc<Wallet>,
+    url: &str,
+    pub_key: &str,
+    fee_acct: u32,
+    change_acct: u32,
+) -> Result<(Arc<VspClient>, bool), String> {
+    let policy = VspPolicy {
+        max_fee: Amount(VSP_MAX_FEE_ATOMS),
+        change_acct,
+        fee_acct,
+    };
+    if let Ok(existing) = wallet.lookup_vsp(url) {
+        if existing.policy() == policy {
+            return Ok((existing, false));
+        }
+        let cfg = VspClientConfig {
+            url: url.to_string(),
+            pub_key: pub_key.to_string(),
+            policy,
+        };
+        let fresh = wallet
+            .new_vsp_client(cfg)
+            .map_err(|err| format!("Failed to update VSP client policy for {url}: {err}"))?;
+        return Ok((fresh, true));
+    }
+    let cfg = VspClientConfig {
+        url: url.to_string(),
+        pub_key: pub_key.to_string(),
+        policy,
+    };
+    let client = wallet
+        .vsp(cfg)
+        .map_err(|err| format!("Failed to register VSP {url}: {err}"))?;
+    if client.policy() == policy {
+        Ok((client, false))
+    } else {
+        let fresh = wallet
+            .new_vsp_client(VspClientConfig {
+                url: url.to_string(),
+                pub_key: pub_key.to_string(),
+                policy,
+            })
+            .map_err(|err| format!("Failed to configure VSP client for {url}: {err}"))?;
+        Ok((fresh, true))
+    }
+}
+
+fn ticket_split_needed_atoms(ticket_price: i64, relay_fee: Amount) -> i64 {
+    let ticket_fee = fee_for_serialize_size(relay_fee, TICKET_TX_EST_SIZE);
+    ticket_price.saturating_add(ticket_fee)
+}
+
+fn split_tx_fee_atoms(num_inputs: usize, num_outputs: usize, relay_fee: Amount) -> i64 {
+    let ins = i64::try_from(num_inputs).unwrap_or(i64::MAX);
+    let outs = i64::try_from(num_outputs).unwrap_or(i64::MAX);
+    let size = 12i64
+        .saturating_add(2 * var_int_serialize_size(num_inputs as u64) as i64)
+        .saturating_add(var_int_serialize_size(num_outputs as u64) as i64)
+        .saturating_add(ins.saturating_mul(166))
+        .saturating_add(outs.saturating_mul(36));
+    fee_for_serialize_size(relay_fee, size)
+}
+
+/// Computes the maximum number of tickets (in `0..=max_limit`) fundable from
+/// `utxo_values` when each ticket requires a separate confirmed VSP fee UTXO
+/// without creating an unmixed split inside the mixed account (Spec 13 §5.8).
+fn max_mixed_vsp_affordable_tickets(
+    utxo_values: &[i64],
+    needed_per_ticket: i64,
+    min_vsp_fee_utxo: i64,
+    relay_fee: Amount,
+    max_limit: u32,
+) -> u32 {
+    if needed_per_ticket <= 0 || utxo_values.len() < 2 || max_limit == 0 {
+        return 0;
+    }
+    let mut sorted = utxo_values.to_vec();
+    sorted.sort_unstable();
+    let max_k = max_limit.min(u32::try_from(sorted.len().saturating_sub(1)).unwrap_or(max_limit));
+
+    for k in (1..=max_k).rev() {
+        let k_usize = k as usize;
+        let mut used = vec![false; sorted.len()];
+        let mut used_count = 0usize;
+        let mut ok = true;
+
+        let marginal_in_fee = fee_for_serialize_size(relay_fee, 166);
+
+        for _ in 0..k_usize {
+            let single_cand = sorted
+                .iter()
+                .enumerate()
+                .find(|&(i, &v)| !used[i] && v >= min_vsp_fee_utxo)
+                .map(|(i, &v)| (i, v));
+
+            let mut combo_indices: Vec<usize> = Vec::new();
+            let mut combo_sum = 0i64;
+            let mut combo_ok = false;
+            for (i, &v) in sorted.iter().enumerate().rev() {
+                if used[i] || v >= min_vsp_fee_utxo || v <= marginal_in_fee {
+                    continue;
+                }
+                if used_count
+                    .saturating_add(combo_indices.len())
+                    .saturating_add(1)
+                    >= sorted.len()
+                {
+                    break;
+                }
+                combo_indices.push(i);
+                combo_sum = combo_sum.saturating_add(v);
+                let extra_in_fee = if combo_indices.len() > 1 {
+                    fee_for_serialize_size(
+                        relay_fee,
+                        i64::try_from(combo_indices.len().saturating_sub(1))
+                            .unwrap_or(0)
+                            .saturating_mul(166),
+                    )
+                } else {
+                    0
+                };
+                if combo_sum >= min_vsp_fee_utxo.saturating_add(extra_in_fee) {
+                    combo_ok = true;
+                    break;
+                }
+            }
+
+            match (single_cand, combo_ok) {
+                (Some((pos, single_val)), true) if single_val <= combo_sum => {
+                    if used_count.saturating_add(1) >= sorted.len() {
+                        ok = false;
+                        break;
+                    }
+                    used[pos] = true;
+                    used_count = used_count.saturating_add(1);
+                }
+                (_, true) => {
+                    for idx in combo_indices {
+                        used[idx] = true;
+                        used_count = used_count.saturating_add(1);
+                    }
+                }
+                (Some((pos, _)), false) => {
+                    if used_count.saturating_add(1) >= sorted.len() {
+                        ok = false;
+                        break;
+                    }
+                    used[pos] = true;
+                    used_count = used_count.saturating_add(1);
+                }
+                (None, false) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        if !ok {
+            continue;
+        }
+
+        let mut rem_count = 0usize;
+        let mut rem_sum = 0i64;
+        for (i, &v) in sorted.iter().enumerate() {
+            if !used[i] {
+                rem_count = rem_count.saturating_add(1);
+                rem_sum = rem_sum.saturating_add(v);
+            }
+        }
+        if rem_count == 0 {
+            continue;
+        }
+        let split_fee = split_tx_fee_atoms(rem_count, k_usize, relay_fee);
+        let total_needed = needed_per_ticket
+            .saturating_mul(i64::from(k))
+            .saturating_add(split_fee);
+        if rem_sum >= total_needed {
+            return k;
+        }
+    }
+    0
+}
+
+/// Computes the maximum number of tickets (in `0..=max_limit`) fundable from
+/// `utxo_values` when mixing+VSP UTXO separation is not required (non-mixed
+/// purchases may split a single UTXO for VSP fees; Simnet solo has no VSP fee).
+fn max_general_affordable_tickets(
+    utxo_values: &[i64],
+    needed_per_ticket: i64,
+    requires_vsp: bool,
+    min_vsp_fee_utxo: i64,
+    relay_fee: Amount,
+    max_limit: u32,
+) -> u32 {
+    if needed_per_ticket <= 0 || utxo_values.is_empty() || max_limit == 0 {
+        return 0;
+    }
+    let total: i64 = utxo_values.iter().copied().fold(0i64, i64::saturating_add);
+    let upper = u32::try_from(total.max(0) / needed_per_ticket)
+        .unwrap_or(max_limit)
+        .min(max_limit);
+    let per_vsp = if requires_vsp { min_vsp_fee_utxo } else { 0 };
+    for k in (1..=upper).rev() {
+        let split_fee = split_tx_fee_atoms(utxo_values.len(), k as usize, relay_fee);
+        let total_needed = needed_per_ticket
+            .saturating_add(per_vsp)
+            .saturating_mul(i64::from(k))
+            .saturating_add(split_fee);
+        if total >= total_needed {
+            return k;
+        }
+    }
+    0
+}
+
+fn unlocked_eligible_inputs_for_wallet(
+    wallet: &Wallet,
+    account: u32,
+    min_conf: i32,
+) -> Result<Vec<PurseInput>, String> {
+    let held = wallet.hold_outpoints();
+    let res = wallet.store().view(|rtx| {
+        let mut r = rtx;
+        let (_, tip) = wallet.tx_store().main_chain_tip(&mut r)?;
+        wallet.find_eligible_outputs(&mut r, &held, account, min_conf, tip)
+    });
+    drop(held);
+    res.map_err(|err| format!("Failed to read eligible UTXOs: {err}"))
+}
+
 /// Outcome of a completed background staking ticket purchase.
 #[derive(Debug, Clone)]
 pub struct TicketPurchaseOutcome {
@@ -344,6 +596,9 @@ pub struct TicketPurchaseOutcome {
     pub resolved_vsp: Option<VspSyncOutcome>,
     /// Number of tickets purchased.
     pub bought: usize,
+    /// Any unregistered policy-refreshed VSP client created off-thread whose
+    /// background confirmation timers must be stopped on session teardown.
+    owned_vsp_client: Option<Arc<VspClient>>,
 }
 
 /// Owned, `Send`-safe manual staking ticket purchase prepared from a
@@ -353,6 +608,7 @@ pub struct PreparedTicketPurchase {
     wallet: Arc<Wallet>,
     count: u32,
     source_account: u32,
+    source_account_name: String,
     change_account: u32,
     mixing: bool,
     vsp_client: Option<Arc<VspClient>>,
@@ -377,8 +633,14 @@ impl PreparedTicketPurchase {
         if self.ctx.err().is_some() {
             return Err("Ticket purchase canceled".to_string());
         }
+        if self.mixing && self.count > MAX_MIXED_MANUAL_TICKET_COUNT {
+            return Err(format!(
+                "Maximum {MAX_MIXED_MANUAL_TICKET_COUNT} tickets per StakeShuffle mixed purchase"
+            ));
+        }
 
         let mut resolved_vsp = None;
+        let mut owned_vsp_client = None;
         if self.vsp_client.is_none() && self.requires_vsp {
             let Some(vsp_sync) = self.vsp_sync.take() else {
                 return Err(
@@ -399,19 +661,16 @@ impl PreparedTicketPurchase {
                     outcome.chosen.host
                 ));
             }
-            let cfg = VspClientConfig {
-                url: outcome.chosen.url.clone(),
-                pub_key: outcome.chosen.pub_key.clone(),
-                policy: VspPolicy {
-                    max_fee: Amount(5_000_000),
-                    change_acct: self.change_account,
-                    fee_acct: self.source_account,
-                },
-            };
-            let client = self
-                .wallet
-                .vsp(cfg)
-                .map_err(|err| format!("Failed to register VSP {}: {err}", outcome.chosen.host))?;
+            let (client, is_owned) = build_vsp_client_for_policy(
+                &self.wallet,
+                &outcome.chosen.url,
+                &outcome.chosen.pub_key,
+                self.source_account,
+                self.change_account,
+            )?;
+            if is_owned {
+                owned_vsp_client = Some(Arc::clone(&client));
+            }
             self.vsp_client = Some(client);
             resolved_vsp = Some(outcome);
         }
@@ -425,23 +684,70 @@ impl PreparedTicketPurchase {
         let backend = self.wallet.network_backend().map_err(|_| {
             "Wallet must be synced to the network before purchasing tickets".to_string()
         })?;
+
+        // Pre-verify mixed + VSP UTXO feasibility before entering `purchase_tickets`
+        // so single-UTXO or insufficient-fee-UTXO mixed accounts fail cleanly with
+        // an actionable message instead of triggering an unmixed 0-conf UTXO split.
+        if self.mixing
+            && self.requires_vsp
+            && let Ok(sdiff) = self.wallet.next_stake_difficulty()
+            && sdiff.0 > 0
+            && let Ok(inputs) =
+                unlocked_eligible_inputs_for_wallet(&self.wallet, self.source_account, 1)
+        {
+            let values: Vec<i64> = inputs.iter().map(|i| i.prev_out.value).collect();
+            let relay_fee = self.wallet.relay_fee();
+            let needed = ticket_split_needed_atoms(sdiff.0, relay_fee);
+            let max_ok = max_mixed_vsp_affordable_tickets(
+                &values,
+                needed,
+                MIN_VSP_FEE_UTXO_ATOMS,
+                relay_fee,
+                MAX_MIXED_MANUAL_TICKET_COUNT,
+            );
+            if max_ok == 0 {
+                let total_unlocked: i64 = values.iter().copied().fold(0i64, i64::saturating_add);
+                if total_unlocked >= needed {
+                    return Err(format!(
+                        "Mixed ticket purchase with a VSP requires separate confirmed UTXOs in \"{}\" for the ticket split and VSP fee ({} UTXO(s) available totaling {} DCR). Mix an additional small output into \"{}\" first.",
+                        self.source_account_name,
+                        values.len(),
+                        Atoms(total_unlocked).format_short(),
+                        self.source_account_name,
+                    ));
+                }
+            } else if self.count > max_ok {
+                return Err(format!(
+                    "Only {max_ok} mixed ticket(s) can be funded with separate VSP fee UTXOs in \"{}\" right now ({} requested).",
+                    self.source_account_name, self.count,
+                ));
+            }
+        }
+
+        let epoch_mins = (self.wallet.mixpool().epoch_secs() / 60).max(1);
         let stage_msg = if self.mixing {
             if self.count == 1 {
-                "Waiting for StakeShuffle++ mix epoch to buy 1 ticket..."
+                format!("Waiting for StakeShuffle++ {epoch_mins}m mix epoch to buy 1 ticket...")
             } else {
-                "Waiting for StakeShuffle++ mix epoch to buy tickets..."
+                format!(
+                    "Waiting for StakeShuffle++ {epoch_mins}m mix epoch to buy {} tickets...",
+                    self.count
+                )
             }
         } else if self.count == 1 {
-            "Authoring & broadcasting ticket purchase..."
+            "Authoring & broadcasting ticket purchase...".to_string()
         } else {
-            "Authoring & broadcasting ticket purchases..."
+            format!(
+                "Authoring & broadcasting {} ticket purchases...",
+                self.count
+            )
         };
-        on_stage(stage_msg);
+        on_stage(&stage_msg);
 
         let mut req = PurchaseTicketsRequest {
             count: i64::from(self.count),
             source_account: self.source_account,
-            voting_account: 0,
+            voting_account: self.source_account,
             change_account: self.change_account,
             min_conf: 1,
             expiry: 0,
@@ -460,7 +766,22 @@ impl PreparedTicketPurchase {
                 if self.ctx.err().is_some() {
                     "Ticket purchase canceled".to_string()
                 } else {
-                    format!("Ticket purchase failed: {err}")
+                    let raw = err.to_string();
+                    let lower = raw.to_ascii_lowercase();
+                    if lower.contains("mixing client is not running") {
+                        "StakeShuffle mixing client is still starting — wait for chain sync to complete and try again".to_string()
+                    } else if self.mixing && lower.contains("expired") {
+                        format!(
+                            "StakeShuffle++ mix request expired before enough peers paired at this ticket price ({raw})"
+                        )
+                    } else if self.mixing && self.requires_vsp && lower.contains("insufficient balance") {
+                        format!(
+                            "Insufficient mixed UTXOs in \"{}\" to fund both the ticket split and a separate VSP fee UTXO ({raw})",
+                            self.source_account_name
+                        )
+                    } else {
+                        format!("Ticket purchase failed: {raw}")
+                    }
                 }
             })?;
 
@@ -491,6 +812,7 @@ impl PreparedTicketPurchase {
             message,
             resolved_vsp,
             bought,
+            owned_vsp_client,
         })
     }
 }
@@ -530,28 +852,58 @@ impl PreparedTicketFeeRetry {
         let mut client = None;
 
         // If the ticket already has a VSP record, prefer that VSP's client when
-        // checking/confirming a paid fee or retrying an errored payment.
+        // checking/confirming a paid fee or retrying an errored payment — while
+        // ensuring fee_acct / change_acct match the current privacy policy.
+        let desired_policy = VspPolicy {
+            max_fee: Amount(VSP_MAX_FEE_ATOMS),
+            change_acct: self.change_acct,
+            fee_acct: self.fee_acct,
+        };
         if let Some(ref host) = self.existing_host
             && !host.is_empty()
         {
-            if let Ok(existing) = self.wallet.lookup_vsp(host) {
-                client = Some(existing);
+            if let Some(ref active) = self.vsp_client
+                && active
+                    .url()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(host.trim_end_matches('/'))
+                && active.policy() == desired_policy
+            {
+                client = Some(Arc::clone(active));
+            } else if let Ok(existing) = self.wallet.lookup_vsp(host) {
+                if existing.policy() == desired_policy {
+                    client = Some(existing);
+                } else {
+                    let pub_key_b64 = self
+                        .existing_pub_key
+                        .as_deref()
+                        .filter(|pk| !pk.is_empty())
+                        .map(|pk| BASE64_STD.encode(pk))
+                        .unwrap_or_else(|| BASE64_STD.encode(existing.pub_key()));
+                    if let Ok((fresh, _)) = build_vsp_client_for_policy(
+                        &self.wallet,
+                        host,
+                        &pub_key_b64,
+                        self.fee_acct,
+                        self.change_acct,
+                    ) {
+                        client = Some(fresh);
+                    } else {
+                        client = Some(existing);
+                    }
+                }
             } else if let Some(ref pk) = self.existing_pub_key
                 && !pk.is_empty()
                 && self.existing_fee_status == Some(1)
+                && let Ok((c, _)) = build_vsp_client_for_policy(
+                    &self.wallet,
+                    host,
+                    &BASE64_STD.encode(pk),
+                    self.fee_acct,
+                    self.change_acct,
+                )
             {
-                let cfg = VspClientConfig {
-                    url: host.clone(),
-                    pub_key: BASE64_STD.encode(pk),
-                    policy: VspPolicy {
-                        max_fee: Amount(5_000_000),
-                        change_acct: self.change_acct,
-                        fee_acct: self.fee_acct,
-                    },
-                };
-                if let Ok(c) = self.wallet.vsp(cfg) {
-                    client = Some(c);
-                }
+                client = Some(c);
             }
         }
 
@@ -572,18 +924,13 @@ impl PreparedTicketFeeRetry {
                         outcome.chosen.host
                     ));
                 }
-                let cfg = VspClientConfig {
-                    url: outcome.chosen.url.clone(),
-                    pub_key: outcome.chosen.pub_key.clone(),
-                    policy: VspPolicy {
-                        max_fee: Amount(5_000_000),
-                        change_acct: self.change_acct,
-                        fee_acct: self.fee_acct,
-                    },
-                };
-                let c = self.wallet.vsp(cfg).map_err(|err| {
-                    format!("Failed to register VSP {}: {err}", outcome.chosen.host)
-                })?;
+                let (c, _) = build_vsp_client_for_policy(
+                    &self.wallet,
+                    &outcome.chosen.url,
+                    &outcome.chosen.pub_key,
+                    self.fee_acct,
+                    self.change_acct,
+                )?;
                 client = Some(c);
                 resolved_vsp = Some(outcome);
             }
@@ -904,6 +1251,7 @@ pub struct PurseSession {
     tb_thread: Option<JoinHandle<()>>,
     active_vsp: Option<VspListing>,
     active_vsp_client: Option<Arc<VspClient>>,
+    extra_vsp_clients: Vec<Arc<VspClient>>,
     discovered_vsps: Vec<VspListing>,
     auto_vsp: bool,
     proposals: Vec<GovernanceProposal>,
@@ -1337,6 +1685,7 @@ impl PurseSession {
             tb_thread: None,
             active_vsp: None,
             active_vsp_client: None,
+            extra_vsp_clients: Vec::new(),
             discovered_vsps: Vec::new(),
             auto_vsp,
             proposals: Vec::new(),
@@ -1983,8 +2332,12 @@ impl PurseSession {
 
         let mut resumed = Vec::new();
         let mut waiting_for_vsp = false;
-        if self.auto_mix_enabled && !self.mix_paused && self.start_mix_workers().is_ok() {
-            resumed.push("StakeShuffle");
+        if self.auto_mix_enabled {
+            let _ = self.ensure_privacy_accounts();
+            self.refresh_active_vsp_policy();
+            if !self.mix_paused && self.start_mix_workers().is_ok() {
+                resumed.push("StakeShuffle");
+            }
         }
         if self.auto_staking_enabled {
             if self.requires_vsp() && self.active_vsp_client.is_none() {
@@ -2327,19 +2680,16 @@ impl PurseSession {
     fn activate_vsp_listing(&mut self, listing: VspListing) -> Result<(), String> {
         let (fee_acct, _) = self.default_staking_account();
         let change_acct = self.default_change_account(fee_acct);
-        let cfg = VspClientConfig {
-            url: listing.url.clone(),
-            pub_key: listing.pub_key.clone(),
-            policy: VspPolicy {
-                max_fee: Amount(5_000_000),
-                change_acct,
-                fee_acct,
-            },
-        };
-        let client = self
-            .wallet
-            .vsp(cfg)
-            .map_err(|err| format!("Failed to register VSP {}: {err}", listing.host))?;
+        let (client, is_owned) = build_vsp_client_for_policy(
+            &self.wallet,
+            &listing.url,
+            &listing.pub_key,
+            fee_acct,
+            change_acct,
+        )?;
+        if is_owned {
+            self.extra_vsp_clients.push(Arc::clone(&client));
+        }
         self.active_vsp = Some(listing);
         self.active_vsp_client = Some(client);
         if self.auto_staking_enabled && !self.wallet.locked() {
@@ -2347,6 +2697,40 @@ impl PurseSession {
             let _ = self.start_ticket_buyer();
         }
         Ok(())
+    }
+
+    /// Rebuilds the active `VspClient` whenever the wallet's staking/change
+    /// account routing changes (e.g. toggling Automatic StakeShuffle Privacy).
+    fn refresh_active_vsp_policy(&mut self) {
+        let Some(listing) = self.active_vsp.clone() else {
+            return;
+        };
+        let (fee_acct, _) = self.default_staking_account();
+        let change_acct = self.default_change_account(fee_acct);
+        let desired = VspPolicy {
+            max_fee: Amount(VSP_MAX_FEE_ATOMS),
+            change_acct,
+            fee_acct,
+        };
+        if self
+            .active_vsp_client
+            .as_ref()
+            .is_some_and(|c| c.policy() == desired)
+        {
+            return;
+        }
+        if let Ok((client, is_owned)) = build_vsp_client_for_policy(
+            &self.wallet,
+            &listing.url,
+            &listing.pub_key,
+            fee_acct,
+            change_acct,
+        ) {
+            if is_owned {
+                self.extra_vsp_clients.push(Arc::clone(&client));
+            }
+            self.active_vsp_client = Some(client);
+        }
     }
 
     /// Enables Auto-Staking assuming any required VSP is already connected.
@@ -2478,16 +2862,113 @@ impl PurseSession {
                 .ok_or_else(|| "Total ticket cost overflows range".to_string())?,
         );
         let (source_account, source_account_name) = self.default_staking_account();
-        let available_balance = self
-            .wallet
-            .account_balances(1)
-            .ok()
-            .and_then(|bals| bals.into_iter().find(|b| b.account == source_account))
-            .map(|b| Atoms(b.spendable.0.max(0)))
-            .unwrap_or(Atoms::ZERO);
-        let max_affordable = u32::try_from(available_balance.0 / ticket_price.0)
-            .unwrap_or(MAX_MANUAL_TICKET_COUNT)
-            .min(MAX_MANUAL_TICKET_COUNT);
+        let raw_balances = self.wallet.account_balances(1).unwrap_or_default();
+        let raw_spendable = raw_balances
+            .iter()
+            .find(|b| b.account == source_account)
+            .map(|b| b.spendable.0.max(0))
+            .unwrap_or(0);
+        let unlocked_inputs = self
+            .unlocked_eligible_inputs(source_account, 1)
+            .unwrap_or_default();
+        let unlocked_values: Vec<i64> = unlocked_inputs
+            .iter()
+            .map(|inp| inp.prev_out.value)
+            .collect();
+        let available_balance = if unlocked_values.is_empty() && raw_spendable == 0 {
+            Atoms::ZERO
+        } else {
+            Atoms(
+                unlocked_values
+                    .iter()
+                    .copied()
+                    .fold(0i64, i64::saturating_add)
+                    .max(0),
+            )
+        };
+        let max_limit = if self.auto_mix_enabled {
+            MAX_MIXED_MANUAL_TICKET_COUNT
+        } else {
+            MAX_MANUAL_TICKET_COUNT
+        };
+        let relay_fee = self.wallet.relay_fee();
+        let needed_each = ticket_split_needed_atoms(ticket_price.0, relay_fee);
+        let max_affordable = if self.auto_mix_enabled && self.requires_vsp() {
+            max_mixed_vsp_affordable_tickets(
+                &unlocked_values,
+                needed_each,
+                MIN_VSP_FEE_UTXO_ATOMS,
+                relay_fee,
+                max_limit,
+            )
+        } else {
+            max_general_affordable_tickets(
+                &unlocked_values,
+                needed_each,
+                self.requires_vsp(),
+                MIN_VSP_FEE_UTXO_ATOMS,
+                relay_fee,
+                max_limit,
+            )
+        };
+
+        let validation_error = if count > max_limit {
+            Some(format!(
+                "Maximum {MAX_MIXED_MANUAL_TICKET_COUNT} tickets per StakeShuffle mixed purchase"
+            ))
+        } else if count > max_affordable {
+            if raw_spendable >= total_ticket_cost.0 && available_balance.0 < total_ticket_cost.0 {
+                Some(format!(
+                    "Funds in \"{source_account_name}\" are currently locked in an active StakeShuffle or staking round ({} DCR unlocked of {} DCR spendable)",
+                    available_balance.format_short(),
+                    Atoms(raw_spendable).format_short(),
+                ))
+            } else if self.auto_mix_enabled
+                && self.requires_vsp()
+                && available_balance.0 >= total_ticket_cost.0
+            {
+                if max_affordable == 0 {
+                    Some(format!(
+                        "Mixed ticket purchase with a VSP requires separate confirmed UTXOs in \"{source_account_name}\" for the ticket split and VSP fee ({} UTXO(s), {} DCR available). Mix a small additional output into \"{source_account_name}\" first.",
+                        unlocked_values.len(),
+                        available_balance.format_short(),
+                    ))
+                } else {
+                    Some(format!(
+                        "Up to {max_affordable} mixed ticket(s) can be funded with separate VSP fee UTXOs in \"{source_account_name}\" right now ({count} requested, {} DCR available)",
+                        available_balance.format_short(),
+                    ))
+                }
+            } else if max_affordable == 0 {
+                let other_spendable: i64 = raw_balances
+                    .iter()
+                    .filter(|b| b.account != source_account)
+                    .map(|b| b.spendable.0.max(0))
+                    .fold(0i64, i64::saturating_add);
+                if self.auto_mix_enabled && other_spendable >= ticket_price.0 {
+                    Some(format!(
+                        "Insufficient spendable balance in \"{source_account_name}\" ({} DCR available, {} DCR needed per ticket; {} DCR is still in unmixed accounts awaiting StakeShuffle mixing)",
+                        available_balance.format_short(),
+                        ticket_price.format_short(),
+                        Atoms(other_spendable).format_short(),
+                    ))
+                } else {
+                    Some(format!(
+                        "Insufficient spendable balance in \"{source_account_name}\" ({} DCR available, {} DCR needed per ticket)",
+                        available_balance.format_short(),
+                        ticket_price.format_short(),
+                    ))
+                }
+            } else {
+                Some(format!(
+                    "Insufficient spendable balance in \"{source_account_name}\" for {count} tickets — up to {max_affordable} affordable ({} DCR available)",
+                    available_balance.format_short(),
+                ))
+            }
+        } else {
+            None
+        };
+
         let vsp_label = match &self.active_vsp {
             Some(v) => format!("{} ({:.1}% fee)", v.host, v.fee_percent),
             None => {
@@ -2514,6 +2995,7 @@ impl PurseSession {
             max_affordable,
             vsp_label,
             mixing_enabled: self.auto_mix_enabled,
+            validation_error,
         })
     }
 
@@ -2536,30 +3018,62 @@ impl PurseSession {
         if count == 0 {
             return Err("Ticket count must be at least 1".to_string());
         }
-        if count > MAX_MANUAL_TICKET_COUNT {
-            return Err(format!(
-                "Maximum {MAX_MANUAL_TICKET_COUNT} tickets per manual purchase"
-            ));
+        let max_limit = if self.auto_mix_enabled {
+            MAX_MIXED_MANUAL_TICKET_COUNT
+        } else {
+            MAX_MANUAL_TICKET_COUNT
+        };
+        if count > max_limit {
+            return Err(if self.auto_mix_enabled {
+                format!(
+                    "Maximum {MAX_MIXED_MANUAL_TICKET_COUNT} tickets per StakeShuffle mixed purchase"
+                )
+            } else {
+                format!("Maximum {MAX_MANUAL_TICKET_COUNT} tickets per manual purchase")
+            });
         }
         let _backend = self.wallet.network_backend().map_err(|_| {
             "Wallet must be synced to the network before purchasing tickets".to_string()
         })?;
-        let vsp_sync = if self.requires_vsp() && self.active_vsp_client.is_none() {
+        if self.auto_mix_enabled {
+            let _ = self.ensure_privacy_accounts();
+        }
+        let (source_account, source_account_name) = self.default_staking_account();
+        let change_account = self.default_change_account(source_account);
+        let desired_policy = VspPolicy {
+            max_fee: Amount(VSP_MAX_FEE_ATOMS),
+            change_acct: change_account,
+            fee_acct: source_account,
+        };
+        let vsp_client = match (&self.active_vsp_client, &self.active_vsp) {
+            (Some(c), _) if c.policy() == desired_policy => Some(Arc::clone(c)),
+            (Some(_), Some(listing)) => build_vsp_client_for_policy(
+                &self.wallet,
+                &listing.url,
+                &listing.pub_key,
+                source_account,
+                change_account,
+            )
+            .ok()
+            .map(|(c, _)| c),
+            (Some(c), None) => Some(Arc::clone(c)),
+            (None, _) => None,
+        };
+        let vsp_sync = if self.requires_vsp() && vsp_client.is_none() {
             Some(self.prepare_vsp_sync()?)
         } else {
             None
         };
-        let (source_account, _) = self.default_staking_account();
-        let change_account = self.default_change_account(source_account);
         let (ctx, cancel) = Ctx::background().with_cancel();
         Ok((
             PreparedTicketPurchase {
                 wallet: Arc::clone(&self.wallet),
                 count,
                 source_account,
+                source_account_name,
                 change_account,
                 mixing: self.auto_mix_enabled,
-                vsp_client: self.active_vsp_client.clone(),
+                vsp_client,
                 requires_vsp: self.requires_vsp(),
                 vsp_sync,
                 ctx,
@@ -2571,6 +3085,9 @@ impl PurseSession {
 
     /// Applies the completed outcome of a background [`PreparedTicketPurchase`].
     pub fn apply_ticket_purchase(&mut self, outcome: TicketPurchaseOutcome) -> String {
+        if let Some(owned) = outcome.owned_vsp_client {
+            self.extra_vsp_clients.push(owned);
+        }
         if let Some(vsp_outcome) = outcome.resolved_vsp {
             let _ = self.apply_vsp_sync(vsp_outcome);
         }
@@ -2683,12 +3200,16 @@ impl PurseSession {
             return Err("Unlock wallet to start Auto-Staking".to_string());
         };
         let pass_copy = Zeroizing::new((**pass).clone());
+        if self.auto_mix_enabled {
+            let _ = self.ensure_privacy_accounts();
+        }
+        self.refresh_active_vsp_policy();
         let (account, _) = self.default_staking_account();
         let change_account = self.default_change_account(account);
         let cfg = TicketBuyerConfig {
             buy_tickets: true,
             account,
-            voting_account: 0,
+            voting_account: account,
             maintain: Amount(self.liquid_reserve.0),
             limit: 1,
             mixing: self.auto_mix_enabled,
@@ -2696,11 +3217,15 @@ impl PurseSession {
             mixed_account_branch: INTERNAL_BRANCH,
             ticket_split_account: account,
             change_account,
-            mix_change: self.auto_mix_enabled,
+            // `koban-mix-driver` owns continuous `unmixed` + `default` StakeShuffle
+            // mixing and respects `mix_paused`; keeping `mix_change` false avoids
+            // competing `MixAccount` outpoint locks on every block.
+            mix_change: false,
             vsp: self.active_vsp_client.clone(),
         };
         let (tb_ctx, tb_cancel) = Ctx::background().with_cancel();
-        let tb = TB::new(Arc::clone(&self.wallet), cfg);
+        let tkby_log = purse_logging::global().logger("TKBY");
+        let tb = TB::new(Arc::clone(&self.wallet), cfg).with_logger(Some(tkby_log));
         let handle = thread::Builder::new()
             .name("koban-ticket-buyer".to_string())
             .spawn(move || {
@@ -3153,6 +3678,11 @@ impl PurseSession {
             self.mix_paused = false;
             self.entry.auto_mix = false;
             self.stop_mix_workers();
+            self.refresh_active_vsp_policy();
+            if self.auto_staking_enabled && !self.wallet.locked() {
+                self.stop_ticket_buyer();
+                let _ = self.start_ticket_buyer();
+            }
             self.persist_meta()?;
             self.invalidate_snapshot();
             return Ok("Automatic StakeShuffle privacy disabled".to_string());
@@ -3168,6 +3698,11 @@ impl PurseSession {
         self.entry.auto_mix = true;
         self.persist_meta()?;
         self.start_mix_workers()?;
+        self.refresh_active_vsp_policy();
+        if self.auto_staking_enabled && !self.wallet.locked() {
+            self.stop_ticket_buyer();
+            let _ = self.start_ticket_buyer();
+        }
         self.invalidate_snapshot();
         Ok(format!(
             "Automatic StakeShuffle enabled (mixed #{mixed_acct} · unmixed #{unmixed_acct})"
@@ -6057,15 +6592,91 @@ impl PurseSession {
     }
 
     fn default_staking_account(&self) -> (u32, String) {
-        if self.auto_mix_enabled
-            && let Ok(ar) = self.wallet.accounts()
-            && let Some(mixed) = ar
-                .accounts
-                .iter()
-                .find(|a| a.properties.account_name.eq_ignore_ascii_case(b"mixed"))
-        {
-            return (mixed.properties.account_number, "mixed".to_string());
+        if self.auto_mix_enabled {
+            if let Ok(ar) = self.wallet.accounts()
+                && let Some(mixed) = ar
+                    .accounts
+                    .iter()
+                    .find(|a| a.properties.account_name.eq_ignore_ascii_case(b"mixed"))
+            {
+                return (mixed.properties.account_number, "mixed".to_string());
+            }
+            return self.default_spend_account();
         }
+
+        // When Auto-Privacy is off, avoid letting small leftover dust in
+        // `default` or `unmixed` shadow a funded `mixed` account for staking.
+        let min_ticket_needed = self
+            .wallet
+            .stake_info()
+            .ok()
+            .map(|s| s.sdiff.0)
+            .filter(|&p| p > 0)
+            .or_else(|| {
+                self.wallet
+                    .next_stake_difficulty()
+                    .ok()
+                    .map(|a| a.0)
+                    .filter(|&p| p > 0)
+            })
+            .map(|p| ticket_split_needed_atoms(p, self.wallet.relay_fee()))
+            .unwrap_or(0);
+
+        if min_ticket_needed > 0
+            && let Ok(ar) = self.wallet.accounts()
+        {
+            let balances = self.wallet.account_balances(1).unwrap_or_default();
+            let mut best: Option<(u8, i64, u32, String)> = None;
+            for a in &ar.accounts {
+                let num = a.properties.account_number;
+                let name_bytes = &a.properties.account_name;
+                if name_bytes.eq_ignore_ascii_case(b"voting") {
+                    continue;
+                }
+                let spendable = balances
+                    .iter()
+                    .find(|b| b.account == num)
+                    .map(|b| b.spendable.0)
+                    .unwrap_or(0);
+                if spendable < min_ticket_needed {
+                    continue;
+                }
+                let unlocked = self
+                    .unlocked_eligible_inputs(num, 1)
+                    .map(|inputs| {
+                        inputs
+                            .iter()
+                            .map(|i| i.prev_out.value)
+                            .fold(0i64, i64::saturating_add)
+                    })
+                    .unwrap_or(spendable);
+                if unlocked < min_ticket_needed {
+                    continue;
+                }
+                let rank = if num == IMPORTED_ADDR_ACCOUNT {
+                    4
+                } else if num == 0 || name_bytes.eq_ignore_ascii_case(b"default") {
+                    0
+                } else if name_bytes.eq_ignore_ascii_case(b"unmixed") {
+                    1
+                } else if name_bytes.eq_ignore_ascii_case(b"mixed") {
+                    2
+                } else {
+                    3
+                };
+                let name = String::from_utf8_lossy(name_bytes).into_owned();
+                let better = best.as_ref().is_none_or(|(br, bu, bn, _)| {
+                    (rank, std::cmp::Reverse(unlocked), num) < (*br, std::cmp::Reverse(*bu), *bn)
+                });
+                if better {
+                    best = Some((rank, unlocked, num, name));
+                }
+            }
+            if let Some((_, _, num, name)) = best {
+                return (num, name);
+            }
+        }
+
         self.default_spend_account()
     }
 
@@ -6212,12 +6823,23 @@ impl PurseSession {
     }
 
     fn default_change_account(&self, spend_acct: u32) -> u32 {
-        self.wallet
-            .accounts()
-            .ok()
-            .as_ref()
-            .and_then(find_unmixed_account)
-            .unwrap_or(spend_acct)
+        if let Ok(ar) = self.wallet.accounts() {
+            if let Some(unmixed) = find_unmixed_account(&ar) {
+                return unmixed;
+            }
+            // Never send unmixed split/VSP/spend change back into `mixed` when
+            // no dedicated `unmixed` account exists yet (e.g. restored dcrwallet
+            // seeds with `default` + `mixed`); fall back to account #0 instead.
+            if spend_acct != 0
+                && ar.accounts.iter().any(|a| {
+                    a.properties.account_number == spend_acct
+                        && a.properties.account_name.eq_ignore_ascii_case(b"mixed")
+                })
+            {
+                return 0;
+            }
+        }
+        spend_acct
     }
 
     fn read_recent_transactions(
@@ -6472,6 +7094,10 @@ impl Drop for PurseSession {
         if let Some(mut bridge) = self.arti_bridge.take() {
             bridge.shutdown();
         }
+        for client in self.extra_vsp_clients.drain(..) {
+            client.stop();
+        }
+        self.active_vsp_client = None;
         self.wallet.stop_vsp_clients();
         let _ = self.loader.unload_wallet();
     }
@@ -6527,7 +7153,7 @@ fn default_wallet_config() -> PurseWalletConfig {
         voting_enabled: false,
         mixing_enabled: true,
         manual_tickets: false,
-        vsp_max_fee: Amount(5_000_000),
+        vsp_max_fee: Amount(VSP_MAX_FEE_ATOMS),
         mix_split_limit: 10,
     }
 }
@@ -6714,6 +7340,7 @@ fn run_mix_driver(
             }
             ping();
         } else if let Some(es) = err_msg {
+            let epoch_mins = (wallet.mixpool().epoch_secs() / 60).max(1);
             if let Ok(mut g) = mix_state.lock() {
                 g.stage = MixEpochStage::Pairings;
                 g.status_note = if es.contains("no connected peers") || es.contains("unreachable") {
@@ -6721,14 +7348,15 @@ fn run_mix_driver(
                 } else if es.contains("mixing client is not running") {
                     "Starting StakeShuffle client...".to_string()
                 } else {
-                    "Awaiting peer pairings in next 15m epoch".to_string()
+                    format!("Awaiting peer pairings in next {epoch_mins}m epoch")
                 };
             }
             ping();
         } else {
+            let epoch_mins = (wallet.mixpool().epoch_secs() / 60).max(1);
             if let Ok(mut g) = mix_state.lock() {
                 g.stage = MixEpochStage::Pairings;
-                g.status_note = "Awaiting peer pairings in next 15m epoch".to_string();
+                g.status_note = format!("Awaiting peer pairings in next {epoch_mins}m epoch");
             }
             ping();
         }
@@ -8813,6 +9441,282 @@ mod tests {
 
         drop(wallet_b);
         drop(wallet_a);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_auto_mix_refreshes_vsp_policy_and_restarts_ticket_buyer() {
+        let dir = std::env::temp_dir().join(format!("koban-mix-vsp-policy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Testnet Mixed VSP Policy",
+            NetworkKind::Testnet3,
+            seed.bytes.as_bytes(),
+            b"mix-policy-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+        let backend = Arc::new(purse_wallet::ScriptedBackend::new());
+        session.wallet.set_network_backend(Some(backend));
+        session.unlock("mix-policy-pass-123").unwrap();
+
+        // Connect VSP while Auto-Privacy is OFF -> policy uses default account (#0).
+        let listing = VspListing {
+            url: "https://testnet-vsp.example.org".to_string(),
+            host: "testnet-vsp.example.org".to_string(),
+            pub_key: BASE64_STD.encode([9u8; 32]),
+            fee_percent: 0.7,
+            uptime: 0.998,
+            voting_tickets: 100,
+            network_share: 0.05,
+            accepting_tickets: true,
+        };
+        session
+            .apply_vsp_sync(VspSyncOutcome {
+                listings: vec![listing.clone()],
+                chosen: listing,
+                is_custom: false,
+            })
+            .unwrap();
+        let initial_policy = session
+            .active_vsp_client
+            .as_ref()
+            .expect("active vsp client")
+            .policy();
+        assert_eq!(initial_policy.fee_acct, 0);
+        assert_eq!(initial_policy.change_acct, 0);
+        assert_eq!(initial_policy.max_fee, Amount(VSP_MAX_FEE_ATOMS));
+
+        // Start Auto-Staking while Auto-Privacy is OFF.
+        session.enable_auto_staking_ready().unwrap();
+        assert!(session.tb_cancel.is_some());
+
+        // Toggle Auto-Privacy ON: VSP policy MUST switch to (fee_acct=mixed, change_acct=unmixed)
+        // bypassing Wallet::vsp()'s permanent URL cache, and Auto-Staking must remain running.
+        session.toggle_auto_mix().unwrap();
+        let (mixed_acct, unmixed_acct) = session.ensure_privacy_accounts().unwrap();
+        let mixed_policy = session
+            .active_vsp_client
+            .as_ref()
+            .expect("refreshed vsp client")
+            .policy();
+        assert_eq!(
+            mixed_policy.fee_acct, mixed_acct,
+            "VSP fee_acct must update to mixed after enabling Auto-Privacy"
+        );
+        assert_eq!(
+            mixed_policy.change_acct, unmixed_acct,
+            "VSP change_acct must update to unmixed after enabling Auto-Privacy"
+        );
+        assert_eq!(mixed_policy.max_fee, Amount(VSP_MAX_FEE_ATOMS));
+        assert!(
+            session.tb_cancel.is_some(),
+            "Auto-Staking must restart cleanly with mixed config after enabling Auto-Privacy"
+        );
+
+        let (prepared, _cancel) = session.prepare_buy_tickets(1).unwrap();
+        assert!(prepared.mixing);
+        assert_eq!(prepared.source_account, mixed_acct);
+        assert_eq!(prepared.change_account, unmixed_acct);
+        let prep_policy = prepared
+            .vsp_client
+            .as_ref()
+            .expect("prepared vsp client")
+            .policy();
+        assert_eq!(prep_policy.fee_acct, mixed_acct);
+        assert_eq!(prep_policy.change_acct, unmixed_acct);
+
+        // Toggle Auto-Privacy OFF: fee_acct reverts to default (#0), change_acct
+        // stays routed to `unmixed` (never `mixed`), and TB remains active.
+        session.toggle_auto_mix().unwrap();
+        let off_policy = session
+            .active_vsp_client
+            .as_ref()
+            .expect("reverted vsp client")
+            .policy();
+        assert_eq!(off_policy.fee_acct, 0);
+        assert_eq!(off_policy.change_acct, unmixed_acct);
+        assert!(session.tb_cancel.is_some());
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_ticket_preview_and_guard_enforce_max_16_and_vsp_utxo_separation() {
+        let dir =
+            std::env::temp_dir().join(format!("koban-mixed-vsp-preview-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Testnet Mixed Preview Guard",
+            NetworkKind::Testnet3,
+            seed.bytes.as_bytes(),
+            b"mix-prev-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+        let backend = Arc::new(purse_wallet::ScriptedBackend::new());
+        session.wallet.set_network_backend(Some(backend.clone()));
+        session.unlock("mix-prev-pass-123").unwrap();
+        session.toggle_auto_mix().unwrap();
+        let (mixed_acct, unmixed_acct) = session.ensure_privacy_accounts().unwrap();
+
+        let listing = VspListing {
+            url: "https://testnet-vsp.example.org".to_string(),
+            host: "testnet-vsp.example.org".to_string(),
+            pub_key: BASE64_STD.encode([11u8; 32]),
+            fee_percent: 0.7,
+            uptime: 0.999,
+            voting_tickets: 100,
+            network_share: 0.05,
+            accepting_tickets: true,
+        };
+        session
+            .apply_vsp_sync(VspSyncOutcome {
+                listings: vec![listing.clone()],
+                chosen: listing,
+                is_custom: false,
+            })
+            .unwrap();
+
+        let sdiff = session
+            .wallet
+            .next_stake_difficulty()
+            .expect("testnet3 minimum sdiff")
+            .0;
+        assert!(sdiff > 0);
+
+        // (a) Funds only in `unmixed` while Auto-Privacy is ON -> preview explains
+        // that `mixed` is empty and funds are awaiting StakeShuffle mixing.
+        let _ = mine_test_credits(&session, &[(unmixed_acct, 0, sdiff * 3)]);
+        let empty_mixed = session.preview_buy_tickets(1).unwrap();
+        assert_eq!(empty_mixed.source_account, mixed_acct);
+        assert_eq!(empty_mixed.max_affordable, 0);
+        let msg = empty_mixed
+            .validation_error
+            .expect("empty mixed must report validation_error");
+        assert!(
+            msg.contains("awaiting StakeShuffle mixing"),
+            "expected awaiting mixing hint, got: {msg}"
+        );
+
+        // (b) Two sub-sdiff UTXOs in `mixed` (sum = 1.5 * sdiff > sdiff, but neither
+        // leaves >= sdiff if reserved for VSP fee) -> preview reports 0 affordable AND
+        // PreparedTicketPurchase::execute fails cleanly without broadcasting any split tx.
+        let sub_sdiff = (sdiff * 3) / 4;
+        let _ = mine_test_credits(
+            &session,
+            &[(mixed_acct, 0, sub_sdiff), (mixed_acct, 1, sub_sdiff)],
+        );
+        let two_utxo_preview = session.preview_buy_tickets(1).unwrap();
+        assert_eq!(two_utxo_preview.max_affordable, 0);
+        let sep_err = two_utxo_preview
+            .validation_error
+            .expect("two sub-sdiff UTXOs must report VSP separation error");
+        assert!(
+            sep_err.contains("separate confirmed UTXOs"),
+            "expected UTXO separation message, got: {sep_err}"
+        );
+        let (prepared, _cancel) = session.prepare_buy_tickets(1).unwrap();
+        let exec_err = prepared.execute(|_| {}).unwrap_err();
+        assert!(
+            exec_err.contains("separate confirmed UTXOs"),
+            "execute guard must abort cleanly before unmixed split, got: {exec_err}"
+        );
+        assert!(
+            backend.published().is_empty(),
+            "execute guard must never broadcast an unmixed UTXO split tx"
+        );
+
+        // (c) Adding a 3rd small mixed UTXO (0.10 DCR) makes 1 mixed VSP ticket valid!
+        let _ = mine_test_credits(&session, &[(mixed_acct, 2, 10_000_000)]);
+        let ok_preview = session.preview_buy_tickets(1).unwrap();
+        assert_eq!(ok_preview.max_affordable, 1);
+        assert!(
+            ok_preview.validation_error.is_none(),
+            "3 UTXOs (2 large + 1 small fee) should validate cleanly: {:?}",
+            ok_preview.validation_error
+        );
+
+        // (d) Abundance of UTXOs still enforces StakeShuffle MAX_MCOUNT (16) cap.
+        let many: Vec<(u32, u32, i64)> = (0..40).map(|i| (mixed_acct, i % 4, sdiff)).collect();
+        let _ = mine_test_credits(&session, &many);
+        let capped_preview = session
+            .preview_buy_tickets(MAX_MIXED_MANUAL_TICKET_COUNT + 1)
+            .unwrap();
+        assert_eq!(capped_preview.max_affordable, MAX_MIXED_MANUAL_TICKET_COUNT);
+        assert!(
+            capped_preview
+                .validation_error
+                .as_deref()
+                .is_some_and(|e| e.contains("16")),
+            "preview must reject count > 16 under mixing: {:?}",
+            capped_preview.validation_error
+        );
+        let prep_err = match session.prepare_buy_tickets(MAX_MIXED_MANUAL_TICKET_COUNT + 1) {
+            Ok(_) => panic!("prepare_buy_tickets must reject count > 16 under mixing"),
+            Err(e) => e,
+        };
+        assert!(prep_err.contains("16"), "unexpected error: {prep_err}");
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staking_account_skips_dust_when_privacy_off_and_change_never_pollutes_mixed() {
+        let dir =
+            std::env::temp_dir().join(format!("koban-staking-dust-change-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Dust And Change Guard",
+            NetworkKind::Testnet3,
+            seed.bytes.as_bytes(),
+            b"dust-guard-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+        session.unlock("dust-guard-pass-123").unwrap();
+        let backend = Arc::new(purse_wallet::ScriptedBackend::new());
+        session.wallet.set_network_backend(Some(backend));
+        let ctx = Ctx::background();
+        let mixed_acct = session.wallet.next_account(&ctx, b"mixed").unwrap();
+
+        // Without an `unmixed` account, change for spending from `mixed` must route
+        // to `default` (#0), NEVER back into `mixed`.
+        assert_eq!(session.default_change_account(mixed_acct), 0);
+
+        // Now create `unmixed` with unmixable dust (0.001 DCR) while `mixed` holds
+        // enough for a ticket (> 2 DCR). With Auto-Privacy OFF, default_staking_account
+        // must choose `mixed` instead of getting trapped on the 0.001 DCR dust in `unmixed`.
+        let unmixed_acct = session.wallet.next_account(&ctx, b"unmixed").unwrap();
+        assert_eq!(session.default_change_account(mixed_acct), unmixed_acct);
+
+        let _ = mine_test_credits(
+            &session,
+            &[(unmixed_acct, 0, 100_000), (mixed_acct, 0, 500_000_000)],
+        );
+        session.auto_mix_enabled = false;
+        let (stake_acct, stake_name) = session.default_staking_account();
+        assert_eq!(
+            stake_acct, mixed_acct,
+            "unmixable dust in unmixed must not shadow funded mixed account when privacy is off"
+        );
+        assert_eq!(stake_name, "mixed");
+
+        drop(session);
         let _ = fs::remove_dir_all(&dir);
     }
 }
