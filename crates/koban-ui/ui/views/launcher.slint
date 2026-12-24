@@ -5,7 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { WalletListItem, HardwareDeviceItem, SeedWordItem } from "../types.slint";
-import { KobanLogo, SmoothCircle } from "../icons.slint";
+import { KobanLogo, SmoothCircle, IconTrash } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip } from "../components.slint";
 
 export component LauncherView inherits ScrollView {
@@ -23,6 +23,7 @@ export component LauncherView inherits ScrollView {
     in property <bool> has-active-wallet: false;
 
     callback open-wallet(int);
+    callback request-delete-wallet(int);
     callback open-demo();
     callback copy-generated-seed();
     callback regenerate-seed();
@@ -253,6 +254,29 @@ export component LauncherView inherits ScrollView {
                                         variant: 0;
                                         compact: true;
                                         clicked => { root.open-wallet(idx); }
+                                    }
+                                    Rectangle {
+                                        y: 16px;
+                                        width: 32px;
+                                        height: 32px;
+                                        border-radius: Theme.radius-md;
+                                        background: del-w-ta.has-hover ? Theme.accent-danger-soft : transparent;
+                                        border-width: 1px;
+                                        border-color: del-w-ta.has-hover ? Theme.border-danger : transparent;
+                                        animate background, border-color { duration: 140ms; easing: ease-out; }
+
+                                        del-w-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.request-delete-wallet(idx); }
+                                        }
+
+                                        IconTrash {
+                                            x: 8px;
+                                            y: 8px;
+                                            width: 16px;
+                                            height: 16px;
+                                            icon-color: del-w-ta.has-hover ? Theme.accent-danger : Theme.text-muted;
+                                        }
                                     }
                                 }
                             }

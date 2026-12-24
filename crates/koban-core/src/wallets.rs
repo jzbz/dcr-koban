@@ -879,6 +879,67 @@ impl WalletRegistry {
         Ok((slug, dir))
     }
 
+    /// Permanently deletes a wallet directory (`wallet.redb`, metadata, backups,
+    /// exports, and tracked timestamps) from this registry.
+    ///
+    /// Callers must close and drop any active [`crate::PurseSession`] for
+    /// `entry` before calling this method so database file locks are released.
+    ///
+    /// # Errors
+    /// Returns an error if `entry` does not resolve to a real wallet directory
+    /// inside this registry or if the directory cannot be removed.
+    pub fn delete_wallet(&self, entry: &WalletEntry) -> Result<(), String> {
+        let slug = entry.slug.as_str();
+        if slug.is_empty()
+            || slug == "."
+            || slug == ".."
+            || slug.contains('/')
+            || slug.contains('\\')
+        {
+            return Err("Invalid wallet storage identifier".to_string());
+        }
+        let expected_dir = self
+            .root_dir
+            .join("wallets")
+            .join(entry.network.dir_name())
+            .join(slug);
+        if entry.dir_path != expected_dir {
+            return Err("Refusing to delete wallet outside the Koban wallet directory".to_string());
+        }
+        let meta = fs::symlink_metadata(&expected_dir)
+            .map_err(|_| format!("Wallet \"{}\" was not found on disk", entry.name))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("Refusing to delete non-directory or symlinked wallet path".to_string());
+        }
+        if !expected_dir.join(STORE_FILE_NAME).is_file() {
+            return Err(format!(
+                "Wallet \"{}\" is missing {STORE_FILE_NAME} and was not removed",
+                entry.name
+            ));
+        }
+
+        // Briefly retry on PermissionDenied (e.g. Windows handle release right after unload).
+        let mut last_err = None;
+        for attempt in 0..4u32 {
+            match fs::remove_dir_all(&expected_dir) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+        let err = last_err.map_or_else(|| "unknown error".to_string(), |e| e.to_string());
+        Err(format!(
+            "Failed to delete wallet \"{}\": {err}. Make sure no other Koban window has it open.",
+            entry.name
+        ))
+    }
+
     /// Writes lightweight display & automation metadata (`wallet.meta`) beside `wallet.redb`.
     ///
     /// # Errors
@@ -1304,5 +1365,61 @@ mod tests {
             None,
             "multiple wallets with stale last_wallet should fall back to launcher"
         );
+    }
+
+    #[test]
+    fn delete_wallet_removes_wallet_dir_and_rejects_foreign_or_traversal_paths() {
+        let root = std::env::temp_dir().join(format!("koban-delete-wallet-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let reg = WalletRegistry::new(root.clone());
+
+        let (slug_a, dir_a) = reg
+            .prepare_wallet_dir("Wallet Alpha", NetworkKind::Testnet3)
+            .unwrap();
+        let (slug_b, dir_b) = reg
+            .prepare_wallet_dir("Wallet Beta", NetworkKind::Testnet3)
+            .unwrap();
+        for (dir, name) in [(&dir_a, "Wallet Alpha"), (&dir_b, "Wallet Beta")] {
+            fs::create_dir_all(dir.join("exports")).unwrap();
+            fs::write(dir.join(STORE_FILE_NAME), b"stub-db").unwrap();
+            fs::write(dir.join("timestamps.json"), b"[]").unwrap();
+            fs::write(dir.join("exports/history.csv"), b"ts\n").unwrap();
+            WalletRegistry::write_wallet_meta(dir, name, false, false, false, 0).unwrap();
+        }
+        assert_eq!(slug_a, "wallet-alpha");
+        assert_eq!(slug_b, "wallet-beta");
+
+        let wallets = reg.list_wallets();
+        assert_eq!(wallets.len(), 2);
+
+        // Path traversal and foreign directories must be rejected even if they contain wallet.redb.
+        let foreign_dir = root.join("outside-wallet");
+        fs::create_dir_all(&foreign_dir).unwrap();
+        fs::write(foreign_dir.join(STORE_FILE_NAME), b"foreign").unwrap();
+        let mut forged = wallets[0].clone();
+        forged.dir_path = foreign_dir.clone();
+        assert!(reg.delete_wallet(&forged).is_err());
+        assert!(foreign_dir.exists());
+
+        let mut traversal = wallets[0].clone();
+        traversal.slug = "../outside-wallet".to_string();
+        assert!(reg.delete_wallet(&traversal).is_err());
+        assert!(foreign_dir.exists());
+
+        // Legitimate deletion removes the entire wallet directory and leaves siblings intact.
+        let alpha = wallets
+            .iter()
+            .find(|w| w.name == "Wallet Alpha")
+            .unwrap()
+            .clone();
+        reg.delete_wallet(&alpha).expect("delete Wallet Alpha");
+        assert!(!dir_a.exists());
+        assert!(dir_b.exists());
+
+        let remaining = reg.list_wallets();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name, "Wallet Beta");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

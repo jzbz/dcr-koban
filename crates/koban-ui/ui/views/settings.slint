@@ -22,6 +22,8 @@ export component SettingsView inherits ScrollView {
     in-out property <string> external-rpc-cert: "";
     in-out property <bool> tor-isolation: true;
     in-out property <bool> strict-privacy: false;
+    in property <bool> is-demo: false;
+    in property <string> wallet-name: "";
 
     callback set-theme-mode(int);
     callback set-sync-mode(int);
@@ -32,6 +34,7 @@ export component SettingsView inherits ScrollView {
     callback toggle-tor-isolation();
     callback toggle-strict-privacy();
     callback refresh-rate();
+    callback request-delete-active-wallet();
 
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
@@ -322,6 +325,51 @@ export component SettingsView inherits ScrollView {
                                 toggled => { root.toggle-strict-privacy(); }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Danger Zone — Permanent Local Wallet Removal (hidden in Demo Mode)
+        if !root.is-demo && root.wallet-name != "" : KobanCard {
+            HorizontalLayout {
+                padding: 20px;
+                spacing: 16px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 5px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        Text {
+                            text: "Danger Zone · Delete Wallet";
+                            color: Theme.accent-danger;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        KobanPill {
+                            label: root.wallet-name;
+                            tone: 4;
+                        }
+                    }
+                    Text {
+                        text: "Permanently deletes wallet.redb, local backups, exports, and tracked timestamps from this computer. Your coins remain recoverable only with your seed phrase.";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    KobanButton {
+                        label: "Delete Wallet";
+                        variant: 3;
+                        compact: true;
+                        clicked => { root.request-delete-active-wallet(); }
                     }
                 }
             }

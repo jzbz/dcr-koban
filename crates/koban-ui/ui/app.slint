@@ -201,6 +201,14 @@ export component MainWindow inherits Window {
     in-out property <bool> has-active-wallet: false;
     in-out property <bool> show-unlock-modal: false;
     in-out property <string> unlock-pass-input: "";
+    in-out property <bool> show-delete-wallet-modal: false;
+    in property <string> delete-wallet-name: "";
+    in property <string> delete-wallet-network: "";
+    in property <int> delete-wallet-network-code: 1;
+    in property <bool> delete-wallet-is-active: false;
+    in property <bool> delete-wallet-watch-only: false;
+    in property <string> delete-wallet-hardware-label: "";
+    in-out property <string> delete-wallet-confirm-input: "";
     in-out property <bool> show-send-confirm: false;
     in property <string> confirm-send-recipient: "";
     in property <string> confirm-send-amount: "";
@@ -254,6 +262,7 @@ export component MainWindow inherits Window {
 
     // Header / global wallet state
     in property <string> wallet-name: "Main Wallet";
+    in property <bool> wallet-is-demo: false;
     in property <bool> wallet-locked: false;
     in property <bool> hide-balances: false;
     in property <string> sync-status-label: "SPV · 8 peers · Synced";
@@ -377,6 +386,9 @@ export component MainWindow inherits Window {
 
     // Launcher callbacks
     callback open-wallet(int);
+    callback request-delete-wallet(int);
+    callback request-delete-active-wallet();
+    callback confirm-delete-wallet(string);
     callback open-demo();
     callback copy-generated-seed();
     callback regenerate-seed();
@@ -477,7 +489,7 @@ export component MainWindow inherits Window {
     }
 
     changed show-launcher => {
-        if !self.show-launcher && !self.show-command-palette && !self.show-unlock-modal {
+        if !self.show-launcher && !self.show-command-palette && !self.show-unlock-modal && !self.show-delete-wallet-modal {
             key-scope.focus();
         }
     }
@@ -485,19 +497,27 @@ export component MainWindow inherits Window {
     changed show-unlock-modal => {
         if self.show-unlock-modal {
             unlock-input.focus-input();
-        } else if !self.show-command-palette {
+        } else if !self.show-command-palette && !self.show-delete-wallet-modal {
+            key-scope.focus();
+        }
+    }
+
+    changed show-delete-wallet-modal => {
+        if self.show-delete-wallet-modal {
+            delete-wallet-input.focus-input();
+        } else if !self.show-command-palette && !self.show-unlock-modal {
             key-scope.focus();
         }
     }
 
     changed show-send-confirm => {
-        if !self.show-send-confirm && !self.show-ticket-confirm && !self.show-command-palette && !self.show-unlock-modal {
+        if !self.show-send-confirm && !self.show-ticket-confirm && !self.show-command-palette && !self.show-unlock-modal && !self.show-delete-wallet-modal {
             key-scope.focus();
         }
     }
 
     changed show-ticket-confirm => {
-        if !self.show-ticket-confirm && !self.show-send-confirm && !self.show-command-palette && !self.show-unlock-modal {
+        if !self.show-ticket-confirm && !self.show-send-confirm && !self.show-command-palette && !self.show-unlock-modal && !self.show-delete-wallet-modal {
             key-scope.focus();
         }
     }
@@ -505,19 +525,19 @@ export component MainWindow inherits Window {
     changed show-command-palette => {
         if self.show-command-palette {
             cmd-ti.focus();
-        } else if !self.show-unlock-modal {
+        } else if !self.show-unlock-modal && !self.show-delete-wallet-modal {
             key-scope.focus();
         }
     }
 
     changed active-route => {
-        if !self.show-launcher && !self.show-command-palette && !self.show-unlock-modal {
+        if !self.show-launcher && !self.show-command-palette && !self.show-unlock-modal && !self.show-delete-wallet-modal {
             key-scope.focus();
         }
     }
 
     changed tx-sub-mode => {
-        if !self.show-launcher && !self.show-command-palette && !self.show-unlock-modal {
+        if !self.show-launcher && !self.show-command-palette && !self.show-unlock-modal && !self.show-delete-wallet-modal {
             key-scope.focus();
         }
     }
@@ -645,6 +665,12 @@ export component MainWindow inherits Window {
                     self.focus();
                     return accept;
                 }
+                if root.show-delete-wallet-modal {
+                    root.delete-wallet-confirm-input = "";
+                    root.show-delete-wallet-modal = false;
+                    self.focus();
+                    return accept;
+                }
                 if root.show-unlock-modal {
                     root.unlock-pass-input = "";
                     root.show-unlock-modal = false;
@@ -674,6 +700,7 @@ export component MainWindow inherits Window {
                 && !root.show-send-confirm
                 && !root.show-ticket-confirm
                 && !root.show-unlock-modal
+                && !root.show-delete-wallet-modal
                 && (event.modifiers.control || event.modifiers.meta)
                 && !event.modifiers.alt
                 && !event.modifiers.shift
@@ -797,6 +824,7 @@ export component MainWindow inherits Window {
         status-error: root.launcher-error;
         has-active-wallet: root.has-active-wallet;
         open-wallet(i) => { root.open-wallet(i); }
+        request-delete-wallet(i) => { root.request-delete-wallet(i); }
         open-demo => { root.open-demo(); }
         copy-generated-seed => { root.copy-generated-seed(); }
         regenerate-seed => { root.regenerate-seed(); }
@@ -1582,6 +1610,8 @@ export component MainWindow inherits Window {
                         external-rpc-cert <=> root.external-rpc-cert;
                         tor-isolation <=> root.tor-isolation;
                         strict-privacy <=> root.strict-privacy;
+                        is-demo: root.wallet-is-demo;
+                        wallet-name: root.wallet-name;
                         set-theme-mode(m) => { root.set-theme-mode(m); }
                         set-sync-mode(m) => { root.set-sync-mode(m); }
                         set-tor-mode(m) => { root.set-tor-mode(m); }
@@ -1591,6 +1621,7 @@ export component MainWindow inherits Window {
                         toggle-tor-isolation => { root.toggle-tor-isolation(); }
                         toggle-strict-privacy => { root.toggle-strict-privacy(); }
                         refresh-rate => { root.refresh-rate(); }
+                        request-delete-active-wallet => { root.request-delete-active-wallet(); }
                     }
                 }
             }
@@ -2016,6 +2047,144 @@ export component MainWindow inherits Window {
                         clicked => {
                             root.submit-unlock(root.unlock-pass-input);
                             root.unlock-pass-input = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // GLASSY DELETE WALLET CONFIRMATION MODAL (type exact wallet name to confirm)
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.bg-scrim;
+        opacity: show-delete-wallet-modal ? 1.0 : 0.0;
+        visible: root.show-delete-wallet-modal || self.opacity > 0.01;
+        animate opacity { duration: 200ms; easing: ease-in-out; }
+
+        TouchArea {
+            clicked => {
+                root.delete-wallet-confirm-input = "";
+                root.show-delete-wallet-modal = false;
+            }
+        }
+
+        KobanCard {
+            width: 480px;
+            height: max(296px, delete-wallet-modal-layout.preferred-height);
+            x: (parent.width - self.width) / 2;
+            y: show-delete-wallet-modal
+                ? (parent.height - self.height) / 2
+                : (parent.height - self.height) / 2 + 12px;
+            animate y { duration: 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+            // Absorb clicks inside modal card (and keep confirmation input focused) so scrim doesn't dismiss it
+            TouchArea {
+                clicked => { delete-wallet-input.focus-input(); }
+            }
+
+            delete-wallet-modal-layout := VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Text {
+                            text: "Delete Wallet";
+                            color: Theme.accent-danger;
+                            font-size: 18px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        KobanPill {
+                            label: root.delete-wallet-network;
+                            tone: root.delete-wallet-network-code == 0 ? 1 : (root.delete-wallet-network-code == 1 ? 2 : 0);
+                        }
+                        if root.delete-wallet-hardware-label != "" : KobanPill {
+                            label: root.delete-wallet-hardware-label;
+                            tone: 1;
+                        }
+                        if root.delete-wallet-watch-only && root.delete-wallet-hardware-label == "" : KobanPill {
+                            label: "Watch-Only";
+                            tone: 3;
+                        }
+                    }
+
+                    Rectangle {
+                        border-radius: Theme.radius-md;
+                        background: Theme.accent-danger-soft;
+                        border-width: 1px;
+                        border-color: Theme.border-danger;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text {
+                                text: root.delete-wallet-watch-only
+                                    ? "Removes local watch-only database, labels, backups, exports, and tracked timestamps from this computer. Signing keys on your hardware or offline wallet are not affected."
+                                    : (root.delete-wallet-network-code == 0
+                                        ? "MAINNET SPENDING WALLET — Ensure your seed phrase is safely backed up first. Permanently deletes wallet.redb, local backups, exports, and tracked timestamps from this computer."
+                                        : "Permanently deletes wallet.redb, local backups, exports, and tracked timestamps from this computer. Funds can only be restored with your seed phrase.");
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            if root.delete-wallet-is-active : Text {
+                                text: "This wallet is currently open — sync and background workers will stop before deletion.";
+                                color: Theme.accent-danger;
+                                font-size: 11px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "Type \"" + root.delete-wallet-name + "\" to confirm permanent deletion:";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    delete-wallet-input := KobanInput {
+                        text <=> root.delete-wallet-confirm-input;
+                        placeholder: root.delete-wallet-name;
+                        show-paste: false;
+                        accepted(typed) => {
+                            if typed == root.delete-wallet-name {
+                                root.confirm-delete-wallet(typed);
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    KobanButton {
+                        label: "Cancel";
+                        variant: 1;
+                        compact: true;
+                        clicked => {
+                            root.delete-wallet-confirm-input = "";
+                            root.show-delete-wallet-modal = false;
+                        }
+                    }
+                    KobanButton {
+                        label: "Delete Permanently";
+                        variant: 3;
+                        compact: true;
+                        enabled: root.delete-wallet-name != "" && root.delete-wallet-confirm-input == root.delete-wallet-name;
+                        clicked => {
+                            root.confirm-delete-wallet(root.delete-wallet-confirm-input);
                         }
                     }
                 }

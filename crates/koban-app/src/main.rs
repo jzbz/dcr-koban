@@ -534,6 +534,7 @@ struct AppState {
     pending_seed: Option<GeneratedSeed>,
     pending_send: Option<(SendPreview, String)>,
     pending_ticket_purchase: Option<TicketPurchasePreview>,
+    pending_delete_wallet: Option<WalletEntry>,
     pending_payment_uri: Option<String>,
     tx_search_query: String,
     receive_request_amount: String,
@@ -577,6 +578,7 @@ impl AppState {
             pending_seed,
             pending_send: None,
             pending_ticket_purchase: None,
+            pending_delete_wallet: None,
             pending_payment_uri,
             tx_search_query: String::new(),
             receive_request_amount: String::new(),
@@ -1595,6 +1597,140 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     if let Some(w) = ui_weak.upgrade() {
                         w.set_launcher_error(err.into());
                     }
+                }
+            }
+        });
+    }
+
+    // Request Delete Wallet (from Launcher row)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_request_delete_wallet(move |idx| {
+            let mut s = st.borrow_mut();
+            let entry = usize::try_from(idx)
+                .ok()
+                .and_then(|i| s.wallets.get(i).cloned());
+            let Some(entry) = entry else {
+                return;
+            };
+            let is_active = matches!(
+                &s.backend,
+                ActiveBackend::Live(live) if live.entry().storage_key() == entry.storage_key()
+            );
+            s.pending_delete_wallet = Some(entry.clone());
+            if let Some(w) = ui_weak.upgrade() {
+                present_delete_wallet_modal(&w, &entry, is_active);
+            }
+        });
+    }
+
+    // Request Delete Active Wallet (from Settings Danger Zone)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_request_delete_active_wallet(move || {
+            let mut s = st.borrow_mut();
+            let entry = match &s.backend {
+                ActiveBackend::Live(live) => live.entry().clone(),
+                ActiveBackend::Demo(_) | ActiveBackend::None => return,
+            };
+            s.pending_delete_wallet = Some(entry.clone());
+            if let Some(w) = ui_weak.upgrade() {
+                present_delete_wallet_modal(&w, &entry, true);
+            }
+        });
+    }
+
+    // Confirm Permanent Wallet Deletion (shared by Launcher and Settings modals)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_confirm_delete_wallet(move |typed| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let Some(entry) = s.pending_delete_wallet.clone() else {
+                w.set_delete_wallet_confirm_input(SharedString::new());
+                w.set_show_delete_wallet_modal(false);
+                return;
+            };
+            if typed.as_str() != entry.name {
+                show_toast(
+                    &w,
+                    &format!("Type \"{}\" exactly to confirm deletion", entry.name),
+                    true,
+                );
+                return;
+            }
+            let target_key = entry.storage_key();
+            let deleting_active = matches!(
+                &s.backend,
+                ActiveBackend::Live(live) if live.entry().storage_key() == target_key
+            );
+            if deleting_active
+                && (s.staking_op_wallet.as_deref() == Some(target_key.as_str())
+                    || s.politeia_vote_in_flight)
+            {
+                show_toast(
+                    &w,
+                    "Wait for the active staking or voting operation to finish before deleting this wallet",
+                    true,
+                );
+                return;
+            }
+            if deleting_active {
+                s.clear_staking_tasks();
+                s.backend = ActiveBackend::None;
+                s.pending_send = None;
+                s.pending_ticket_purchase = None;
+                s.last_snapshot = None;
+                s.tx_search_query.clear();
+            }
+
+            let res = s.registry.delete_wallet(&entry);
+            s.pending_delete_wallet = None;
+            w.set_delete_wallet_confirm_input(SharedString::new());
+            w.set_show_delete_wallet_modal(false);
+
+            match res {
+                Ok(()) => {
+                    if s.settings.last_wallet == target_key {
+                        s.settings.last_wallet.clear();
+                        s.save_settings_or_toast(&w);
+                    }
+                    s.refresh_wallet_list();
+                    sync_launcher(&w, &s);
+                    if deleting_active {
+                        w.set_has_active_wallet(false);
+                        w.set_wallet_is_demo(false);
+                        w.set_show_send_confirm(false);
+                        w.set_show_ticket_confirm(false);
+                        w.set_show_unlock_modal(false);
+                        w.set_show_command_palette(false);
+                        w.set_launcher_error(SharedString::new());
+                        w.set_show_launcher(true);
+                    }
+                    show_toast(
+                        &w,
+                        &format!(
+                            "Deleted wallet \"{}\" ({})",
+                            entry.name,
+                            entry.network.display_name()
+                        ),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    s.refresh_wallet_list();
+                    sync_launcher(&w, &s);
+                    if deleting_active {
+                        w.set_has_active_wallet(false);
+                        w.set_wallet_is_demo(false);
+                        w.set_show_launcher(true);
+                    }
+                    show_toast(&w, &err, true);
                 }
             }
         });
@@ -5544,6 +5680,17 @@ fn connect_matching_hardware(
     open_device(target)
 }
 
+fn present_delete_wallet_modal(ui: &MainWindow, entry: &WalletEntry, is_active: bool) {
+    ui.set_delete_wallet_name(entry.name.clone().into());
+    ui.set_delete_wallet_network(entry.network.display_name().into());
+    ui.set_delete_wallet_network_code(entry.network.ui_code());
+    ui.set_delete_wallet_is_active(is_active);
+    ui.set_delete_wallet_watch_only(entry.watch_only);
+    ui.set_delete_wallet_hardware_label(entry.hardware_model.clone().unwrap_or_default().into());
+    ui.set_delete_wallet_confirm_input(SharedString::new());
+    ui.set_show_delete_wallet_modal(true);
+}
+
 fn show_toast(ui: &MainWindow, message: &str, is_error: bool) {
     ui.set_toast_is_error(is_error);
     ui.set_toast_message(message.into());
@@ -5565,6 +5712,7 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.global::<Theme>().set_theme_mode(snap.theme.ui_code());
 
     ui.set_wallet_name(snap.wallet_name.clone().into());
+    ui.set_wallet_is_demo(matches!(state.backend, ActiveBackend::Demo(_)));
     ui.set_wallet_locked(snap.locked);
     ui.set_hide_balances(snap.hide_balances);
     ui.set_hardware_device_label(
@@ -7432,6 +7580,7 @@ mod tests {
             pending_seed: None,
             pending_send: None,
             pending_ticket_purchase: None,
+            pending_delete_wallet: None,
             pending_payment_uri: None,
             tx_search_query: String::new(),
             receive_request_amount: "25.00".to_string(),
@@ -7607,8 +7756,8 @@ mod tests {
         let scrim_sections: Vec<&str> = app.split("background: Theme.bg-scrim;").skip(1).collect();
         assert_eq!(
             scrim_sections.len(),
-            4,
-            "expected 4 modal scrim overlays in app.slint (send confirm, ticket confirm, unlock, command palette)"
+            5,
+            "expected 5 modal scrim overlays in app.slint (send confirm, ticket confirm, unlock, delete wallet, command palette)"
         );
         for (idx, section) in scrim_sections.iter().enumerate() {
             let Some((_, after_card)) = section.split_once("KobanCard {") else {
@@ -7620,5 +7769,44 @@ mod tests {
                 "modal #{idx} KobanCard must include an interior TouchArea so clicks inside the modal do not fall through to the dismiss scrim"
             );
         }
+    }
+
+    #[test]
+    fn wallet_deletion_is_wired_from_launcher_and_settings_with_name_confirmation() {
+        let launcher = include_str!("../../koban-ui/ui/views/launcher.slint");
+        let settings = include_str!("../../koban-ui/ui/views/settings.slint");
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        let icons = include_str!("../../koban-ui/ui/icons.slint");
+        let main_rs = include_str!("main.rs");
+
+        assert!(
+            icons.contains("export component IconTrash")
+                && icons.contains("../assets/icons/trash.svg"),
+            "icons.slint must export IconTrash backed by trash.svg"
+        );
+        assert!(
+            launcher.contains("callback request-delete-wallet(int)")
+                && launcher.contains("IconTrash {")
+                && launcher.contains("root.request-delete-wallet(idx);"),
+            "LauncherView must expose a per-wallet delete button wired to request-delete-wallet(idx)"
+        );
+        assert!(
+            settings.contains("callback request-delete-active-wallet()")
+                && settings.contains("Danger Zone · Delete Wallet")
+                && settings.contains("if !root.is-demo && root.wallet-name != \"\"")
+                && settings.contains("root.request-delete-active-wallet();"),
+            "SettingsView must expose a Danger Zone delete card hidden in Demo Mode"
+        );
+        assert!(
+            app.contains("show-delete-wallet-modal")
+                && app.contains("delete-wallet-input := KobanInput")
+                && app.contains("root.delete-wallet-confirm-input == root.delete-wallet-name")
+                && app.contains("Delete Permanently")
+                && main_rs.contains("ui.on_request_delete_wallet")
+                && main_rs.contains("ui.on_request_delete_active_wallet")
+                && main_rs.contains("ui.on_confirm_delete_wallet")
+                && main_rs.contains("s.registry.delete_wallet(&entry)"),
+            "MainWindow and main.rs must wire both entry points into the type-name confirmation modal and WalletRegistry::delete_wallet"
+        );
     }
 }
