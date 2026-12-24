@@ -1612,7 +1612,7 @@ export component MainWindow inherits Window {
 
         KobanCard {
             width: 472px;
-            height: max(284px, self.preferred-height);
+            height: max(284px, send-confirm-layout.preferred-height);
             x: (parent.width - self.width) / 2;
             y: show-send-confirm
                 ? (parent.height - self.height) / 2
@@ -1620,7 +1620,10 @@ export component MainWindow inherits Window {
             gold-accent: true;
             animate y { duration: 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
-            VerticalLayout {
+            // Absorb clicks inside modal card so scrim doesn't dismiss it
+            TouchArea { }
+
+            send-confirm-layout := VerticalLayout {
                 padding: 24px;
                 spacing: 14px;
                 alignment: space-between;
@@ -1724,7 +1727,7 @@ export component MainWindow inherits Window {
 
         KobanCard {
             width: 492px;
-            height: max(360px, self.preferred-height);
+            height: max(360px, ticket-confirm-layout.preferred-height);
             x: (parent.width - self.width) / 2;
             y: show-ticket-confirm
                 ? (parent.height - self.height) / 2
@@ -1732,7 +1735,10 @@ export component MainWindow inherits Window {
             gold-accent: true;
             animate y { duration: 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
-            VerticalLayout {
+            // Absorb clicks inside modal card so scrim doesn't dismiss it
+            TouchArea { }
+
+            ticket-confirm-layout := VerticalLayout {
                 padding: 24px;
                 spacing: 14px;
                 alignment: space-between;
@@ -1952,7 +1958,7 @@ export component MainWindow inherits Window {
 
         KobanCard {
             width: 432px;
-            height: max(228px, self.preferred-height);
+            height: max(228px, unlock-modal-layout.preferred-height);
             x: (parent.width - self.width) / 2;
             y: show-unlock-modal
                 ? (parent.height - self.height) / 2
@@ -1960,7 +1966,12 @@ export component MainWindow inherits Window {
             gold-accent: true;
             animate y { duration: 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
 
-            VerticalLayout {
+            // Absorb clicks inside modal card (and keep passphrase input focused) so scrim doesn't dismiss it
+            TouchArea {
+                clicked => { unlock-input.focus-input(); }
+            }
+
+            unlock-modal-layout := VerticalLayout {
                 padding: 24px;
                 spacing: 14px;
                 alignment: space-between;

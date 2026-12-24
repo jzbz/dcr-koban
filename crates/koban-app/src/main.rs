@@ -7600,4 +7600,25 @@ mod tests {
             "Narrow ticket-count inputs and seed verification quiz boxes must opt out of the inline paste button while keeping right-click menus"
         );
     }
+
+    #[test]
+    fn all_modal_dialogs_absorb_interior_clicks_while_scrim_dismisses() {
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        let scrim_sections: Vec<&str> = app.split("background: Theme.bg-scrim;").skip(1).collect();
+        assert_eq!(
+            scrim_sections.len(),
+            4,
+            "expected 4 modal scrim overlays in app.slint (send confirm, ticket confirm, unlock, command palette)"
+        );
+        for (idx, section) in scrim_sections.iter().enumerate() {
+            let Some((_, after_card)) = section.split_once("KobanCard {") else {
+                panic!("modal #{idx} must contain a KobanCard");
+            };
+            let card_head = &after_card[..after_card.len().min(600)];
+            assert!(
+                card_head.contains("TouchArea {"),
+                "modal #{idx} KobanCard must include an interior TouchArea so clicks inside the modal do not fall through to the dismiss scrim"
+            );
+        }
+    }
 }
