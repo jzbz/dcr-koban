@@ -939,7 +939,38 @@ impl WalletRegistry {
             entry.name
         ))
     }
+}
 
+/// Returns `true` when `typed` confirms deletion of `expected_name`.
+///
+/// Matches case-insensitively after trimming surrounding whitespace and
+/// tolerating optional matching surrounding quotation marks copied from the
+/// confirmation prompt (e.g. `"Restored Wallet"`, `'restored wallet'`, or
+/// curly `“Restored Wallet”`).
+#[must_use]
+pub fn matches_wallet_delete_confirmation(typed: &str, expected_name: &str) -> bool {
+    let expected = expected_name.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let expected_lower = expected.to_lowercase();
+    let trimmed = typed.trim();
+    if trimmed.to_lowercase() == expected_lower {
+        return true;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('“').and_then(|s| s.strip_suffix('”')))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        });
+    unquoted.is_some_and(|inner| inner.trim().to_lowercase() == expected_lower)
+}
+
+impl WalletRegistry {
     /// Writes lightweight display & automation metadata (`wallet.meta`) beside `wallet.redb`.
     ///
     /// # Errors
@@ -1421,5 +1452,51 @@ mod tests {
         assert_eq!(remaining[0].name, "Wallet Beta");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wallet_delete_confirmation_is_case_insensitive_and_allows_quotes() {
+        assert!(matches_wallet_delete_confirmation(
+            "Restored Wallet",
+            "Restored Wallet"
+        ));
+        assert!(matches_wallet_delete_confirmation(
+            "restored wallet",
+            "Restored Wallet"
+        ));
+        assert!(matches_wallet_delete_confirmation(
+            "RESTORED WALLET",
+            "Restored Wallet"
+        ));
+        assert!(matches_wallet_delete_confirmation(
+            "\"Restored Wallet\"",
+            "Restored Wallet"
+        ));
+        assert!(matches_wallet_delete_confirmation(
+            "\"restored wallet\"",
+            "Restored Wallet"
+        ));
+        assert!(matches_wallet_delete_confirmation(
+            "  \" Restored Wallet \"  ",
+            "Restored Wallet"
+        ));
+        assert!(matches_wallet_delete_confirmation(
+            "'restored wallet'",
+            "Restored Wallet"
+        ));
+        assert!(matches_wallet_delete_confirmation(
+            "“Restored Wallet”",
+            "Restored Wallet"
+        ));
+        assert!(!matches_wallet_delete_confirmation(
+            "\"Restored Wallet",
+            "Restored Wallet"
+        ));
+        assert!(!matches_wallet_delete_confirmation(
+            "Restored Wallet 2",
+            "Restored Wallet"
+        ));
+        assert!(!matches_wallet_delete_confirmation("", "Restored Wallet"));
+        assert!(!matches_wallet_delete_confirmation("", ""));
     }
 }

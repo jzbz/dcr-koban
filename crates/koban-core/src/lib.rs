@@ -57,5 +57,5 @@ pub use wallets::{
     BIRTHDAY_DATE_SAFETY_SECS, BIRTHDAY_HEIGHT_SAFETY_BLOCKS, GeneratedSeed,
     NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday, WalletEntry, WalletRegistry,
     current_utc_date, decode_restore_seed_input, decode_seed_input, format_seed_clipboard_backup,
-    parse_birthday_input, parse_formatted_seed_backup,
+    matches_wallet_delete_confirmation, parse_birthday_input, parse_formatted_seed_backup,
 };

@@ -209,6 +209,7 @@ export component MainWindow inherits Window {
     in property <bool> delete-wallet-watch-only: false;
     in property <string> delete-wallet-hardware-label: "";
     in-out property <string> delete-wallet-confirm-input: "";
+    in property <bool> delete-wallet-confirm-valid: false;
     in-out property <bool> show-send-confirm: false;
     in property <string> confirm-send-recipient: "";
     in property <string> confirm-send-amount: "";
@@ -388,6 +389,7 @@ export component MainWindow inherits Window {
     callback open-wallet(int);
     callback request-delete-wallet(int);
     callback request-delete-active-wallet();
+    callback delete-wallet-confirm-changed(string);
     callback confirm-delete-wallet(string);
     callback open-demo();
     callback copy-generated-seed();
@@ -667,6 +669,7 @@ export component MainWindow inherits Window {
                 }
                 if root.show-delete-wallet-modal {
                     root.delete-wallet-confirm-input = "";
+                    root.delete-wallet-confirm-changed("");
                     root.show-delete-wallet-modal = false;
                     self.focus();
                     return accept;
@@ -2066,6 +2069,7 @@ export component MainWindow inherits Window {
         TouchArea {
             clicked => {
                 root.delete-wallet-confirm-input = "";
+                root.delete-wallet-confirm-changed("");
                 root.show-delete-wallet-modal = false;
             }
         }
@@ -2158,8 +2162,10 @@ export component MainWindow inherits Window {
                         text <=> root.delete-wallet-confirm-input;
                         placeholder: root.delete-wallet-name;
                         show-paste: false;
+                        edited(v) => { root.delete-wallet-confirm-changed(v); }
                         accepted(typed) => {
-                            if typed == root.delete-wallet-name {
+                            root.delete-wallet-confirm-changed(typed);
+                            if root.delete-wallet-confirm-valid {
                                 root.confirm-delete-wallet(typed);
                             }
                         }
@@ -2175,6 +2181,7 @@ export component MainWindow inherits Window {
                         compact: true;
                         clicked => {
                             root.delete-wallet-confirm-input = "";
+                            root.delete-wallet-confirm-changed("");
                             root.show-delete-wallet-modal = false;
                         }
                     }
@@ -2182,7 +2189,7 @@ export component MainWindow inherits Window {
                         label: "Delete Permanently";
                         variant: 3;
                         compact: true;
-                        enabled: root.delete-wallet-name != "" && root.delete-wallet-confirm-input == root.delete-wallet-name;
+                        enabled: root.delete-wallet-confirm-valid;
                         clicked => {
                             root.confirm-delete-wallet(root.delete-wallet-confirm-input);
                         }

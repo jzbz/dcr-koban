@@ -32,9 +32,10 @@ use koban_core::{
     UtxoConsolidationMode, VoteChoice, VspSyncOutcome, WalletEntry, WalletRegistry, WalletSnapshot,
     build_receive_payment_uri, discover_devices, encode_hex_lower, enumerate_devices,
     fetch_dcr_usd_cents, format_byte_size, format_op_return_input_status, format_transactions_csv,
-    format_with_commas, normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
-    parse_formatted_seed_backup, parse_ticket_count, resolve_target_digest, resolve_uri_op_return,
-    short_hex_id, timestamp_digests, try_read_proof_json_input, verify_digests,
+    format_with_commas, matches_wallet_delete_confirmation, normalize_sha256_hex, open_device,
+    parse_birthday_input, parse_decred_uri, parse_formatted_seed_backup, parse_ticket_count,
+    resolve_target_digest, resolve_uri_op_return, short_hex_id, timestamp_digests,
+    try_read_proof_json_input, verify_digests,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
@@ -1642,6 +1643,22 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
+    // Live validation for Delete Wallet confirmation input (case-insensitive, allows quotes)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_delete_wallet_confirm_changed(move |typed| {
+            let s = st.borrow();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let valid = s.pending_delete_wallet.as_ref().is_some_and(|entry| {
+                matches_wallet_delete_confirmation(typed.as_str(), &entry.name)
+            });
+            w.set_delete_wallet_confirm_valid(valid);
+        });
+    }
+
     // Confirm Permanent Wallet Deletion (shared by Launcher and Settings modals)
     {
         let ui_weak = ui.as_weak();
@@ -1653,13 +1670,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             let Some(entry) = s.pending_delete_wallet.clone() else {
                 w.set_delete_wallet_confirm_input(SharedString::new());
+                w.set_delete_wallet_confirm_valid(false);
                 w.set_show_delete_wallet_modal(false);
                 return;
             };
-            if typed.as_str() != entry.name {
+            if !matches_wallet_delete_confirmation(typed.as_str(), &entry.name) {
                 show_toast(
                     &w,
-                    &format!("Type \"{}\" exactly to confirm deletion", entry.name),
+                    &format!("Type \"{}\" to confirm deletion", entry.name),
                     true,
                 );
                 return;
@@ -1692,6 +1710,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let res = s.registry.delete_wallet(&entry);
             s.pending_delete_wallet = None;
             w.set_delete_wallet_confirm_input(SharedString::new());
+            w.set_delete_wallet_confirm_valid(false);
             w.set_show_delete_wallet_modal(false);
 
             match res {
@@ -5688,6 +5707,7 @@ fn present_delete_wallet_modal(ui: &MainWindow, entry: &WalletEntry, is_active: 
     ui.set_delete_wallet_watch_only(entry.watch_only);
     ui.set_delete_wallet_hardware_label(entry.hardware_model.clone().unwrap_or_default().into());
     ui.set_delete_wallet_confirm_input(SharedString::new());
+    ui.set_delete_wallet_confirm_valid(false);
     ui.set_show_delete_wallet_modal(true);
 }
 
@@ -7800,11 +7820,13 @@ mod tests {
         assert!(
             app.contains("show-delete-wallet-modal")
                 && app.contains("delete-wallet-input := KobanInput")
-                && app.contains("root.delete-wallet-confirm-input == root.delete-wallet-name")
+                && app.contains("enabled: root.delete-wallet-confirm-valid;")
                 && app.contains("Delete Permanently")
                 && main_rs.contains("ui.on_request_delete_wallet")
                 && main_rs.contains("ui.on_request_delete_active_wallet")
+                && main_rs.contains("ui.on_delete_wallet_confirm_changed")
                 && main_rs.contains("ui.on_confirm_delete_wallet")
+                && main_rs.contains("matches_wallet_delete_confirmation")
                 && main_rs.contains("s.registry.delete_wallet(&entry)"),
             "MainWindow and main.rs must wire both entry points into the type-name confirmation modal and WalletRegistry::delete_wallet"
         );
