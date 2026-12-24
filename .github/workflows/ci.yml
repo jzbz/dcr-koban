@@ -24,7 +24,13 @@ jobs:
     name: ${{ matrix.os }}
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      # Share static-CRT RUSTFLAGS across Clippy, Build, and Test on Windows so
+      # Cargo compiles the dependency graph once on cold caches instead of
+      # rebuilding every crate under alternating CRT flags, and tests the same
+      # static-CRT configuration that ships.
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C target-feature=+crt-static' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -73,8 +79,6 @@ jobs:
       - name: Build (Windows static CRT)
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --locked --workspace
 
       - name: No Visual C++ runtime imports
