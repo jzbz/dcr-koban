@@ -48,6 +48,7 @@
         rustPlatform.buildRustPackage {
           pname = "dcr-koban";
           version = cargoToml.workspace.package.version;
+          KOBAN_GIT_HASH = self.shortRev or self.dirtyShortRev or "";
 
           src = self;
           cargoLock = {

@@ -24,6 +24,7 @@ export component SettingsView inherits ScrollView {
     in-out property <bool> strict-privacy: false;
     in property <bool> is-demo: false;
     in property <string> wallet-name: "";
+    in property <string> build-git-hash: "";
 
     callback set-theme-mode(int);
     callback set-sync-mode(int);
@@ -35,6 +36,7 @@ export component SettingsView inherits ScrollView {
     callback toggle-strict-privacy();
     callback refresh-rate();
     callback request-delete-active-wallet();
+    callback copy-text(string, string);
 
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
@@ -389,7 +391,9 @@ export component SettingsView inherits ScrollView {
                         spacing: 5px;
                         Text { text: "Decred Koban"; color: Theme.text-primary; font-size: 16px; font-weight: 700; }
                         Text {
-                            text: "Version 0.1.0 · Pure Rust · Powered by dcr-purse, dcroxide & Arti";
+                            text: root.build-git-hash != ""
+                                ? ("Version 0.1.0 (" + root.build-git-hash + ") · Pure Rust · Powered by dcr-purse, dcroxide & Arti")
+                                : "Version 0.1.0 · Pure Rust · Powered by dcr-purse, dcroxide & Arti";
                             color: Theme.text-secondary;
                             font-size: 12px;
                         }
@@ -403,9 +407,27 @@ export component SettingsView inherits ScrollView {
 
                 VerticalLayout {
                     alignment: center;
-                    KobanPill {
-                        label: "ISC Open Source";
-                        tone: 1;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        if root.build-git-hash != "" : KobanPill {
+                            label: "build " + root.build-git-hash;
+                            tone: 0;
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.copy-text(
+                                        "Decred Koban v0.1.0 (" + root.build-git-hash + ")",
+                                        "Copied build version to clipboard"
+                                    );
+                                }
+                            }
+                        }
+                        KobanPill {
+                            label: "ISC Open Source";
+                            tone: 1;
+                        }
                     }
                 }
             }

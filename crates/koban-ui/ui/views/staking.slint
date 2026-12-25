@@ -10,6 +10,7 @@ import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, KpiCard, Fi
 
 export component StakingView inherits ScrollView {
     in-out property <bool> auto-staking-enabled: true;
+    in property <bool> auto-mix-enabled: true;
     in-out property <string> liquid-reserve-input: "500.00";
     in-out property <string> buy-ticket-count: "1";
     in property <string> vsp-badge-label: "Auto-VSP · 1.5% fee · 99.98% uptime";
@@ -75,7 +76,9 @@ export component StakingView inherits ScrollView {
                         spacing: 2px;
                         Text { text: "Auto-Staking"; color: Theme.text-primary; font-size: 16px; font-weight: 700; }
                         Text {
-                            text: "Automate Decred PoS ticket purchases from mixed funds while preserving your liquid reserve.";
+                            text: root.auto-mix-enabled
+                                ? "Automate Decred PoS ticket purchases from mixed funds via StakeShuffle++ while preserving your liquid reserve."
+                                : "Automate Decred PoS ticket purchases while preserving your liquid reserve.";
                             color: Theme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -141,7 +144,9 @@ export component StakingView inherits ScrollView {
                             }
                         }
                         Text {
-                            text: "Automatically buys tickets with mixed funds and pays VSP fees.";
+                            text: root.auto-mix-enabled
+                                ? "Automatically buys tickets from mixed funds via StakeShuffle++ and pays VSP fees."
+                                : "Automatically buys unmixed tickets from spendable funds and pays VSP fees.";
                             color: Theme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -184,7 +189,9 @@ export component StakingView inherits ScrollView {
                         alignment: center;
                         Text { text: "Manual Ticket Purchase"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
                         Text {
-                            text: "Choose how many PoS tickets to purchase immediately and review details before broadcasting.";
+                            text: root.auto-mix-enabled
+                                ? "Buys mixed tickets via StakeShuffle++ from your mixed account (disable Auto-Privacy to buy unmixed tickets)."
+                                : "Choose how many unmixed PoS tickets to purchase immediately and review details before broadcasting.";
                             color: Theme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;

@@ -33,9 +33,10 @@ pub use koban_services::rates::fetch_dcr_usd_cents;
 pub use mock::MockWalletEngine;
 pub use session::{
     CompletedPoliteiaVote, PreparedPoliteiaSync, PreparedPoliteiaVote, PreparedTicketFeeRetry,
-    PreparedTicketPurchase, PreparedVspSync, PreparedVspTicketSync, PurseSession,
-    StakingTaskCancel, TicketPurchaseOutcome, TimestampRefreshSummary, VspSyncOutcome,
-    estimate_staking_apy, init_persistent_logging, log_file_path,
+    PreparedTicketPurchase, PreparedVspSync, PreparedVspTicketSync, PreparedVspVoteChoiceSync,
+    PurseSession, StakingTaskCancel, TicketPurchaseOutcome, TimestampRefreshSummary,
+    VspSyncOutcome, VspVoteChoiceSyncOutcome, estimate_staking_apy, init_persistent_logging,
+    log_file_path,
 };
 pub use settings::AppSettings;
 pub use types::{

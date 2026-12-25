@@ -9,6 +9,7 @@
 //! OS clipboard, SPV background notifications, and the Slint UI (`koban-ui`).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -27,16 +28,16 @@ use koban_core::{
     DcrtimeDigestReport, GeneratedSeed, HardwareDeviceInfo, HardwareSigner, HardwareVendor,
     HashedTarget, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage,
     MockWalletEngine, NetworkKind, OpReturnInputMode, PoliteiaProposal, PreparedVspTicketSync,
-    ProposalStatus, PurseSession, SeedFormat, SendPreview, StakingTaskCancel, SyncBackendMode,
-    ThemeMode, TicketPurchaseOutcome, TicketPurchasePreview, TicketStatus, TimestampRecord,
-    TimestampStatus, TorMode, TxKind, UtxoConsolidationMode, VoteChoice, VspSyncOutcome,
-    WalletEntry, WalletRegistry, WalletSnapshot, build_receive_payment_uri, discover_devices,
-    encode_hex_lower, enumerate_devices, fetch_dcr_usd_cents, format_byte_size,
-    format_op_return_input_status, format_transactions_csv, format_with_commas,
-    matches_wallet_delete_confirmation, normalize_sha256_hex, open_device, parse_birthday_input,
-    parse_decred_uri, parse_formatted_seed_backup, parse_ticket_count, resolve_target_digest,
-    resolve_uri_op_return, short_hex_id, timestamp_digests, try_read_proof_json_input,
-    verify_digests,
+    PreparedVspVoteChoiceSync, ProposalStatus, PurseSession, SeedFormat, SendPreview,
+    StakingTaskCancel, SyncBackendMode, ThemeMode, TicketPurchaseOutcome, TicketPurchasePreview,
+    TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind, TxRecord,
+    UtxoConsolidationMode, VoteChoice, VspSyncOutcome, VspVoteChoiceSyncOutcome, WalletEntry,
+    WalletRegistry, WalletSnapshot, build_receive_payment_uri, discover_devices, encode_hex_lower,
+    enumerate_devices, fetch_dcr_usd_cents, format_byte_size, format_op_return_input_status,
+    format_transactions_csv, format_with_commas, matches_wallet_delete_confirmation,
+    normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
+    parse_formatted_seed_backup, parse_ticket_count, resolve_target_digest, resolve_uri_op_return,
+    short_hex_id, timestamp_digests, try_read_proof_json_input, verify_digests,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
@@ -49,6 +50,7 @@ use slint::{
 };
 
 const TOAST_DURATION: Duration = Duration::from_millis(4000);
+const BUILD_GIT_HASH: &str = env!("KOBAN_GIT_HASH");
 
 enum ActiveBackend {
     None,
@@ -525,6 +527,11 @@ enum PoliteiaBgEvent {
         wallet_key: String,
         result: Result<(String, Option<VspSyncOutcome>), String>,
     },
+    VspVoteChoiceSyncFinished {
+        wallet_key: String,
+        seq: u64,
+        outcome: VspVoteChoiceSyncOutcome,
+    },
 }
 
 struct AppState {
@@ -549,9 +556,14 @@ struct AppState {
     rate_refresh_in_flight: bool,
     vsp_sync_wallet: Option<String>,
     vsp_auto_restore_tried: Option<String>,
+    vsp_vote_choice_seq: u64,
     staking_op_wallet: Option<String>,
     staking_status_text: String,
     staking_cancel: Option<StakingTaskCancel>,
+    vote_notify_wallet: Option<String>,
+    seen_vote_txids: HashSet<String>,
+    vote_notify_armed: bool,
+    pending_vote_notifications: Vec<TxRecord>,
     timestamp_preview_seq: u64,
     timestamp_refresh_wallet: Option<String>,
     last_timestamp_auto_refresh: Option<(String, Instant)>,
@@ -593,9 +605,14 @@ impl AppState {
             rate_refresh_in_flight: false,
             vsp_sync_wallet: None,
             vsp_auto_restore_tried: None,
+            vsp_vote_choice_seq: 0,
             staking_op_wallet: None,
             staking_status_text: String::new(),
             staking_cancel: None,
+            vote_notify_wallet: None,
+            seen_vote_txids: HashSet::new(),
+            vote_notify_armed: false,
+            pending_vote_notifications: Vec::new(),
             timestamp_preview_seq: 0,
             timestamp_refresh_wallet: None,
             last_timestamp_auto_refresh: None,
@@ -615,6 +632,10 @@ impl AppState {
         self.vsp_sync_wallet = None;
         self.vsp_auto_restore_tried = None;
         self.staking_status_text.clear();
+        self.vote_notify_wallet = None;
+        self.seen_vote_txids.clear();
+        self.vote_notify_armed = false;
+        self.pending_vote_notifications.clear();
         self.timestamp_refresh_wallet = None;
         self.last_timestamp_auto_refresh = None;
     }
@@ -972,6 +993,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_external_rpc_addr(s.settings.external_rpc_addr.clone().into());
         ui.set_external_rpc_user(s.settings.external_rpc_user.clone().into());
         ui.set_external_rpc_cert(s.settings.external_rpc_cert_path.clone().into());
+        ui.set_build_git_hash(BUILD_GIT_HASH.into());
         sync_launcher(&ui, &s);
     }
     wire_callbacks(&ui, &state);
@@ -1089,6 +1111,15 @@ fn main() -> Result<(), slint::PlatformError> {
                         sync_ui(&win, &snap, &mut s);
                     }
                     maybe_auto_restore_vsp(&ui_weak, &win, &mut s);
+                }
+                if !s.pending_vote_notifications.is_empty() {
+                    let newly_voted = std::mem::take(&mut s.pending_vote_notifications);
+                    let hide_balances = s.last_snapshot.as_ref().is_some_and(|sn| sn.hide_balances);
+                    if let Some(msg) = format_ticket_vote_notification(&newly_voted, hide_balances)
+                    {
+                        show_toast(&win, &msg, false);
+                        send_desktop_notification("Decred Koban · Ticket Voted", &msg);
+                    }
                 }
                 let route = win.get_active_route();
                 let entered_timestamps = route == 6 && s.last_active_route != 6;
@@ -3787,6 +3818,47 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             }
                         }
                     }
+                    PoliteiaBgEvent::VspVoteChoiceSyncFinished {
+                        wallet_key,
+                        seq,
+                        outcome,
+                    } => {
+                        let matching_live = matches!(
+                            &s.backend,
+                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
+                        );
+                        if !matching_live || seq != s.vsp_vote_choice_seq {
+                            continue;
+                        }
+                        if outcome.synced > 0 && outcome.failed == 0 {
+                            show_toast(
+                                &w,
+                                &format!(
+                                    "Synced {} to {} VSP ticket(s)",
+                                    outcome.label, outcome.synced
+                                ),
+                                false,
+                            );
+                        } else if outcome.synced > 0 {
+                            show_toast(
+                                &w,
+                                &format!(
+                                    "Synced {} to {} VSP ticket(s) ({} failed)",
+                                    outcome.label, outcome.synced, outcome.failed
+                                ),
+                                true,
+                            );
+                        } else if outcome.failed > 0 {
+                            show_toast(
+                                &w,
+                                &format!(
+                                    "Saved {}, but VSP sync failed for {} ticket(s)",
+                                    outcome.label, outcome.failed
+                                ),
+                                true,
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -3968,24 +4040,51 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_vote_agenda(move |idx, choice_code| {
-            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
             let choice = decode_vote_choice(choice_code);
-            let res = usize::try_from(idx)
-                .map_err(|_| "Invalid agenda index".to_string())
-                .and_then(|i| match &mut s.backend {
-                    ActiveBackend::Demo(mock) => mock.vote_agenda(i, choice),
-                    ActiveBackend::Live(sess) => sess.set_agenda_vote(i, choice),
-                    ActiveBackend::None => Err("No wallet open".to_string()),
-                });
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => show_toast(&w, &err, true),
+            let bg_task = {
+                let mut s = st.borrow_mut();
+                let res = usize::try_from(idx)
+                    .map_err(|_| "Invalid agenda index".to_string())
+                    .and_then(|i| match &mut s.backend {
+                        ActiveBackend::Demo(mock) => {
+                            mock.vote_agenda(i, choice).map(|msg| (msg, None, None))
+                        }
+                        ActiveBackend::Live(sess) => {
+                            let wk = sess.entry().storage_key();
+                            sess.set_agenda_vote_async(i, choice)
+                                .map(|(msg, job)| (msg, job, Some(wk)))
+                        }
+                        ActiveBackend::None => Err("No wallet open".to_string()),
+                    });
+                if let Some(snap) = s.snapshot() {
+                    sync_ui(&w, &snap, &mut s);
+                }
+                match res {
+                    Ok((msg, bg_job, wallet_key)) => {
+                        show_toast(&w, &msg, false);
+                        if let (Some(job), Some(wk)) = (bg_job, wallet_key) {
+                            s.vsp_vote_choice_seq = s.vsp_vote_choice_seq.wrapping_add(1);
+                            Some((
+                                wk,
+                                s.vsp_vote_choice_seq,
+                                job,
+                                Arc::clone(&s.politeia_events),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(err) => {
+                        show_toast(&w, &err, true);
+                        None
+                    }
+                }
+            };
+            if let Some((wallet_key, seq, job, events)) = bg_task {
+                spawn_vsp_vote_choice_sync(&ui_weak, wallet_key, seq, job, events);
             }
         });
     }
@@ -3993,24 +4092,51 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_vote_tspend(move |idx, choice_code| {
-            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
             let choice = decode_vote_choice(choice_code);
-            let res = usize::try_from(idx)
-                .map_err(|_| "Invalid treasury spend index".to_string())
-                .and_then(|i| match &mut s.backend {
-                    ActiveBackend::Demo(mock) => mock.vote_tspend(i, choice),
-                    ActiveBackend::Live(sess) => sess.set_tspend_vote(i, choice),
-                    ActiveBackend::None => Err("No wallet open".to_string()),
-                });
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => show_toast(&w, &err, true),
+            let bg_task = {
+                let mut s = st.borrow_mut();
+                let res = usize::try_from(idx)
+                    .map_err(|_| "Invalid treasury spend index".to_string())
+                    .and_then(|i| match &mut s.backend {
+                        ActiveBackend::Demo(mock) => {
+                            mock.vote_tspend(i, choice).map(|msg| (msg, None, None))
+                        }
+                        ActiveBackend::Live(sess) => {
+                            let wk = sess.entry().storage_key();
+                            sess.set_tspend_vote_async(i, choice)
+                                .map(|(msg, job)| (msg, job, Some(wk)))
+                        }
+                        ActiveBackend::None => Err("No wallet open".to_string()),
+                    });
+                if let Some(snap) = s.snapshot() {
+                    sync_ui(&w, &snap, &mut s);
+                }
+                match res {
+                    Ok((msg, bg_job, wallet_key)) => {
+                        show_toast(&w, &msg, false);
+                        if let (Some(job), Some(wk)) = (bg_job, wallet_key) {
+                            s.vsp_vote_choice_seq = s.vsp_vote_choice_seq.wrapping_add(1);
+                            Some((
+                                wk,
+                                s.vsp_vote_choice_seq,
+                                job,
+                                Arc::clone(&s.politeia_events),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(err) => {
+                        show_toast(&w, &err, true);
+                        None
+                    }
+                }
+            };
+            if let Some((wallet_key, seq, job, events)) = bg_task {
+                spawn_vsp_vote_choice_sync(&ui_weak, wallet_key, seq, job, events);
             }
         });
     }
@@ -5410,6 +5536,146 @@ fn sync_staking_status(ui: &MainWindow, state: &AppState) {
     ui.set_staking_status_text(status_text.into());
 }
 
+fn spawn_vsp_vote_choice_sync(
+    ui_weak: &slint::Weak<MainWindow>,
+    wallet_key: String,
+    seq: u64,
+    job: PreparedVspVoteChoiceSync,
+    events: Arc<Mutex<Vec<PoliteiaBgEvent>>>,
+) {
+    let ui_cb = ui_weak.clone();
+    let _ = thread::Builder::new()
+        .name("koban-vsp-vote-choice".to_string())
+        .spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.execute()))
+                .unwrap_or(VspVoteChoiceSyncOutcome {
+                    label: "vote choice".to_string(),
+                    synced: 0,
+                    failed: 1,
+                });
+            if let Ok(mut g) = events.lock() {
+                g.push(PoliteiaBgEvent::VspVoteChoiceSyncFinished {
+                    wallet_key,
+                    seq,
+                    outcome,
+                });
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = ui_cb.upgrade() {
+                    win.invoke_drain_politeia_events();
+                }
+            });
+        });
+}
+
+fn collect_new_ticket_votes(
+    wallet_key: Option<&str>,
+    is_synced: bool,
+    txs: &[TxRecord],
+    tracked_wallet: &mut Option<String>,
+    seen_vote_txids: &mut HashSet<String>,
+    armed: &mut bool,
+) -> Vec<TxRecord> {
+    if tracked_wallet.as_deref() != wallet_key {
+        *tracked_wallet = wallet_key.map(str::to_string);
+        seen_vote_txids.clear();
+        *armed = false;
+    }
+    if wallet_key.is_none() {
+        return Vec::new();
+    }
+
+    if !*armed {
+        for tx in txs.iter().filter(|t| t.kind == TxKind::TicketVote) {
+            seen_vote_txids.insert(tx.txid.clone());
+        }
+        if is_synced {
+            *armed = true;
+        }
+        return Vec::new();
+    }
+
+    let mut newly_voted = Vec::new();
+    for tx in txs.iter().filter(|t| t.kind == TxKind::TicketVote) {
+        if seen_vote_txids.insert(tx.txid.clone()) {
+            newly_voted.push(tx.clone());
+        }
+    }
+    newly_voted
+}
+
+fn format_ticket_vote_notification(votes: &[TxRecord], hide_balances: bool) -> Option<String> {
+    match votes {
+        [] => None,
+        [only] => Some(if hide_balances {
+            format!("Ticket voted! Reward received ({})", only.short_txid)
+        } else if only.amount.0 > 0 {
+            format!(
+                "Ticket voted! Earned +{} DCR reward ({})",
+                only.amount.format_ledger(),
+                only.short_txid
+            )
+        } else {
+            format!("Ticket voted! ({})", only.short_txid)
+        }),
+        many => {
+            let total_reward = many
+                .iter()
+                .map(|t| t.amount.0.max(0))
+                .fold(0i64, i64::saturating_add);
+            Some(if hide_balances {
+                format!("{} tickets voted! Rewards received", many.len())
+            } else if total_reward > 0 {
+                format!(
+                    "{} tickets voted! Earned +{} DCR total reward",
+                    many.len(),
+                    koban_core::Atoms(total_reward).format_ledger()
+                )
+            } else {
+                format!("{} tickets voted!", many.len())
+            })
+        }
+    }
+}
+
+fn send_desktop_notification(title: &str, body: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let title = title.to_string();
+    let body = body.to_string();
+    let _ = thread::Builder::new()
+        .name("koban-desktop-notify".to_string())
+        .spawn(move || {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let _ = Command::new("notify-send")
+                    .args(["--app-name=Decred Koban", &title, &body])
+                    .status();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = Command::new("osascript")
+                    .args([
+                        "-e",
+                        "on run argv",
+                        "-e",
+                        "display notification (item 2 of argv) with title (item 1 of argv)",
+                        "-e",
+                        "end run",
+                        "--",
+                        &title,
+                        &body,
+                    ])
+                    .status();
+            }
+            #[cfg(windows)]
+            {
+                let _ = (&title, &body);
+            }
+        });
+}
+
 fn spawn_vsp_ticket_sync(
     ui_weak: &slint::Weak<MainWindow>,
     wallet_key: String,
@@ -5753,6 +6019,22 @@ fn decode_vote_choice(code: i32) -> VoteChoice {
 
 fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     state.last_snapshot = Some(snap.clone());
+    let vote_wallet_key = match &state.backend {
+        ActiveBackend::Live(sess) => Some(sess.entry().storage_key()),
+        ActiveBackend::Demo(_) => Some("demo".to_string()),
+        ActiveBackend::None => None,
+    };
+    let vote_synced =
+        snap.network.sync_pct >= 100 || matches!(state.backend, ActiveBackend::Demo(_));
+    let newly_voted = collect_new_ticket_votes(
+        vote_wallet_key.as_deref(),
+        vote_synced,
+        &snap.transactions,
+        &mut state.vote_notify_wallet,
+        &mut state.seen_vote_txids,
+        &mut state.vote_notify_armed,
+    );
+    state.pending_vote_notifications.extend(newly_voted);
     ui.global::<Theme>().set_theme_mode(snap.theme.ui_code());
 
     ui.set_wallet_name(snap.wallet_name.clone().into());
@@ -7637,9 +7919,14 @@ mod tests {
             rate_refresh_in_flight: false,
             vsp_sync_wallet: None,
             vsp_auto_restore_tried: None,
+            vsp_vote_choice_seq: 0,
             staking_op_wallet: None,
             staking_status_text: String::new(),
             staking_cancel: None,
+            vote_notify_wallet: None,
+            seen_vote_txids: super::HashSet::new(),
+            vote_notify_armed: false,
+            pending_vote_notifications: Vec::new(),
             timestamp_preview_seq: 0,
             timestamp_refresh_wallet: None,
             last_timestamp_auto_refresh: None,
@@ -7853,6 +8140,146 @@ mod tests {
                 && main_rs.contains("matches_wallet_delete_confirmation")
                 && main_rs.contains("s.registry.delete_wallet(&entry)"),
             "MainWindow and main.rs must wire both entry points into the type-name confirmation modal and WalletRegistry::delete_wallet"
+        );
+    }
+
+    #[test]
+    fn ticket_vote_notifications_suppress_initial_sync_and_format_live_votes() {
+        let mk_vote = |txid: &str, short: &str, reward_atoms: i64| super::TxRecord {
+            txid: txid.to_string(),
+            short_txid: short.to_string(),
+            kind: super::TxKind::TicketVote,
+            amount: koban_core::Atoms(reward_atoms),
+            fee: koban_core::Atoms::ZERO,
+            timestamp: "Just now".to_string(),
+            timestamp_unix: 1_798_000_000,
+            account: "mixed".to_string(),
+            confirmations: 1,
+            block_height: Some(2_075_000),
+            address: String::new(),
+            counterparty: String::new(),
+        };
+
+        let mut tracked = None;
+        let mut seen = super::HashSet::new();
+        let mut armed = false;
+
+        let hist_vote = mk_vote("hist1", "hist...0001", 14_250_000);
+        // While still syncing (<100%), historical votes are absorbed silently.
+        assert!(
+            super::collect_new_ticket_votes(
+                Some("testnet3/w1"),
+                false,
+                std::slice::from_ref(&hist_vote),
+                &mut tracked,
+                &mut seen,
+                &mut armed,
+            )
+            .is_empty()
+        );
+        assert!(!armed);
+
+        // First synced snapshot arms notifications without firing for historical votes.
+        assert!(
+            super::collect_new_ticket_votes(
+                Some("testnet3/w1"),
+                true,
+                std::slice::from_ref(&hist_vote),
+                &mut tracked,
+                &mut seen,
+                &mut armed,
+            )
+            .is_empty()
+        );
+        assert!(armed);
+
+        // A live vote arriving afterwards fires once and is deduplicated on repeat polls.
+        let live_vote = mk_vote("live1", "live...0001", 14_250_000);
+        let first = super::collect_new_ticket_votes(
+            Some("testnet3/w1"),
+            true,
+            &[live_vote.clone(), hist_vote.clone()],
+            &mut tracked,
+            &mut seen,
+            &mut armed,
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].txid, "live1");
+
+        let dup = super::collect_new_ticket_votes(
+            Some("testnet3/w1"),
+            true,
+            &[live_vote.clone(), hist_vote.clone()],
+            &mut tracked,
+            &mut seen,
+            &mut armed,
+        );
+        assert!(dup.is_empty());
+
+        let msg_single = super::format_ticket_vote_notification(&first, false).unwrap();
+        assert!(msg_single.contains("+0.1425 DCR") && msg_single.contains("live...0001"));
+        let msg_hidden = super::format_ticket_vote_notification(&first, true).unwrap();
+        assert!(!msg_hidden.contains("0.1425") && msg_hidden.contains("Reward received"));
+
+        let live_vote_2 = mk_vote("live2", "live...0002", 15_750_000);
+        let msg_multi =
+            super::format_ticket_vote_notification(&[live_vote, live_vote_2], false).unwrap();
+        assert!(msg_multi.contains("2 tickets voted!") && msg_multi.contains("+0.3000 DCR"));
+
+        // Switching wallets resets armed/seen state so the new wallet's history doesn't spam.
+        let other_hist = mk_vote("other1", "othr...0001", 10_000_000);
+        assert!(
+            super::collect_new_ticket_votes(
+                Some("testnet3/w2"),
+                true,
+                &[other_hist],
+                &mut tracked,
+                &mut seen,
+                &mut armed,
+            )
+            .is_empty()
+        );
+        assert!(armed);
+    }
+
+    #[test]
+    fn about_build_hash_governance_async_and_staking_privacy_copy_are_wired() {
+        let settings = include_str!("../../koban-ui/ui/views/settings.slint");
+        let staking = include_str!("../../koban-ui/ui/views/staking.slint");
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        let main_rs = include_str!("main.rs");
+
+        assert!(
+            !super::BUILD_GIT_HASH.is_empty()
+                && super::BUILD_GIT_HASH.len() >= 7
+                && super::BUILD_GIT_HASH.len() <= 12
+                && super::BUILD_GIT_HASH.chars().all(|c| c.is_ascii_hexdigit()),
+            "BUILD_GIT_HASH must embed a short git commit hash, got {:?}",
+            super::BUILD_GIT_HASH
+        );
+        assert!(
+            settings.contains("in property <string> build-git-hash")
+                && settings.contains("\"Version 0.1.0 (\" + root.build-git-hash")
+                && app.contains("build-git-hash: root.build-git-hash;")
+                && main_rs.contains("ui.set_build_git_hash(BUILD_GIT_HASH.into())"),
+            "Settings -> About Decred Koban must display the embedded short build git hash"
+        );
+        let main_code = main_rs.split("#[cfg(test)]").next().unwrap_or(main_rs);
+        assert!(
+            main_code.contains("sess.set_agenda_vote_async")
+                && main_code.contains("sess.set_tspend_vote_async")
+                && main_code.contains("spawn_vsp_vote_choice_sync")
+                && main_code.contains("PoliteiaBgEvent::VspVoteChoiceSyncFinished")
+                && !main_code.contains("sess.set_agenda_vote(")
+                && !main_code.contains("sess.set_tspend_vote("),
+            "Governance agenda and tspend choice updates must push VSP setvotechoice off the UI thread"
+        );
+        assert!(
+            staking.contains("in property <bool> auto-mix-enabled")
+                && staking.contains("disable Auto-Privacy to buy unmixed tickets")
+                && app.contains("auto-mix-enabled: root.auto-mix-enabled;")
+                && app.contains("Standard (unmixed)"),
+            "StakingView and Confirm Ticket Purchase modal must reflect mixed vs unmixed routing clearly"
         );
     }
 }

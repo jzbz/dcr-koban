@@ -1000,6 +1000,117 @@ impl PreparedTicketFeeRetry {
     }
 }
 
+/// Summary of an off-UI-thread VSP vote-choice propagation pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VspVoteChoiceSyncOutcome {
+    /// Human-readable description of the vote choice that triggered the sync.
+    pub label: String,
+    /// Number of active VSP tickets updated cleanly.
+    pub synced: usize,
+    /// Number of active VSP tickets whose update failed.
+    pub failed: usize,
+}
+
+/// Owned, `Send`-safe background job pushing the wallet's persisted consensus
+/// agenda, treasury-spend, and treasury-key vote choices to active VSP tickets
+/// without blocking the GUI thread.
+pub struct PreparedVspVoteChoiceSync {
+    wallet: Arc<Wallet>,
+    active_vsp: Option<Arc<VspClient>>,
+    label: String,
+    on_update: Option<Sender<()>>,
+}
+
+impl PreparedVspVoteChoiceSync {
+    /// Reads the wallet's latest persisted vote policies and pushes them to
+    /// every active (unspent, unexpired) VSP-managed ticket.
+    #[must_use]
+    pub fn execute(self) -> VspVoteChoiceSyncOutcome {
+        if self.wallet.locked() {
+            return VspVoteChoiceSyncOutcome {
+                label: self.label,
+                synced: 0,
+                failed: 0,
+            };
+        }
+        let Ok((agenda_map, _)) = self.wallet.agenda_choices(None) else {
+            return VspVoteChoiceSyncOutcome {
+                label: self.label,
+                synced: 0,
+                failed: 0,
+            };
+        };
+        let mut tspend_map = BTreeMap::new();
+        for tx in self.wallet.get_all_tspends() {
+            let h = tx.tx_hash();
+            let p = self.wallet.tspend_policy(&h, None);
+            if p == 1 || p == 2 {
+                tspend_map.insert(h.to_string(), if p == 1 { "yes" } else { "no" }.to_string());
+            }
+        }
+        let mut treasury_map = BTreeMap::new();
+        for pol in self.wallet.treasury_key_policies() {
+            if pol.ticket.is_none() && (pol.policy == 1 || pol.policy == 2) {
+                treasury_map.insert(
+                    hex_encode_lower(&pol.pi_key),
+                    if pol.policy == 1 { "yes" } else { "no" }.to_string(),
+                );
+            }
+        }
+        let Ok(tickets) = self.wallet.processed_tickets() else {
+            return VspVoteChoiceSyncOutcome {
+                label: self.label,
+                synced: 0,
+                failed: 0,
+            };
+        };
+
+        let ctx = Ctx::background();
+        let mut synced = 0usize;
+        let mut failed = 0usize;
+        for t in tickets {
+            if t.spent() || t.expired() {
+                continue;
+            }
+            let ticket_host = t.vsp_ticket_info().ok().map(|i| i.host);
+            let client = match ticket_host.as_deref() {
+                Some(host) if !host.is_empty() => {
+                    if let Some(ref active) = self.active_vsp
+                        && active
+                            .url()
+                            .trim_end_matches('/')
+                            .eq_ignore_ascii_case(host.trim_end_matches('/'))
+                    {
+                        Some(Arc::clone(active))
+                    } else if let Ok(existing) = self.wallet.lookup_vsp(host) {
+                        Some(existing)
+                    } else {
+                        self.active_vsp.clone()
+                    }
+                }
+                _ => self.active_vsp.clone(),
+            };
+            let Some(client) = client else {
+                continue;
+            };
+            match client.set_vote_choice(&ctx, &t, &agenda_map, &tspend_map, &treasury_map) {
+                Ok(()) => synced = synced.saturating_add(1),
+                Err(_) => failed = failed.saturating_add(1),
+            }
+        }
+        if synced > 0
+            && let Some(ref tx) = self.on_update
+        {
+            let _ = tx.try_send(());
+        }
+        VspVoteChoiceSyncOutcome {
+            label: self.label,
+            synced,
+            failed,
+        }
+    }
+}
+
 /// Estimates annualized Decred PoS staking APY from consensus block subsidy,
 /// network ticket pool size, and current ticket price.
 #[must_use]
@@ -1276,7 +1387,7 @@ pub struct PurseSession {
     usd_cents_per_dcr: u64,
     timestamps: Vec<TimestampRecord>,
     last_backup_label: String,
-    snapshot_gen: AtomicU64,
+    snapshot_gen: Arc<AtomicU64>,
     snapshot_cache: Mutex<Option<CachedSnapshot>>,
 }
 
@@ -1646,6 +1757,7 @@ impl PurseSession {
             },
         }));
 
+        let snapshot_gen = Arc::new(AtomicU64::new(0));
         let (ctx, cancel) = Ctx::background().with_cancel();
         let sync_thread = if start_spv {
             spawn_spv_thread(
@@ -1653,6 +1765,7 @@ impl PurseSession {
                 entry.dir_path.clone(),
                 Arc::clone(&wallet),
                 Arc::clone(&sync_state),
+                Arc::clone(&snapshot_gen),
                 None,
                 on_update.clone(),
             )
@@ -1710,7 +1823,7 @@ impl PurseSession {
             usd_cents_per_dcr: 0,
             timestamps,
             last_backup_label: "Not yet backed up".to_string(),
-            snapshot_gen: AtomicU64::new(0),
+            snapshot_gen,
             snapshot_cache: Mutex::new(None),
         }
     }
@@ -2192,6 +2305,7 @@ impl PurseSession {
                     self.entry.dir_path.clone(),
                     Arc::clone(&self.wallet),
                     Arc::clone(&self.sync_state),
+                    Arc::clone(&self.snapshot_gen),
                     dial,
                     self.on_update.clone(),
                 );
@@ -2242,6 +2356,7 @@ impl PurseSession {
                     ctx,
                     Arc::clone(&self.wallet),
                     Arc::clone(&self.sync_state),
+                    Arc::clone(&self.snapshot_gen),
                     self.on_update.clone(),
                     move || {
                         let mut ca = fs::read(&cert_path).unwrap_or_default();
@@ -2294,6 +2409,7 @@ impl PurseSession {
                     ctx,
                     Arc::clone(&self.wallet),
                     Arc::clone(&self.sync_state),
+                    Arc::clone(&self.snapshot_gen),
                     self.on_update.clone(),
                     move || RpcOptions {
                         address: rpc_addr.clone(),
@@ -3438,11 +3554,17 @@ impl PurseSession {
     }
 
     /// Updates and persists the wallet's consensus agenda vote choice in
-    /// `wallet.redb` and syncs the choice to any active VSP-managed tickets.
+    /// `wallet.redb` without blocking on VSP HTTP I/O, returning an optional
+    /// background [`PreparedVspVoteChoiceSync`] job when active VSP tickets
+    /// should be updated off the UI thread.
     ///
     /// # Errors
     /// Returns an error if the agenda index is out of range or persistence fails.
-    pub fn set_agenda_vote(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
+    pub fn set_agenda_vote_async(
+        &mut self,
+        index: usize,
+        choice: VoteChoice,
+    ) -> Result<(String, Option<PreparedVspVoteChoiceSync>), String> {
         let agendas = self.read_agendas();
         let Some(agenda) = agendas.get(index) else {
             return Err("Consensus agenda not found".to_string());
@@ -3457,30 +3579,56 @@ impl PurseSession {
         self.wallet
             .set_agenda_choices(None, &updates)
             .map_err(|err| format!("Failed to save agenda preference: {err}"))?;
-
-        let vsp_synced = self.push_vote_choices_to_vsp();
         self.invalidate_snapshot();
+
         let label = match choice {
             VoteChoice::Abstain => "Abstain",
             VoteChoice::Yes => "Yes",
             VoteChoice::No => "No",
         };
-        if vsp_synced > 0 {
-            Ok(format!(
-                "Set agenda {} vote to {label} · synced {vsp_synced} VSP ticket(s)",
+        let sync_label = format!("agenda {} ({label})", agenda.id);
+        let bg_job = self.prepare_vsp_vote_choice_sync(sync_label);
+        let msg = if bg_job.is_some() {
+            format!(
+                "Set agenda {} vote to {label} · syncing VSP tickets...",
                 agenda.id
-            ))
+            )
         } else {
-            Ok(format!("Set agenda {} vote to {label}", agenda.id))
+            format!("Set agenda {} vote to {label}", agenda.id)
+        };
+        Ok((msg, bg_job))
+    }
+
+    /// Updates and persists the wallet's consensus agenda vote choice in
+    /// `wallet.redb` and syncs the choice to any active VSP-managed tickets.
+    ///
+    /// # Errors
+    /// Returns an error if the agenda index is out of range or persistence fails.
+    pub fn set_agenda_vote(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
+        let (msg, bg_job) = self.set_agenda_vote_async(index, choice)?;
+        if let Some(job) = bg_job {
+            let outcome = job.execute();
+            if outcome.synced > 0 {
+                return Ok(format!(
+                    "Set {} · synced {} VSP ticket(s)",
+                    outcome.label, outcome.synced
+                ));
+            }
         }
+        Ok(msg)
     }
 
     /// Updates and persists the wallet's vote policy for an active mempool
-    /// decentralized treasury spend (`tspend`) and propagates it to any active VSP.
+    /// decentralized treasury spend (`tspend`) without blocking on VSP HTTP
+    /// I/O, returning an optional background [`PreparedVspVoteChoiceSync`] job.
     ///
     /// # Errors
     /// Returns an error if the treasury spend is no longer present or saving fails.
-    pub fn set_tspend_vote(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
+    pub fn set_tspend_vote_async(
+        &mut self,
+        index: usize,
+        choice: VoteChoice,
+    ) -> Result<(String, Option<PreparedVspVoteChoiceSync>), String> {
         let tspends = self.wallet.get_all_tspends();
         let Some(tx) = tspends.get(index) else {
             return Err("Treasury spend transaction not found in wallet cache".to_string());
@@ -3494,65 +3642,61 @@ impl PurseSession {
         self.wallet
             .set_tspend_policy(&hash, policy_byte, None)
             .map_err(|err| format!("Failed to save treasury spend policy: {err}"))?;
-
-        let vsp_synced = self.push_vote_choices_to_vsp();
         self.invalidate_snapshot();
+
         let label = match choice {
             VoteChoice::Abstain => "Abstain",
             VoteChoice::Yes => "Approve",
             VoteChoice::No => "Reject",
         };
         let short = truncate_middle(&hash.to_string(), 10, 6);
-        if vsp_synced > 0 {
-            Ok(format!(
-                "Set TSpend {short} policy to {label} · synced {vsp_synced} VSP ticket(s)"
-            ))
+        let sync_label = format!("TSpend {short} ({label})");
+        let bg_job = self.prepare_vsp_vote_choice_sync(sync_label);
+        let msg = if bg_job.is_some() {
+            format!("Set TSpend {short} policy to {label} · syncing VSP tickets...")
         } else {
-            Ok(format!("Set TSpend {short} policy to {label}"))
-        }
+            format!("Set TSpend {short} policy to {label}")
+        };
+        Ok((msg, bg_job))
     }
 
-    fn push_vote_choices_to_vsp(&self) -> usize {
+    /// Updates and persists the wallet's vote policy for an active mempool
+    /// decentralized treasury spend (`tspend`) and propagates it to any active VSP.
+    ///
+    /// # Errors
+    /// Returns an error if the treasury spend is no longer present or saving fails.
+    pub fn set_tspend_vote(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
+        let (msg, bg_job) = self.set_tspend_vote_async(index, choice)?;
+        if let Some(job) = bg_job {
+            let outcome = job.execute();
+            if outcome.synced > 0 {
+                return Ok(format!(
+                    "Set {} · synced {} VSP ticket(s)",
+                    outcome.label, outcome.synced
+                ));
+            }
+        }
+        Ok(msg)
+    }
+
+    fn prepare_vsp_vote_choice_sync(&self, label: String) -> Option<PreparedVspVoteChoiceSync> {
         if self.wallet.locked() {
-            return 0;
+            return None;
         }
-        let Some(ref client) = self.active_vsp_client else {
-            return 0;
-        };
-        let Ok((agenda_map, _)) = self.wallet.agenda_choices(None) else {
-            return 0;
-        };
-        let mut tspend_map = BTreeMap::new();
-        for tx in self.wallet.get_all_tspends() {
-            let h = tx.tx_hash();
-            let p = self.wallet.tspend_policy(&h, None);
-            if p == 1 || p == 2 {
-                tspend_map.insert(h.to_string(), if p == 1 { "yes" } else { "no" }.to_string());
-            }
+        let has_active_vsp_tickets = self
+            .wallet
+            .processed_tickets()
+            .ok()
+            .is_some_and(|tickets| tickets.iter().any(|t| !t.spent() && !t.expired()));
+        if !has_active_vsp_tickets {
+            return None;
         }
-        let mut treasury_map = BTreeMap::new();
-        for pol in self.wallet.treasury_key_policies() {
-            if pol.ticket.is_none() && (pol.policy == 1 || pol.policy == 2) {
-                treasury_map.insert(
-                    hex_encode_lower(&pol.pi_key),
-                    if pol.policy == 1 { "yes" } else { "no" }.to_string(),
-                );
-            }
-        }
-        let Ok(tickets) = self.wallet.processed_tickets() else {
-            return 0;
-        };
-        let ctx = Ctx::background();
-        let mut updated = 0usize;
-        for t in tickets {
-            if client
-                .set_vote_choice(&ctx, &t, &agenda_map, &tspend_map, &treasury_map)
-                .is_ok()
-            {
-                updated += 1;
-            }
-        }
-        updated
+        Some(PreparedVspVoteChoiceSync {
+            wallet: Arc::clone(&self.wallet),
+            active_vsp: self.active_vsp_client.clone(),
+            label,
+            on_update: self.on_update.clone(),
+        })
     }
 
     fn read_agendas(&self) -> Vec<ConsensusAgenda> {
@@ -7041,9 +7185,45 @@ impl PurseSession {
                                 [only] => only.clone(),
                                 [first, rest @ ..] => format!("{first} (+{} more)", rest.len()),
                             };
-                            (kind, Atoms(net), primary_addr, cp)
+                            let amount_atoms = match kind {
+                                // An SStx ticket purchase pays Output 0 (OP_SSTX voting rights)
+                                // back to the wallet, so `total_out - total_in` equals only the
+                                // tiny mining fee (`-0.00003 DCR` -> `-0.0000 DCR`). Report the
+                                // actual ticket cost locked into Output 0 while keeping `fee`
+                                // for the mining fee.
+                                TxKind::TicketPurchase => {
+                                    let ticket_cost = parsed_tx
+                                        .as_ref()
+                                        .and_then(|msg| msg.tx_out.first().map(|o| o.value))
+                                        .filter(|&v| v > 0)
+                                        .or_else(|| {
+                                            tx.my_outputs
+                                                .first()
+                                                .map(|o| o.amount.0)
+                                                .filter(|&v| v > 0)
+                                        });
+                                    ticket_cost.map_or(Atoms(net), |cost| Atoms(-cost))
+                                }
+                                // An SSGen vote pays stakebase subsidy + principal; fall back
+                                // to the stakebase input value if net delta is non-positive.
+                                TxKind::TicketVote => {
+                                    if net > 0 {
+                                        Atoms(net)
+                                    } else {
+                                        let subsidy = parsed_tx
+                                            .as_ref()
+                                            .and_then(|msg| {
+                                                msg.tx_in.first().map(|i| i.value_in.max(0))
+                                            })
+                                            .unwrap_or(0);
+                                        Atoms(subsidy.max(net))
+                                    }
+                                }
+                                _ => Atoms(net),
+                            };
+                            (kind, amount_atoms, primary_addr, cp)
                         };
-                    let acct_idx = if kind == TxKind::Sent {
+                    let acct_idx = if matches!(kind, TxKind::Sent | TxKind::TicketPurchase) {
                         tx.my_inputs
                             .first()
                             .map(|i| i.previous_account)
@@ -7393,6 +7573,7 @@ fn spawn_spv_thread(
     wallet_dir: PathBuf,
     wallet: Arc<Wallet>,
     sync_state: Arc<Mutex<LiveSyncState>>,
+    snapshot_gen: Arc<AtomicU64>,
     dial: Option<DialFn>,
     on_update: Option<Sender<()>>,
 ) -> Option<JoinHandle<()>> {
@@ -7428,6 +7609,7 @@ fn spawn_spv_thread(
                     syncer.set_mixing_hook(Some(Arc::clone(&mixing_hook)));
                     syncer.set_notifications(Some(build_spv_notifications(
                         Arc::clone(&sync_state),
+                        Arc::clone(&snapshot_gen),
                         on_update.clone(),
                     )));
                 },
@@ -7440,6 +7622,7 @@ fn spawn_rpc_sync_thread<F>(
     ctx: Ctx,
     wallet: Arc<Wallet>,
     sync_state: Arc<Mutex<LiveSyncState>>,
+    snapshot_gen: Arc<AtomicU64>,
     on_update: Option<Sender<()>>,
     make_opts: F,
 ) -> Option<JoinHandle<()>>
@@ -7459,6 +7642,7 @@ where
                     syncer.set_mixing_hook(Some(Arc::clone(&mixing_hook)));
                     syncer.set_callbacks(Some(build_rpc_callbacks(
                         Arc::clone(&sync_state),
+                        Arc::clone(&snapshot_gen),
                         on_update.clone(),
                     )));
                 },
@@ -7471,9 +7655,11 @@ where
 
 fn build_rpc_callbacks(
     state: Arc<Mutex<LiveSyncState>>,
+    snapshot_gen: Arc<AtomicU64>,
     notify: Option<Sender<()>>,
 ) -> RpcCallbacks {
     let ping = move || {
+        snapshot_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(ref tx) = notify {
             let _ = tx.try_send(());
         }
@@ -7536,6 +7722,7 @@ fn build_rpc_callbacks(
 
 fn build_spv_notifications(
     state: Arc<Mutex<LiveSyncState>>,
+    snapshot_gen: Arc<AtomicU64>,
     notify: Option<Sender<()>>,
 ) -> Notifications {
     let ping = move || {
@@ -7618,6 +7805,7 @@ fn build_spv_notifications(
     });
 
     let s_tip = Arc::clone(&state);
+    let g_tip = Arc::clone(&snapshot_gen);
     let p_tip = ping.clone();
     let tip_changed = Arc::new(
         move |hdr: &dcroxide_wire::BlockHeader, _reorg: i32, _txs: &[dcroxide_wire::MsgTx]| {
@@ -7627,12 +7815,15 @@ fn build_spv_notifications(
                     g.stage = format!("Synced · #{}", format_with_commas(u64::from(hdr.height)));
                 }
             }
+            g_tip.fetch_add(1, Ordering::AcqRel);
             p_tip();
         },
     );
 
+    let g_mempool = snapshot_gen;
     let p_mempool = ping;
     let mempool_txs = Arc::new(move |_txs: &[dcroxide_wire::MsgTx]| {
+        g_mempool.fetch_add(1, Ordering::AcqRel);
         p_mempool();
     });
 
@@ -9715,6 +9906,110 @@ mod tests {
             "unmixable dust in unmixed must not shadow funded mixed account when privacy is off"
         );
         assert_eq!(stake_name, "mixed");
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ticket_purchase_reports_actual_cost_and_agenda_vote_async_is_non_blocking() {
+        use dcroxide_wire::{OutPoint, TxIn};
+        use purse_udb::txstore::TxRecord as UdbTxRecord;
+
+        let (dir, mut session, _backend, mixed_acct, _unmixed_acct) =
+            setup_consolidation_test_wallet("ticket-cost-and-agenda");
+
+        // Fund a split output of 59.14003 DCR in `mixed`, then insert an unmined
+        // SStx ticket purchase locking 59.14 DCR into Output 0 (net = -0.00003 DCR).
+        let ticket_price = 5_914_000_000i64;
+        let split_value = ticket_price + 3_000;
+        let ops = mine_test_credits(&session, &[(mixed_acct, 0, split_value)]);
+
+        let vote_xaddr = session
+            .wallet
+            .address_at_idx(mixed_acct, 0, 1)
+            .expect("vote addr");
+        let vote_addr = vote_xaddr.address();
+        let (vote_ver, vote_script) = vote_addr.voting_rights_script().expect("vote script");
+        let (commit_ver, commit_script) = vote_addr
+            .reward_commitment_script(split_value, 0, 1 << 14)
+            .expect("commit script");
+        let (chg_ver, chg_script) = vote_addr.stake_change_script().expect("change script");
+
+        let sstx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: ops[0].hash,
+                    index: ops[0].index,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: split_value,
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: ticket_price,
+                    version: vote_ver,
+                    pk_script: vote_script,
+                },
+                TxOut {
+                    value: 0,
+                    version: commit_ver,
+                    pk_script: commit_script,
+                },
+                TxOut {
+                    value: 0,
+                    version: chg_ver,
+                    pk_script: chg_script,
+                },
+            ],
+            ..MsgTx::default()
+        };
+        let sstx_hash = sstx.tx_hash();
+        let rec = UdbTxRecord::from_msg_tx(sstx, 1_798_000_000).expect("tx record");
+        session
+            .wallet
+            .store()
+            .update(|wtx| {
+                let ts = session.wallet.tx_store();
+                ts.insert_mem_pool_tx(wtx, &rec).unwrap();
+                ts.add_credit(wtx, &rec, None, 0, false, mixed_acct)
+                    .unwrap();
+                Ok::<(), purse_store::Error>(())
+            })
+            .unwrap();
+        session.invalidate_snapshot();
+
+        let snap = session.snapshot();
+        let ticket_tx = snap
+            .transactions
+            .iter()
+            .find(|t| t.txid == sstx_hash.to_string())
+            .expect("ticket purchase tx in snapshot");
+        assert_eq!(ticket_tx.kind, TxKind::TicketPurchase);
+        assert_eq!(
+            ticket_tx.amount,
+            Atoms(-ticket_price),
+            "ticket purchase activity row must report the ticket cost, not -0.0000 DCR fee delta"
+        );
+        assert_eq!(ticket_tx.account, "mixed");
+
+        // `set_agenda_vote_async` persists immediately without blocking on VSP HTTP I/O.
+        if !snap.agendas.is_empty() {
+            let (msg, bg_job) = session
+                .set_agenda_vote_async(0, VoteChoice::Yes)
+                .expect("save agenda choice asynchronously");
+            assert!(msg.contains("Yes"));
+            assert!(
+                bg_job.is_none(),
+                "wallet with no active VSP tickets should not spawn a VSP sync thread"
+            );
+            assert_eq!(session.snapshot().agendas[0].choice, VoteChoice::Yes);
+        }
 
         drop(session);
         let _ = fs::remove_dir_all(&dir);

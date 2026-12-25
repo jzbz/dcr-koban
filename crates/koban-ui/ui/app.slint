@@ -362,6 +362,7 @@ export component MainWindow inherits Window {
     in-out property <bool> tor-isolation: true;
     in-out property <bool> strict-privacy: false;
     in property <string> last-backup-label: "Not yet backed up";
+    in property <string> build-git-hash: "";
     in property <string> diagnostic-logs: "Click Refresh Logs to inspect SPV, Arti Tor, or Managed dcroxide diagnostics.";
 
     // Models
@@ -1481,6 +1482,7 @@ export component MainWindow inherits Window {
                         width: parent.width;
                         height: parent.height;
                         auto-staking-enabled <=> root.auto-staking-enabled;
+                        auto-mix-enabled: root.auto-mix-enabled;
                         liquid-reserve-input <=> root.liquid-reserve-input;
                         buy-ticket-count <=> root.buy-ticket-count;
                         vsp-badge-label: root.vsp-badge-label;
@@ -1615,6 +1617,7 @@ export component MainWindow inherits Window {
                         strict-privacy <=> root.strict-privacy;
                         is-demo: root.wallet-is-demo;
                         wallet-name: root.wallet-name;
+                        build-git-hash: root.build-git-hash;
                         set-theme-mode(m) => { root.set-theme-mode(m); }
                         set-sync-mode(m) => { root.set-sync-mode(m); }
                         set-tor-mode(m) => { root.set-tor-mode(m); }
@@ -1625,6 +1628,7 @@ export component MainWindow inherits Window {
                         toggle-strict-privacy => { root.toggle-strict-privacy(); }
                         refresh-rate => { root.refresh-rate(); }
                         request-delete-active-wallet => { root.request-delete-active-wallet(); }
+                        copy-text(t, m) => { root.copy-text(t, m); }
                     }
                 }
             }
@@ -1916,10 +1920,15 @@ export component MainWindow inherits Window {
                             Text { text: "Voting Service Provider"; color: Theme.text-muted; font-size: 12px; }
                             Text { text: root.confirm-ticket-vsp; color: Theme.text-primary; font-size: 12px; overflow: elide; }
                         }
-                        if root.confirm-ticket-mixing : HorizontalLayout {
+                        HorizontalLayout {
                             alignment: space-between;
                             Text { text: "Privacy Routing"; color: Theme.text-muted; font-size: 12px; }
-                            Text { text: "StakeShuffle mixed funds"; color: Theme.accent-mint; font-size: 12px; font-weight: 600; }
+                            Text {
+                                text: root.confirm-ticket-mixing ? "StakeShuffle mixed funds" : "Standard (unmixed)";
+                                color: root.confirm-ticket-mixing ? Theme.accent-mint : Theme.text-secondary;
+                                font-size: 12px;
+                                font-weight: root.confirm-ticket-mixing ? 600 : 500;
+                            }
                         }
                     }
                 }
