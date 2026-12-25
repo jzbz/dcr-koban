@@ -35,6 +35,7 @@ def main() -> int:
     sources = []
     vendored = {}
     git_repos = {}
+    git_source_configs = {}
 
     for package in lock["package"]:
         src = package.get("source")
@@ -56,14 +57,28 @@ def main() -> int:
             # Example: git+https://github.com/jzbz/dcr-purse?rev=<sha>#<sha>
             parsed = urlparse(src[len("git+"):])
             repo_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-            commit = parsed.fragment or parse_qs(parsed.query).get("rev", [""])[0]
+            qs = parse_qs(parsed.query)
+            rev_param = qs.get("rev", [""])[0]
+            fragment = parsed.fragment
+            if fragment and rev_param and not fragment.startswith(rev_param):
+                print(
+                    f"error: mismatched git rev ({rev_param}) and commit fragment ({fragment}) "
+                    f"for {name} {version}",
+                    file=sys.stderr,
+                )
+                return 1
+            commit = fragment or rev_param
             if not commit:
-                continue
+                print(
+                    f"error: git dependency {name} {version} ({src}) is missing a pinned commit",
+                    file=sys.stderr,
+                )
+                return 1
             repo_key = (repo_url, commit)
+            repo_slug = Path(parsed.path).name.removesuffix(".git")
             if repo_key not in git_repos:
-                repo_slug = Path(parsed.path).name.removesuffix(".git")
                 dest = f"{VENDOR}/git-{repo_slug}-{commit[:12]}"
-                git_repos[repo_key] = (dest, parsed.query)
+                git_repos[repo_key] = dest
                 sources.append(
                     {
                         "type": "git",
@@ -80,6 +95,22 @@ def main() -> int:
                         "dest-filename": ".cargo-checksum.json",
                     }
                 )
+            if "rev" in qs:
+                selector = ("rev", qs["rev"][0])
+            elif "branch" in qs:
+                selector = ("branch", qs["branch"][0])
+            elif "tag" in qs:
+                selector = ("tag", qs["tag"][0])
+            else:
+                selector = ("rev", commit)
+            git_source_configs[(repo_url, selector[0], selector[1])] = (repo_slug, commit)
+        elif src is not None:
+            print(
+                f"error: unsupported non-local dependency source without checksum for "
+                f"{name} {version}: {src}",
+                file=sys.stderr,
+            )
+            return 1
 
     for entry, meta in vendored.items():
         sources.append(
@@ -96,18 +127,17 @@ def main() -> int:
         'replace-with = "vendored-sources"',
         "",
     ]
-    for (repo_url, commit), (dest, query) in sorted(git_repos.items()):
-        qs = parse_qs(query)
-        config_lines.append(f'[source."git+{repo_url}"]')
-        config_lines.append(f'git = "{repo_url}"')
-        if "rev" in qs:
-            config_lines.append(f'rev = "{qs["rev"][0]}"')
-        elif "branch" in qs:
-            config_lines.append(f'branch = "{qs["branch"][0]}"')
-        elif "tag" in qs:
-            config_lines.append(f'tag = "{qs["tag"][0]}"')
-        else:
-            config_lines.append(f'rev = "{commit}"')
+    used_source_names = set()
+    for (repo_url, ref_kind, ref_val), (_repo_slug, commit) in sorted(
+        git_source_configs.items()
+    ):
+        source_name = f"git+{repo_url}?{ref_kind}={ref_val}"
+        if source_name in used_source_names:
+            source_name = f"{source_name}#{commit}"
+        used_source_names.add(source_name)
+        config_lines.append(f'[source.{json.dumps(source_name)}]')
+        config_lines.append(f'git = {json.dumps(repo_url)}')
+        config_lines.append(f'{ref_kind} = {json.dumps(ref_val)}')
         config_lines.append('replace-with = "vendored-sources"')
         config_lines.append("")
 
@@ -119,10 +149,14 @@ def main() -> int:
         ]
     )
 
+    config_toml = "\n".join(config_lines)
+    # Fail loudly if generated Cargo config is not valid TOML (e.g. duplicate headers).
+    tomllib.loads(config_toml)
+
     sources.append(
         {
             "type": "inline",
-            "contents": "\n".join(config_lines),
+            "contents": config_toml,
             "dest": "cargo",
             "dest-filename": "config.toml",
         }

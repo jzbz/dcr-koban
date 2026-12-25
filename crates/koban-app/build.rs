@@ -15,15 +15,18 @@ fn main() {
 fn emit_git_hash() {
     println!("cargo:rerun-if-env-changed=KOBAN_GIT_HASH");
 
-    let repo_root = PathBuf::from("../..");
-    watch_git_head(&repo_root);
-
-    let hash = std::env::var("KOBAN_GIT_HASH")
+    let env_hash = std::env::var("KOBAN_GIT_HASH")
         .ok()
         .map(|v| sanitize_short_hash(&v))
-        .filter(|v| !v.is_empty())
-        .or_else(|| git_short_head(&repo_root))
-        .unwrap_or_default();
+        .filter(|v| !v.is_empty());
+
+    let hash = if let Some(hash) = env_hash {
+        hash
+    } else {
+        let repo_root = PathBuf::from("../..");
+        watch_git_head(&repo_root);
+        git_short_head(&repo_root).unwrap_or_default()
+    };
 
     println!("cargo:rustc-env=KOBAN_GIT_HASH={hash}");
 }
@@ -75,19 +78,38 @@ fn watch_git_head(repo_root: &Path) {
         return;
     };
 
+    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map(|raw| {
+            let p = PathBuf::from(raw.trim());
+            if p.is_absolute() { p } else { git_dir.join(p) }
+        })
+        .unwrap_or_else(|| git_dir.clone());
+
     let head_path = git_dir.join("HEAD");
     if head_path.exists() {
         println!("cargo:rerun-if-changed={}", head_path.display());
         if let Ok(head) = std::fs::read_to_string(&head_path)
             && let Some(ref_rel) = head.trim().strip_prefix("ref:")
         {
-            let ref_path = git_dir.join(ref_rel.trim());
+            let ref_rel = ref_rel.trim();
+            let ref_path = git_dir.join(ref_rel);
             if ref_path.exists() {
                 println!("cargo:rerun-if-changed={}", ref_path.display());
+            } else {
+                let common_ref = common_dir.join(ref_rel);
+                if common_ref.exists() {
+                    println!("cargo:rerun-if-changed={}", common_ref.display());
+                }
             }
-            let packed = git_dir.join("packed-refs");
+            let packed = common_dir.join("packed-refs");
             if packed.exists() {
                 println!("cargo:rerun-if-changed={}", packed.display());
+            } else if common_dir != git_dir {
+                let local_packed = git_dir.join("packed-refs");
+                if local_packed.exists() {
+                    println!("cargo:rerun-if-changed={}", local_packed.display());
+                }
             }
         }
     }
