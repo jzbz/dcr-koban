@@ -43,7 +43,7 @@ modules:
     sources:
       - type: git
         url: https://github.com/jzbz/dcroxide.git
-        commit: ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e
+        commit: 41d587f52b78d328bf022901171355363a97e9fe
       - dcroxide-cargo-sources.json
 
   - name: dcr-koban

@@ -14,32 +14,32 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # Exact pinned revisions matching desktop dcr-koban / dcr-purse
-dcroxide-base58 = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-crypto = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e", features = ["rand"] }
-dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-gcs = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e", default-features = false }
-dcroxide-mixing = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e", default-features = false }
-dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
-dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e" }
+dcroxide-base58 = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-crypto = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe", features = ["rand"] }
+dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-gcs = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe", default-features = false }
+dcroxide-mixing = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe", default-features = false }
+dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
+dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "41d587f52b78d328bf022901171355363a97e9fe" }
 
-purse-chain = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
-purse-ctx = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
-purse-dcrutil = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
-purse-errors = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
-purse-hdkeychain = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148", features = ["chaincfg"] }
-purse-mixclient = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
-purse-mixsolver = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
-purse-seed = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
-purse-snacl = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
-purse-store = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
-purse-txauthor = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
-purse-txrules = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
-purse-udb = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
-sntrup4591761 = { git = "https://github.com/jzbz/dcr-purse", rev = "e5eb7f4f5f13b0ec9b53b68761a97f9e244ff148" }
+purse-chain = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
+purse-ctx = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
+purse-dcrutil = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
+purse-errors = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
+purse-hdkeychain = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0", features = ["chaincfg"] }
+purse-mixclient = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
+purse-mixsolver = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
+purse-seed = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
+purse-snacl = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
+purse-store = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
+purse-txauthor = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
+purse-txrules = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
+purse-udb = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
+sntrup4591761 = { git = "https://github.com/jzbz/dcr-purse", rev = "93021602c8443cd7fa374bc2b693894b01aa60b0" }
 
 base64 = "0.23.1"
 getrandom = "0.4.4"

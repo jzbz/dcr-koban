@@ -7,17 +7,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1797876027,
-        "narHash": "sha256-JWwYV8Ym2b7tuyDvXdz7JtbFU6+IL/yuJUR0rMhP410=",
+        "lastModified": 1798066204,
+        "narHash": "sha256-Xbqa4oWWa5PtRx1/gzwQ8nJYPAdJruYQBOF6s7QeOOU=",
         "owner": "jzbz",
         "repo": "dcroxide",
-        "rev": "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e",
+        "rev": "41d587f52b78d328bf022901171355363a97e9fe",
         "type": "github"
       },
       "original": {
         "owner": "jzbz",
         "repo": "dcroxide",
-        "rev": "ce2d9229a89cec37a8ef7d0047e27fc858d3cd4e",
+        "rev": "41d587f52b78d328bf022901171355363a97e9fe",
         "type": "github"
       }
     },
