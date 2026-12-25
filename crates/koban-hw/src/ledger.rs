@@ -18,15 +18,16 @@
 //!   signing returning DER ECDSA signatures and P2PKH `scriptSig`s
 //! - `INS_SIGN_MESSAGE` (`0x08`) — Decred message signing on device
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{
     DerivationPath, HARDENED, HardwareDeviceInfo, HardwareNetwork, HardwareSignTxRequest,
     HardwareSignedTx, HardwareSigner, HardwareTransportKind, HardwareVendor, SIGHASH_ALL_BYTE,
-    build_p2pkh_script_sig, build_unsigned_msg_tx, compress_secp256k1_pubkey,
-    decred_pubkey_fingerprint, encode_decred_xpub, ensure_sighash_all,
+    build_unsigned_msg_tx, compress_secp256k1_pubkey, decred_pubkey_fingerprint,
+    encode_decred_xpub, ensure_sighash_all, try_build_p2pkh_script_sig, validate_sign_tx_request,
 };
 
 /// Environment variable pointing to a Ledger Speculos APDU TCP endpoint
@@ -54,25 +55,52 @@ const INS_SIGN_MESSAGE: u8 = 0x08;
 /// probing each device's Decred BOLOS app version for display in the Launcher scanner.
 #[must_use]
 pub fn enumerate_ledger_devices() -> Vec<HardwareDeviceInfo> {
-    enumerate_ledger_devices_inner(true, std::env::var(LEDGER_SPECULOS_ENV).ok().as_deref())
+    let api = hidapi::HidApi::new().ok();
+    enumerate_ledger_devices_with_api(api.as_ref())
+}
+
+pub(crate) fn enumerate_ledger_devices_with_api(
+    api: Option<&hidapi::HidApi>,
+) -> Vec<HardwareDeviceInfo> {
+    enumerate_ledger_devices_inner(
+        true,
+        std::env::var(LEDGER_SPECULOS_ENV).ok().as_deref(),
+        api,
+    )
 }
 
 /// Discovers connected Ledger USB HID devices and optional Speculos TCP emulator
 /// without opening transport handles or sending `INS_GET_APP_CONFIGURATION`.
 #[must_use]
 pub fn discover_ledger_devices() -> Vec<HardwareDeviceInfo> {
-    enumerate_ledger_devices_inner(false, std::env::var(LEDGER_SPECULOS_ENV).ok().as_deref())
+    let api = hidapi::HidApi::new().ok();
+    discover_ledger_devices_with_api(api.as_ref())
+}
+
+pub(crate) fn discover_ledger_devices_with_api(
+    api: Option<&hidapi::HidApi>,
+) -> Vec<HardwareDeviceInfo> {
+    enumerate_ledger_devices_inner(
+        false,
+        std::env::var(LEDGER_SPECULOS_ENV).ok().as_deref(),
+        api,
+    )
 }
 
 fn enumerate_ledger_devices_inner(
     probe_version: bool,
     speculos_addr: Option<&str>,
+    api: Option<&hidapi::HidApi>,
 ) -> Vec<HardwareDeviceInfo> {
     let mut out = Vec::new();
 
     if let Some(addr) = speculos_addr {
         let trimmed = addr.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty()
+            && trimmed
+                .parse::<SocketAddr>()
+                .is_ok_and(|sock| sock.ip().is_loopback())
+        {
             let mut info = HardwareDeviceInfo {
                 id: format!("speculos:{trimmed}"),
                 vendor: HardwareVendor::Ledger,
@@ -92,7 +120,7 @@ fn enumerate_ledger_devices_inner(
         }
     }
 
-    if let Ok(api) = hidapi::HidApi::new() {
+    if let Some(api) = api {
         for dev in api.device_list() {
             if dev.vendor_id() != LEDGER_VID {
                 continue;
@@ -119,11 +147,11 @@ fn enumerate_ledger_devices_inner(
                 firmware_version: String::new(),
                 initialized: true,
             };
-            if probe_version
-                && let Ok(mut tr) = LedgerTransport::open_hid(&path)
-                && let Ok(ver) = query_app_version(&mut tr)
-            {
-                info.firmware_version = ver;
+            if probe_version && let Ok(hid_dev) = api.open_path(dev.path()) {
+                let mut tr = LedgerTransport::Hid(hid_dev);
+                if let Ok(ver) = query_app_version(&mut tr) {
+                    info.firmware_version = ver;
+                }
             }
             out.push(info);
         }
@@ -189,6 +217,9 @@ impl HardwareSigner for LedgerSigner {
         account_index: u32,
         show_on_device: bool,
     ) -> Result<String, String> {
+        if account_index >= HARDENED {
+            return Err("BIP-44 account index must be < 2^31".to_string());
+        }
         let mut t = self
             .transport
             .lock()
@@ -196,12 +227,12 @@ impl HardwareSigner for LedgerSigner {
 
         // 1. Fetch parent coin-level key (`m/44'/coin_type'`) silently for BIP-32 fingerprint
         let coin_path = DerivationPath::bip44_coin(network);
-        let coin_reply = get_wallet_pubkey(&mut t, &coin_path, false)?;
+        let coin_reply = get_wallet_pubkey(&mut t, &coin_path, false, false)?;
         let parent_fp = decred_pubkey_fingerprint(&coin_reply.compressed_pubkey);
 
         // 2. Fetch account-level key (`m/44'/coin_type'/account'`)
         let acct_path = DerivationPath::bip44_account(network, account_index);
-        let acct_reply = get_wallet_pubkey(&mut t, &acct_path, show_on_device)?;
+        let acct_reply = get_wallet_pubkey(&mut t, &acct_path, show_on_device, false)?;
         let chain_code = acct_reply.chain_code.ok_or_else(|| {
             "Ledger Decred app did not return BIP-32 chain code for xpub export".to_string()
         })?;
@@ -225,14 +256,12 @@ impl HardwareSigner for LedgerSigner {
             .transport
             .lock()
             .map_err(|_| "Ledger transport lock poisoned".to_string())?;
-        let reply = get_wallet_pubkey(&mut t, path, true)?;
+        let reply = get_wallet_pubkey(&mut t, path, true, true)?;
         Ok(reply.address)
     }
 
     fn sign_transaction(&self, req: &HardwareSignTxRequest) -> Result<HardwareSignedTx, String> {
-        if req.inputs.is_empty() || req.outputs.is_empty() {
-            return Err("Transaction must have at least one input and one output".to_string());
-        }
+        validate_sign_tx_request(req)?;
         let mut t = self
             .transport
             .lock()
@@ -247,10 +276,10 @@ impl HardwareSigner for LedgerSigner {
             .map_err(|e| format!("Failed to encode Decred transaction prefix: {e}"))?;
 
         // Stream prefix chunks to Ledger (`P1 = 0x00` first chunk, `0x80` continuation; `P2 = 0x00` more prefix chunks, `0x01` final prefix chunk)
-        let chunks: Vec<&[u8]> = prefix_bytes.chunks(240).collect();
-        for (idx, chunk) in chunks.iter().enumerate() {
+        let total_chunks = prefix_bytes.len().div_ceil(240);
+        for (idx, chunk) in prefix_bytes.chunks(240).enumerate() {
             let p1 = if idx == 0 { 0x00 } else { 0x80 };
-            let p2 = if idx + 1 == chunks.len() { 0x01 } else { 0x00 };
+            let p2 = if idx + 1 == total_chunks { 0x01 } else { 0x00 };
             t.exchange_apdu(CLA_DECRED, INS_SIGN_TRANSACTION, p1, p2, chunk)?;
         }
 
@@ -258,13 +287,22 @@ impl HardwareSigner for LedgerSigner {
         let mut signatures = Vec::with_capacity(req.inputs.len());
         let mut pubkeys = Vec::with_capacity(req.inputs.len());
         let mut script_sigs = Vec::with_capacity(req.inputs.len());
+        let mut pubkey_cache: HashMap<&[u32], [u8; 33]> = HashMap::new();
+        let mut data = Vec::with_capacity(64);
 
         for (idx, inp) in req.inputs.iter().enumerate() {
-            let pk_reply = get_wallet_pubkey(&mut t, &inp.derivation, false)?;
+            let encoded_path = encode_bip32_path(&inp.derivation)?;
+            let compressed_pk = if let Some(&cached) = pubkey_cache.get(inp.derivation.as_slice()) {
+                cached
+            } else {
+                let pk_reply = get_wallet_pubkey_encoded(&mut t, &encoded_path, false, false)?;
+                pubkey_cache.insert(inp.derivation.as_slice(), pk_reply.compressed_pubkey);
+                pk_reply.compressed_pubkey
+            };
 
-            let mut data = Vec::new();
+            data.clear();
             data.extend_from_slice(&(idx as u32).to_le_bytes());
-            data.extend_from_slice(&encode_bip32_path(&inp.derivation)?);
+            data.extend_from_slice(&encoded_path);
             let script_len = u8::try_from(inp.prev_script_pk.len()).map_err(|_| {
                 format!(
                     "Previous scriptPubKey too large for Ledger APDU ({} bytes)",
@@ -282,9 +320,9 @@ impl HardwareSigner for LedgerSigner {
                 ));
             }
             let sig = ensure_sighash_all(&resp);
-            let script_sig = build_p2pkh_script_sig(&sig, &pk_reply.compressed_pubkey);
+            let script_sig = try_build_p2pkh_script_sig(&sig, &compressed_pk)?;
             signatures.push(sig);
-            pubkeys.push(pk_reply.compressed_pubkey.to_vec());
+            pubkeys.push(compressed_pk.to_vec());
             script_sigs.push(script_sig);
         }
 
@@ -341,14 +379,30 @@ fn get_wallet_pubkey(
     t: &mut LedgerTransport,
     path: &DerivationPath,
     show_on_device: bool,
+    need_address: bool,
 ) -> Result<WalletPubKeyReply, String> {
-    let p1 = u8::from(show_on_device);
     let data = encode_bip32_path(path)?;
-    let resp = t.exchange_apdu(CLA_DECRED, INS_GET_WALLET_PUBLIC_KEY, p1, 0x00, &data)?;
-    parse_wallet_pubkey_reply(&resp)
+    get_wallet_pubkey_encoded(t, &data, show_on_device, need_address)
 }
 
-fn parse_wallet_pubkey_reply(resp: &[u8]) -> Result<WalletPubKeyReply, String> {
+fn get_wallet_pubkey_encoded(
+    t: &mut LedgerTransport,
+    encoded_path: &[u8],
+    show_on_device: bool,
+    need_address: bool,
+) -> Result<WalletPubKeyReply, String> {
+    let p1 = u8::from(show_on_device);
+    let resp = t.exchange_apdu(
+        CLA_DECRED,
+        INS_GET_WALLET_PUBLIC_KEY,
+        p1,
+        0x00,
+        encoded_path,
+    )?;
+    parse_wallet_pubkey_reply(&resp, need_address)
+}
+
+fn parse_wallet_pubkey_reply(resp: &[u8], need_address: bool) -> Result<WalletPubKeyReply, String> {
     if resp.is_empty() {
         return Err("Empty response from Ledger GetWalletPublicKey".to_string());
     }
@@ -363,8 +417,12 @@ fn parse_wallet_pubkey_reply(resp: &[u8]) -> Result<WalletPubKeyReply, String> {
     if resp.len() < addr_start + addr_len {
         return Err("Truncated Ledger address response".to_string());
     }
-    let address = String::from_utf8(resp[addr_start..addr_start + addr_len].to_vec())
-        .map_err(|_| "Ledger returned non-UTF-8 Decred address".to_string())?;
+    let address = if need_address {
+        String::from_utf8(resp[addr_start..addr_start + addr_len].to_vec())
+            .map_err(|_| "Ledger returned non-UTF-8 Decred address".to_string())?
+    } else {
+        String::new()
+    };
 
     let cc_start = addr_start + addr_len;
     let chain_code = if resp.len() >= cc_start + 32 {
@@ -422,10 +480,19 @@ impl LedgerTransport {
         let sock: SocketAddr = addr
             .parse()
             .map_err(|e| format!("Invalid Speculos TCP address '{addr}': {e}"))?;
+        if !sock.ip().is_loopback() {
+            return Err(format!(
+                "Refusing non-loopback Speculos TCP address '{addr}' (use 127.0.0.1 or [::1])"
+            ));
+        }
         let stream = TcpStream::connect_timeout(&sock, Duration::from_secs(2))
             .map_err(|e| format!("Failed to connect to Ledger Speculos ({addr}): {e}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .map_err(|e| format!("Failed to set Speculos read timeout: {e}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| format!("Failed to set Speculos write timeout: {e}"))?;
         Ok(Self::Speculos(stream))
     }
 
@@ -448,7 +515,7 @@ impl LedgerTransport {
         apdu.push(data.len() as u8);
         apdu.extend_from_slice(data);
 
-        let raw_resp = match self {
+        let mut raw_resp = match self {
             Self::Hid(dev) => hid_exchange_apdu(dev, &apdu)?,
             Self::Speculos(stream) => speculos_exchange_apdu(stream, &apdu)?,
         };
@@ -457,7 +524,8 @@ impl LedgerTransport {
         }
         let sw = u16::from_be_bytes([raw_resp[raw_resp.len() - 2], raw_resp[raw_resp.len() - 1]]);
         decode_status_word(sw)?;
-        Ok(raw_resp[..raw_resp.len() - 2].to_vec())
+        raw_resp.truncate(raw_resp.len() - 2);
+        Ok(raw_resp)
     }
 }
 
@@ -567,8 +635,14 @@ fn hid_exchange_apdu(dev: &hidapi::HidDevice, apdu: &[u8]) -> Result<Vec<u8>, St
         let mut report = [0u8; HID_PACKET_SIZE + 1];
         report[0] = 0x00; // HID report ID
         report[1..].copy_from_slice(&pkt);
-        dev.write(&report)
+        let written = dev
+            .write(&report)
             .map_err(|e| format!("Ledger HID write failed: {e}"))?;
+        if written < HID_PACKET_SIZE {
+            return Err(format!(
+                "Ledger HID short write ({written} < {HID_PACKET_SIZE} bytes)"
+            ));
+        }
     }
 
     let mut packets = Vec::new();
@@ -583,10 +657,15 @@ fn hid_exchange_apdu(dev: &hidapi::HidDevice, apdu: &[u8]) -> Result<Vec<u8>, St
     let mut got = validate_hid_packet_read_len(true, n, total_len)?;
     packets.push(first);
 
+    let cont_deadline = Instant::now() + Duration::from_secs(15);
     while got < total_len {
+        let Some(rem) = cont_deadline.checked_duration_since(Instant::now()) else {
+            return Err("Ledger HID continuation transfer timed out".to_string());
+        };
+        let timeout_ms = i32::try_from(rem.as_millis()).unwrap_or(15_000).max(1);
         let mut pkt = [0u8; HID_PACKET_SIZE];
         let m = dev
-            .read_timeout(&mut pkt, 15_000)
+            .read_timeout(&mut pkt, timeout_ms)
             .map_err(|e| format!("Ledger HID continuation read failed: {e}"))?;
         let need = validate_hid_packet_read_len(false, m, total_len - got)?;
         got += need;
@@ -681,22 +760,30 @@ mod tests {
 
     #[test]
     fn parses_uncompressed_ledger_pubkey_reply() {
+        let sk = dcroxide_dcrec::secp256k1::PrivateKey::from_bytes(&[0x11u8; 32]).unwrap();
+        let pk = sk.public_key();
+        let uncomp = pk.serialize_uncompressed();
+        let comp = pk.serialize_compressed();
+
         let mut raw = Vec::new();
         raw.push(65);
-        let mut uncomp = [0u8; 65];
-        uncomp[0] = 0x04;
-        uncomp[1..33].fill(0x11);
-        uncomp[64] = 0x03; // odd Y -> 0x03 compressed prefix
         raw.extend_from_slice(&uncomp);
         let addr = b"DsTestAddr123456";
         raw.push(addr.len() as u8);
         raw.extend_from_slice(addr);
         raw.extend_from_slice(&[0xAB; 32]);
 
-        let parsed = parse_wallet_pubkey_reply(&raw).unwrap();
-        assert_eq!(parsed.compressed_pubkey[0], 0x03);
+        let parsed = parse_wallet_pubkey_reply(&raw, true).unwrap();
+        assert_eq!(parsed.compressed_pubkey, comp);
         assert_eq!(parsed.address, "DsTestAddr123456");
         assert_eq!(parsed.chain_code, Some([0xAB; 32]));
+
+        // Non-loopback Speculos endpoint must be rejected.
+        assert!(LedgerTransport::open_speculos("10.0.0.5:9999").is_err());
+        assert!(
+            enumerate_ledger_devices_inner(false, Some("10.0.0.5:9999"), None).is_empty(),
+            "non-loopback Speculos must not be enumerated"
+        );
     }
 
     #[test]
@@ -709,7 +796,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let accepted = Arc::new(AtomicBool::new(false));
-        let devices = enumerate_ledger_devices_inner(false, Some(&addr.to_string()));
+        let devices = enumerate_ledger_devices_inner(false, Some(&addr.to_string()), None);
         if listener.accept().is_ok() {
             accepted.store(true, Ordering::SeqCst);
         }

@@ -374,9 +374,10 @@ pub trait HardwareSigner: Send + Sync {
 /// probing device features/versions for display in the Launcher scanner.
 #[must_use]
 pub fn enumerate_devices() -> Vec<HardwareDeviceInfo> {
+    let api = hidapi::HidApi::new().ok();
     let mut devices = Vec::new();
-    devices.extend(trezor::enumerate_trezor_devices());
-    devices.extend(ledger::enumerate_ledger_devices());
+    devices.extend(trezor::enumerate_trezor_devices_with_api(api.as_ref()));
+    devices.extend(ledger::enumerate_ledger_devices_with_api(api.as_ref()));
     devices
 }
 
@@ -391,8 +392,9 @@ pub fn discover_devices(vendor_filter: Option<HardwareVendor>) -> Vec<HardwareDe
         Some(HardwareVendor::Ledger) => devices.extend(ledger::discover_ledger_devices()),
         Some(HardwareVendor::VirtualMock) => {}
         None => {
-            devices.extend(trezor::discover_trezor_devices());
-            devices.extend(ledger::discover_ledger_devices());
+            let api = hidapi::HidApi::new().ok();
+            devices.extend(trezor::discover_trezor_devices_with_api(api.as_ref()));
+            devices.extend(ledger::discover_ledger_devices_with_api(api.as_ref()));
         }
     }
     devices
@@ -451,26 +453,57 @@ pub fn encode_decred_xpub(
     Ok(dcroxide_base58::encode(&raw))
 }
 
+/// Validates shared transaction signing invariants before transmitting anything
+/// to a hardware device (non-empty I/O, non-negative amounts, valid Decred
+/// transaction tree, and `sum(inputs) >= sum(outputs)`).
+pub(crate) fn validate_sign_tx_request(req: &HardwareSignTxRequest) -> Result<(), String> {
+    if req.inputs.is_empty() || req.outputs.is_empty() {
+        return Err("Transaction must have at least one input and one output".to_string());
+    }
+    let mut total_in: i64 = 0;
+    for (idx, inp) in req.inputs.iter().enumerate() {
+        if inp.amount < 0 {
+            return Err(format!("Input #{idx} carries a negative amount"));
+        }
+        if inp.tree != 0 && inp.tree != 1 {
+            return Err(format!("Input #{idx} has invalid Decred tree {}", inp.tree));
+        }
+        total_in = total_in
+            .checked_add(inp.amount)
+            .ok_or_else(|| "Transaction input sum overflowed i64".to_string())?;
+    }
+    let mut total_out: i64 = 0;
+    for (idx, out) in req.outputs.iter().enumerate() {
+        if out.amount < 0 {
+            return Err(format!("Output #{idx} carries a negative amount"));
+        }
+        total_out = total_out
+            .checked_add(out.amount)
+            .ok_or_else(|| "Transaction output sum overflowed i64".to_string())?;
+    }
+    if total_in < total_out {
+        return Err(format!(
+            "Transaction outputs ({total_out} atoms) exceed inputs ({total_in} atoms)"
+        ));
+    }
+    Ok(())
+}
+
 /// Compresses a 65-byte SEC1 uncompressed secp256k1 public key (`0x04 || X || Y`)
-/// or passes through an already-compressed 33-byte public key.
+/// or passes through an already-compressed 33-byte public key after validating
+/// secp256k1 curve membership.
 ///
 /// # Errors
-/// Returns an error if the key length or prefix byte is invalid.
+/// Returns an error if the key length, prefix byte, or curve point is invalid.
 pub fn compress_secp256k1_pubkey(key: &[u8]) -> Result<[u8; 33], String> {
     match key.len() {
-        33 if key[0] == 0x02 || key[0] == 0x03 => {
-            let mut out = [0u8; 33];
-            out.copy_from_slice(key);
-            Ok(out)
-        }
-        65 if key[0] == 0x04 => {
-            let mut out = [0u8; 33];
-            out[0] = if key[64] & 1 == 0 { 0x02 } else { 0x03 };
-            out[1..33].copy_from_slice(&key[1..33]);
-            Ok(out)
-        }
-        other => Err(format!("unexpected secp256k1 public key length {other}")),
+        33 if key[0] == 0x02 || key[0] == 0x03 => {}
+        65 if key[0] == 0x04 => {}
+        other => return Err(format!("unexpected secp256k1 public key length {other}")),
     }
+    let parsed = dcroxide_dcrec::secp256k1::PublicKey::parse(key)
+        .map_err(|err| format!("invalid secp256k1 public key point: {err}"))?;
+    Ok(parsed.serialize_compressed())
 }
 
 /// Computes the 4-byte Decred BIP-32 parent fingerprint (`RIPEMD160(BLAKE256(pubkey))[..4]`).
@@ -480,14 +513,7 @@ pub fn decred_pubkey_fingerprint(compressed_pubkey: &[u8; 33]) -> [u8; 4] {
     [digest[0], digest[1], digest[2], digest[3]]
 }
 
-/// Ensures a DER-encoded ECDSA signature carries a trailing `SigHashAll` (`0x01`) byte.
-///
-/// Inspects the ASN.1 DER `SEQUENCE` length header rather than checking the last
-/// byte alone so a raw DER signature whose `s` integer ends in `0x01` still receives
-/// its trailing `SigHashAll` byte.
-#[must_use]
-pub fn ensure_sighash_all(der_sig_or_with_sighash: &[u8]) -> Vec<u8> {
-    let mut sig = der_sig_or_with_sighash.to_vec();
+fn has_sighash_all(sig: &[u8]) -> bool {
     if sig.len() >= 2 && sig[0] == 0x30 {
         let der_total = if sig[1] < 0x80 {
             Some(2 + usize::from(sig[1]))
@@ -498,17 +524,29 @@ pub fn ensure_sighash_all(der_sig_or_with_sighash: &[u8]) -> Vec<u8> {
         };
         if let Some(total) = der_total {
             if sig.len() == total {
-                sig.push(SIGHASH_ALL_BYTE);
-                return sig;
+                return false;
             }
             if sig.len() == total + 1 && sig.last().copied() == Some(SIGHASH_ALL_BYTE) {
-                return sig;
+                return true;
             }
         }
     }
-    if sig.last().copied() != Some(SIGHASH_ALL_BYTE) {
-        sig.push(SIGHASH_ALL_BYTE);
+    sig.last().copied() == Some(SIGHASH_ALL_BYTE)
+}
+
+/// Ensures a DER-encoded ECDSA signature carries a trailing `SigHashAll` (`0x01`) byte.
+///
+/// Inspects the ASN.1 DER `SEQUENCE` length header rather than checking the last
+/// byte alone so a raw DER signature whose `s` integer ends in `0x01` still receives
+/// its trailing `SigHashAll` byte.
+#[must_use]
+pub fn ensure_sighash_all(der_sig_or_with_sighash: &[u8]) -> Vec<u8> {
+    if has_sighash_all(der_sig_or_with_sighash) {
+        return der_sig_or_with_sighash.to_vec();
     }
+    let mut sig = Vec::with_capacity(der_sig_or_with_sighash.len() + 1);
+    sig.extend_from_slice(der_sig_or_with_sighash);
+    sig.push(SIGHASH_ALL_BYTE);
     sig
 }
 
@@ -516,13 +554,38 @@ pub fn ensure_sighash_all(der_sig_or_with_sighash: &[u8]) -> Vec<u8> {
 /// followed by the 33-byte compressed public key.
 #[must_use]
 pub fn build_p2pkh_script_sig(der_sig_or_with_sighash: &[u8], pubkey: &[u8]) -> Vec<u8> {
-    let sig = ensure_sighash_all(der_sig_or_with_sighash);
-    let mut script = Vec::with_capacity(sig.len() + pubkey.len() + 2);
-    script.push(sig.len() as u8);
-    script.extend_from_slice(&sig);
+    let already_tagged = has_sighash_all(der_sig_or_with_sighash);
+    let sig_len = der_sig_or_with_sighash.len() + usize::from(!already_tagged);
+    let mut script = Vec::with_capacity(sig_len + pubkey.len() + 2);
+    script.push(sig_len as u8);
+    script.extend_from_slice(der_sig_or_with_sighash);
+    if !already_tagged {
+        script.push(SIGHASH_ALL_BYTE);
+    }
     script.push(pubkey.len() as u8);
     script.extend_from_slice(pubkey);
     script
+}
+
+/// Validated P2PKH `scriptSig` builder rejecting direct-push length overflows
+/// (`sig_len > 75` or `pubkey.len() != 33`) and malformed DER signatures.
+///
+/// # Errors
+///
+/// Returns an error if the DER signature does not start with `0x30` or if the
+/// final push length (including the `SIGHASH_ALL` byte) is outside `8..=75`.
+pub fn try_build_p2pkh_script_sig(
+    der_sig_or_with_sighash: &[u8],
+    pubkey: &[u8; 33],
+) -> Result<Vec<u8>, String> {
+    let already_tagged = has_sighash_all(der_sig_or_with_sighash);
+    let sig_len = der_sig_or_with_sighash.len() + usize::from(!already_tagged);
+    if !(8..=0x4b).contains(&sig_len) || der_sig_or_with_sighash.first().copied() != Some(0x30) {
+        return Err(format!(
+            "Hardware signer returned invalid DER signature length ({sig_len} bytes)"
+        ));
+    }
+    Ok(build_p2pkh_script_sig(der_sig_or_with_sighash, pubkey))
 }
 
 /// Builds a `MsgTx` from a [`HardwareSignTxRequest`] (unsigned, empty `signature_script`s).

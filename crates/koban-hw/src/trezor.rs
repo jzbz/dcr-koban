@@ -14,20 +14,26 @@
 //! `GetAddress`/`Address`, `SignTx`/`TxRequest`/`TxAck`, `SignMessage`/`MessageSignature`,
 //! `ButtonRequest`/`ButtonAck`, `Failure`, `PinMatrixRequest`, `PassphraseRequest`).
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use crate::{
-    DerivationPath, HardwareDeviceInfo, HardwareNetwork, HardwareSignTxRequest, HardwareSignedTx,
-    HardwareSigner, HardwareTransportKind, HardwareVendor, build_p2pkh_script_sig,
-    compress_secp256k1_pubkey, encode_decred_xpub, ensure_sighash_all,
+    DerivationPath, HARDENED, HardwareDeviceInfo, HardwareNetwork, HardwareSignTxRequest,
+    HardwareSignedTx, HardwareSigner, HardwareTransportKind, HardwareVendor, PrevTxData,
+    compress_secp256k1_pubkey, encode_decred_xpub, ensure_sighash_all, try_build_p2pkh_script_sig,
+    validate_sign_tx_request,
 };
 
 /// Default Trezor Bridge loopback host & port.
 pub const TREZOR_BRIDGE_ADDR: &str = "127.0.0.1:21325";
+const TREZOR_BRIDGE_SOCK: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 21325));
+const BRIDGE_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const BRIDGE_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 const MAX_TREZOR_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_TREZOR_BRIDGE_HTTP_BYTES: usize = 2 * 1024 * 1024;
@@ -88,7 +94,14 @@ struct BridgeSession {
 /// features for display in the Launcher scanner.
 #[must_use]
 pub fn enumerate_trezor_devices() -> Vec<HardwareDeviceInfo> {
-    let mut found = enumerate_hid_devices();
+    let api = hidapi::HidApi::new().ok();
+    enumerate_trezor_devices_with_api(api.as_ref())
+}
+
+pub(crate) fn enumerate_trezor_devices_with_api(
+    api: Option<&hidapi::HidApi>,
+) -> Vec<HardwareDeviceInfo> {
+    let mut found = enumerate_hid_devices(api);
     found.extend(enumerate_bridge_devices_inner(true));
     found
 }
@@ -99,7 +112,14 @@ pub fn enumerate_trezor_devices() -> Vec<HardwareDeviceInfo> {
 /// Trezor is found.
 #[must_use]
 pub fn discover_trezor_devices() -> Vec<HardwareDeviceInfo> {
-    let found = enumerate_hid_devices();
+    let api = hidapi::HidApi::new().ok();
+    discover_trezor_devices_with_api(api.as_ref())
+}
+
+pub(crate) fn discover_trezor_devices_with_api(
+    api: Option<&hidapi::HidApi>,
+) -> Vec<HardwareDeviceInfo> {
+    let found = enumerate_hid_devices(api);
     if !found.is_empty() {
         return found;
     }
@@ -119,8 +139,18 @@ fn validate_bridge_segment<'a>(label: &str, seg: &'a str) -> Result<&'a str, Str
     Ok(seg)
 }
 
+fn ensure_bridge_label_tag(info: &mut HardwareDeviceInfo) {
+    if !info.label.contains("[Trezor Bridge - unverified HTTP]") {
+        if info.label.is_empty() {
+            info.label = "[Trezor Bridge - unverified HTTP]".to_string();
+        } else {
+            info.label.push_str(" [Trezor Bridge - unverified HTTP]");
+        }
+    }
+}
+
 fn enumerate_bridge_devices_inner(probe_features: bool) -> Vec<HardwareDeviceInfo> {
-    let Ok(body) = bridge_post("/enumerate", "") else {
+    let Ok(body) = bridge_post("/enumerate", "", BRIDGE_CONTROL_TIMEOUT) else {
         return Vec::new();
     };
     let Ok(entries) = serde_json::from_str::<Vec<BridgeDevice>>(&body) else {
@@ -149,20 +179,14 @@ fn enumerate_bridge_devices_inner(probe_features: bool) -> Vec<HardwareDeviceInf
             {
                 apply_features(&mut info, &feat);
             }
-            if !info.label.contains("[Trezor Bridge - unverified HTTP]") {
-                if info.label.is_empty() {
-                    info.label = "[Trezor Bridge - unverified HTTP]".to_string();
-                } else {
-                    info.label.push_str(" [Trezor Bridge - unverified HTTP]");
-                }
-            }
+            ensure_bridge_label_tag(&mut info);
             info
         })
         .collect()
 }
 
-fn enumerate_hid_devices() -> Vec<HardwareDeviceInfo> {
-    let Ok(api) = hidapi::HidApi::new() else {
+fn enumerate_hid_devices(api: Option<&hidapi::HidApi>) -> Vec<HardwareDeviceInfo> {
+    let Some(api) = api else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -228,6 +252,9 @@ pub fn open_trezor(info: &HardwareDeviceInfo) -> Result<Box<dyn HardwareSigner>,
     if let Ok(feat) = query_features(&mut transport) {
         apply_features(&mut updated, &feat);
     }
+    if updated.transport == HardwareTransportKind::TrezorBridge {
+        ensure_bridge_label_tag(&mut updated);
+    }
 
     Ok(Box::new(TrezorSigner {
         info: updated,
@@ -252,27 +279,15 @@ impl HardwareSigner for TrezorSigner {
         account_index: u32,
         show_on_device: bool,
     ) -> Result<String, String> {
+        if account_index >= HARDENED {
+            return Err("BIP-44 account index must be < 2^31".to_string());
+        }
         let mut t = self
             .transport
             .lock()
             .map_err(|_| "Trezor transport lock poisoned".to_string())?;
         let path = DerivationPath::bip44_account(network, account_index);
-        let mut payload = Vec::new();
-        for &n in path.as_slice() {
-            pb_write_varint(&mut payload, 1, u64::from(n));
-        }
-        if show_on_device {
-            pb_write_varint(&mut payload, 4, 1);
-        }
-        pb_write_string(&mut payload, 5, network.trezor_coin_name());
-        pb_write_varint(&mut payload, 6, SCRIPT_SPENDADDRESS);
-
-        let (msg_type, resp) = call_handling_prompts(&mut t, MSG_GET_PUBLIC_KEY, &payload)?;
-        if msg_type != MSG_PUBLIC_KEY {
-            return Err(format!(
-                "Unexpected Trezor response type {msg_type} for GetPublicKey"
-            ));
-        }
+        let resp = request_public_key(&mut t, network, &path, show_on_device)?;
         parse_public_key_xpub(network, &resp)
     }
 
@@ -285,10 +300,8 @@ impl HardwareSigner for TrezorSigner {
             .transport
             .lock()
             .map_err(|_| "Trezor transport lock poisoned".to_string())?;
-        let mut payload = Vec::new();
-        for &n in path.as_slice() {
-            pb_write_varint(&mut payload, 1, u64::from(n));
-        }
+        let mut payload = Vec::with_capacity(path.as_slice().len() * 6 + 32);
+        pb_write_path(&mut payload, 1, path);
         pb_write_string(&mut payload, 2, network.trezor_coin_name());
         pb_write_varint(&mut payload, 3, 1); // show_display = true
         pb_write_varint(&mut payload, 5, SCRIPT_SPENDADDRESS);
@@ -304,13 +317,18 @@ impl HardwareSigner for TrezorSigner {
     }
 
     fn sign_transaction(&self, req: &HardwareSignTxRequest) -> Result<HardwareSignedTx, String> {
-        if req.inputs.is_empty() || req.outputs.is_empty() {
-            return Err("Transaction must have at least one input and one output".to_string());
-        }
+        validate_sign_tx_request(req)?;
         let mut t = self
             .transport
             .lock()
             .map_err(|_| "Trezor transport lock poisoned".to_string())?;
+
+        let mut prev_by_hash: HashMap<[u8; 32], &PrevTxData> = HashMap::new();
+        for inp in &req.inputs {
+            if let Some(ref prev) = inp.prev_tx {
+                prev_by_hash.entry(prev.hash).or_insert(prev);
+            }
+        }
 
         // 1. Send SignTx
         let mut sign_tx = Vec::new();
@@ -334,12 +352,12 @@ impl HardwareSigner for TrezorSigner {
                     "Unexpected Trezor response type {msg_type} during SignTx"
                 ));
             }
-            let tx_req = parse_tx_request(&resp);
-            if let Some(ref sig) = tx_req.signature
+            let tx_req = parse_tx_request(&resp)?;
+            if let Some(sig) = tx_req.signature
                 && let Some(idx) = tx_req.signature_index
                 && idx < signatures.len()
             {
-                signatures[idx] = Some(sig.clone());
+                signatures[idx] = Some(sig.to_vec());
             }
             if !tx_req.serialized_tx.is_empty() {
                 if serialized_tx
@@ -349,14 +367,14 @@ impl HardwareSigner for TrezorSigner {
                 {
                     return Err("Trezor serialized_tx exceeds 1 MiB safety limit".to_string());
                 }
-                serialized_tx.extend_from_slice(&tx_req.serialized_tx);
+                serialized_tx.extend_from_slice(tx_req.serialized_tx);
             }
             if tx_req.request_type == REQ_TXFINISHED {
                 finished = true;
                 break;
             }
 
-            let ack_payload = build_tx_ack_payload(req, &tx_req)?;
+            let ack_payload = build_tx_ack_payload_indexed(req, &prev_by_hash, &tx_req)?;
             let next = call_handling_prompts(&mut t, MSG_TX_ACK, &ack_payload)?;
             msg_type = next.0;
             resp = next.1;
@@ -370,14 +388,21 @@ impl HardwareSigner for TrezorSigner {
         let mut final_sigs = Vec::with_capacity(req.inputs.len());
         let mut pubkeys = Vec::with_capacity(req.inputs.len());
         let mut script_sigs = Vec::with_capacity(req.inputs.len());
+        let mut pk_cache: HashMap<&[u32], [u8; 33]> = HashMap::new();
         for (i, inp) in req.inputs.iter().enumerate() {
             let raw_sig = signatures[i]
-                .clone()
+                .take()
                 .ok_or_else(|| format!("Trezor did not return signature for input #{i}"))?;
             let sig = ensure_sighash_all(&raw_sig);
-            // Query compressed pubkey for input derivation to assemble Decred P2PKH scriptSig
-            let pk = query_compressed_pubkey(&mut t, req.network, &inp.derivation)?;
-            let script_sig = build_p2pkh_script_sig(&sig, &pk);
+            // Query compressed pubkey (cached per derivation path within this call)
+            let pk = if let Some(&cached) = pk_cache.get(inp.derivation.as_slice()) {
+                cached
+            } else {
+                let fetched = query_compressed_pubkey(&mut t, req.network, &inp.derivation)?;
+                pk_cache.insert(inp.derivation.as_slice(), fetched);
+                fetched
+            };
+            let script_sig = try_build_p2pkh_script_sig(&sig, &pk)?;
             final_sigs.push(sig);
             pubkeys.push(pk.to_vec());
             script_sigs.push(script_sig);
@@ -401,10 +426,8 @@ impl HardwareSigner for TrezorSigner {
             .transport
             .lock()
             .map_err(|_| "Trezor transport lock poisoned".to_string())?;
-        let mut payload = Vec::new();
-        for &n in path.as_slice() {
-            pb_write_varint(&mut payload, 1, u64::from(n));
-        }
+        let mut payload = Vec::with_capacity(path.as_slice().len() * 6 + message.len() + 32);
+        pb_write_path(&mut payload, 1, path);
         pb_write_bytes(&mut payload, 2, message.as_bytes());
         pb_write_string(&mut payload, 3, network.trezor_coin_name());
         pb_write_varint(&mut payload, 4, SCRIPT_SPENDADDRESS);
@@ -420,22 +443,41 @@ impl HardwareSigner for TrezorSigner {
     }
 }
 
-fn query_compressed_pubkey(
+fn pb_write_path(buf: &mut Vec<u8>, field: u32, path: &DerivationPath) {
+    for &n in path.as_slice() {
+        pb_write_varint(buf, field, u64::from(n));
+    }
+}
+
+fn request_public_key(
     t: &mut TrezorTransport,
     network: HardwareNetwork,
     path: &DerivationPath,
-) -> Result<[u8; 33], String> {
-    let mut payload = Vec::new();
-    for &n in path.as_slice() {
-        pb_write_varint(&mut payload, 1, u64::from(n));
+    show_on_device: bool,
+) -> Result<Vec<u8>, String> {
+    let mut payload = Vec::with_capacity(path.as_slice().len() * 6 + 32);
+    pb_write_path(&mut payload, 1, path);
+    if show_on_device {
+        pb_write_varint(&mut payload, 4, 1);
     }
     pb_write_string(&mut payload, 5, network.trezor_coin_name());
     pb_write_varint(&mut payload, 6, SCRIPT_SPENDADDRESS);
 
     let (msg_type, resp) = call_handling_prompts(t, MSG_GET_PUBLIC_KEY, &payload)?;
     if msg_type != MSG_PUBLIC_KEY {
-        return Err(format!("Unexpected Trezor pubkey response type {msg_type}"));
+        return Err(format!(
+            "Unexpected Trezor response type {msg_type} for GetPublicKey"
+        ));
     }
+    Ok(resp)
+}
+
+fn query_compressed_pubkey(
+    t: &mut TrezorTransport,
+    network: HardwareNetwork,
+    path: &DerivationPath,
+) -> Result<[u8; 33], String> {
+    let resp = request_public_key(t, network, path, false)?;
     let node = pb_find_bytes_ref(&resp, 1)
         .ok_or_else(|| "Trezor PublicKey missing HDNodeType field".to_string())?;
     let pk = pb_find_bytes_ref(node, 6)
@@ -535,6 +577,7 @@ fn parse_public_key_xpub(network: HardwareNetwork, resp: &[u8]) -> Result<String
     }
     if let Some(xpub) = xpub_opt
         && xpub.starts_with(expected_prefix)
+        && purse_hdkeychain::ExtendedKey::new_key_from_string(xpub, &network.hd_versions()).is_ok()
     {
         return Ok(xpub.to_owned());
     }
@@ -566,18 +609,18 @@ fn parse_public_key_xpub(network: HardwareNetwork, resp: &[u8]) -> Result<String
 }
 
 #[derive(Debug, Default)]
-struct ParsedTxRequest {
+struct ParsedTxRequest<'a> {
     request_type: u64,
     request_index: usize,
-    tx_hash: Option<Vec<u8>>,
+    tx_hash: Option<&'a [u8]>,
     extra_data_len: u64,
     extra_data_offset: u64,
     signature_index: Option<usize>,
-    signature: Option<Vec<u8>>,
-    serialized_tx: Vec<u8>,
+    signature: Option<&'a [u8]>,
+    serialized_tx: &'a [u8],
 }
 
-fn parse_tx_request(resp: &[u8]) -> ParsedTxRequest {
+fn parse_tx_request(resp: &[u8]) -> Result<ParsedTxRequest<'_>, String> {
     let mut request_type_opt = None;
     let mut details_opt: Option<&[u8]> = None;
     let mut ser_opt: Option<&[u8]> = None;
@@ -590,8 +633,11 @@ fn parse_tx_request(resp: &[u8]) -> ParsedTxRequest {
         }
     }
 
+    let request_type = request_type_opt
+        .ok_or_else(|| "Trezor TxRequest missing required request_type field".to_string())?;
+
     let mut out = ParsedTxRequest {
-        request_type: request_type_opt.unwrap_or(REQ_TXFINISHED),
+        request_type,
         ..ParsedTxRequest::default()
     };
 
@@ -612,7 +658,7 @@ fn parse_tx_request(resp: &[u8]) -> ParsedTxRequest {
         out.request_index = req_idx_opt
             .and_then(|v| usize::try_from(v).ok())
             .unwrap_or(usize::MAX);
-        out.tx_hash = tx_hash_opt.map(ToOwned::to_owned);
+        out.tx_hash = tx_hash_opt;
         out.extra_data_len = extra_len_opt.unwrap_or(0);
         out.extra_data_offset = extra_off_opt.unwrap_or(0);
     }
@@ -630,21 +676,36 @@ fn parse_tx_request(resp: &[u8]) -> ParsedTxRequest {
             }
         }
         out.signature_index = sig_idx_opt.and_then(|v| usize::try_from(v).ok());
-        out.signature = sig_opt.map(ToOwned::to_owned);
+        out.signature = sig_opt;
         if let Some(chunk) = chunk_opt {
-            out.serialized_tx = chunk.to_owned();
+            out.serialized_tx = chunk;
         }
     }
 
-    out
+    Ok(out)
 }
 
+#[cfg(test)]
 fn build_tx_ack_payload(
     req: &HardwareSignTxRequest,
-    tx_req: &ParsedTxRequest,
+    tx_req: &ParsedTxRequest<'_>,
+) -> Result<Vec<u8>, String> {
+    let mut prev_by_hash: HashMap<[u8; 32], &PrevTxData> = HashMap::new();
+    for inp in &req.inputs {
+        if let Some(ref prev) = inp.prev_tx {
+            prev_by_hash.entry(prev.hash).or_insert(prev);
+        }
+    }
+    build_tx_ack_payload_indexed(req, &prev_by_hash, tx_req)
+}
+
+fn build_tx_ack_payload_indexed(
+    req: &HardwareSignTxRequest,
+    prev_by_hash: &HashMap<[u8; 32], &PrevTxData>,
+    tx_req: &ParsedTxRequest<'_>,
 ) -> Result<Vec<u8>, String> {
     let mut tx_type = Vec::new();
-    match &tx_req.tx_hash {
+    match tx_req.tx_hash {
         None => match tx_req.request_type {
             REQ_TXINPUT | REQ_TXORIGINPUT => {
                 let inp = req.inputs.get(tx_req.request_index).ok_or_else(|| {
@@ -653,18 +714,22 @@ fn build_tx_ack_payload(
                         tx_req.request_index
                     )
                 })?;
-                let mut tx_in = Vec::new();
-                for &n in inp.derivation.as_slice() {
-                    pb_write_varint(&mut tx_in, 1, u64::from(n));
+                if inp.amount < 0 {
+                    return Err("Trezor input amount must be non-negative".to_string());
                 }
+                if inp.tree != 0 && inp.tree != 1 {
+                    return Err(format!("Invalid Decred input tree {}", inp.tree));
+                }
+                let mut tx_in = Vec::new();
+                pb_write_path(&mut tx_in, 1, &inp.derivation);
                 let mut rev_hash = inp.prev_hash;
                 rev_hash.reverse(); // Trezor expects display (big-endian) txid bytes
                 pb_write_bytes(&mut tx_in, 2, &rev_hash);
                 pb_write_varint(&mut tx_in, 3, u64::from(inp.prev_index));
                 pb_write_varint(&mut tx_in, 5, u64::from(inp.sequence));
                 pb_write_varint(&mut tx_in, 6, SCRIPT_SPENDADDRESS);
-                pb_write_varint(&mut tx_in, 8, inp.amount.max(0) as u64);
-                pb_write_varint(&mut tx_in, 9, inp.tree.max(0) as u64);
+                pb_write_varint(&mut tx_in, 8, inp.amount as u64);
+                pb_write_varint(&mut tx_in, 9, inp.tree as u64);
                 pb_write_varint(&mut tx_in, 10, u64::from(inp.block_height));
                 pb_write_varint(&mut tx_in, 11, u64::from(inp.block_index));
                 pb_write_bytes(&mut tx_type, 2, &tx_in);
@@ -676,6 +741,9 @@ fn build_tx_ack_payload(
                         tx_req.request_index
                     )
                 })?;
+                if out.amount < 0 {
+                    return Err("Trezor output amount must be non-negative".to_string());
+                }
                 let mut tx_out = Vec::new();
                 if let Some(ref data) = out.op_return_data {
                     if out.amount != 0 {
@@ -687,7 +755,7 @@ fn build_tx_ack_payload(
                                 .to_string(),
                         );
                     }
-                    if trezor_compiled_op_return_script(data) != out.script_pk {
+                    if !matches_trezor_op_return_script(data, &out.script_pk) {
                         return Err(
                             "Trezor PAYTOOPRETURN cannot canonically encode 1-byte small-integer OP_RETURN scripts (0x01..0x10, 0x81) — use at least 2 bytes or sign with software/Ledger"
                                 .to_string(),
@@ -699,13 +767,16 @@ fn build_tx_ack_payload(
                     pb_write_varint(&mut tx_out, 7, u64::from(out.script_version));
                 } else {
                     if let Some(ref change) = out.change_derivation {
-                        for &n in change.as_slice() {
-                            pb_write_varint(&mut tx_out, 2, u64::from(n));
-                        }
+                        pb_write_path(&mut tx_out, 2, change);
                     } else if let Some(ref addr) = out.address {
                         pb_write_string(&mut tx_out, 1, addr);
+                    } else {
+                        return Err(
+                            "Trezor regular output must specify either an address or change derivation"
+                                .to_string(),
+                        );
                     }
-                    pb_write_varint(&mut tx_out, 3, out.amount.max(0) as u64);
+                    pb_write_varint(&mut tx_out, 3, out.amount as u64);
                     pb_write_varint(&mut tx_out, 4, SCRIPT_PAYTOADDRESS);
                     pb_write_varint(&mut tx_out, 7, u64::from(out.script_version));
                 }
@@ -724,14 +795,9 @@ fn build_tx_ack_payload(
             }
             want_le.copy_from_slice(hash_be);
             want_le.reverse();
-            let prev = req
-                .inputs
-                .iter()
-                .filter_map(|i| i.prev_tx.as_ref())
-                .find(|p| p.hash == want_le)
-                .ok_or_else(|| {
-                    "Trezor requested previous transaction data not found in wallet DB".to_string()
-                })?;
+            let prev = prev_by_hash.get(&want_le).copied().ok_or_else(|| {
+                "Trezor requested previous transaction data not found in wallet DB".to_string()
+            })?;
 
             match tx_req.request_type {
                 REQ_TXMETA => {
@@ -787,24 +853,22 @@ fn build_tx_ack_payload(
     Ok(ack)
 }
 
-/// Reproduces Trezor firmware's `output_script_paytoopreturn(data)` byte-for-byte
-/// (`0x6a || op_push(len(data)) || data`) so we never ask Trezor to sign an output
-/// whose on-device compiled `pk_script` differs from Decred's canonical `out.script_pk`.
-fn trezor_compiled_op_return_script(data: &[u8]) -> Vec<u8> {
+/// Checks in place whether `script_pk` matches Trezor firmware's
+/// `output_script_paytoopreturn(data)` (`0x6a || op_push(len(data)) || data`)
+/// without heap allocation.
+fn matches_trezor_op_return_script(data: &[u8], script_pk: &[u8]) -> bool {
     let n = data.len();
-    let mut out = Vec::with_capacity(4 + n);
-    out.push(0x6a);
-    if n < 0x4c {
-        out.push(n as u8);
+    let rest = if n < 0x4c {
+        script_pk.strip_prefix(&[0x6a, n as u8])
     } else if n <= 0xff {
-        out.push(0x4c);
-        out.push(n as u8);
+        script_pk.strip_prefix(&[0x6a, 0x4c, n as u8])
+    } else if let Ok(n16) = u16::try_from(n) {
+        let [lo, hi] = n16.to_le_bytes();
+        script_pk.strip_prefix(&[0x6a, 0x4d, lo, hi])
     } else {
-        out.push(0x4d);
-        out.extend_from_slice(&(n as u16).to_le_bytes());
-    }
-    out.extend_from_slice(data);
-    out
+        None
+    };
+    rest == Some(data)
 }
 
 fn call_handling_prompts(
@@ -855,7 +919,7 @@ impl TrezorTransport {
     fn open_bridge(path: &str) -> Result<Self, String> {
         let safe_path = validate_bridge_segment("device path", path)?;
         let endpoint = format!("/acquire/{safe_path}/null");
-        let body = bridge_post(&endpoint, "")?;
+        let body = bridge_post(&endpoint, "", BRIDGE_CONTROL_TIMEOUT)?;
         let parsed: BridgeSession = serde_json::from_str(&body)
             .map_err(|err| format!("Invalid Trezor Bridge session reply: {err}"))?;
         let safe_session = validate_bridge_segment("session id", &parsed.session)?;
@@ -882,8 +946,12 @@ impl TrezorTransport {
                 frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
                 frame.extend_from_slice(payload);
                 let hex_req = hex_encode(&frame);
-                let reply_hex = bridge_post(&format!("/call/{session_id}"), &hex_req)?;
-                let raw = hex_decode(reply_hex.trim())?;
+                let reply_hex = bridge_post(
+                    &format!("/call/{session_id}"),
+                    &hex_req,
+                    BRIDGE_CALL_TIMEOUT,
+                )?;
+                let mut raw = hex_decode(reply_hex.trim())?;
                 if raw.len() < 6 {
                     return Err("Trezor Bridge returned truncated frame".to_string());
                 }
@@ -897,7 +965,9 @@ impl TrezorTransport {
                 if raw.len() < 6usize.saturating_add(r_len) {
                     return Err("Trezor Bridge frame length mismatch".to_string());
                 }
-                Ok((r_type, raw[6..6 + r_len].to_vec()))
+                raw.truncate(6 + r_len);
+                raw.drain(..6);
+                Ok((r_type, raw))
             }
             Self::Hid(dev) => hid_exchange(dev, msg_type, payload),
         }
@@ -907,7 +977,11 @@ impl TrezorTransport {
 impl Drop for TrezorTransport {
     fn drop(&mut self) {
         if let Self::Bridge { session_id } = self {
-            let _ = bridge_post(&format!("/release/{session_id}"), "");
+            let _ = bridge_post(
+                &format!("/release/{session_id}"),
+                "",
+                BRIDGE_CONTROL_TIMEOUT,
+            );
         }
     }
 }
@@ -929,8 +1003,12 @@ fn hid_exchange(
         pkt[0] = 0x00; // HID report ID
         pkt[1] = b'?';
         pkt[2..2 + chunk.len()].copy_from_slice(chunk);
-        dev.write(&pkt)
+        let written = dev
+            .write(&pkt)
             .map_err(|e| format!("Trezor HID write failed: {e}"))?;
+        if written < 64 {
+            return Err(format!("Trezor HID short write ({written} < 64 bytes)"));
+        }
     }
 
     // Read response packets (60s timeout for physical button confirmation)
@@ -954,10 +1032,15 @@ fn hid_exchange(
     let take_first = (n - 9).min(r_len);
     out.extend_from_slice(&first[9..9 + take_first]);
 
+    let cont_deadline = Instant::now() + Duration::from_secs(15);
     while out.len() < r_len {
+        let Some(rem) = cont_deadline.checked_duration_since(Instant::now()) else {
+            return Err("Trezor HID continuation transfer timed out".to_string());
+        };
+        let timeout_ms = i32::try_from(rem.as_millis()).unwrap_or(15_000).max(1);
         let mut pkt = [0u8; 64];
         let m = dev
-            .read_timeout(&mut pkt, 15_000)
+            .read_timeout(&mut pkt, timeout_ms)
             .map_err(|e| format!("Trezor HID continuation read failed: {e}"))?;
         if m < 2 || pkt[0] != b'?' {
             return Err("Truncated Trezor HID continuation packet".to_string());
@@ -968,7 +1051,7 @@ fn hid_exchange(
     Ok((r_type, out))
 }
 
-fn bridge_post(path: &str, body: &str) -> Result<String, String> {
+fn bridge_post(path: &str, body: &str, read_timeout: Duration) -> Result<String, String> {
     if !path.starts_with('/')
         || path
             .bytes()
@@ -976,41 +1059,67 @@ fn bridge_post(path: &str, body: &str) -> Result<String, String> {
     {
         return Err("Invalid Trezor Bridge request path".to_string());
     }
-    let addr: SocketAddr = TREZOR_BRIDGE_ADDR
-        .parse()
-        .map_err(|_| "invalid bridge address".to_string())?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300))
+    let mut stream = TcpStream::connect_timeout(&TREZOR_BRIDGE_SOCK, Duration::from_millis(300))
         .map_err(|e| format!("Trezor Bridge unavailable: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    stream
+        .set_read_timeout(Some(read_timeout))
+        .map_err(|e| format!("Failed to set Trezor Bridge read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("Failed to set Trezor Bridge write timeout: {e}"))?;
 
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {TREZOR_BRIDGE_ADDR}\r\nOrigin: https://koban.dcr.pw\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let head_req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {TREZOR_BRIDGE_ADDR}\r\nOrigin: https://koban.dcr.pw\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream
-        .write_all(req.as_bytes())
+        .write_all(head_req.as_bytes())
+        .and_then(|()| stream.write_all(body.as_bytes()))
         .map_err(|e| format!("Trezor Bridge write error: {e}"))?;
+
+    let deadline = Instant::now() + read_timeout;
     let mut raw = Vec::new();
-    stream
-        .take((MAX_TREZOR_BRIDGE_HTTP_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("Trezor Bridge read error: {e}"))?;
-    if raw.len() > MAX_TREZOR_BRIDGE_HTTP_BYTES {
-        return Err("Trezor Bridge HTTP response exceeds safety limit".to_string());
+    let mut chunk = [0u8; 4096];
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("Trezor Bridge HTTP read exceeded total deadline".to_string());
+        };
+        stream
+            .set_read_timeout(Some(rem))
+            .map_err(|e| format!("Failed to update Trezor Bridge read timeout: {e}"))?;
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("Trezor Bridge read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if raw.len().saturating_add(n) > MAX_TREZOR_BRIDGE_HTTP_BYTES {
+            return Err("Trezor Bridge HTTP response exceeds safety limit".to_string());
+        }
+        raw.extend_from_slice(&chunk[..n]);
     }
-    let text = String::from_utf8_lossy(&raw);
-    let (head, resp_body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "Malformed Trezor Bridge HTTP response".to_string())?;
-    let status_line = head.lines().next().unwrap_or_default();
-    if !status_line.contains(" 200 ") {
+
+    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("Malformed Trezor Bridge HTTP response".to_string());
+    };
+    let head = std::str::from_utf8(&raw[..split_pos])
+        .map_err(|_| "Non-UTF8 Trezor Bridge HTTP response headers".to_string())?;
+    let resp_body = String::from_utf8_lossy(&raw[split_pos + 4..]);
+    let status_line = head
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('\r');
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next().unwrap_or("");
+    let code = parts.next().unwrap_or("");
+    if !((proto == "HTTP/1.1" || proto == "HTTP/1.0") && code == "200") {
         return Err(format!(
             "Trezor Bridge returned {status_line}: {}",
             resp_body.trim()
         ));
     }
-    Ok(resp_body.to_string())
+    Ok(resp_body.into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,6 +1161,10 @@ fn pb_read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
     while *pos < data.len() && shift < 64 {
         let b = data[*pos];
         *pos += 1;
+        // 10th byte (shift == 63) may carry only bit 0 (value 0 or 1); reject overflow/continuation.
+        if shift == 63 && b > 1 {
+            return None;
+        }
         out |= u64::from(b & 0x7f) << shift;
         if b & 0x80 == 0 {
             return Some(out);
@@ -1077,7 +1190,8 @@ impl<'a> Iterator for PbIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         while self.pos < self.data.len() {
             let tag = pb_read_varint(self.data, &mut self.pos)?;
-            let field = (tag >> 3) as u32;
+            let field_u64 = tag >> 3;
+            let field = u32::try_from(field_u64).ok().filter(|&f| f != 0)?;
             let wire = (tag & 0x07) as u8;
             match wire {
                 0 => {
@@ -1178,7 +1292,7 @@ fn from_hex_nibble(b: u8) -> Result<u8, String> {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err("Invalid hex character from Trezor Bridge".to_string()),
+        _ => Err(format!("Invalid hex byte 0x{b:02x} from Trezor Bridge")),
     }
 }
 
@@ -1201,15 +1315,14 @@ mod tests {
         pb_write_bytes(&mut msg, 2, &det);
         pb_write_bytes(&mut msg, 3, &ser);
 
-        let parsed = parse_tx_request(&msg);
+        let parsed = parse_tx_request(&msg).unwrap();
         assert_eq!(parsed.request_type, REQ_TXOUTPUT);
         assert_eq!(parsed.request_index, 2);
         assert_eq!(parsed.signature_index, Some(0));
-        assert_eq!(
-            parsed.signature.as_deref(),
-            Some(&[0x30, 0x44, 0x02, 0x20][..])
-        );
-        assert_eq!(parsed.serialized_tx, vec![0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(parsed.signature, Some(&[0x30, 0x44, 0x02, 0x20][..]));
+        assert_eq!(parsed.serialized_tx, &[0x01, 0x00, 0x00, 0x00][..]);
+        // Missing request_type must fail instead of defaulting to FINISHED.
+        assert!(parse_tx_request(&[]).is_err());
     }
 
     #[test]
@@ -1253,20 +1366,20 @@ mod tests {
         pb_write_varint(&mut tx_req, 1, REQ_TXOUTPUT);
         pb_write_bytes(&mut tx_req, 2, &det1);
         pb_write_bytes(&mut tx_req, 2, &det2);
-        let parsed = parse_tx_request(&tx_req);
+        let parsed = parse_tx_request(&tx_req).unwrap();
         assert_eq!(parsed.request_type, REQ_TXINPUT);
         assert_eq!(parsed.request_index, 1);
     }
 
     #[test]
     fn parse_public_key_xpub_reencodes_mismatched_network_prefix_for_simnet() {
+        let sk = dcroxide_dcrec::secp256k1::PrivateKey::from_bytes(&[0x23u8; 32]).unwrap();
+        let pubkey = sk.public_key().serialize_compressed();
         let mut node = Vec::new();
         pb_write_varint(&mut node, 1, 3);
         pb_write_varint(&mut node, 2, 0x1122_3344);
         pb_write_varint(&mut node, 3, 0x8000_0000);
         pb_write_bytes(&mut node, 4, &[0x22u8; 32]);
-        let mut pubkey = [0x02u8; 33];
-        pubkey[32] = 0x05;
         pb_write_bytes(&mut node, 6, &pubkey);
 
         let mut resp = Vec::new();
@@ -1278,6 +1391,12 @@ mod tests {
             xpub.starts_with("spub"),
             "Simnet must produce spub rather than returning mismatched tpub: {xpub}"
         );
+        // Invalid checksum xpub with matching prefix must NOT be trusted verbatim.
+        let mut resp_bad = Vec::new();
+        pb_write_bytes(&mut resp_bad, 1, &node);
+        pb_write_string(&mut resp_bad, 2, "spubCorruptChecksumNotValidBase58Check");
+        let reencoded = parse_public_key_xpub(HardwareNetwork::Simnet, &resp_bad).unwrap();
+        assert_eq!(reencoded, xpub);
     }
 
     #[test]
@@ -1412,7 +1531,7 @@ mod tests {
         };
         let zero_req = ParsedTxRequest {
             request_type: REQ_TXEXTRADATA,
-            tx_hash: Some(hash_be.to_vec()),
+            tx_hash: Some(&hash_be),
             extra_data_offset: 0,
             extra_data_len: 0,
             ..ParsedTxRequest::default()
@@ -1421,7 +1540,7 @@ mod tests {
 
         let overflow_req = ParsedTxRequest {
             request_type: REQ_TXEXTRADATA,
-            tx_hash: Some(hash_be.to_vec()),
+            tx_hash: Some(&hash_be),
             extra_data_offset: u64::MAX,
             extra_data_len: 16,
             ..ParsedTxRequest::default()
@@ -1436,14 +1555,14 @@ mod tests {
         let mut raw_msg = Vec::new();
         pb_write_varint(&mut raw_msg, 1, REQ_TXEXTRADATA);
         pb_write_bytes(&mut raw_msg, 2, &details);
-        let parsed_high_bit = parse_tx_request(&raw_msg);
+        let parsed_high_bit = parse_tx_request(&raw_msg).unwrap();
         assert_eq!(parsed_high_bit.extra_data_len, 1u64 << 32);
         assert_eq!(parsed_high_bit.extra_data_offset, 1u64 << 32);
         assert!(build_tx_ack_payload(&req, &parsed_high_bit).is_err());
 
         let huge_alloc_req = ParsedTxRequest {
             request_type: REQ_TXEXTRADATA,
-            tx_hash: Some(hash_be.to_vec()),
+            tx_hash: Some(&hash_be),
             extra_data_offset: 0,
             extra_data_len: 100 * 1024 * 1024,
             ..ParsedTxRequest::default()
