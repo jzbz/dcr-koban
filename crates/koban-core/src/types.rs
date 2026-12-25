@@ -515,11 +515,16 @@ impl StakingRewardSeries {
     pub fn from_events(events: &[(i64, i64)], now_secs: i64) -> Self {
         const SECS_PER_DAY: i64 = 86_400;
         let now = now_secs.max(1_000_000);
-        let min_positive_ts = events
+        let mut positive: Vec<(i64, i64)> = events
             .iter()
-            .filter(|(ts, atoms)| *ts > 0 && *atoms > 0)
+            .filter_map(|&(ts, atoms)| (atoms > 0).then_some((ts.min(now), atoms)))
+            .collect();
+        positive.sort_unstable_by_key(|(ts, _)| *ts);
+
+        let min_positive_ts = positive
+            .iter()
+            .find(|(ts, _)| *ts > 0)
             .map(|(ts, _)| *ts)
-            .min()
             .unwrap_or(now - 30 * SECS_PER_DAY);
         let all_start = (min_positive_ts.saturating_sub(SECS_PER_DAY)).min(now - 7 * SECS_PER_DAY);
         let starts = [
@@ -532,31 +537,16 @@ impl StakingRewardSeries {
         let ranges = std::array::from_fn(|idx| {
             let start_ts = starts[idx];
             let is_all = idx == 3;
-            let mut filtered: Vec<(i64, i64)> = events
-                .iter()
-                .filter_map(|&(ts, atoms)| {
-                    if atoms <= 0 {
-                        return None;
-                    }
-                    if is_all {
-                        let clamped = if ts <= start_ts {
-                            start_ts + 1
-                        } else {
-                            ts.min(now)
-                        };
-                        Some((clamped, atoms))
-                    } else if ts >= start_ts {
-                        Some((ts.min(now), atoms))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            filtered.sort_unstable_by_key(|(ts, _)| *ts);
+            let slice = if is_all {
+                positive.as_slice()
+            } else {
+                let first_in_window = positive.partition_point(|(ts, _)| *ts < start_ts);
+                &positive[first_in_window..]
+            };
 
             let span = (now - start_ts).max(1);
             let include_year = idx >= 2;
-            let earned_atoms = filtered
+            let earned_atoms = slice
                 .iter()
                 .map(|(_, a)| *a)
                 .fold(0i64, i64::saturating_add);
@@ -603,8 +593,16 @@ impl StakingRewardSeries {
                 let cum = if step == 12 {
                     earned_atoms
                 } else {
-                    while cursor < filtered.len() && filtered[cursor].0 <= cutoff {
-                        running_cum = running_cum.saturating_add(filtered[cursor].1);
+                    while cursor < slice.len() {
+                        let ev_ts = if is_all && slice[cursor].0 <= start_ts {
+                            start_ts + 1
+                        } else {
+                            slice[cursor].0
+                        };
+                        if ev_ts > cutoff {
+                            break;
+                        }
+                        running_cum = running_cum.saturating_add(slice[cursor].1);
                         cursor += 1;
                     }
                     running_cum
@@ -708,12 +706,16 @@ pub struct StakingConfig {
 pub enum ProposalStatus {
     /// Currently open for stakeholder ticket voting.
     VotingActive,
+    /// Voting window finished, awaiting final tally state.
+    Finished,
     /// Approved by stakeholders.
     Approved,
     /// Rejected by stakeholders.
     Rejected,
     /// Open for public discussion prior to vote start.
     PreVote,
+    /// Unrecognized or ineligible proposal status.
+    Unknown,
 }
 
 /// User vote choice on a proposal, agenda, or treasury spend.
@@ -774,7 +776,9 @@ pub struct ConsensusAgenda {
 /// On-chain decentralized treasury spend (`tspend`) item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreasurySpend {
-    /// Truncated `tspend` transaction hash.
+    /// Full 64-character `tspend` transaction hash (stable immutable identifier).
+    pub full_hash: String,
+    /// Truncated `tspend` transaction hash for compact display.
     pub hash: String,
     /// Human-readable label.
     pub label: String,
@@ -981,15 +985,23 @@ pub struct ParsedPaymentUri {
     pub memo: Option<String>,
 }
 
-fn percent_decode_uri_value(raw: &str) -> String {
+/// Maximum query-value length decoded from a single `decred:` URI parameter.
+const MAX_URI_PARAM_BYTES: usize = 2048;
+
+fn percent_decode_uri_value(raw: &str) -> Option<String> {
+    if raw.len() > MAX_URI_PARAM_BYTES {
+        return None;
+    }
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
             out.push((hi << 4) | lo);
             i += 3;
             continue;
@@ -997,7 +1009,7 @@ fn percent_decode_uri_value(raw: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -1012,13 +1024,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 /// Encodes a byte slice as lowercase hexadecimal.
 #[must_use]
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[usize::from(b >> 4)] as char);
-        out.push(HEX[usize::from(b & 0x0f)] as char);
-    }
-    out
+    koban_services::dcrtime::encode_hex_lower(bytes)
 }
 
 /// Parses either a plain Decred address (`Ds...`, `Ts...`) or a BIP-21-style
@@ -1049,21 +1055,30 @@ pub fn parse_decred_uri(raw: &str) -> ParsedPaymentUri {
     let mut op_return_hex = None;
     let mut memo = None;
     if let Some(q) = query_part {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                let decoded = percent_decode_uri_value(v);
-                let val = decoded.trim();
-                if val.is_empty() {
-                    continue;
-                }
-                if k.eq_ignore_ascii_case("amount") {
-                    amount = Some(val.to_string());
-                } else if k.eq_ignore_ascii_case("op_return") || k.eq_ignore_ascii_case("opreturn")
-                {
-                    op_return_hex = Some(val.to_string());
-                } else if k.eq_ignore_ascii_case("memo") {
-                    memo = Some(val.to_string());
-                }
+        for pair in q.split('&').take(32) {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            let is_amount = k.eq_ignore_ascii_case("amount");
+            let is_op_return =
+                k.eq_ignore_ascii_case("op_return") || k.eq_ignore_ascii_case("opreturn");
+            let is_memo = k.eq_ignore_ascii_case("memo");
+            if !(is_amount || is_op_return || is_memo) {
+                continue;
+            }
+            let Some(decoded) = percent_decode_uri_value(v) else {
+                continue;
+            };
+            let val = decoded.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if is_amount {
+                amount = Some(val.to_string());
+            } else if is_op_return {
+                op_return_hex = Some(val.to_string());
+            } else if is_memo {
+                memo = Some(val.to_string());
             }
         }
     }
@@ -1404,10 +1419,20 @@ pub fn format_transactions_csv(transactions: &[TxRecord]) -> String {
 }
 
 fn csv_escape(field: &str) -> String {
-    if field.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
+    // Neutralize spreadsheet formula injection (CWE-1236) on untrusted text cells.
+    let needs_formula_guard = field
+        .as_bytes()
+        .first()
+        .is_some_and(|&b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'));
+    let guarded = if needs_formula_guard {
+        format!("'{field}")
     } else {
         field.to_string()
+    };
+    if guarded.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
     }
 }
 
@@ -1697,17 +1722,11 @@ fn parse_utc_label_to_iso8601(label: &str) -> Option<String> {
     Some(format!("{}T{}:00Z", &core[0..10], &core[11..16]))
 }
 
-fn resolve_timestamp_export_times(
+fn resolve_timestamp_export_times_with_proof(
     rec: &TimestampRecord,
+    proof_val: Option<&serde_json::Value>,
 ) -> (Option<i64>, Option<String>, Option<i64>, Option<String>) {
-    let proof_val = if rec.proof_json.trim().is_empty() {
-        None
-    } else {
-        serde_json::from_str::<serde_json::Value>(&rec.proof_json).ok()
-    };
-    let proof_digest = proof_val
-        .as_ref()
-        .and_then(|v| v.get("digests").and_then(|d| d.get(0)).or(Some(v)));
+    let proof_digest = proof_val.and_then(|v| v.get("digests").and_then(|d| d.get(0)).or(Some(v)));
     let proof_server_unix = proof_digest
         .and_then(|v| v.get("servertimestamp"))
         .and_then(serde_json::Value::as_i64)
@@ -1737,6 +1756,19 @@ fn resolve_timestamp_export_times(
         .or_else(|| parse_utc_label_to_iso8601(&rec.chain_timestamp_label));
 
     (server_unix, server_iso, chain_unix, chain_iso)
+}
+
+fn resolve_timestamp_export_times(
+    rec: &TimestampRecord,
+) -> (Option<i64>, Option<String>, Option<i64>, Option<String>) {
+    let proof_val = if (rec.server_timestamp_unix > 0 && rec.chain_timestamp_unix > 0)
+        || rec.proof_json.trim().is_empty()
+    {
+        None
+    } else {
+        serde_json::from_str::<serde_json::Value>(&rec.proof_json).ok()
+    };
+    resolve_timestamp_export_times_with_proof(rec, proof_val.as_ref())
 }
 
 /// Formats tracked `dcrtime` timestamps into an RFC-4180 CSV table with
@@ -1805,13 +1837,13 @@ pub fn format_timestamps_json(
     let timestamps = records
         .iter()
         .map(|rec| {
-            let (server_unix, server_iso, chain_unix, chain_iso) =
-                resolve_timestamp_export_times(rec);
             let proof = if rec.proof_json.trim().is_empty() {
                 None
             } else {
                 serde_json::from_str::<serde_json::Value>(&rec.proof_json).ok()
             };
+            let (server_unix, server_iso, chain_unix, chain_iso) =
+                resolve_timestamp_export_times_with_proof(rec, proof.as_ref());
             TimestampExportEntry {
                 label: rec.label.clone(),
                 digest: rec.digest.clone(),
@@ -1861,14 +1893,9 @@ pub fn format_byte_size(bytes: u64) -> String {
     }
 }
 
-/// Formats a positive UNIX timestamp (seconds) as a UTC ISO-8601 calendar date
-/// (`YYYY-MM-DD`) using Howard Hinnant's civil-from-days algorithm, or `"—"` when `<= 0`.
-#[must_use]
-pub fn format_utc_iso_date(unix_secs: i64) -> String {
-    if unix_secs <= 0 {
-        return "—".to_string();
-    }
-    let days = unix_secs.div_euclid(86_400);
+/// Converts UTC Unix day count (`unix_secs.div_euclid(86_400)`) to `(year, month, day)`
+/// using Howard Hinnant's civil-from-days integer algorithm.
+const fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -1881,6 +1908,17 @@ pub fn format_utc_iso_date(unix_secs: i64) -> String {
     if month <= 2 {
         year += 1;
     }
+    (year, month, day)
+}
+
+/// Formats a positive UNIX timestamp (seconds) as a UTC ISO-8601 calendar date
+/// (`YYYY-MM-DD`) using Howard Hinnant's civil-from-days algorithm, or `"—"` when `<= 0`.
+#[must_use]
+pub fn format_utc_iso_date(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "—".to_string();
+    }
+    let (year, month, day) = civil_from_days(unix_secs.div_euclid(86_400));
     format!("{year:04}-{month:02}-{day:02}")
 }
 
@@ -1891,23 +1929,10 @@ pub fn format_utc_timestamp(unix_secs: i64) -> String {
     if unix_secs <= 0 {
         return "—".to_string();
     }
-    let days = unix_secs.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(unix_secs.div_euclid(86_400));
     let secs_of_day = unix_secs.rem_euclid(86_400);
     let hour = secs_of_day / 3600;
     let minute = (secs_of_day % 3600) / 60;
-
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    if month <= 2 {
-        year += 1;
-    }
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
@@ -1919,24 +1944,11 @@ pub fn format_utc_iso8601(unix_secs: i64) -> String {
     if unix_secs <= 0 {
         return String::new();
     }
-    let days = unix_secs.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(unix_secs.div_euclid(86_400));
     let secs_of_day = unix_secs.rem_euclid(86_400);
     let hour = secs_of_day / 3600;
     let minute = (secs_of_day % 3600) / 60;
     let second = secs_of_day % 60;
-
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    if month <= 2 {
-        year += 1;
-    }
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
@@ -1950,19 +1962,7 @@ pub fn format_short_utc_date(unix_secs: i64, include_year: bool) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let days = unix_secs.div_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    if month <= 2 {
-        year += 1;
-    }
+    let (year, month, day) = civil_from_days(unix_secs.div_euclid(86_400));
     let mon = MONTHS[(month as usize).saturating_sub(1).min(11)];
     if include_year {
         format!("{mon} {day}, {year:04}")
@@ -2592,5 +2592,12 @@ mod tests {
         assert_eq!(format_utc_iso_date(1_797_897_600), "2026-12-22");
         assert_eq!(format_utc_iso_date(1_454_889_600), "2016-02-08");
         assert_eq!(format_utc_iso_date(0), "—");
+
+        // CSV formula neutralization (CWE-1236) and strict UTF-8 URI percent-decoding.
+        assert_eq!(csv_escape("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(csv_escape("+1+1,2"), "\"'+1+1,2\"");
+        assert_eq!(csv_escape("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(percent_decode_uri_value("%FF"), None);
+        assert_eq!(percent_decode_uri_value("%2"), None);
     }
 }

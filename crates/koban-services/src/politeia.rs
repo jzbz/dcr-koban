@@ -6,7 +6,7 @@
 //! fetching governance proposals, vote summaries, eligible ticket lists, and
 //! submitting signed ticket ballots (`castballot`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -29,12 +29,16 @@ const POLITEIA_BATCH_SIZE: usize = 5;
 pub enum PoliteiaVoteStatus {
     /// Open for stakeholder ticket voting (`VoteStatusStarted = 3`).
     VotingActive,
+    /// Voting window finished (`VoteStatusFinished = 4`), awaiting tally finalization.
+    Finished,
     /// Approved by stakeholders (`VoteStatusApproved = 5`).
     Approved,
     /// Rejected by stakeholders (`VoteStatusRejected = 6`).
     Rejected,
     /// Public discussion / authorized pre-vote (`1` or `2`).
     PreVote,
+    /// Unrecognized or ineligible server status code (`0`, `7`, or future values).
+    Unknown,
 }
 
 /// Proposal record combined with its live ticket-vote summary.
@@ -174,8 +178,7 @@ impl PoliteiaClient {
             return Ok(Vec::new());
         }
 
-        let mut all_records: BTreeMap<String, RecordEntry> = BTreeMap::new();
-        let mut all_summaries: BTreeMap<String, VoteSummaryEntry> = BTreeMap::new();
+        let mut proposals = Vec::with_capacity(tokens.len());
 
         for chunk in tokens.chunks(POLITEIA_BATCH_SIZE) {
             let rec_req = RecordsRequest {
@@ -199,7 +202,6 @@ impl PoliteiaClient {
             )?;
             let rec_reply: RecordsReply = serde_json::from_slice(&rec_bytes)
                 .map_err(|err| format!("failed to parse Politeia records: {err}"))?;
-            all_records.extend(rec_reply.records);
 
             let sum_req = SummariesRequest {
                 tokens: chunk.to_vec(),
@@ -213,16 +215,17 @@ impl PoliteiaClient {
             )?;
             let sum_reply: SummariesReply = serde_json::from_slice(&sum_bytes)
                 .map_err(|err| format!("failed to parse Politeia vote summaries: {err}"))?;
-            all_summaries.extend(sum_reply.summaries);
+
+            proposals.extend(assemble_proposals(
+                chunk,
+                &rec_reply.records,
+                &sum_reply.summaries,
+                inv.bestblock,
+                self.block_secs,
+            ));
         }
 
-        Ok(assemble_proposals(
-            &tokens,
-            &all_records,
-            &all_summaries,
-            inv.bestblock,
-            self.block_secs,
-        ))
+        Ok(proposals)
     }
 
     /// Fetches eligible ticket hashes and vote option bits for `token` over
@@ -262,12 +265,13 @@ impl PoliteiaClient {
         }
         let body = serde_json::to_vec(&CastBallotRequest { votes })
             .map_err(|err| format!("failed to encode castballot request: {err}"))?;
-        let resp_bytes = self.http.post_json(
+        let resp_bytes = self.http.post_json_non_idempotent(
             &format!("{}/ticketvote/v1/castballot", self.api_base),
             &body,
             dial,
         )?;
-        parse_cast_ballot_reply(&resp_bytes)
+        let submitted: BTreeSet<&str> = votes.iter().map(|v| v.ticket.as_str()).collect();
+        parse_cast_ballot_reply_checked(&resp_bytes, Some(&submitted))
     }
 }
 
@@ -466,6 +470,8 @@ struct CastVoteReceipt {
     #[serde(default)]
     ticket: String,
     #[serde(default)]
+    receipt: String,
+    #[serde(default)]
     errorcode: Option<i32>,
     #[serde(default)]
     errorcontext: String,
@@ -525,8 +531,7 @@ fn assemble_proposals(
                     budget = format_usd_cents(meta.amount);
                 }
             } else if file.name == "index.md"
-                && let Ok(raw) = B64.decode(file.payload.as_bytes())
-                && let Ok(md) = String::from_utf8(raw)
+                && let Some(md) = decode_markdown_prefix(&file.payload)
             {
                 let excerpt = extract_summary_excerpt(&md);
                 if !excerpt.is_empty() {
@@ -551,10 +556,12 @@ fn assemble_proposals(
         };
 
         let status = match sum.map(|s| s.status).unwrap_or(1) {
+            1 | 2 => PoliteiaVoteStatus::PreVote,
             3 => PoliteiaVoteStatus::VotingActive,
+            4 => PoliteiaVoteStatus::Finished,
             5 => PoliteiaVoteStatus::Approved,
             6 => PoliteiaVoteStatus::Rejected,
-            _ => PoliteiaVoteStatus::PreVote,
+            _ => PoliteiaVoteStatus::Unknown,
         };
 
         let mut yes_votes = 0u64;
@@ -562,18 +569,26 @@ fn assemble_proposals(
         let mut yes_bit = 2u64;
         let mut no_bit = 1u64;
         if let Some(s) = sum {
+            let mut candidate_yes = None;
+            let mut candidate_no = None;
             for r in &s.results {
                 if r.id.eq_ignore_ascii_case("yes") {
                     yes_votes = r.votes;
-                    if r.votebit != 0 {
-                        yes_bit = r.votebit;
+                    if r.votebit.is_power_of_two() {
+                        candidate_yes = Some(r.votebit);
                     }
                 } else if r.id.eq_ignore_ascii_case("no") {
                     no_votes = r.votes;
-                    if r.votebit != 0 {
-                        no_bit = r.votebit;
+                    if r.votebit.is_power_of_two() {
+                        candidate_no = Some(r.votebit);
                     }
                 }
+            }
+            if let (Some(y), Some(n)) = (candidate_yes, candidate_no)
+                && y != n
+            {
+                yes_bit = y;
+                no_bit = n;
             }
         }
 
@@ -586,9 +601,11 @@ fn assemble_proposals(
                 let end = sum.map(|s| s.endblockheight).unwrap_or(0);
                 format_blocks_remaining(end.saturating_sub(best), block_secs)
             }
+            PoliteiaVoteStatus::Finished => "Finished".to_string(),
             PoliteiaVoteStatus::Approved => "Approved".to_string(),
             PoliteiaVoteStatus::Rejected => "Rejected".to_string(),
             PoliteiaVoteStatus::PreVote => "Pre-Vote".to_string(),
+            PoliteiaVoteStatus::Unknown => "Unknown".to_string(),
         };
 
         proposals.push(PoliteiaProposal {
@@ -604,11 +621,11 @@ fn assemble_proposals(
             eligible_tickets: sum.map(|s| s.eligibletickets).unwrap_or(0),
             quorum_percentage: sum
                 .map(|s| s.quorumpercentage)
-                .filter(|&q| q > 0)
+                .filter(|&q| q > 0 && q <= 100)
                 .unwrap_or(20),
             pass_percentage: sum
                 .map(|s| s.passpercentage)
-                .filter(|&p| p > 0)
+                .filter(|&p| p > 0 && p <= 100)
                 .unwrap_or(60),
             yes_bit,
             no_bit,
@@ -617,21 +634,59 @@ fn assemble_proposals(
     proposals
 }
 
+/// Validates that Politeia `yes` and `no` vote option bits are distinct single-bit powers of two.
+///
+/// # Errors
+/// Returns an error if either bit is zero, not a power of two, or equal to the other.
+pub fn validate_vote_bits(yes_bit: u64, no_bit: u64) -> Result<(), String> {
+    if !yes_bit.is_power_of_two() || !no_bit.is_power_of_two() || yes_bit == no_bit {
+        return Err(format!(
+            "Politeia returned invalid vote option bits (yes={yes_bit}, no={no_bit})"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_vote_details_json(token: &str, bytes: &[u8]) -> Result<PoliteiaVoteDetails, String> {
     let reply: DetailsReply = serde_json::from_slice(bytes)
         .map_err(|err| format!("failed to parse Politeia vote details: {err}"))?;
     let Some(vote) = reply.vote else {
         return Err(format!("Politeia returned no vote details for {token}"));
     };
-    let mut yes_bit = 2u64;
-    let mut no_bit = 1u64;
+    let mut yes_bit: Option<u64> = None;
+    let mut no_bit: Option<u64> = None;
     for opt in &vote.params.options {
-        if opt.id.eq_ignore_ascii_case("yes") && opt.bit != 0 {
-            yes_bit = opt.bit;
-        } else if opt.id.eq_ignore_ascii_case("no") && opt.bit != 0 {
-            no_bit = opt.bit;
+        if opt.id.eq_ignore_ascii_case("yes") {
+            if !opt.bit.is_power_of_two() {
+                return Err(format!(
+                    "Politeia returned non-power-of-two yes vote bit ({})",
+                    opt.bit
+                ));
+            }
+            if let Some(prev) = yes_bit
+                && prev != opt.bit
+            {
+                return Err("Politeia returned conflicting duplicate yes vote options".to_string());
+            }
+            yes_bit = Some(opt.bit);
+        } else if opt.id.eq_ignore_ascii_case("no") {
+            if !opt.bit.is_power_of_two() {
+                return Err(format!(
+                    "Politeia returned non-power-of-two no vote bit ({})",
+                    opt.bit
+                ));
+            }
+            if let Some(prev) = no_bit
+                && prev != opt.bit
+            {
+                return Err("Politeia returned conflicting duplicate no vote options".to_string());
+            }
+            no_bit = Some(opt.bit);
         }
     }
+    let yes_bit = yes_bit.unwrap_or(2);
+    let no_bit = no_bit.unwrap_or(1);
+    validate_vote_bits(yes_bit, no_bit)?;
     Ok(PoliteiaVoteDetails {
         token: token.to_string(),
         eligible_tickets: vote.eligibletickets,
@@ -640,13 +695,47 @@ fn parse_vote_details_json(token: &str, bytes: &[u8]) -> Result<PoliteiaVoteDeta
     })
 }
 
+#[cfg(test)]
 fn parse_cast_ballot_reply(bytes: &[u8]) -> Result<CastBallotOutcome, String> {
+    parse_cast_ballot_reply_checked(bytes, None)
+}
+
+fn parse_cast_ballot_reply_checked(
+    bytes: &[u8],
+    submitted_tickets: Option<&BTreeSet<&str>>,
+) -> Result<CastBallotOutcome, String> {
     let reply: CastBallotReply = serde_json::from_slice(bytes)
         .map_err(|err| format!("failed to parse Politeia castballot reply: {err}"))?;
     let mut out = CastBallotOutcome::default();
+    let mut seen_tickets = BTreeSet::new();
     for receipt in reply.receipts {
+        let ticket = receipt.ticket.trim();
+        if ticket.is_empty() {
+            out.errors
+                .push("Politeia returned a ballot receipt with an empty ticket hash".to_string());
+            continue;
+        }
+        if let Some(submitted) = submitted_tickets
+            && !submitted.contains(ticket)
+        {
+            out.errors.push(format!(
+                "{ticket}: unexpected ballot receipt for unsubmitted ticket"
+            ));
+            continue;
+        }
+        if !seen_tickets.insert(ticket.to_string()) {
+            continue;
+        }
         match receipt.errorcode {
-            None | Some(0) => out.accepted += 1,
+            None | Some(0) => {
+                if receipt.receipt.trim().is_empty() {
+                    out.errors.push(format!(
+                        "{ticket}: server returned accepted status without receipt signature"
+                    ));
+                } else {
+                    out.accepted += 1;
+                }
+            }
             Some(9) => out.already_voted += 1,
             Some(code) => {
                 let ctx = if receipt.errorcontext.is_empty() {
@@ -654,7 +743,7 @@ fn parse_cast_ballot_reply(bytes: &[u8]) -> Result<CastBallotOutcome, String> {
                 } else {
                     receipt.errorcontext
                 };
-                out.errors.push(format!("{}: {ctx}", receipt.ticket));
+                out.errors.push(format!("{ticket}: {ctx}"));
             }
         }
     }
@@ -689,15 +778,59 @@ fn format_blocks_remaining(blocks: u32, block_secs: u64) -> String {
     }
 }
 
+/// Maximum Base64 prefix of `index.md` decoded when extracting a 420-char summary
+/// excerpt (16 KiB Base64 -> ~12 KiB UTF-8, multiple of 4 for clean Base64 framing).
+const MAX_MARKDOWN_B64_PREFIX: usize = 16 * 1024;
+
+fn decode_markdown_prefix(b64_payload: &str) -> Option<String> {
+    let raw_bytes = b64_payload.as_bytes();
+    let truncated = raw_bytes.len() > MAX_MARKDOWN_B64_PREFIX;
+    let slice = if truncated {
+        &raw_bytes[..(MAX_MARKDOWN_B64_PREFIX & !3)]
+    } else {
+        raw_bytes
+    };
+    let decoded = B64.decode(slice).ok()?;
+    match String::from_utf8(decoded) {
+        Ok(s) => Some(s),
+        Err(err) if truncated => {
+            let valid_up_to = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(valid_up_to);
+            String::from_utf8(bytes).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+fn strip_markdown_emphasis_into(src: &str, out: &mut String) {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut start = 0;
+    while i + 1 < bytes.len() {
+        if (bytes[i] == b'*' && bytes[i + 1] == b'*') || (bytes[i] == b'_' && bytes[i + 1] == b'_')
+        {
+            out.push_str(&src[start..i]);
+            i += 2;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&src[start..]);
+}
+
 fn extract_summary_excerpt(markdown: &str) -> String {
-    let mut paragraphs: Vec<String> = Vec::new();
+    let mut paragraphs: Vec<String> = Vec::with_capacity(2);
     let mut current = String::new();
+    let mut total_chars = 0usize;
     for raw_line in markdown.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             if !current.is_empty() {
+                total_chars += current.chars().count();
                 paragraphs.push(std::mem::take(&mut current));
-                if paragraphs.len() >= 2 {
+                if paragraphs.len() >= 2 || total_chars >= 420 {
                     break;
                 }
             }
@@ -710,25 +843,26 @@ fn extract_summary_excerpt(markdown: &str) -> String {
         {
             continue;
         }
-        let cleaned = line
-            .trim_start_matches(['-', '*', '>'])
-            .trim()
-            .replace("**", "")
-            .replace("__", "");
-        if !cleaned.is_empty() {
+        let trimmed = line.trim_start_matches(['-', '*', '>']).trim();
+        if !trimmed.is_empty() {
+            let before_len = current.len();
             if !current.is_empty() {
                 current.push(' ');
             }
-            current.push_str(&cleaned);
+            strip_markdown_emphasis_into(trimmed, &mut current);
+            if current.len() == before_len + usize::from(before_len > 0) {
+                current.truncate(before_len);
+            }
         }
     }
     if !current.is_empty() && paragraphs.len() < 2 {
         paragraphs.push(current);
     }
     let joined = paragraphs.join("\n\n");
-    if joined.chars().count() > 420 {
-        let clipped: String = joined.chars().take(417).collect();
-        format!("{}...", clipped.trim_end())
+    if let Some((byte_idx, _)) = joined.char_indices().nth(417)
+        && joined.char_indices().nth(420).is_some()
+    {
+        format!("{}...", joined[..byte_idx].trim_end())
     } else {
         joined
     }
@@ -810,14 +944,37 @@ mod tests {
         let json = br#"{
             "receipts": [
                 {"ticket": "aa", "receipt": "deadbeef"},
+                {"ticket": "aa", "receipt": "deadbeef"},
                 {"ticket": "bb", "errorcode": 9, "errorcontext": "already voted"},
-                {"ticket": "cc", "errorcode": 8, "errorcontext": "not eligible"}
+                {"ticket": "cc", "errorcode": 8, "errorcontext": "not eligible"},
+                {"ticket": "dd"}
             ]
         }"#;
         let out = parse_cast_ballot_reply(json).expect("parse castballot reply");
-        assert_eq!(out.accepted, 1);
+        assert_eq!(
+            out.accepted, 1,
+            "duplicate ticket receipt must not double-count"
+        );
         assert_eq!(out.already_voted, 1);
-        assert_eq!(out.errors.len(), 1);
+        assert_eq!(
+            out.errors.len(),
+            2,
+            "missing receipt signature on accepted vote must be reported as an error"
+        );
+    }
+
+    #[test]
+    fn parse_vote_details_rejects_non_power_of_two_or_equal_bits() {
+        let bad_equal = br#"{"vote":{"params":{"options":[{"id":"yes","bit":2},{"id":"no","bit":2}]},"eligibletickets":[]}}"#;
+        assert!(parse_vote_details_json("tok", bad_equal).is_err());
+
+        let bad_multi_bit = br#"{"vote":{"params":{"options":[{"id":"yes","bit":3},{"id":"no","bit":1}]},"eligibletickets":[]}}"#;
+        assert!(parse_vote_details_json("tok", bad_multi_bit).is_err());
+
+        let good = br#"{"vote":{"params":{"options":[{"id":"yes","bit":2},{"id":"no","bit":1}]},"eligibletickets":["aa"]}}"#;
+        let parsed = parse_vote_details_json("tok", good).unwrap();
+        assert_eq!(parsed.yes_bit, 2);
+        assert_eq!(parsed.no_bit, 1);
     }
 
     #[test]

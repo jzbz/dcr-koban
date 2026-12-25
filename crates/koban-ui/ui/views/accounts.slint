@@ -96,7 +96,9 @@ export component AccountsView inherits ScrollView {
                             KobanPill { label: "#" + acct.index; tone: 0; }
                         }
                         Text {
-                            text: "Extended Public Key: " + acct.xpub-preview;
+                            text: acct.xpub-full != ""
+                                ? ("Extended Public Key: " + acct.xpub-preview)
+                                : ("Derivation Indices: " + acct.xpub-preview);
                             color: Theme.text-muted;
                             font-family: Theme.font-mono;
                             font-size: 11px;
@@ -123,7 +125,7 @@ export component AccountsView inherits ScrollView {
                             }
                         }
 
-                        if acct.index > 0 : KobanButton {
+                        if acct.index > 0 && acct.role-code == 2 : KobanButton {
                             label: "Rename";
                             variant: 2;
                             compact: true;
@@ -142,6 +144,7 @@ export component AccountsView inherits ScrollView {
                             label: "Copy xpub";
                             variant: 1;
                             compact: true;
+                            enabled: acct.xpub-full != "";
                             y: 6px;
                             clicked => { root.copy-xpub(acct.name, acct.xpub-full); }
                         }

@@ -4,10 +4,120 @@
 
 //! Persistent application-level preferences stored in `<data-dir>/settings.toml`.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
+use koban_services::dcrtime::encode_hex_lower;
+use purse_seed::walletseed::{RECOMMENDED_SEED_LEN, generate_random_seed};
+use zeroize::Zeroizing;
+
 use crate::types::{BlockExplorer, SyncBackendMode, ThemeMode, TorMode};
+
+/// Atomically writes `data` to `path` via an unpredictable `create_new` temp file
+/// (`0o600` on Unix) followed by `sync_all()` and `rename()`, rejecting symlinked targets.
+///
+/// # Errors
+/// Returns an error if the parent directory cannot be secured, the target is a
+/// symlink, or atomic creation/sync/rename fails.
+pub fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    atomic_write_private(path, data)
+}
+
+/// Generates a 64-character lowercase hexadecimal CSPRNG token (256 bits of
+/// OS entropy) wrapped in [`Zeroizing`].
+///
+/// # Errors
+/// Returns an error if the OS cryptographic RNG is unavailable.
+pub fn random_token_hex_64() -> Result<Zeroizing<String>, String> {
+    let raw = generate_random_seed(RECOMMENDED_SEED_LEN)
+        .map_err(|err| format!("OS RNG unavailable: {err}"))?;
+    let hex = Zeroizing::new(encode_hex_lower(raw.as_bytes()));
+    drop(raw);
+    Ok(hex)
+}
+
+/// Ensures `dir` exists as a non-symlink directory with owner-only (`0o700`) permissions on Unix.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to use symlinked directory {}",
+                dir.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "Path exists and is not a directory: {}",
+                dir.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(dir)
+            .map_err(|err| format!("Failed to create directory {}: {err}", dir.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|err| format!("Failed to inspect directory {}: {err}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Refusing to tighten non-directory or symlink {}",
+                dir.display()
+            ));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|err| format!("Failed to tighten directory {}: {err}", dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Atomically writes `data` to `path` via an unpredictable `create_new` temp file
+/// (`0o600` on Unix) followed by `sync_all()` and `rename()`, rejecting symlinked targets.
+pub(crate) fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Target path has no parent directory: {}", path.display()))?;
+    ensure_private_dir(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("Refusing to overwrite symlink {}", path.display()));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("koban-file");
+    let nonce = generate_random_seed(RECOMMENDED_SEED_LEN)
+        .map(|s| encode_hex_lower(&s.as_bytes()[..8]))
+        .unwrap_or_else(|_| format!("{:x}", std::process::id()));
+    let tmp = parent.join(format!(".{file_name}.{nonce}.tmp"));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|err| format!("Failed to create temp file {}: {err}", tmp.display()))?;
+    if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to write {}: {err}", path.display()));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed to commit {}: {err}", path.display()));
+    }
+    Ok(())
+}
 
 /// Persisted global desktop preferences restored across application restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,32 +171,59 @@ impl AppSettings {
         data_dir.join("settings.toml")
     }
 
-    /// Loads saved preferences from `<data-dir>/settings.toml`, falling back to
-    /// sensible defaults if the file does not yet exist.
+    /// Loads saved preferences from `<data-dir>/settings.toml`, returning
+    /// `(settings, optional_warning)`.
+    ///
+    /// A missing file (`ErrorKind::NotFound`) returns [`Self::default()`] with no
+    /// warning. Any other read error or unrecognized privacy setting fails closed
+    /// (`TorMode::BuiltInArti`, `strict_privacy = true`, `tor_isolation = true`)
+    /// and returns a warning message so the UI never silently dials clearnet.
     #[must_use]
-    pub fn load(data_dir: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(Self::file_path(data_dir)) else {
-            return Self::default();
-        };
-        Self::parse(&raw)
+    pub fn load_checked(data_dir: &Path) -> (Self, Option<String>) {
+        let path = Self::file_path(data_dir);
+        match fs::read_to_string(&path) {
+            Ok(raw) => Self::parse_checked(&raw),
+            Err(err) if err.kind() == ErrorKind::NotFound => (Self::default(), None),
+            Err(err) => (
+                Self {
+                    tor_mode: TorMode::BuiltInArti,
+                    strict_privacy: true,
+                    tor_isolation: true,
+                    ..Self::default()
+                },
+                Some(format!(
+                    "Could not read settings.toml ({err}) — enabled Tor + Strict Privacy fail-closed defaults"
+                )),
+            ),
+        }
     }
 
-    /// Saves preferences atomically to `<data-dir>/settings.toml`.
+    /// Loads saved preferences from `<data-dir>/settings.toml`, failing closed
+    /// on read/parse errors and returning defaults only if the file does not exist.
+    #[must_use]
+    pub fn load(data_dir: &Path) -> Self {
+        Self::load_checked(data_dir).0
+    }
+
+    /// Saves preferences atomically to `<data-dir>/settings.toml` with private
+    /// permissions (`0o700` dir / `0o600` file on Unix) and `sync_all`.
     ///
     /// # Errors
     /// Returns an error if the directory or settings file cannot be written.
     pub fn save(&self, data_dir: &Path) -> Result<(), String> {
-        fs::create_dir_all(data_dir)
-            .map_err(|err| format!("Failed to create settings dir: {err}"))?;
+        ensure_private_dir(data_dir)?;
         let path = Self::file_path(data_dir);
-        let tmp = data_dir.join("settings.toml.tmp");
-        fs::write(&tmp, self.serialize())
-            .map_err(|err| format!("Failed to write settings: {err}"))?;
-        fs::rename(&tmp, &path).map_err(|err| format!("Failed to commit settings: {err}"))
+        atomic_write_private(&path, self.serialize().as_bytes())
     }
 
+    #[cfg(test)]
     fn parse(raw: &str) -> Self {
+        Self::parse_checked(raw).0
+    }
+
+    fn parse_checked(raw: &str) -> (Self, Option<String>) {
         let mut s = Self::default();
+        let mut warnings: Vec<String> = Vec::new();
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -116,9 +253,15 @@ impl AppSettings {
                 }
                 "tor_mode" => {
                     s.tor_mode = match val {
+                        "direct" => TorMode::Direct,
                         "arti" => TorMode::BuiltInArti,
                         "socks5" => TorMode::ExternalSocks5,
-                        _ => TorMode::Direct,
+                        other => {
+                            warnings.push(format!(
+                                "unrecognized tor_mode '{other}' in settings.toml (defaulted to Built-in Tor)"
+                            ));
+                            TorMode::BuiltInArti
+                        }
                     };
                 }
                 "block_explorer" => {
@@ -128,8 +271,26 @@ impl AppSettings {
                     };
                 }
                 "socks5_addr" if !val.is_empty() => s.socks5_addr = val.to_string(),
-                "tor_isolation" => s.tor_isolation = val != "false",
-                "strict_privacy" => s.strict_privacy = val == "true",
+                "tor_isolation" => match val {
+                    "true" => s.tor_isolation = true,
+                    "false" => s.tor_isolation = false,
+                    other => {
+                        warnings.push(format!(
+                            "unrecognized tor_isolation '{other}' (defaulted to enabled)"
+                        ));
+                        s.tor_isolation = true;
+                    }
+                },
+                "strict_privacy" => match val {
+                    "true" => s.strict_privacy = true,
+                    "false" => s.strict_privacy = false,
+                    other => {
+                        warnings.push(format!(
+                            "unrecognized strict_privacy '{other}' (defaulted to enabled)"
+                        ));
+                        s.strict_privacy = true;
+                    }
+                },
                 "external_rpc_addr" if !val.is_empty() => s.external_rpc_addr = val.to_string(),
                 "external_rpc_user" => s.external_rpc_user = val.to_string(),
                 "external_rpc_cert_path" => s.external_rpc_cert_path = val.to_string(),
@@ -137,7 +298,8 @@ impl AppSettings {
                 _ => {}
             }
         }
-        s
+        let warn = (!warnings.is_empty()).then(|| warnings.join("; "));
+        (s, warn)
     }
 
     fn serialize(&self) -> String {
@@ -226,5 +388,11 @@ mod tests {
         let stealth_encoded = stealth.serialize();
         assert!(stealth_encoded.contains("theme=stealth"));
         assert_eq!(AppSettings::parse(&stealth_encoded), stealth);
+
+        // Corrupt privacy values must fail closed instead of silently dialing clearnet.
+        let (corrupt, warn) = AppSettings::parse_checked("tor_mode=Arti\nstrict_privacy=yes\n");
+        assert_eq!(corrupt.tor_mode, TorMode::BuiltInArti);
+        assert!(corrupt.strict_privacy);
+        assert!(warn.is_some());
     }
 }

@@ -54,7 +54,7 @@ export component DcrtimeView inherits ScrollView {
         spacing: 18px;
         alignment: start;
 
-        // Compact Single-Line Service Status & Local-Hash Privacy Strip (#3)
+        // Compact Single-Line Service Status & Local-Hash Privacy Strip
         Rectangle {
             height: 44px;
             border-radius: Theme.radius-md;
@@ -101,6 +101,7 @@ export component DcrtimeView inherits ScrollView {
                     label: "Refresh Pending";
                     variant: 1;
                     compact: true;
+                    enabled: !root.strict-privacy;
                     clicked => { root.refresh-timestamps(); }
                 }
             }
@@ -143,7 +144,11 @@ export component DcrtimeView inherits ScrollView {
                             text <=> root.timestamp-input;
                             placeholder: "File path or 64-char SHA-256 hex digest...";
                             edited(v) => { root.timestamp-input-changed(v); }
-                            accepted(v) => { root.submit-timestamp(v); }
+                            accepted(v) => {
+                                if !root.strict-privacy {
+                                    root.submit-timestamp(v);
+                                }
+                            }
                         }
                         KobanButton {
                             label: "Choose File…";
@@ -225,6 +230,7 @@ export component DcrtimeView inherits ScrollView {
                             label: "Timestamp on Decred";
                             variant: 0;
                             compact: true;
+                            enabled: !root.strict-privacy;
                             clicked => { root.submit-timestamp(root.timestamp-input); }
                         }
                     }
@@ -294,12 +300,12 @@ export component DcrtimeView inherits ScrollView {
                     if root.has-verify-result : Rectangle {
                         border-radius: Theme.radius-md;
                         background: root.verify-result.status-code == 0 ? Theme.accent-mint-soft
-                            : root.verify-result.status-code == 1 ? Theme.accent-amber-soft
+                            : (root.verify-result.status-code == 1 || root.verify-result.status-code == 4) ? Theme.accent-amber-soft
                             : root.verify-result.status-code == 3 ? Theme.accent-danger-soft
                             : Theme.bg-elevated;
                         border-width: 1px;
                         border-color: root.verify-result.status-code == 0 ? Theme.border-mint
-                            : root.verify-result.status-code == 1 ? Theme.border-amber
+                            : (root.verify-result.status-code == 1 || root.verify-result.status-code == 4) ? Theme.border-amber
                             : root.verify-result.status-code == 3 ? Theme.border-danger
                             : Theme.border-strong;
 
@@ -319,7 +325,7 @@ export component DcrtimeView inherits ScrollView {
                                         width: parent.width;
                                         height: parent.height;
                                         fill-color: root.verify-result.status-code == 0 ? Theme.accent-mint
-                                            : root.verify-result.status-code == 1 ? Theme.accent-amber
+                                            : (root.verify-result.status-code == 1 || root.verify-result.status-code == 4) ? Theme.accent-amber
                                             : root.verify-result.status-code == 3 ? Theme.accent-danger
                                             : Theme.text-muted;
                                     }
@@ -450,11 +456,18 @@ export component DcrtimeView inherits ScrollView {
                         }
                         KobanPill {
                             label: rec.status-label;
-                            tone: rec.status-code == 0 ? 2 : rec.status-code == 1 ? 1 : rec.status-code == 3 ? 3 : 0;
+                            tone: rec.status-code == 0 ? 2
+                                : (rec.status-code == 1 || rec.status-code == 4) ? 1
+                                : rec.status-code == 3 ? 4
+                                : 0;
                         }
-                        if rec.merkle-verified : KobanPill {
+                        if rec.status-code == 0 && rec.merkle-verified : KobanPill {
                             label: "Merkle Proof Verified · " + rec.leaves-label;
                             tone: 2;
+                        }
+                        if rec.status-code == 4 && rec.merkle-verified : KobanPill {
+                            label: "Merkle Path Consistent (Anchor Unverified) · " + rec.leaves-label;
+                            tone: 1;
                         }
                     }
 
@@ -594,6 +607,12 @@ export component DcrtimeView inherits ScrollView {
 
         // Timestamped Files & Proofs Ledger
         KobanCard {
+            property <float> col-digest: 0.30;
+            property <float> col-server: 0.18;
+            property <float> col-chain: 0.19;
+            property <float> col-merkle: 0.17;
+            property <float> col-status: 0.16;
+
             VerticalLayout {
                 padding: 20px;
                 spacing: 14px;
@@ -777,8 +796,14 @@ export component DcrtimeView inherits ScrollView {
                                 y: 0px;
                                 width: parent.w * 0.17 - 8px;
                                 height: parent.height;
-                                text: item.merkle-verified ? ("Verified · " + item.leaves-label) : "Awaiting batch";
-                                color: item.merkle-verified ? Theme.accent-mint : Theme.text-muted;
+                                text: item.status-code == 0 && item.merkle-verified
+                                    ? ("Verified · " + item.leaves-label)
+                                    : (item.status-code == 4 && item.merkle-verified
+                                        ? ("Anchor unverified · " + item.leaves-label)
+                                        : "Awaiting batch");
+                                color: item.status-code == 0 && item.merkle-verified
+                                    ? Theme.accent-mint
+                                    : (item.status-code == 4 ? Theme.accent-amber : Theme.text-muted);
                                 font-size: 12px;
                                 overflow: elide;
                                 vertical-alignment: center;
@@ -789,13 +814,15 @@ export component DcrtimeView inherits ScrollView {
                                 y: 0px;
                                 width: parent.w * 0.16;
                                 height: parent.height;
-                                clip: true;
 
                                 KobanPill {
                                     x: max(0px, parent.width - self.width);
                                     y: (parent.height - self.height) / 2;
                                     label: item.status-label;
-                                    tone: item.status-code == 0 ? 2 : item.status-code == 1 ? 1 : item.status-code == 3 ? 3 : 0;
+                                    tone: item.status-code == 0 ? 2
+                                        : (item.status-code == 1 || item.status-code == 4) ? 1
+                                        : item.status-code == 3 ? 4
+                                        : 0;
                                 }
                             }
 

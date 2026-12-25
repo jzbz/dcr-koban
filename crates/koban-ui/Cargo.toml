@@ -12,7 +12,7 @@ description = "Slint design system, components, and views for Decred Koban"
 # inside this codegen-only crate; all handwritten Rust crates inherit the
 # workspace's `unsafe_code = "forbid"` lint.
 [lints.rust]
-unsafe_code = "allow"
+unsafe_code = "deny"
 missing_docs = "allow"
 
 [lints.clippy]

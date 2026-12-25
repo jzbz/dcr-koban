@@ -16,7 +16,9 @@ export component TransactionsView inherits ScrollView {
     in property <image> receive-qr;
     in-out property <string> request-amount-input: "";
     in property <string> receive-payment-uri: "";
-    in property <string> spendable-short;
+    in property <bool> has-valid-request-amount: false;
+    in property <string> receive-account-label: "Default Account";
+    in property <bool> watch-only-no-hw: false;
     in property <[AccountRow]> send-accounts;
     in-out property <int> selected-send-account: -1;
     in property <string> send-account-name: "default";
@@ -42,6 +44,8 @@ export component TransactionsView inherits ScrollView {
     callback open-in-explorer(string);
     callback export-csv();
     callback search-changed(string);
+    callback filter-changed(int);
+    callback select-tx(string);
     callback abandon-tx(string);
 
     in-out property <string> recipient-input: "";
@@ -54,6 +58,7 @@ export component TransactionsView inherits ScrollView {
     in-out property <string> search-query: "";
     in-out property <int> active-filter: 0; // 0=All, 1=Sent, 2=Received, 3=Staking, 4=Mixes
     in-out property <int> selected-tx-index: -1;
+    in-out property <string> selected-txid: "";
     property <bool> show-advanced: false;
 
     horizontal-scrollbar-policy: always-off;
@@ -109,8 +114,8 @@ export component TransactionsView inherits ScrollView {
                 alignment: end;
                 KobanPill {
                     y: 4px;
-                    label: auto-mix-active ? "Auto-Routing → Unmixed (StakeShuffle)" : "Routing → Default Account";
-                    tone: auto-mix-active ? 2 : 0;
+                    label: "Routing → " + root.receive-account-label;
+                    tone: root.auto-mix-active ? 2 : 0;
                     show-dot: true;
                 }
             }
@@ -194,6 +199,7 @@ export component TransactionsView inherits ScrollView {
                         KobanButton {
                             label: "Max";
                             variant: 1;
+                            enabled: !root.watch-only-no-hw;
                             clicked => { root.fill-max-send(root.recipient-input, root.op-return-input); }
                         }
                     }
@@ -299,7 +305,7 @@ export component TransactionsView inherits ScrollView {
                         }
 
                         if show-advanced : Text {
-                            text: "Supports decred: payment URIs (auto-parses ?amount=, ?memo=, and ?op_return=), automatic change routing to Unmixed when Privacy is enabled, and pre-sign fee estimation.";
+                            text: "Supports decred: payment URIs (parsed on Review & Send, or auto-filled from OS deep links and Quick Actions), automatic change routing to Unmixed whenever that account exists, and pre-sign fee estimation.";
                             color: Theme.text-muted;
                             font-size: 11px;
                             wrap: word-wrap;
@@ -307,9 +313,17 @@ export component TransactionsView inherits ScrollView {
                     }
                 }
 
+                if root.watch-only-no-hw : Text {
+                    text: "This is a watch-only wallet with no paired hardware signer and cannot create or broadcast outgoing transactions.";
+                    color: Theme.accent-amber;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
                 KobanButton {
                     label: "Review & Send";
                     variant: 0;
+                    enabled: !root.watch-only-no-hw && !root.op-return-is-error;
                     clicked => {
                         root.preview-send(root.recipient-input, root.amount-input, root.op-return-input);
                     }
@@ -384,7 +398,7 @@ export component TransactionsView inherits ScrollView {
                     }
 
                     Text {
-                        text: root.request-amount-input != "" ? "Payment URI QR (Amount Embedded)" : "Standard Decred Address QR";
+                        text: root.has-valid-request-amount ? "Payment URI QR (Amount Embedded)" : "Standard Decred Address QR";
                         color: Theme.text-muted;
                         font-size: 11px;
                         horizontal-alignment: center;
@@ -401,9 +415,7 @@ export component TransactionsView inherits ScrollView {
                         spacing: 3px;
                         Text { text: "Receive DCR"; color: Theme.text-primary; font-size: 17px; font-weight: 700; }
                         Text {
-                            text: auto-mix-active
-                                ? "Fresh deposit address · Incoming DCR enters Unmixed for automatic StakeShuffle mixing."
-                                : "Fresh deposit address · Incoming DCR routes to your Default account.";
+                            text: "Fresh deposit address · Incoming DCR routes to " + root.receive-account-label + ".";
                             color: Theme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -557,7 +569,10 @@ export component TransactionsView inherits ScrollView {
                         label: "Close";
                         variant: 2;
                         compact: true;
-                        clicked => { root.selected-tx-index = -1; }
+                        clicked => {
+                            root.selected-txid = "";
+                            root.selected-tx-index = -1;
+                        }
                     }
                 }
 
@@ -582,7 +597,9 @@ export component TransactionsView inherits ScrollView {
                         Text {
                             text: hide-balances ? "••••  (fee ••••)" : tx.amount-label + "  (fee " + tx.fee-label + ")";
                             color: tx.kind-code == 1 ? Theme.accent-danger
-                                : ((tx.kind-code == 0 || tx.kind-code == 4) ? Theme.accent-mint : Theme.text-primary);
+                                : (tx.kind-code == 0 || tx.kind-code == 4) ? Theme.accent-mint
+                                : tx.kind-code == 3 ? Theme.accent-gold
+                                : Theme.text-primary;
                             font-size: 12px;
                             font-weight: 600;
                             overflow: elide;
@@ -664,6 +681,7 @@ export component TransactionsView inherits ScrollView {
                         compact: true;
                         clicked => {
                             root.abandon-tx(tx.txid);
+                            root.selected-txid = "";
                             root.selected-tx-index = -1;
                         }
                     }
@@ -687,6 +705,7 @@ export component TransactionsView inherits ScrollView {
                         active-index <=> root.active-filter;
                         item-width: 74px;
                         compact: true;
+                        selected(idx) => { root.filter-changed(idx); }
                     }
                 }
 
@@ -706,7 +725,9 @@ export component TransactionsView inherits ScrollView {
                 if transactions.length == 0 : Rectangle {
                     height: 92px;
                     Text {
-                        text: "No matching transactions yet.";
+                        text: root.active-filter == 0 && root.search-query == ""
+                            ? "No transactions recorded yet."
+                            : "No transactions match the current filter.";
                         color: Theme.text-muted;
                         font-size: 13px;
                         horizontal-alignment: center;
@@ -714,22 +735,13 @@ export component TransactionsView inherits ScrollView {
                     }
                 }
 
-                VerticalLayout {
+                if transactions.length > 0 : VerticalLayout {
                     spacing: 0px;
 
                     for tx[idx] in transactions : Rectangle {
-                        property <bool> matches-filter:
-                            active-filter == 0
-                            || (active-filter == 1 && tx.kind-code == 1)
-                            || (active-filter == 2 && tx.kind-code == 0)
-                            || (active-filter == 3 && (tx.kind-code == 2 || tx.kind-code == 3))
-                            || (active-filter == 4 && tx.kind-code == 4);
+                        height: 54px;
 
-                        height: self.matches-filter ? 54px : 0px;
-                        visible: self.matches-filter;
-                        clip: true;
-
-                        if self.matches-filter : Rectangle {
+                        Rectangle {
                             x: 0px;
                             y: 2px;
                             width: parent.width;
@@ -746,7 +758,15 @@ export component TransactionsView inherits ScrollView {
                             tx-ta := TouchArea {
                                 mouse-cursor: pointer;
                                 clicked => {
-                                    root.selected-tx-index = (root.selected-tx-index == idx) ? -1 : idx;
+                                    if root.selected-tx-index == idx {
+                                        root.selected-txid = "";
+                                        root.selected-tx-index = -1;
+                                        root.select-tx("");
+                                    } else {
+                                        root.selected-txid = tx.txid;
+                                        root.selected-tx-index = idx;
+                                        root.select-tx(tx.txid);
+                                    }
                                 }
                             }
 

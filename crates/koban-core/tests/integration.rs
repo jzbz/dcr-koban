@@ -243,7 +243,8 @@ fn settings_persistence_and_external_socks5_dialer_routing() {
         None,
     )
     .expect("create wallet");
-    sess.apply_settings(&reloaded);
+    sess.apply_settings(&reloaded)
+        .expect("apply reloaded settings");
 
     let snap = sess.snapshot();
     assert_eq!(snap.theme, ThemeMode::WashiInk);

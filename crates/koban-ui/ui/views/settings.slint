@@ -8,6 +8,7 @@ import { KobanLogo } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, KobanProgressBar, KobanSegmentedBar } from "../components.slint";
 
 export component SettingsView inherits ScrollView {
+    in property <bool> active: false;
     /// 0 = SPV, 1 = Managed dcroxide, 2 = External RPC
     in-out property <int> sync-mode: 0;
     /// 0 = Direct, 1 = Built-in Tor (Arti), 2 = External SOCKS5
@@ -37,6 +38,18 @@ export component SettingsView inherits ScrollView {
     callback refresh-rate();
     callback request-delete-active-wallet();
     callback copy-text(string, string);
+
+    changed active => {
+        if !self.active {
+            root.external-rpc-pass = "";
+        }
+    }
+
+    changed sync-mode => {
+        if self.sync-mode != 2 {
+            root.external-rpc-pass = "";
+        }
+    }
 
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
@@ -146,6 +159,7 @@ export component SettingsView inherits ScrollView {
                                         root.external-rpc-pass,
                                         root.external-rpc-cert
                                     );
+                                    root.external-rpc-pass = "";
                                 }
                             }
                         }
@@ -185,7 +199,7 @@ export component SettingsView inherits ScrollView {
                                 : "SOCKS5 Proxy");
                         tone: tor-mode == 0 ? 0 : (tor-mode == 1 && arti-bootstrap-pct < 100 ? 1 : 2);
                         show-dot: true;
-                        pulse-dot: tor-mode == 1 && arti-bootstrap-pct < 100;
+                        pulse-dot: root.active && tor-mode == 1 && arti-bootstrap-pct < 100;
                     }
                 }
 
@@ -285,7 +299,7 @@ export component SettingsView inherits ScrollView {
                         horizontal-stretch: 1;
                         spacing: 2px;
                         Text { text: "External Block Explorer"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
-                        Text { text: "Used for transaction links in the detail drawer (disabled automatically in Strict Privacy Mode)."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                        Text { text: "Used for transaction and timestamp anchor links (disabled automatically in Strict Privacy Mode)."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                     }
                     VerticalLayout {
                         alignment: center;
@@ -308,7 +322,7 @@ export component SettingsView inherits ScrollView {
                         horizontal-stretch: 1;
                         spacing: 2px;
                         Text { text: "Strict Privacy Mode"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
-                        Text { text: "Disable optional fiat exchange rates, Politeia sync, and external block explorer links."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                        Text { text: "Disable optional fiat exchange rates, Politeia sync, remote dcrtime timestamping, and external block explorer links."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                     }
                     VerticalLayout {
                         alignment: center;

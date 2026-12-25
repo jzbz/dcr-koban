@@ -158,11 +158,10 @@ export component PulsingDot inherits Rectangle {
     background: transparent;
 
     if pulsing : Rectangle {
-        property <length> halo-d: root.dot-size + 10px * (0.45 + 0.55 * root.breath);
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: self.halo-d;
-        height: self.halo-d;
+        width: root.dot-size + 10px;
+        height: root.dot-size + 10px;
         background: @radial-gradient(circle, root.dot-color 0%, transparent 70%);
         opacity: 0.52 * (1.0 - root.breath * 0.72);
     }
@@ -310,9 +309,9 @@ export component KobanInput inherits Rectangle {
     background: Theme.bg-input;
     border-width: 1px;
     border-color: ti.has-focus ? Theme.accent-gold : Theme.border-strong;
-    drop-shadow-blur: ti.has-focus ? 12px : 0px;
-    drop-shadow-color: Theme.shadow-glow-gold;
-    animate border-color, background, drop-shadow-blur { duration: 180ms; easing: ease-out; }
+    drop-shadow-blur: 12px;
+    drop-shadow-color: ti.has-focus ? Theme.shadow-glow-gold : transparent;
+    animate border-color, drop-shadow-color { duration: 180ms; easing: ease-out; }
 
     Rectangle {
         x: 6px;
@@ -351,10 +350,12 @@ export component KobanInput inherits Rectangle {
                 Menu {
                     MenuItem {
                         title: "Undo";
+                        enabled: !root.password;
                         activated => { ti.undo(); }
                     }
                     MenuItem {
                         title: "Redo";
+                        enabled: !root.password;
                         activated => { ti.redo(); }
                     }
                     MenuSeparator { }

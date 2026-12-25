@@ -58,6 +58,7 @@ component NavRow inherits Rectangle {
         width: 3px;
         height: active ? parent.height - 16px : 6px;
         opacity: active ? 1.0 : 0.0;
+        visible: self.opacity > 0.01;
         border-radius: 2px;
         background: Theme.accent-gold;
         animate height, opacity { duration: 200ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
@@ -214,7 +215,9 @@ export component MainWindow inherits Window {
     in property <string> confirm-send-recipient: "";
     in property <string> confirm-send-amount: "";
     in property <string> confirm-send-fee: "";
+    in property <string> confirm-send-total: "";
     in property <string> confirm-send-account: "";
+    in property <bool> confirm-send-account-is-mixed: false;
     in property <string> confirm-send-op-return: "";
     in property <string> confirm-send-op-return-text: "";
     in-out property <bool> show-ticket-confirm: false;
@@ -239,7 +242,7 @@ export component MainWindow inherits Window {
     in property <[WalletListItem]> available-wallets;
     in property <[HardwareDeviceItem]> hardware-devices;
     in property <string> hardware-device-label: "";
-    in property <string> generated-mnemonic: "";
+    in property <string> sync-backend-label: "SPV";
     in-out property <int> seed-format: 0;
     in property <[SeedWordItem]> seed-col-1;
     in property <[SeedWordItem]> seed-col-2;
@@ -261,13 +264,20 @@ export component MainWindow inherits Window {
     in-out property <int> command-selected-index: 0;
     in property <[CommandItem]> command-items;
 
+    property <bool> any-modal-open: root.show-send-confirm
+        || root.show-ticket-confirm
+        || root.show-unlock-modal
+        || root.show-delete-wallet-modal
+        || root.show-command-palette;
+
     // Header / global wallet state
     in property <string> wallet-name: "Main Wallet";
     in property <bool> wallet-is-demo: false;
-    in property <bool> wallet-locked: false;
+    in property <bool> wallet-locked: true;
+    in property <bool> watch-only-no-hw: false;
     in property <bool> hide-balances: false;
-    in property <string> sync-status-label: "SPV · 8 peers · Synced";
-    in property <int> sync-pct: 100;
+    in property <string> sync-status-label: "Connecting...";
+    in property <int> sync-pct: 0;
     in property <int> peer-count: 0;
     in property <int> mix-tx-count: 0;
     in property <string> toast-message: "";
@@ -276,24 +286,19 @@ export component MainWindow inherits Window {
     in-out property <float> toast-progress: 1.0;
     out property <bool> toast-hovered: toast-hover-ta.has-hover || toast-close-ta.has-hover;
 
-    // Overview & balances (including split-decimal typography fields)
-    in property <string> total-balance: "0.00 DCR";
+    // Overview & balances (split-decimal typography fields)
     in property <string> total-whole: "0";
     in property <string> total-frac: ".0000";
     in property <string> fiat-balance: "$0.00 USD";
-    in property <string> spendable-balance: "0.00 DCR";
     in property <string> spendable-whole: "0";
     in property <string> spendable-frac: ".00";
-    in property <string> spendable-short: "0.00";
     in property <[AccountRow]> send-accounts: [];
     in-out property <int> send-source-account: -1;
     in property <string> send-account-name: "default";
     in property <string> send-account-spendable: "0.0000";
     in property <bool> send-account-is-mixed: false;
-    in property <string> staked-balance: "0.00 DCR";
     in property <string> staked-whole: "0";
     in property <string> staked-frac: ".00";
-    in property <string> mixing-balance: "0.00 DCR";
     in property <string> mixing-whole: "0";
     in property <string> mixing-frac: ".00";
     in property <float> spendable-ratio: 0.0;
@@ -307,10 +312,8 @@ export component MainWindow inherits Window {
     in property <int> privacy-pct: 0;
     in property <image> privacy-gauge-image;
     in property <image> mini-privacy-gauge-image;
-    in property <string> mixed-balance: "0.00 DCR";
     in property <string> mixed-whole: "0";
     in property <string> mixed-frac: ".00";
-    in property <string> unmixed-balance: "0.00 DCR";
     in property <string> unmixed-whole: "0";
     in property <string> unmixed-frac: ".00";
     in property <string> epoch-label: "Epoch #0";
@@ -325,6 +328,7 @@ export component MainWindow inherits Window {
     in property <bool> vsp-connected: false;
     in property <bool> auto-vsp: true;
     in property <string> live-tickets-label: "0";
+    in property <string> eligible-votes-label: "0";
     in property <string> staked-locked-label: "0.00 DCR locked";
     in property <string> ticket-price-label: "—";
     in property <string> next-window-label: "Syncing";
@@ -340,22 +344,27 @@ export component MainWindow inherits Window {
     in property <string> ticket-list-note: "";
 
     // Transactions / Receive
+    in-out property <int> tx-active-filter: 0;
     in-out property <int> selected-tx-index: -1;
+    in-out property <string> selected-txid: "";
     in property <string> receive-address: "";
     in property <image> receive-qr;
     in-out property <string> receive-request-amount: "";
     in property <string> receive-payment-uri: "";
+    in property <bool> has-valid-request-amount: false;
+    in property <string> receive-account-label: "Default Account";
     in property <string> last-signature: "";
 
     // Governance & Settings
     in property <int> open-proposals: 0;
+    in property <int> total-proposals: 0;
     in property <bool> politeia-syncing: false;
     in-out property <int> sync-mode: 0;
     in-out property <int> tor-mode: 0;
     in-out property <int> block-explorer: 0;
     in property <string> explorer-label: "data.dcr.pw";
     in-out property <string> socks5-addr: "127.0.0.1:9050";
-    in property <int> arti-bootstrap-pct: 100;
+    in property <int> arti-bootstrap-pct: 0;
     in-out property <string> external-rpc-addr: "127.0.0.1:9109";
     in-out property <string> external-rpc-user: "";
     in-out property <string> external-rpc-cert: "";
@@ -367,6 +376,8 @@ export component MainWindow inherits Window {
 
     // Models
     in property <[TxRow]> transactions;
+    in property <[TxRow]> recent-txs;
+    in property <[TxRow]> mix-transactions;
     in property <[TicketRow]> tickets;
     in property <[VspRow]> vsps;
     in property <[ProposalRow]> proposals;
@@ -413,12 +424,15 @@ export component MainWindow inherits Window {
     callback fill-max-send(string, string);
     callback op-return-changed(string, int);
     callback confirm-send();
+    callback cancel-send-confirm();
     callback new-receive-address();
     callback copy-address();
     callback copy-text(string, string);
     callback open-in-explorer(string);
     callback export-csv();
     callback search-changed(string);
+    callback tx-filter-changed(int);
+    callback tx-selected(string);
     callback abandon-tx(string);
     callback toggle-auto-staking();
     callback apply-liquid-reserve(string);
@@ -428,6 +442,7 @@ export component MainWindow inherits Window {
     callback step-ticket-confirm-count(int);
     callback set-max-ticket-confirm();
     callback confirm-buy-tickets();
+    callback cancel-ticket-confirm();
     callback sync-vsps();
     callback select-vsp(int);
     callback enable-auto-vsp();
@@ -436,9 +451,9 @@ export component MainWindow inherits Window {
     callback retry-ticket-fee(string);
     callback toggle-auto-mix();
     callback toggle-mix-pause();
-    callback vote-proposal(int, int);
-    callback vote-agenda(int, int);
-    callback vote-tspend(int, int);
+    callback vote-proposal(string, int);
+    callback vote-agenda(string, int);
+    callback vote-tspend(string, int);
     callback refresh-governance();
     callback drain-politeia-events();
     callback create-account(string);
@@ -492,7 +507,7 @@ export component MainWindow inherits Window {
     }
 
     changed show-launcher => {
-        if !self.show-launcher && !self.show-command-palette && !self.show-unlock-modal && !self.show-delete-wallet-modal {
+        if !self.show-launcher && !self.any-modal-open {
             key-scope.focus();
         }
     }
@@ -500,27 +515,38 @@ export component MainWindow inherits Window {
     changed show-unlock-modal => {
         if self.show-unlock-modal {
             unlock-input.focus-input();
-        } else if !self.show-command-palette && !self.show-delete-wallet-modal {
-            key-scope.focus();
+        } else {
+            root.unlock-pass-input = "";
+            if !self.any-modal-open {
+                key-scope.focus();
+            }
         }
     }
 
     changed show-delete-wallet-modal => {
         if self.show-delete-wallet-modal {
             delete-wallet-input.focus-input();
-        } else if !self.show-command-palette && !self.show-unlock-modal {
-            key-scope.focus();
+        } else {
+            root.delete-wallet-confirm-input = "";
+            root.delete-wallet-confirm-changed("");
+            if !self.any-modal-open {
+                key-scope.focus();
+            }
         }
     }
 
     changed show-send-confirm => {
-        if !self.show-send-confirm && !self.show-ticket-confirm && !self.show-command-palette && !self.show-unlock-modal && !self.show-delete-wallet-modal {
+        if self.show-send-confirm {
+            send-confirm-scope.focus();
+        } else if !self.any-modal-open {
             key-scope.focus();
         }
     }
 
     changed show-ticket-confirm => {
-        if !self.show-ticket-confirm && !self.show-send-confirm && !self.show-command-palette && !self.show-unlock-modal && !self.show-delete-wallet-modal {
+        if self.show-ticket-confirm {
+            ticket-confirm-input.focus-input();
+        } else if !self.any-modal-open {
             key-scope.focus();
         }
     }
@@ -528,19 +554,19 @@ export component MainWindow inherits Window {
     changed show-command-palette => {
         if self.show-command-palette {
             cmd-ti.focus();
-        } else if !self.show-unlock-modal && !self.show-delete-wallet-modal {
+        } else if !self.any-modal-open {
             key-scope.focus();
         }
     }
 
     changed active-route => {
-        if !self.show-launcher && !self.show-command-palette && !self.show-unlock-modal && !self.show-delete-wallet-modal {
+        if !self.show-launcher && !self.any-modal-open {
             key-scope.focus();
         }
     }
 
     changed tx-sub-mode => {
-        if !self.show-launcher && !self.show-command-palette && !self.show-unlock-modal && !self.show-delete-wallet-modal {
+        if !self.show-launcher && !self.any-modal-open {
             key-scope.focus();
         }
     }
@@ -660,11 +686,13 @@ export component MainWindow inherits Window {
             if event.text == Key.Escape {
                 if root.show-send-confirm {
                     root.show-send-confirm = false;
+                    root.cancel-send-confirm();
                     self.focus();
                     return accept;
                 }
                 if root.show-ticket-confirm {
                     root.show-ticket-confirm = false;
+                    root.cancel-ticket-confirm();
                     self.focus();
                     return accept;
                 }
@@ -687,7 +715,9 @@ export component MainWindow inherits Window {
                     return accept;
                 }
                 if !root.show-launcher && root.active-route == 1 && root.selected-tx-index >= 0 {
+                    root.selected-txid = "";
                     root.selected-tx-index = -1;
+                    root.tx-selected("");
                     return accept;
                 }
                 if !root.show-launcher && root.active-route == 6 && root.selected-timestamp-index >= 0 {
@@ -700,11 +730,18 @@ export component MainWindow inherits Window {
                 }
             }
 
+            // Trap focus inside open modals so Tab/background keys never reach hidden inputs behind the scrim.
+            if root.show-send-confirm {
+                return accept;
+            }
+            if (root.show-ticket-confirm || root.show-unlock-modal || root.show-delete-wallet-modal)
+                && event.text == Key.Tab
+            {
+                return accept;
+            }
+
             if !root.show-launcher
-                && !root.show-send-confirm
-                && !root.show-ticket-confirm
-                && !root.show-unlock-modal
-                && !root.show-delete-wallet-modal
+                && !root.any-modal-open
                 && (event.modifiers.control || event.modifiers.meta)
                 && !event.modifiers.alt
                 && !event.modifiers.shift
@@ -758,6 +795,7 @@ export component MainWindow inherits Window {
             width: 680px;
             height: 490px;
             opacity: parent.aura-gold ? 1.0 : 0.0;
+            visible: self.opacity > 0.01;
             background: @radial-gradient(circle,
                 Theme.aura-primary 0%,
                 transparent 70%);
@@ -771,6 +809,7 @@ export component MainWindow inherits Window {
             width: 680px;
             height: 490px;
             opacity: parent.aura-mint ? 1.0 : 0.0;
+            visible: self.opacity > 0.01;
             background: @radial-gradient(circle,
                 Theme.aura-mint-glow 0%,
                 transparent 70%);
@@ -784,6 +823,7 @@ export component MainWindow inherits Window {
             width: 680px;
             height: 490px;
             opacity: parent.aura-cobalt ? 1.0 : 0.0;
+            visible: self.opacity > 0.01;
             background: @radial-gradient(circle,
                 Theme.aura-cobalt-glow 0%,
                 transparent 70%);
@@ -817,7 +857,7 @@ export component MainWindow inherits Window {
         height: parent.height;
         wallets: root.available-wallets;
         hardware-devices: root.hardware-devices;
-        generated-mnemonic: root.generated-mnemonic;
+        sync-backend-label: root.sync-backend-label;
         seed-format <=> root.seed-format;
         seed-col-1: root.seed-col-1;
         seed-col-2: root.seed-col-2;
@@ -850,7 +890,7 @@ export component MainWindow inherits Window {
         padding-bottom: Theme.rail-margin;
         spacing: 0px;
 
-        // Floating Frosted-Glass Left Navigation Island (224px expanded / 68px icon-only via Ctrl+B)
+        // Floating Frosted-Glass Left Navigation Island (246px expanded / 68px icon-only via Ctrl+B)
         Rectangle {
             width: root.rail-collapsed ? Theme.rail-collapsed-width : Theme.rail-width;
             border-radius: Theme.radius-rail;
@@ -988,7 +1028,9 @@ export component MainWindow inherits Window {
                                 SmoothCircle {
                                     width: 7px; height: 7px;
                                     y: (parent.height - self.height) / 2;
-                                    fill-color: Theme.accent-mint;
+                                    fill-color: root.wallet-locked
+                                        ? Theme.accent-gold
+                                        : (root.peer-count > 0 ? Theme.accent-mint : Theme.text-muted);
                                 }
                                 Text {
                                     text: root.wallet-name;
@@ -1013,7 +1055,9 @@ export component MainWindow inherits Window {
                             SmoothCircle {
                                 width: 7px; height: 7px;
                                 y: (parent.height - self.height) / 2;
-                                fill-color: Theme.accent-mint;
+                                fill-color: root.wallet-locked
+                                    ? Theme.accent-gold
+                                    : (root.peer-count > 0 ? Theme.accent-mint : Theme.text-muted);
                             }
                             Text {
                                 text: "▾";
@@ -1164,14 +1208,18 @@ export component MainWindow inherits Window {
                                 x: 0px;
                                 y: 0px;
                                 width: parent.width * clamp(
-                                    ((tor-mode == 1 && arti-bootstrap-pct < 100) ? arti-bootstrap-pct : sync-pct) / 100.0,
+                                    (tor-mode == 1 && arti-bootstrap-pct < 100)
+                                        ? (arti-bootstrap-pct / 100.0)
+                                        : (peer-count > 0 ? (sync-pct / 100.0) : 0.0),
                                     0.0,
                                     1.0
                                 );
                                 height: parent.height;
-                                background: ((tor-mode == 1 && arti-bootstrap-pct < 100) || sync-pct < 100)
-                                    ? Theme.bar-gold-hi
-                                    : Theme.bar-mint-hi;
+                                background: (peer-count == 0 && !(tor-mode == 1 && arti-bootstrap-pct < 100))
+                                    ? Theme.text-muted
+                                    : (((tor-mode == 1 && arti-bootstrap-pct < 100) || sync-pct < 100)
+                                        ? Theme.bar-gold-hi
+                                        : Theme.bar-mint-hi);
                                 animate width { duration: 300ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
                             }
                         }
@@ -1368,17 +1416,14 @@ export component MainWindow inherits Window {
                     OverviewView {
                         width: parent.width;
                         height: parent.height;
-                        total-balance: root.total-balance;
+                        active: !root.show-launcher && active-route == 0;
                         total-whole: root.total-whole;
                         total-frac: root.total-frac;
                         fiat-balance: root.fiat-balance;
-                        spendable-balance: root.spendable-balance;
                         spendable-whole: root.spendable-whole;
                         spendable-frac: root.spendable-frac;
-                        staked-balance: root.staked-balance;
                         staked-whole: root.staked-whole;
                         staked-frac: root.staked-frac;
-                        mixing-balance: root.mixing-balance;
                         mixing-whole: root.mixing-whole;
                         mixing-frac: root.mixing-frac;
                         spendable-ratio: root.spendable-ratio;
@@ -1391,12 +1436,16 @@ export component MainWindow inherits Window {
                         auto-mix-enabled: root.auto-mix-enabled;
                         auto-mix-active: root.auto-mix-enabled && !root.mix-paused;
                         auto-staking-active: root.auto-staking-enabled;
+                        vsp-connected: root.vsp-connected;
+                        vsp-fee-warning: root.vsp-fee-warning;
                         live-tickets-label: root.live-tickets-label;
+                        eligible-votes-label: root.eligible-votes-label;
                         liquid-reserve-label: root.liquid-reserve-label;
                         total-rewards-label: root.total-rewards-label;
                         reward-chart: root.reward-chart;
                         open-proposals: root.open-proposals;
-                        recent-txs: root.transactions;
+                        total-proposals: root.total-proposals;
+                        recent-txs: root.recent-txs;
                         navigate-to(r) => { root.active-route = r; }
                         open-tx-mode(m) => {
                             root.tx-sub-mode = m;
@@ -1415,7 +1464,9 @@ export component MainWindow inherits Window {
                         receive-qr: root.receive-qr;
                         request-amount-input <=> root.receive-request-amount;
                         receive-payment-uri: root.receive-payment-uri;
-                        spendable-short: root.spendable-short;
+                        has-valid-request-amount: root.has-valid-request-amount;
+                        receive-account-label: root.receive-account-label;
+                        watch-only-no-hw: root.watch-only-no-hw;
                         send-accounts: root.send-accounts;
                         selected-send-account <=> root.send-source-account;
                         send-account-name: root.send-account-name;
@@ -1426,7 +1477,9 @@ export component MainWindow inherits Window {
                         strict-privacy: root.strict-privacy;
                         explorer-label: root.explorer-label;
                         hardware-device: root.hardware-device-label;
+                        active-filter <=> root.tx-active-filter;
                         selected-tx-index <=> root.selected-tx-index;
+                        selected-txid <=> root.selected-txid;
                         recipient-input <=> root.send-recipient-input;
                         amount-input <=> root.send-amount-input;
                         op-return-input <=> root.send-op-return-input;
@@ -1447,6 +1500,8 @@ export component MainWindow inherits Window {
                         open-in-explorer(txid) => { root.open-in-explorer(txid); }
                         export-csv => { root.export-csv(); }
                         search-changed(q) => { root.search-changed(q); }
+                        filter-changed(f) => { root.tx-filter-changed(f); }
+                        select-tx(id) => { root.tx-selected(id); }
                         abandon-tx(txid) => { root.abandon-tx(txid); }
                     }
                 }
@@ -1456,22 +1511,21 @@ export component MainWindow inherits Window {
                     PrivacyView {
                         width: parent.width;
                         height: parent.height;
+                        active: !root.show-launcher && active-route == 2;
                         auto-mix-enabled <=> root.auto-mix-enabled;
                         mix-paused: root.mix-paused;
                         mix-stage: root.mix-stage;
                         privacy-pct: root.privacy-pct;
                         privacy-gauge-image: root.privacy-gauge-image;
-                        mixed-balance: root.mixed-balance;
                         mixed-whole: root.mixed-whole;
                         mixed-frac: root.mixed-frac;
-                        unmixed-balance: root.unmixed-balance;
                         unmixed-whole: root.unmixed-whole;
                         unmixed-frac: root.unmixed-frac;
                         hide-balances: root.hide-balances;
                         epoch-label: root.epoch-label;
                         mixpool-status: root.mixpool-status;
                         mix-tx-count: root.mix-tx-count;
-                        transactions: root.transactions;
+                        mix-transactions: root.mix-transactions;
                         toggle-auto-mix => { root.toggle-auto-mix(); }
                         toggle-pause => { root.toggle-mix-pause(); }
                     }
@@ -1527,10 +1581,11 @@ export component MainWindow inherits Window {
                         agendas: root.agendas;
                         tspends: root.tspends;
                         hide-balances: root.hide-balances;
+                        strict-privacy: root.strict-privacy;
                         politeia-syncing: root.politeia-syncing;
-                        vote-proposal(i, c) => { root.vote-proposal(i, c); }
-                        vote-agenda(i, c) => { root.vote-agenda(i, c); }
-                        vote-tspend(i, c) => { root.vote-tspend(i, c); }
+                        vote-proposal(tok, c) => { root.vote-proposal(tok, c); }
+                        vote-agenda(id, c) => { root.vote-agenda(id, c); }
+                        vote-tspend(h, c) => { root.vote-tspend(h, c); }
                         refresh-governance => { root.refresh-governance(); }
                     }
                 }
@@ -1586,6 +1641,7 @@ export component MainWindow inherits Window {
                     ToolsView {
                         width: parent.width;
                         height: parent.height;
+                        active: !root.show-launcher && active-route == 7;
                         last-backup-label: root.last-backup-label;
                         last-signature: root.last-signature;
                         diagnostic-logs: root.diagnostic-logs;
@@ -1606,6 +1662,7 @@ export component MainWindow inherits Window {
                     SettingsView {
                         width: parent.width;
                         height: parent.height;
+                        active: !root.show-launcher && active-route == 8;
                         sync-mode <=> root.sync-mode;
                         tor-mode <=> root.tor-mode;
                         block-explorer <=> root.block-explorer;
@@ -1646,12 +1703,15 @@ export component MainWindow inherits Window {
         animate opacity { duration: 200ms; easing: ease-in-out; }
 
         TouchArea {
-            clicked => { root.show-send-confirm = false; }
+            clicked => {
+                root.show-send-confirm = false;
+                root.cancel-send-confirm();
+            }
         }
 
         KobanCard {
             width: 472px;
-            height: max(284px, send-confirm-layout.preferred-height);
+            height: max(300px, send-confirm-layout.preferred-height);
             x: (parent.width - self.width) / 2;
             y: show-send-confirm
                 ? (parent.height - self.height) / 2
@@ -1661,6 +1721,7 @@ export component MainWindow inherits Window {
 
             // Absorb clicks inside modal card so scrim doesn't dismiss it
             TouchArea { }
+            send-confirm-scope := FocusScope { }
 
             send-confirm-layout := VerticalLayout {
                 padding: 24px;
@@ -1685,11 +1746,19 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         padding: 14px;
                         spacing: 8px;
-                        HorizontalLayout {
-                            alignment: space-between;
-                            Text { text: "Recipient"; color: Theme.text-muted; font-size: 12px; }
-                            Text { text: root.confirm-send-recipient; color: Theme.text-primary; font-size: 12px; overflow: elide; }
+                        VerticalLayout {
+                            spacing: 3px;
+                            Text { text: "Recipient"; color: Theme.text-muted; font-size: 11px; }
+                            Text {
+                                text: root.confirm-send-recipient;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                font-weight: 600;
+                                wrap: char-wrap;
+                            }
                         }
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
                         HorizontalLayout {
                             alignment: space-between;
                             Text { text: "Amount"; color: Theme.text-muted; font-size: 12px; }
@@ -1702,8 +1771,18 @@ export component MainWindow inherits Window {
                         }
                         HorizontalLayout {
                             alignment: space-between;
+                            Text { text: "Total (Amount + Fee)"; color: Theme.text-muted; font-size: 12px; font-weight: 600; }
+                            Text { text: root.confirm-send-total; color: Theme.text-primary; font-size: 13px; font-weight: 700; }
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
                             Text { text: "Source Account"; color: Theme.text-muted; font-size: 12px; }
-                            Text { text: root.confirm-send-account; color: Theme.accent-mint; font-size: 12px; font-weight: 600; }
+                            Text {
+                                text: root.confirm-send-account;
+                                color: root.confirm-send-account-is-mixed ? Theme.accent-mint : Theme.text-primary;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
                         }
                         if root.confirm-send-op-return != "" : VerticalLayout {
                             spacing: 4px;
@@ -1735,15 +1814,21 @@ export component MainWindow inherits Window {
                         label: "Cancel";
                         variant: 1;
                         compact: true;
-                        clicked => { root.show-send-confirm = false; }
+                        clicked => {
+                            root.show-send-confirm = false;
+                            root.cancel-send-confirm();
+                        }
                     }
                     KobanButton {
                         label: hardware-device-label != "" ? "Sign on Device & Broadcast" : "Confirm & Broadcast";
                         variant: 0;
                         compact: true;
+                        enabled: root.show-send-confirm;
                         clicked => {
-                            root.show-send-confirm = false;
-                            root.confirm-send();
+                            if root.show-send-confirm {
+                                root.show-send-confirm = false;
+                                root.confirm-send();
+                            }
                         }
                     }
                 }
@@ -1761,7 +1846,10 @@ export component MainWindow inherits Window {
         animate opacity { duration: 200ms; easing: ease-in-out; }
 
         TouchArea {
-            clicked => { root.show-ticket-confirm = false; }
+            clicked => {
+                root.show-ticket-confirm = false;
+                root.cancel-ticket-confirm();
+            }
         }
 
         KobanCard {
@@ -1836,7 +1924,7 @@ export component MainWindow inherits Window {
                             compact: true;
                             clicked => { root.step-ticket-confirm-count(-1); }
                         }
-                        KobanInput {
+                        ticket-confirm-input := KobanInput {
                             width: 68px;
                             height: 36px;
                             monospace: true;
@@ -1847,10 +1935,6 @@ export component MainWindow inherits Window {
                             edited(v) => { root.update-ticket-confirm-count(v); }
                             accepted(v) => {
                                 root.update-ticket-confirm-count(v);
-                                if root.confirm-ticket-valid {
-                                    root.show-ticket-confirm = false;
-                                    root.confirm-buy-tickets();
-                                }
                             }
                         }
                         KobanButton {
@@ -1917,10 +2001,16 @@ export component MainWindow inherits Window {
                                 font-size: 12px;
                             }
                         }
-                        HorizontalLayout {
-                            alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
                             Text { text: "Voting Service Provider"; color: Theme.text-muted; font-size: 12px; }
-                            Text { text: root.confirm-ticket-vsp; color: Theme.text-primary; font-size: 12px; overflow: elide; }
+                            Text {
+                                text: root.confirm-ticket-vsp;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                wrap: char-wrap;
+                            }
                         }
                         HorizontalLayout {
                             alignment: space-between;
@@ -1928,7 +2018,9 @@ export component MainWindow inherits Window {
                             Text {
                                 text: root.confirm-ticket-mixing
                                     ? "StakeShuffle mixed funds"
-                                    : "Standard (unmixed · Auto-Mix Off)";
+                                    : (root.auto-mix-enabled && root.mix-paused
+                                        ? "Standard (unmixed · Auto-Mix Paused)"
+                                        : "Standard (unmixed · Auto-Mix Off)");
                                 color: root.confirm-ticket-mixing ? Theme.accent-mint : Theme.text-secondary;
                                 font-size: 12px;
                                 font-weight: root.confirm-ticket-mixing ? 600 : 500;
@@ -1968,7 +2060,10 @@ export component MainWindow inherits Window {
                         label: "Cancel";
                         variant: 1;
                         compact: true;
-                        clicked => { root.show-ticket-confirm = false; }
+                        clicked => {
+                            root.show-ticket-confirm = false;
+                            root.cancel-ticket-confirm();
+                        }
                     }
                     KobanButton {
                         label: root.confirm-ticket-count <= 1
@@ -1976,10 +2071,12 @@ export component MainWindow inherits Window {
                             : ("Confirm & Buy " + root.confirm-ticket-count + " Tickets");
                         variant: 0;
                         compact: true;
-                        enabled: root.confirm-ticket-valid;
+                        enabled: root.show-ticket-confirm && root.confirm-ticket-valid;
                         clicked => {
-                            root.show-ticket-confirm = false;
-                            root.confirm-buy-tickets();
+                            if root.show-ticket-confirm && root.confirm-ticket-valid {
+                                root.show-ticket-confirm = false;
+                                root.confirm-buy-tickets();
+                            }
                         }
                     }
                 }
@@ -2039,8 +2136,10 @@ export component MainWindow inherits Window {
                     placeholder: "Private passphrase";
                     password: true;
                     accepted(p) => {
-                        root.submit-unlock(p);
-                        root.unlock-pass-input = "";
+                        if root.show-unlock-modal {
+                            root.submit-unlock(p);
+                            root.unlock-pass-input = "";
+                        }
                     }
                 }
 
@@ -2060,9 +2159,12 @@ export component MainWindow inherits Window {
                         label: "Unlock";
                         variant: 0;
                         compact: true;
+                        enabled: root.show-unlock-modal;
                         clicked => {
-                            root.submit-unlock(root.unlock-pass-input);
-                            root.unlock-pass-input = "";
+                            if root.show-unlock-modal {
+                                root.submit-unlock(root.unlock-pass-input);
+                                root.unlock-pass-input = "";
+                            }
                         }
                     }
                 }
@@ -2177,9 +2279,11 @@ export component MainWindow inherits Window {
                         show-paste: false;
                         edited(v) => { root.delete-wallet-confirm-changed(v); }
                         accepted(typed) => {
-                            root.delete-wallet-confirm-changed(typed);
-                            if root.delete-wallet-confirm-valid {
-                                root.confirm-delete-wallet(typed);
+                            if root.show-delete-wallet-modal {
+                                root.delete-wallet-confirm-changed(typed);
+                                if root.delete-wallet-confirm-valid {
+                                    root.confirm-delete-wallet(typed);
+                                }
                             }
                         }
                     }
@@ -2202,9 +2306,11 @@ export component MainWindow inherits Window {
                         label: "Delete Permanently";
                         variant: 3;
                         compact: true;
-                        enabled: root.delete-wallet-confirm-valid;
+                        enabled: root.show-delete-wallet-modal && root.delete-wallet-confirm-valid;
                         clicked => {
-                            root.confirm-delete-wallet(root.delete-wallet-confirm-input);
+                            if root.show-delete-wallet-modal && root.delete-wallet-confirm-valid {
+                                root.confirm-delete-wallet(root.delete-wallet-confirm-input);
+                            }
                         }
                     }
                 }

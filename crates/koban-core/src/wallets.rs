@@ -12,15 +12,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dcroxide_chaincfg::{Params, mainnet_params, simnet_params, testnet3_params};
 use koban_hw::HardwareNetwork;
+use koban_services::dcrtime::encode_hex_lower;
 use purse_seed::walletseed::{
-    RECOMMENDED_SEED_LEN, decode_user_input, encode_mnemonic, encode_mnemonic_slice,
-    generate_random_seed,
+    RECOMMENDED_SEED_LEN, decode_user_input, encode_mnemonic_slice, generate_random_seed,
 };
 use purse_seed::{SecretBytes, SeedErrorExt};
 use purse_store::STORE_FILE_NAME;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::bip39::{SeedFormat, entropy_to_bip39_words, validate_and_derive_bip39_seed};
+use crate::bip39::{
+    SeedFormat, derive_bip39_seed_from_canonical, entropy_to_bip39_words,
+    validate_and_derive_bip39_seed,
+};
+use crate::settings::atomic_write_private;
 use crate::types::format_utc_iso_date;
 
 /// Safety lookback subtracted from user-entered birthday block heights (~24h at
@@ -197,24 +201,28 @@ impl GeneratedSeed {
     pub fn generate_with_format(format: SeedFormat) -> Result<Self, String> {
         let bytes = generate_random_seed(RECOMMENDED_SEED_LEN)
             .map_err(|err| format!("failed to generate OS random seed: {err}"))?;
-        let b0 = usize::from(bytes.as_bytes()[0]);
-        let b1 = usize::from(bytes.as_bytes()[1]);
+        // Draw independent CSPRNG bytes for the public verification quiz indices
+        // so quiz positions never leak bits of the secret wallet entropy.
+        let quiz_rand = generate_random_seed(RECOMMENDED_SEED_LEN)
+            .map_err(|err| format!("failed to generate quiz randomness: {err}"))?;
+        let q0 = usize::from(quiz_rand.as_bytes()[0]);
+        let q1 = usize::from(quiz_rand.as_bytes()[1]);
         let (mnemonic, words, verify_indices) = match format {
             SeedFormat::Bip39Words24 => {
                 let words = entropy_to_bip39_words(bytes.as_bytes())?;
                 let mnemonic = words.join(" ");
-                let idx1 = (b0 % 12) + 1;
-                let idx2 = (b1 % 12) + 13;
+                let idx1 = (q0 % 12) + 1;
+                let idx2 = (q1 % 12) + 13;
                 (mnemonic, words, (idx1, idx2))
             }
             SeedFormat::PgpWords33 => {
-                let mnemonic = encode_mnemonic(bytes.as_bytes()).as_str().to_string();
                 let words: Vec<String> = encode_mnemonic_slice(bytes.as_bytes())
                     .iter()
                     .map(str::to_string)
                     .collect();
-                let idx1 = (b0 % 16) + 1;
-                let idx2 = (b1 % 17) + 17;
+                let mnemonic = words.join(" ");
+                let idx1 = (q0 % 16) + 1;
+                let idx2 = (q1 % 17) + 17;
                 (mnemonic, words, (idx1, idx2))
             }
         };
@@ -252,9 +260,10 @@ impl GeneratedSeed {
     /// or if BIP-39 derivation fails.
     pub fn derive_wallet_seed(&self, bip39_passphrase: &str) -> Result<SecretBytes, String> {
         match self.format {
-            SeedFormat::Bip39Words24 => {
-                validate_and_derive_bip39_seed(&self.mnemonic, bip39_passphrase)
-            }
+            SeedFormat::Bip39Words24 => Ok(derive_bip39_seed_from_canonical(
+                &self.mnemonic,
+                bip39_passphrase,
+            )),
             SeedFormat::PgpWords33 => {
                 if !bip39_passphrase.is_empty() {
                     return Err(
@@ -288,7 +297,7 @@ impl Drop for GeneratedSeed {
 pub fn decode_seed_input(input: &str) -> Result<SecretBytes, String> {
     decode_user_input(input).map_err(|err| {
         let wiped = err.render_zeroizing(": ");
-        let msg = wiped.as_str().to_string();
+        let msg = wiped.as_str();
         if msg.contains("checksum mismatch") {
             "Seed checksum mismatch — double-check every word".to_string()
         } else if msg.contains("invalid seed length") {
@@ -340,15 +349,15 @@ pub fn format_seed_clipboard_backup(
     let col_stride = 4 + max_word_len + 3;
 
     for row in 0..per_col {
-        let mut line = String::new();
+        let mut line = Zeroizing::new(String::with_capacity(col_stride * 3));
         for col in 0..3 {
             let idx = col * per_col + row;
             if idx >= words.len() {
                 continue;
             }
-            let cell = format!("{:02}. {}", idx + 1, words[idx]);
+            let cell = Zeroizing::new(format!("{:02}. {}", idx + 1, words[idx]));
             let is_last_in_row = col == 2 || ((col + 1) * per_col + row) >= words.len();
-            line.push_str(&cell);
+            line.push_str(cell.as_str());
             if !is_last_in_row {
                 let pad = col_stride.saturating_sub(cell.len()).max(2);
                 for _ in 0..pad {
@@ -356,7 +365,7 @@ pub fn format_seed_clipboard_backup(
                 }
             }
         }
-        out.push_str(&line);
+        out.push_str(line.as_str());
         if row + 1 < per_col {
             out.push('\n');
         }
@@ -451,13 +460,21 @@ pub fn parse_formatted_seed_backup(input: &str) -> Option<(String, Option<String
     Some((phrase, birthday))
 }
 
+fn find_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return None;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .position(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
 fn extract_backup_birthday_with_range(input: &str) -> (Option<String>, Option<(usize, usize)>) {
-    let lower = input.to_ascii_lowercase();
-    let Some(label_idx) = lower.find("birthday:") else {
+    let bytes = input.as_bytes();
+    let Some(label_idx) = find_ascii_case_insensitive(bytes, b"birthday:") else {
         return (None, None);
     };
-    let bytes = input.as_bytes();
-    let mut pos = label_idx + "birthday:".len();
+    let mut pos = label_idx + b"birthday:".len();
     while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
         pos += 1;
     }
@@ -705,61 +722,47 @@ impl WalletRegistry {
             use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
             let current_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
-            let suffix = current_uid.map_or_else(
-                || {
-                    let user = env::var("USER")
-                        .or_else(|_| env::var("LOGNAME"))
-                        .unwrap_or_else(|_| format!("pid-{}", std::process::id()));
-                    let clean: String = user
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                        .take(32)
-                        .collect();
-                    if clean.is_empty() {
-                        format!("pid-{}", std::process::id())
-                    } else {
-                        clean
-                    }
-                },
-                |uid| format!("uid-{uid}"),
-            );
-
-            let primary = base.join(format!("dcr-koban-{suffix}"));
-            let is_safe_existing = |path: &Path| -> bool {
-                let Ok(meta) = fs::symlink_metadata(path) else {
-                    return false;
-                };
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return false;
-                }
-                if let Some(uid) = current_uid
-                    && meta.uid() != uid
-                {
-                    return false;
-                }
-                meta.permissions().mode() & 0o077 == 0
-                    || fs::set_permissions(path, fs::Permissions::from_mode(0o700)).is_ok()
-            };
-
             let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
-            if builder.create(&primary).is_ok() || is_safe_existing(&primary) {
-                return primary;
+
+            if let Some(uid) = current_uid {
+                let primary = base.join(format!("dcr-koban-uid-{uid}"));
+                let is_safe_existing = |path: &Path| -> bool {
+                    let Ok(meta) = fs::symlink_metadata(path) else {
+                        return false;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+                        return false;
+                    }
+                    meta.permissions().mode() & 0o077 == 0
+                };
+                if builder.create(&primary).is_ok() || is_safe_existing(&primary) {
+                    return primary;
+                }
             }
-            for attempt in 0u32..32 {
-                let candidate = base.join(format!(
-                    "dcr-koban-{suffix}-{}-{attempt}",
-                    std::process::id()
-                ));
+
+            // On platforms without /proc/self or when the primary path is untrusted,
+            // create an unpredictable owner-only directory via CSPRNG suffix.
+            for _ in 0..32 {
+                let suffix = generate_random_seed(RECOMMENDED_SEED_LEN)
+                    .map(|s| encode_hex_lower(&s.as_bytes()[..12]))
+                    .unwrap_or_else(|_| format!("pid-{}", std::process::id()));
+                let candidate = base.join(format!("dcr-koban-{suffix}"));
                 if builder.create(&candidate).is_ok() {
                     return candidate;
                 }
             }
-            primary
+            let last_suffix = generate_random_seed(RECOMMENDED_SEED_LEN)
+                .map(|s| encode_hex_lower(&s.as_bytes()[..16]))
+                .unwrap_or_else(|_| format!("pid-{}", std::process::id()));
+            base.join(format!("dcr-koban-isolated-{last_suffix}"))
         }
         #[cfg(not(unix))]
         {
-            base.join(format!("dcr-koban-{}", std::process::id()))
+            let suffix = generate_random_seed(RECOMMENDED_SEED_LEN)
+                .map(|s| encode_hex_lower(&s.as_bytes()[..12]))
+                .unwrap_or_else(|_| format!("pid-{}", std::process::id()));
+            base.join(format!("dcr-koban-{suffix}"))
         }
     }
 
@@ -774,31 +777,21 @@ impl WalletRegistry {
     /// `liquid_reserve`, or `preferred_vsp`) from a stale in-memory `WalletEntry`.
     #[must_use]
     pub fn reload_entry(entry: WalletEntry) -> WalletEntry {
-        if !entry.dir_path.join("wallet.meta").is_file() {
+        let Some(meta) = read_wallet_meta_if_present(&entry.dir_path, &entry.slug) else {
             return entry;
-        }
-        let (
-            name,
-            watch_only,
-            auto_mix,
-            auto_stake,
-            liquid_reserve_atoms,
-            hardware_vendor,
-            hardware_model,
-            preferred_vsp_url,
-        ) = read_wallet_meta(&entry.dir_path, &entry.slug);
+        };
         WalletEntry {
             slug: entry.slug,
-            name,
+            name: meta.name,
             network: entry.network,
             dir_path: entry.dir_path,
-            watch_only,
-            auto_mix,
-            auto_stake,
-            liquid_reserve_atoms,
-            hardware_vendor,
-            hardware_model,
-            preferred_vsp_url,
+            watch_only: meta.watch_only,
+            auto_mix: meta.auto_mix,
+            auto_stake: meta.auto_stake,
+            liquid_reserve_atoms: meta.liquid_reserve_atoms,
+            hardware_vendor: meta.hardware_vendor,
+            hardware_model: meta.hardware_model,
+            preferred_vsp_url: meta.preferred_vsp_url,
         }
     }
 
@@ -821,32 +814,28 @@ impl WalletRegistry {
                     continue;
                 }
                 let slug = item.file_name().to_string_lossy().to_string();
-                let (
-                    name,
-                    watch_only,
-                    auto_mix,
-                    auto_stake,
-                    liquid_reserve_atoms,
-                    hardware_vendor,
-                    hardware_model,
-                    preferred_vsp_url,
-                ) = read_wallet_meta(&path, &slug);
+                let meta = read_wallet_meta(&path, &slug);
                 entries.push(WalletEntry {
                     slug,
-                    name,
+                    name: meta.name,
                     network: net,
                     dir_path: path,
-                    watch_only,
-                    auto_mix,
-                    auto_stake,
-                    liquid_reserve_atoms,
-                    hardware_vendor,
-                    hardware_model,
-                    preferred_vsp_url,
+                    watch_only: meta.watch_only,
+                    auto_mix: meta.auto_mix,
+                    auto_stake: meta.auto_stake,
+                    liquid_reserve_atoms: meta.liquid_reserve_atoms,
+                    hardware_vendor: meta.hardware_vendor,
+                    hardware_model: meta.hardware_model,
+                    preferred_vsp_url: meta.preferred_vsp_url,
                 });
             }
         }
-        entries.sort_by(|a, b| a.network.cmp(&b.network).then_with(|| a.name.cmp(&b.name)));
+        entries.sort_by(|a, b| {
+            a.network
+                .cmp(&b.network)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
         entries
     }
 
@@ -923,30 +912,32 @@ impl WalletRegistry {
     /// inside this registry or if the directory cannot be removed.
     pub fn delete_wallet(&self, entry: &WalletEntry) -> Result<(), String> {
         let slug = entry.slug.as_str();
-        if slug.is_empty()
-            || slug == "."
-            || slug == ".."
-            || slug.contains('/')
-            || slug.contains('\\')
-        {
+        if slug.is_empty() || slug == "." || slug == ".." || slug.contains(['/', '\\', ':', '\0']) {
             return Err("Invalid wallet storage identifier".to_string());
         }
-        let expected_dir = self
-            .root_dir
-            .join("wallets")
-            .join(entry.network.dir_name())
-            .join(slug);
+        let wallets_dir = self.root_dir.join("wallets");
+        let net_dir = wallets_dir.join(entry.network.dir_name());
+        let expected_dir = net_dir.join(slug);
         if entry.dir_path != expected_dir {
             return Err("Refusing to delete wallet outside the Koban wallet directory".to_string());
         }
-        let meta = fs::symlink_metadata(&expected_dir)
-            .map_err(|_| format!("Wallet \"{}\" was not found on disk", entry.name))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err("Refusing to delete non-directory or symlinked wallet path".to_string());
+        for ancestor in [&self.root_dir, &wallets_dir, &net_dir, &expected_dir] {
+            let meta = fs::symlink_metadata(ancestor)
+                .map_err(|_| format!("Wallet \"{}\" was not found on disk", entry.name))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("Refusing to delete non-directory or symlinked wallet path".to_string());
+            }
         }
-        if !expected_dir.join(STORE_FILE_NAME).is_file() {
-            return Err(format!(
+        let store_path = expected_dir.join(STORE_FILE_NAME);
+        let store_meta = fs::symlink_metadata(&store_path).map_err(|_| {
+            format!(
                 "Wallet \"{}\" is missing {STORE_FILE_NAME} and was not removed",
+                entry.name
+            )
+        })?;
+        if store_meta.file_type().is_symlink() || !store_meta.is_file() {
+            return Err(format!(
+                "Wallet \"{}\" has an invalid or symlinked {STORE_FILE_NAME} and was not removed",
                 entry.name
             ));
         }
@@ -1105,84 +1096,79 @@ impl WalletRegistry {
                 vsp.trim().replace(['\n', '\r'], " ")
             ));
         }
-        fs::write(dir.join("wallet.meta"), content)
+        atomic_write_private(&dir.join("wallet.meta"), content.as_bytes())
             .map_err(|err| format!("failed to save wallet metadata: {err}"))
     }
 }
 
 const DEFAULT_LIQUID_RESERVE_ATOMS: i64 = 50_000_000_000; // 500 DCR
 
-type ParsedWalletMeta = (
-    String,
-    bool,
-    bool,
-    bool,
-    i64,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
+struct ParsedWalletMeta {
+    name: String,
+    watch_only: bool,
+    auto_mix: bool,
+    auto_stake: bool,
+    liquid_reserve_atoms: i64,
+    hardware_vendor: Option<String>,
+    hardware_model: Option<String>,
+    preferred_vsp_url: Option<String>,
+}
 
-fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> ParsedWalletMeta {
-    let Ok(text) = fs::read_to_string(dir.join("wallet.meta")) else {
-        return (
-            fallback_slug.to_string(),
-            false,
-            false,
-            false,
-            DEFAULT_LIQUID_RESERVE_ATOMS,
-            None,
-            None,
-            None,
-        );
+fn read_wallet_meta_if_present(dir: &Path, fallback_slug: &str) -> Option<ParsedWalletMeta> {
+    let text = fs::read_to_string(dir.join("wallet.meta")).ok()?;
+    let mut meta = ParsedWalletMeta {
+        name: fallback_slug.to_string(),
+        watch_only: false,
+        auto_mix: false,
+        auto_stake: false,
+        liquid_reserve_atoms: DEFAULT_LIQUID_RESERVE_ATOMS,
+        hardware_vendor: None,
+        hardware_model: None,
+        preferred_vsp_url: None,
     };
-    let mut name = fallback_slug.to_string();
-    let mut watch_only = false;
-    let mut auto_mix = false;
-    let mut auto_stake = false;
-    let mut liquid_reserve = DEFAULT_LIQUID_RESERVE_ATOMS;
-    let mut hardware_vendor = None;
-    let mut hardware_model = None;
-    let mut preferred_vsp_url = None;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("name=")
             && !v.trim().is_empty()
         {
-            name = v.trim().to_string();
+            meta.name = v.trim().to_string();
         } else if let Some(v) = line.strip_prefix("watch_only=") {
-            watch_only = v.trim() == "true";
+            meta.watch_only = v.trim() == "true";
         } else if let Some(v) = line.strip_prefix("auto_mix=") {
-            auto_mix = v.trim() == "true";
+            meta.auto_mix = v.trim() == "true";
         } else if let Some(v) = line.strip_prefix("auto_stake=") {
-            auto_stake = v.trim() == "true";
+            meta.auto_stake = v.trim() == "true";
         } else if let Some(v) = line.strip_prefix("liquid_reserve=")
             && let Ok(parsed) = v.trim().parse::<i64>()
         {
-            liquid_reserve = parsed.max(0);
+            meta.liquid_reserve_atoms = parsed.max(0);
         } else if let Some(v) = line.strip_prefix("hardware_vendor=")
             && !v.trim().is_empty()
         {
-            hardware_vendor = Some(v.trim().to_string());
+            meta.hardware_vendor = Some(v.trim().to_string());
         } else if let Some(v) = line.strip_prefix("hardware_model=")
             && !v.trim().is_empty()
         {
-            hardware_model = Some(v.trim().to_string());
+            meta.hardware_model = Some(v.trim().to_string());
         } else if let Some(v) = line.strip_prefix("preferred_vsp=")
             && !v.trim().is_empty()
         {
-            preferred_vsp_url = Some(v.trim().to_string());
+            meta.preferred_vsp_url = Some(v.trim().to_string());
         }
     }
-    (
-        name,
-        watch_only,
-        auto_mix,
-        auto_stake,
-        liquid_reserve,
-        hardware_vendor,
-        hardware_model,
-        preferred_vsp_url,
-    )
+    Some(meta)
+}
+
+fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> ParsedWalletMeta {
+    read_wallet_meta_if_present(dir, fallback_slug).unwrap_or_else(|| ParsedWalletMeta {
+        name: fallback_slug.to_string(),
+        watch_only: false,
+        auto_mix: false,
+        auto_stake: false,
+        liquid_reserve_atoms: DEFAULT_LIQUID_RESERVE_ATOMS,
+        hardware_vendor: None,
+        hardware_model: None,
+        preferred_vsp_url: None,
+    })
 }
 
 fn slugify(name: &str) -> String {
@@ -1368,8 +1354,11 @@ mod tests {
         )
         .unwrap();
         let meta = read_wallet_meta(&dir, "vault");
-        assert_eq!(meta.0, "Vault");
-        assert_eq!(meta.7.as_deref(), Some("https://stakey.net"));
+        assert_eq!(meta.name, "Vault");
+        assert_eq!(
+            meta.preferred_vsp_url.as_deref(),
+            Some("https://stakey.net")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

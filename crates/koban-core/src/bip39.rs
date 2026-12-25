@@ -87,19 +87,15 @@ pub fn entropy_to_bip39_words(entropy: &[u8]) -> Result<Vec<String>, String> {
 }
 
 /// Validates a BIP-39 English mnemonic (`12`, `15`, `18`, `21`, or `24` words)
-/// against the canonical 2,048-word list and SHA-256 checksum, then derives the
-/// 64-byte (`512-bit`) BIP-39 master seed using 2,048 rounds of PBKDF2-HMAC-SHA512
-/// over NFKD-normalized mnemonic and optional `passphrase`.
+/// against the canonical 2,048-word list and SHA-256 checksum, returning its
+/// canonical NFKD-normalized lowercase space-separated phrase.
 ///
 /// Error messages are strictly redacted and never quote user seed words.
 ///
 /// # Errors
 /// Returns a redacted error string if word count, wordlist membership, or
 /// checksum validation fails.
-pub fn validate_and_derive_bip39_seed(
-    mnemonic: &str,
-    passphrase: &str,
-) -> Result<SecretBytes, String> {
+pub fn validate_bip39_mnemonic(mnemonic: &str) -> Result<Zeroizing<String>, String> {
     let nfkd = DecomposingNormalizerBorrowed::new_nfkd();
     let normalized = Zeroizing::new(nfkd.normalize(mnemonic).into_owned());
     let lowered = Zeroizing::new(normalized.to_lowercase());
@@ -160,15 +156,50 @@ pub fn validate_and_derive_bip39_seed(
         );
     }
 
+    Ok(canonical)
+}
+
+/// Derives the 64-byte (`512-bit`) BIP-39 master seed from an already-validated
+/// canonical lowercase space-separated mnemonic and optional `passphrase` using
+/// 2,048 rounds of PBKDF2-HMAC-SHA512.
+#[must_use]
+pub fn derive_bip39_seed_from_canonical(canonical_mnemonic: &str, passphrase: &str) -> SecretBytes {
     // Per BIP-39, passphrase is NFKD-normalized only (never trimmed or lowercased).
+    let nfkd = DecomposingNormalizerBorrowed::new_nfkd();
     let norm_pass = Zeroizing::new(nfkd.normalize(passphrase).into_owned());
     let mut salt = Zeroizing::new(String::with_capacity(8 + norm_pass.len()));
     salt.push_str("mnemonic");
     salt.push_str(&norm_pass);
 
     let mut raw = Zeroizing::new([0u8; 64]);
-    pbkdf2_hmac::<Sha512>(canonical.as_bytes(), salt.as_bytes(), 2048, &mut *raw);
-    Ok(SecretBytes::from_slice(&*raw))
+    pbkdf2_hmac::<Sha512>(
+        canonical_mnemonic.as_bytes(),
+        salt.as_bytes(),
+        2048,
+        &mut *raw,
+    );
+    SecretBytes::from_slice(&*raw)
+}
+
+/// Validates a BIP-39 English mnemonic (`12`, `15`, `18`, `21`, or `24` words)
+/// against the canonical 2,048-word list and SHA-256 checksum, then derives the
+/// 64-byte (`512-bit`) BIP-39 master seed using 2,048 rounds of PBKDF2-HMAC-SHA512
+/// over NFKD-normalized mnemonic and optional `passphrase`.
+///
+/// Error messages are strictly redacted and never quote user seed words.
+///
+/// # Errors
+/// Returns a redacted error string if word count, wordlist membership, or
+/// checksum validation fails.
+pub fn validate_and_derive_bip39_seed(
+    mnemonic: &str,
+    passphrase: &str,
+) -> Result<SecretBytes, String> {
+    let canonical = validate_bip39_mnemonic(mnemonic)?;
+    Ok(derive_bip39_seed_from_canonical(
+        canonical.as_str(),
+        passphrase,
+    ))
 }
 
 #[cfg(test)]

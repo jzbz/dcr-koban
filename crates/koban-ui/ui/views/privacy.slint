@@ -8,24 +8,100 @@ import { TxRow } from "../types.slint";
 import { SmoothCircle, SmoothRing, IconCheck } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanRingGauge, PulsingDot, SplitBalanceText } from "../components.slint";
 
+component MixEpochStep inherits VerticalLayout {
+    in property <string> title;
+    in property <int> step-index;
+    in property <int> current-stage;
+    in property <bool> paused;
+    in property <bool> route-active;
+    in property <bool> terminal: false;
+
+    property <bool> completed: !paused && (terminal ? current-stage >= step-index : current-stage > step-index);
+    property <bool> is-current: !paused && !terminal && current-stage == step-index;
+
+    horizontal-stretch: 1;
+    spacing: 6px;
+
+    HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: 30px;
+            height: 30px;
+            background: transparent;
+            SmoothCircle {
+                width: parent.width;
+                height: parent.height;
+                fill-color: root.completed
+                    ? Theme.bar-mint
+                    : (root.is-current ? Theme.accent-mint-soft : Theme.glass-track);
+            }
+            if !root.completed : SmoothRing {
+                width: parent.width;
+                height: parent.height;
+                ring-color: root.is-current ? Theme.accent-mint : Theme.glass-track-border;
+            }
+            if root.completed : IconCheck {
+                x: 7px;
+                y: 7px;
+                width: 16px;
+                height: 16px;
+                icon-color: Theme.text-on-mint;
+            }
+            if root.is-current : PulsingDot {
+                x: 10px;
+                y: 10px;
+                dot-size: 10px;
+                dot-color: Theme.bar-mint-hi;
+                pulsing: root.route-active;
+            }
+        }
+    }
+    Text {
+        text: root.title;
+        color: Theme.text-primary;
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+    }
+    Text {
+        text: root.paused
+            ? "Paused"
+            : (root.completed
+                ? (root.terminal ? "Broadcast ✓" : "Completed")
+                : (root.is-current ? "Active" : "Pending"));
+        color: (root.is-current || (root.terminal && root.completed)) ? Theme.accent-mint : Theme.text-muted;
+        font-size: 11px;
+        horizontal-alignment: center;
+    }
+}
+
+component MixEpochConnector inherits Rectangle {
+    in property <bool> lit: false;
+    horizontal-stretch: 1;
+    height: 3px;
+    y: 14px;
+    border-radius: 2px;
+    background: lit ? Theme.bar-mint : Theme.glass-track;
+    animate background { duration: 240ms; easing: ease-out; }
+}
+
 export component PrivacyView inherits ScrollView {
+    in property <bool> active: false;
     in-out property <bool> auto-mix-enabled: true;
     in property <bool> mix-paused: false;
     /// 0 = Queue, 1 = Pairings, 2 = MixRound, 3 = Broadcast
     in property <int> mix-stage: 2;
     in property <int> privacy-pct: 94;
     in property <image> privacy-gauge-image;
-    in property <string> mixed-balance: "4,028.20 DCR";
     in property <string> mixed-whole: "4,028";
     in property <string> mixed-frac: ".20";
-    in property <string> unmixed-balance: "257.20 DCR";
     in property <string> unmixed-whole: "257";
     in property <string> unmixed-frac: ".20";
     in property <bool> hide-balances: false;
     in property <string> epoch-label: "Epoch #492,014";
     in property <string> mixpool-status: "P2P Mixpool Connected · 18 peers in current round · Next epoch in 02:14";
     in property <int> mix-tx-count: 0;
-    in property <[TxRow]> transactions;
+    in property <[TxRow]> mix-transactions;
 
     callback toggle-auto-mix();
     callback toggle-pause();
@@ -43,7 +119,7 @@ export component PrivacyView inherits ScrollView {
         spacing: 18px;
         alignment: start;
 
-        // Unified Hero Privacy Ring + Folded Master Toggle + Horizontal CoinJoin Routing Pipeline (#3 & #6)
+        // Unified Hero Privacy Ring + Folded Master Toggle + Horizontal CoinJoin Routing Pipeline
         KobanCard {
             gold-accent: !root.auto-mix-enabled;
 
@@ -91,7 +167,7 @@ export component PrivacyView inherits ScrollView {
                                 label: (auto-mix-enabled && !mix-paused) ? "Auto-Mix: Active" : (auto-mix-enabled ? "Auto-Mix: Paused" : "Auto-Mix: Off");
                                 tone: (auto-mix-enabled && !mix-paused) ? 2 : 0;
                                 show-dot: true;
-                                pulse-dot: auto-mix-enabled && !mix-paused;
+                                pulse-dot: root.active && auto-mix-enabled && !mix-paused;
                             }
 
                             KobanToggle {
@@ -321,163 +397,37 @@ export component PrivacyView inherits ScrollView {
                     spacing: 8px;
                     alignment: space-between;
 
-                    // Step 1: Queue
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 6px;
-                        HorizontalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 30px; height: 30px; background: transparent;
-                                SmoothCircle {
-                                    width: parent.width; height: parent.height;
-                                    fill-color: (!mix-paused && mix-stage > 0)
-                                        ? Theme.bar-mint
-                                        : (!mix-paused && mix-stage == 0 ? Theme.accent-mint-soft : Theme.glass-track);
-                                }
-                                if mix-paused || mix-stage == 0 : SmoothRing {
-                                    width: parent.width; height: parent.height;
-                                    ring-color: (!mix-paused && mix-stage == 0) ? Theme.accent-mint : Theme.glass-track-border;
-                                }
-                                if !mix-paused && mix-stage > 0 : IconCheck {
-                                    x: 7px; y: 7px; width: 16px; height: 16px;
-                                    icon-color: Theme.text-on-mint;
-                                }
-                                if !mix-paused && mix-stage == 0 : PulsingDot {
-                                    x: 10px; y: 10px; dot-size: 10px;
-                                    dot-color: Theme.bar-mint-hi;
-                                    pulsing: true;
-                                }
-                            }
-                        }
-                        Text { text: "1. Queue"; color: Theme.text-primary; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
-                        Text {
-                            text: mix-paused ? "Idle" : (mix-stage > 0 ? "Completed" : "Active");
-                            color: (!mix-paused && mix-stage == 0) ? Theme.accent-mint : Theme.text-muted;
-                            font-size: 11px; horizontal-alignment: center;
-                        }
+                    MixEpochStep {
+                        title: "1. Queue";
+                        step-index: 0;
+                        current-stage: root.mix-stage;
+                        paused: root.mix-paused;
+                        route-active: root.active;
                     }
-
-                    Rectangle {
-                        horizontal-stretch: 1; height: 3px; y: 14px; border-radius: 2px;
-                        background: (!mix-paused && mix-stage >= 1) ? Theme.bar-mint : Theme.glass-track;
-                        animate background { duration: 240ms; easing: ease-out; }
+                    MixEpochConnector { lit: !mix-paused && mix-stage >= 1; }
+                    MixEpochStep {
+                        title: "2. Pairings";
+                        step-index: 1;
+                        current-stage: root.mix-stage;
+                        paused: root.mix-paused;
+                        route-active: root.active;
                     }
-
-                    // Step 2: Pairings
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 6px;
-                        HorizontalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 30px; height: 30px; background: transparent;
-                                SmoothCircle {
-                                    width: parent.width; height: parent.height;
-                                    fill-color: (!mix-paused && mix-stage > 1)
-                                        ? Theme.bar-mint
-                                        : (!mix-paused && mix-stage == 1 ? Theme.accent-mint-soft : Theme.glass-track);
-                                }
-                                if mix-paused || mix-stage <= 1 : SmoothRing {
-                                    width: parent.width; height: parent.height;
-                                    ring-color: (!mix-paused && mix-stage == 1) ? Theme.accent-mint : Theme.glass-track-border;
-                                }
-                                if !mix-paused && mix-stage > 1 : IconCheck {
-                                    x: 7px; y: 7px; width: 16px; height: 16px;
-                                    icon-color: Theme.text-on-mint;
-                                }
-                                if !mix-paused && mix-stage == 1 : PulsingDot {
-                                    x: 10px; y: 10px; dot-size: 10px;
-                                    dot-color: Theme.bar-mint-hi;
-                                    pulsing: true;
-                                }
-                            }
-                        }
-                        Text { text: "2. Pairings"; color: Theme.text-primary; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
-                        Text {
-                            text: mix-paused ? "Idle" : (mix-stage > 1 ? "Completed" : (mix-stage == 1 ? "Active" : "Pending"));
-                            color: (!mix-paused && mix-stage == 1) ? Theme.accent-mint : Theme.text-muted;
-                            font-size: 11px; horizontal-alignment: center;
-                        }
+                    MixEpochConnector { lit: !mix-paused && mix-stage >= 2; }
+                    MixEpochStep {
+                        title: "3. Mix Round";
+                        step-index: 2;
+                        current-stage: root.mix-stage;
+                        paused: root.mix-paused;
+                        route-active: root.active;
                     }
-
-                    Rectangle {
-                        horizontal-stretch: 1; height: 3px; y: 14px; border-radius: 2px;
-                        background: (!mix-paused && mix-stage >= 2) ? Theme.bar-mint : Theme.glass-track;
-                        animate background { duration: 240ms; easing: ease-out; }
-                    }
-
-                    // Step 3: Mix Round
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 6px;
-                        HorizontalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 30px; height: 30px; background: transparent;
-                                SmoothCircle {
-                                    width: parent.width; height: parent.height;
-                                    fill-color: (!mix-paused && mix-stage > 2)
-                                        ? Theme.bar-mint
-                                        : (!mix-paused && mix-stage == 2 ? Theme.accent-mint-soft : Theme.glass-track);
-                                }
-                                if mix-paused || mix-stage <= 2 : SmoothRing {
-                                    width: parent.width; height: parent.height;
-                                    ring-color: (!mix-paused && mix-stage == 2) ? Theme.accent-mint : Theme.glass-track-border;
-                                }
-                                if !mix-paused && mix-stage > 2 : IconCheck {
-                                    x: 7px; y: 7px; width: 16px; height: 16px;
-                                    icon-color: Theme.text-on-mint;
-                                }
-                                if !mix-paused && mix-stage == 2 : PulsingDot {
-                                    x: 10px; y: 10px; dot-size: 10px;
-                                    dot-color: Theme.bar-mint-hi;
-                                    pulsing: true;
-                                }
-                            }
-                        }
-                        Text { text: "3. Mix Round"; color: Theme.text-primary; font-size: 13px; font-weight: 600; horizontal-alignment: center; }
-                        Text {
-                            text: mix-paused ? "Paused" : (mix-stage > 2 ? "Completed" : (mix-stage == 2 ? "Active" : "Pending"));
-                            color: (!mix-paused && mix-stage == 2) ? Theme.accent-mint : Theme.text-muted;
-                            font-size: 11px; horizontal-alignment: center;
-                        }
-                    }
-
-                    Rectangle {
-                        horizontal-stretch: 1; height: 3px; y: 14px; border-radius: 2px;
-                        background: (!mix-paused && mix-stage >= 3) ? Theme.bar-mint : Theme.glass-track;
-                        animate background { duration: 240ms; easing: ease-out; }
-                    }
-
-                    // Step 4: Broadcast
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 6px;
-                        HorizontalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 30px; height: 30px; background: transparent;
-                                SmoothCircle {
-                                    width: parent.width; height: parent.height;
-                                    fill-color: (!mix-paused && mix-stage >= 3) ? Theme.bar-mint : Theme.glass-track;
-                                }
-                                if mix-paused || mix-stage < 3 : SmoothRing {
-                                    width: parent.width; height: parent.height;
-                                    ring-color: Theme.glass-track-border;
-                                }
-                                if !mix-paused && mix-stage >= 3 : IconCheck {
-                                    x: 7px; y: 7px; width: 16px; height: 16px;
-                                    icon-color: Theme.text-on-mint;
-                                }
-                            }
-                        }
-                        Text { text: "4. Broadcast"; color: Theme.text-secondary; font-size: 13px; font-weight: 500; horizontal-alignment: center; }
-                        Text {
-                            text: (!mix-paused && mix-stage >= 3) ? "Broadcast ✓" : "Pending";
-                            color: (!mix-paused && mix-stage >= 3) ? Theme.accent-mint : Theme.text-muted;
-                            font-size: 11px; horizontal-alignment: center;
-                        }
+                    MixEpochConnector { lit: !mix-paused && mix-stage >= 3; }
+                    MixEpochStep {
+                        title: "4. Broadcast";
+                        step-index: 3;
+                        current-stage: root.mix-stage;
+                        paused: root.mix-paused;
+                        route-active: root.active;
+                        terminal: true;
                     }
                 }
 
@@ -491,7 +441,7 @@ export component PrivacyView inherits ScrollView {
                             dot-size: 8px;
                             y: 12px;
                             dot-color: mix-paused ? Theme.text-muted : Theme.accent-mint;
-                            pulsing: !mix-paused;
+                            pulsing: root.active && !mix-paused;
                         }
                         Text { text: mixpool-status; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
                     }
@@ -551,15 +501,13 @@ export component PrivacyView inherits ScrollView {
 
                 if mix-tx-count > 0 : Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                VerticalLayout {
+                if mix-tx-count > 0 : VerticalLayout {
                     spacing: 0px;
 
-                    for tx in transactions : Rectangle {
-                        height: tx.kind-code == 4 ? 48px : 0px;
-                        visible: tx.kind-code == 4;
-                        clip: true;
+                    for tx in mix-transactions : Rectangle {
+                        height: 48px;
 
-                        if tx.kind-code == 4 : Rectangle {
+                        Rectangle {
                             x: 0px;
                             y: 2px;
                             width: parent.width;
@@ -586,7 +534,6 @@ export component PrivacyView inherits ScrollView {
                                 y: 0px;
                                 width: parent.w * 0.18 - 8px;
                                 height: parent.height;
-                                clip: true;
 
                                 KobanPill {
                                     x: 0px;

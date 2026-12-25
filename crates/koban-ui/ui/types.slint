@@ -54,7 +54,7 @@ export struct ProposalRow {
     author: string,
     budget: string,
     status-label: string,
-    /// 0 = VotingActive, 1 = Approved, 2 = Rejected, 3 = PreVote
+    /// 0 = VotingActive, 1 = Approved, 2 = Rejected, 3 = PreVote, 4 = Finished, 5 = Unknown
     status-code: int,
     time-label: string,
     summary: string,
@@ -80,6 +80,7 @@ export struct AgendaRow {
 
 export struct TSpendRow {
     hash: string,
+    full-hash: string,
     label: string,
     amount-label: string,
     expires-in: string,
@@ -168,7 +169,7 @@ export struct TimestampRow {
     size-label: string,
     status-label: string,
     status-detail: string,
-    /// 0 = Anchored, 1 = PendingAnchor, 2 = NotFound, 3 = InvalidProof
+    /// 0 = Anchored, 1 = PendingAnchor, 2 = NotFound, 3 = InvalidProof, 4 = UnverifiedAnchor
     status-code: int,
     server-time: string,
     chain-time: string,

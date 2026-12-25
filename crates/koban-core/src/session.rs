@@ -10,8 +10,9 @@
 //! and incoming transactions back to the GUI over a lock-free
 //! `crossbeam-channel`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,25 +25,25 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use crossbeam_channel::Sender;
 use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
-use dcroxide_txscript::SIG_HASH_ALL;
 use dcroxide_txscript::stdaddr::{
     Address, decode_address, hash160, new_address_pub_key_hash_ecdsa_secp256k1_v0,
 };
 use dcroxide_txscript::stdscript::{extract_addrs, extract_addrs_v0, extract_pub_key_hash_v0};
+use dcroxide_txscript::{Engine as ScriptEngine, SIG_HASH_ALL, ScriptFlags};
 use dcroxide_wire::{CurrencyNet, MsgTx, TxIn, TxOut, var_int_serialize_size};
 use koban_hw::{
     DerivationPath, HardwareSignTxRequest, HardwareSignedTx, HardwareSigner, HardwareTxInput,
-    HardwareTxOutput, PrevTxData,
+    HardwareTxOutput, PrevTxData, try_build_p2pkh_script_sig,
 };
 use koban_node::{ManagedNodeConfig, ManagedNodeSupervisor};
 use koban_services::dcrtime::{
-    DCRTIME_MAINNET_HOST, DCRTIME_MAINNET_URL, DCRTIME_TESTNET_HOST, DCRTIME_TESTNET_URL,
-    DcrtimeAnchorState, DcrtimeDigestReport, is_zero_sha256_hex, resolve_target_digest,
-    short_hex_id, timestamp_digests, try_read_proof_json_input, verify_digests,
+    DcrtimeAnchorState, DcrtimeClient, DcrtimeDigestReport, default_server_host,
+    default_server_url, is_zero_sha256_hex, normalize_sha256_hex, parse_and_verify_proof_json,
+    resolve_target_digest, short_hex_id, try_read_proof_json_input,
 };
 use koban_services::politeia::{
     PoliteiaCastVote, PoliteiaClient, PoliteiaProposal, PoliteiaVoteStatus, fetch_proposals,
-    politeia_api_url,
+    politeia_api_url, validate_vote_bits,
 };
 use koban_services::rates::fetch_dcr_usd_cents;
 use koban_services::{VspListing, fetch_vsp_info, fetch_vsp_registry, select_best_vsp};
@@ -78,7 +79,7 @@ use purse_wallet::{
 use purse_wsrpc::DialFn;
 use zeroize::Zeroizing;
 
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, atomic_write_private, ensure_private_dir};
 
 use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
@@ -167,6 +168,7 @@ impl ChangeSource for StaticScriptChangeSource {
 }
 
 static PERSISTENT_LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+static PERSISTENT_LOG_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Returns the rotating log file path under `data_dir` (`<data_dir>/logs/dcr-koban.log`).
 #[must_use]
@@ -180,12 +182,29 @@ pub fn log_file_path(data_dir: &Path) -> PathBuf {
 /// log file path.
 ///
 /// # Errors
-/// Returns an error if the rotating log file cannot be created or opened.
+/// Returns an error if the rotating log directory or file is a symlink or
+/// cannot be created/opened.
 pub fn init_persistent_logging(data_dir: &Path) -> Result<PathBuf, String> {
     if let Some(existing) = PERSISTENT_LOG_PATH.get() {
         return Ok(existing.clone());
     }
+    let _guard = PERSISTENT_LOG_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = PERSISTENT_LOG_PATH.get() {
+        return Ok(existing.clone());
+    }
+    let logs_dir = data_dir.join("logs");
+    ensure_private_dir(&logs_dir)?;
     let path = log_file_path(data_dir);
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "Refusing to open symlinked log file {}",
+            path.display()
+        ));
+    }
     purse_logging::global()
         .init_log_rotator(&path, 10 * 1024)
         .map_err(|err| {
@@ -227,6 +246,7 @@ pub struct PreparedVspSync {
     auto_vsp: bool,
     preferred_vsp_url: Option<String>,
     custom_url: Option<String>,
+    fetch_directory: bool,
     dial: Option<DialFn>,
 }
 
@@ -243,6 +263,25 @@ impl PreparedVspSync {
                 listings: Vec::new(),
                 chosen,
                 is_custom: true,
+            });
+        }
+
+        // For non-directory task syncs (ticket purchase / fee retry) with an
+        // explicitly pinned VSP, query the pinned endpoint directly without
+        // hitting public api.decred.org unnecessarily.
+        if !self.fetch_directory
+            && !self.auto_vsp
+            && let Some(ref pinned) = self.preferred_vsp_url
+        {
+            let chosen = fetch_vsp_info(pinned, self.dial.as_ref()).map_err(|err| {
+                format!(
+                    "Pinned VSP {pinned} is unreachable or invalid ({err}) — check network/Tor settings or switch to Auto-VSP"
+                )
+            })?;
+            return Ok(VspSyncOutcome {
+                listings: vec![chosen.clone()],
+                chosen,
+                is_custom: false,
             });
         }
 
@@ -348,61 +387,112 @@ const TICKET_TX_EST_SIZE: i64 = 298;
 /// plus 1-in/1-out relay fee (6,030-atom dust floor + 2,170-atom mining fee).
 const MIN_VSP_FEE_UTXO_ATOMS: i64 = 8_200;
 
+/// Estimates a realistic minimum VSP fee UTXO floor in atoms from ticket price
+/// and VSP fee percentage (when known), falling back to [`MIN_VSP_FEE_UTXO_ATOMS`].
+fn estimated_vsp_fee_utxo_atoms(
+    ticket_price: i64,
+    vsp_fee_percent: Option<f64>,
+    relay_fee: Amount,
+) -> i64 {
+    let fee_tx_relay = fee_for_serialize_size(relay_fee, 250);
+    let pct_fee = match vsp_fee_percent {
+        Some(pct) if pct.is_finite() && pct > 0.0 => {
+            // Decred VSP fees are computed on the voting reward (~6% of ticket
+            // subsidy, typically ~0.01-0.05 DCR), capped by VSP_MAX_FEE_ATOMS.
+            // Use a conservative floor of max(dust, 0.0005 * pct% * ticket_price) + relay.
+            let est = ((ticket_price.max(0) as f64) * (pct / 100.0) * 0.006).ceil() as i64;
+            est.clamp(0, VSP_MAX_FEE_ATOMS)
+        }
+        _ => 0,
+    };
+    MIN_VSP_FEE_UTXO_ATOMS.max(pct_fee.saturating_add(fee_tx_relay))
+}
+
+/// RAII guard that stops an unregistered owned [`VspClient`] on error/early-drop
+/// unless explicitly handed off via [`Self::take`].
+struct OwnedVspGuard(Option<Arc<VspClient>>);
+
+impl OwnedVspGuard {
+    fn take(&mut self) -> Option<Arc<VspClient>> {
+        self.0.take()
+    }
+}
+
+impl Drop for OwnedVspGuard {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            client.stop();
+        }
+    }
+}
+
 /// Returns a [`VspClient`] for `(url, pub_key)` whose [`VspPolicy`] matches
 /// `(fee_acct, change_acct, VSP_MAX_FEE_ATOMS)`.
 ///
-/// `Wallet::vsp` caches the first client created for a canonical URL forever
-/// (matching Go's `vspclientloader`). When privacy settings change after a VSP
-/// was already registered (e.g. enabling Auto-Privacy moves staking from
-/// `default` to `mixed` and change to `unmixed`), this helper falls back to
-/// `Wallet::new_vsp_client` so fee payments and change always honor the active
-/// account policy. Returns `(client, is_unregistered_owned)`.
+/// `Wallet::vsp` snapshots `wallet.dialer()` at first creation and caches the
+/// client forever by canonical URL. When privacy accounts or the Tor/SOCKS5
+/// dialer epoch have changed (`allow_wallet_cache == false`), this helper
+/// constructs an unregistered client via `Wallet::new_vsp_client` so both the
+/// active dialer and account policy are strictly honored. Returns
+/// `(client, is_unregistered_owned)`.
 fn build_vsp_client_for_policy(
     wallet: &Arc<Wallet>,
     url: &str,
     pub_key: &str,
     fee_acct: u32,
     change_acct: u32,
+    allow_wallet_cache: bool,
 ) -> Result<(Arc<VspClient>, bool), String> {
     let policy = VspPolicy {
         max_fee: Amount(VSP_MAX_FEE_ATOMS),
         change_acct,
         fee_acct,
     };
-    if let Ok(existing) = wallet.lookup_vsp(url) {
-        if existing.policy() == policy {
-            return Ok((existing, false));
-        }
-        let cfg = VspClientConfig {
-            url: url.to_string(),
-            pub_key: pub_key.to_string(),
-            policy,
-        };
-        let fresh = wallet
-            .new_vsp_client(cfg)
-            .map_err(|err| format!("Failed to update VSP client policy for {url}: {err}"))?;
-        return Ok((fresh, true));
-    }
-    let cfg = VspClientConfig {
+    let make_cfg = || VspClientConfig {
         url: url.to_string(),
         pub_key: pub_key.to_string(),
         policy,
     };
+    if !allow_wallet_cache {
+        let fresh = wallet
+            .new_vsp_client(make_cfg())
+            .map_err(|err| format!("Failed to create VSP client for {url}: {err}"))?;
+        return Ok((fresh, true));
+    }
+    if let Ok(existing) = wallet.lookup_vsp(url) {
+        if existing.policy() == policy {
+            return Ok((existing, false));
+        }
+        let fresh = wallet
+            .new_vsp_client(make_cfg())
+            .map_err(|err| format!("Failed to update VSP client policy for {url}: {err}"))?;
+        return Ok((fresh, true));
+    }
     let client = wallet
-        .vsp(cfg)
+        .vsp(make_cfg())
         .map_err(|err| format!("Failed to register VSP {url}: {err}"))?;
     if client.policy() == policy {
         Ok((client, false))
     } else {
         let fresh = wallet
-            .new_vsp_client(VspClientConfig {
-                url: url.to_string(),
-                pub_key: pub_key.to_string(),
-                policy,
-            })
+            .new_vsp_client(make_cfg())
             .map_err(|err| format!("Failed to configure VSP client for {url}: {err}"))?;
         Ok((fresh, true))
     }
+}
+
+fn normalized_vsp_cache_key(
+    url: &str,
+    fee_acct: u32,
+    change_acct: u32,
+    dialer_epoch: u64,
+) -> (String, u32, u32, u64) {
+    (
+        url.trim().trim_end_matches('/').to_ascii_lowercase(),
+        fee_acct,
+        change_acct,
+        dialer_epoch,
+    )
 }
 
 fn ticket_split_needed_atoms(ticket_price: i64, relay_fee: Amount) -> i64 {
@@ -438,107 +528,94 @@ fn max_mixed_vsp_affordable_tickets(
     sorted.sort_unstable();
     let max_k = max_limit.min(u32::try_from(sorted.len().saturating_sub(1)).unwrap_or(max_limit));
 
-    for k in (1..=max_k).rev() {
-        let k_usize = k as usize;
-        let mut used = vec![false; sorted.len()];
-        let mut used_count = 0usize;
-        let mut ok = true;
+    let total_sum: i64 = sorted.iter().copied().fold(0i64, i64::saturating_add);
+    let marginal_in_fee = fee_for_serialize_size(relay_fee, 166);
+    let mut used = vec![false; sorted.len()];
+    let mut used_count = 0usize;
+    let mut used_sum = 0i64;
+    let mut combo_indices: Vec<usize> = Vec::new();
+    let mut best_k = 0u32;
 
-        let marginal_in_fee = fee_for_serialize_size(relay_fee, 166);
+    for k in 1..=max_k {
+        let single_cand = sorted
+            .iter()
+            .enumerate()
+            .find(|&(i, &v)| !used[i] && v >= min_vsp_fee_utxo)
+            .map(|(i, &v)| (i, v));
 
-        for _ in 0..k_usize {
-            let single_cand = sorted
-                .iter()
-                .enumerate()
-                .find(|&(i, &v)| !used[i] && v >= min_vsp_fee_utxo)
-                .map(|(i, &v)| (i, v));
-
-            let mut combo_indices: Vec<usize> = Vec::new();
-            let mut combo_sum = 0i64;
-            let mut combo_ok = false;
-            for (i, &v) in sorted.iter().enumerate().rev() {
-                if used[i] || v >= min_vsp_fee_utxo || v <= marginal_in_fee {
-                    continue;
-                }
-                if used_count
-                    .saturating_add(combo_indices.len())
-                    .saturating_add(1)
-                    >= sorted.len()
-                {
-                    break;
-                }
-                combo_indices.push(i);
-                combo_sum = combo_sum.saturating_add(v);
-                let extra_in_fee = if combo_indices.len() > 1 {
-                    fee_for_serialize_size(
-                        relay_fee,
-                        i64::try_from(combo_indices.len().saturating_sub(1))
-                            .unwrap_or(0)
-                            .saturating_mul(166),
-                    )
-                } else {
-                    0
-                };
-                if combo_sum >= min_vsp_fee_utxo.saturating_add(extra_in_fee) {
-                    combo_ok = true;
-                    break;
-                }
+        combo_indices.clear();
+        let mut combo_sum = 0i64;
+        let mut combo_ok = false;
+        for (i, &v) in sorted.iter().enumerate().rev() {
+            if used[i] || v >= min_vsp_fee_utxo || v <= marginal_in_fee {
+                continue;
             }
+            if used_count
+                .saturating_add(combo_indices.len())
+                .saturating_add(1)
+                >= sorted.len()
+            {
+                break;
+            }
+            combo_indices.push(i);
+            combo_sum = combo_sum.saturating_add(v);
+            let extra_in_fee = if combo_indices.len() > 1 {
+                fee_for_serialize_size(
+                    relay_fee,
+                    i64::try_from(combo_indices.len().saturating_sub(1))
+                        .unwrap_or(0)
+                        .saturating_mul(166),
+                )
+            } else {
+                0
+            };
+            if combo_sum >= min_vsp_fee_utxo.saturating_add(extra_in_fee) {
+                combo_ok = true;
+                break;
+            }
+        }
 
-            match (single_cand, combo_ok) {
-                (Some((pos, single_val)), true) if single_val <= combo_sum => {
-                    if used_count.saturating_add(1) >= sorted.len() {
-                        ok = false;
-                        break;
-                    }
-                    used[pos] = true;
+        match (single_cand, combo_ok) {
+            (Some((pos, single_val)), true) if single_val <= combo_sum => {
+                if used_count.saturating_add(1) >= sorted.len() {
+                    break;
+                }
+                used[pos] = true;
+                used_count = used_count.saturating_add(1);
+                used_sum = used_sum.saturating_add(single_val);
+            }
+            (_, true) => {
+                for &idx in &combo_indices {
+                    used[idx] = true;
                     used_count = used_count.saturating_add(1);
+                    used_sum = used_sum.saturating_add(sorted[idx]);
                 }
-                (_, true) => {
-                    for idx in combo_indices {
-                        used[idx] = true;
-                        used_count = used_count.saturating_add(1);
-                    }
-                }
-                (Some((pos, _)), false) => {
-                    if used_count.saturating_add(1) >= sorted.len() {
-                        ok = false;
-                        break;
-                    }
-                    used[pos] = true;
-                    used_count = used_count.saturating_add(1);
-                }
-                (None, false) => {
-                    ok = false;
+            }
+            (Some((pos, single_val)), false) => {
+                if used_count.saturating_add(1) >= sorted.len() {
                     break;
                 }
+                used[pos] = true;
+                used_count = used_count.saturating_add(1);
+                used_sum = used_sum.saturating_add(single_val);
             }
+            (None, false) => break,
         }
 
-        if !ok {
-            continue;
-        }
-
-        let mut rem_count = 0usize;
-        let mut rem_sum = 0i64;
-        for (i, &v) in sorted.iter().enumerate() {
-            if !used[i] {
-                rem_count = rem_count.saturating_add(1);
-                rem_sum = rem_sum.saturating_add(v);
-            }
-        }
+        let rem_count = sorted.len().saturating_sub(used_count);
         if rem_count == 0 {
-            continue;
+            break;
         }
-        let split_fee = split_tx_fee_atoms(rem_count, k_usize, relay_fee);
+        let rem_sum = total_sum.saturating_sub(used_sum);
+        let split_fee = split_tx_fee_atoms(rem_count, k as usize, relay_fee);
         let total_needed = needed_per_ticket
             .saturating_mul(i64::from(k))
             .saturating_add(split_fee);
         if rem_sum >= total_needed {
-            return k;
+            best_k = k;
         }
     }
-    0
+    best_k
 }
 
 /// Computes the maximum number of tickets (in `0..=max_limit`) fundable from
@@ -599,7 +676,7 @@ pub struct TicketPurchaseOutcome {
     pub bought: usize,
     /// Any unregistered policy-refreshed VSP client created off-thread whose
     /// background confirmation timers must be stopped on session teardown.
-    owned_vsp_client: Option<Arc<VspClient>>,
+    owned_vsp_client: Option<(String, u32, u32, u64, Arc<VspClient>)>,
 }
 
 /// Owned, `Send`-safe manual staking ticket purchase prepared from a
@@ -613,6 +690,8 @@ pub struct PreparedTicketPurchase {
     change_account: u32,
     mixing: bool,
     vsp_client: Option<Arc<VspClient>>,
+    vsp_fee_percent: Option<f64>,
+    dialer_epoch: u64,
     requires_vsp: bool,
     vsp_sync: Option<PreparedVspSync>,
     ctx: Ctx,
@@ -641,7 +720,8 @@ impl PreparedTicketPurchase {
         }
 
         let mut resolved_vsp = None;
-        let mut owned_vsp_client = None;
+        let mut owned_vsp_guard = OwnedVspGuard(None);
+        let mut owned_vsp_url = String::new();
         if self.vsp_client.is_none() && self.requires_vsp {
             let Some(vsp_sync) = self.vsp_sync.take() else {
                 return Err(
@@ -668,10 +748,13 @@ impl PreparedTicketPurchase {
                 &outcome.chosen.pub_key,
                 self.source_account,
                 self.change_account,
+                self.dialer_epoch == 0,
             )?;
             if is_owned {
-                owned_vsp_client = Some(Arc::clone(&client));
+                owned_vsp_url = outcome.chosen.url.clone();
+                owned_vsp_guard.0 = Some(Arc::clone(&client));
             }
+            self.vsp_fee_percent = Some(outcome.chosen.fee_percent);
             self.vsp_client = Some(client);
             resolved_vsp = Some(outcome);
         }
@@ -687,22 +770,27 @@ impl PreparedTicketPurchase {
         })?;
 
         // Pre-verify mixed + VSP UTXO feasibility before entering `purchase_tickets`
-        // so single-UTXO or insufficient-fee-UTXO mixed accounts fail cleanly with
-        // an actionable message instead of triggering an unmixed 0-conf UTXO split.
-        if self.mixing
-            && self.requires_vsp
-            && let Ok(sdiff) = self.wallet.next_stake_difficulty()
-            && sdiff.0 > 0
-            && let Ok(inputs) =
-                unlocked_eligible_inputs_for_wallet(&self.wallet, self.source_account, 1)
-        {
+        // so single-UTXO or insufficient-fee-UTXO mixed accounts fail closed cleanly
+        // instead of triggering an unmixed 0-conf UTXO split.
+        if self.mixing && self.requires_vsp {
+            let sdiff = self.wallet.next_stake_difficulty().map_err(|err| {
+                format!("Failed to read ticket price for mixed VSP safety check: {err}")
+            })?;
+            if sdiff.0 <= 0 {
+                return Err(
+                    "Current ticket price is unavailable — wait for sync to finish".to_string(),
+                );
+            }
+            let inputs = unlocked_eligible_inputs_for_wallet(&self.wallet, self.source_account, 1)?;
             let values: Vec<i64> = inputs.iter().map(|i| i.prev_out.value).collect();
             let relay_fee = self.wallet.relay_fee();
             let needed = ticket_split_needed_atoms(sdiff.0, relay_fee);
+            let min_fee_utxo =
+                estimated_vsp_fee_utxo_atoms(sdiff.0, self.vsp_fee_percent, relay_fee);
             let max_ok = max_mixed_vsp_affordable_tickets(
                 &values,
                 needed,
-                MIN_VSP_FEE_UTXO_ATOMS,
+                min_fee_utxo,
                 relay_fee,
                 MAX_MIXED_MANUAL_TICKET_COUNT,
             );
@@ -813,7 +901,15 @@ impl PreparedTicketPurchase {
             message,
             resolved_vsp,
             bought,
-            owned_vsp_client,
+            owned_vsp_client: owned_vsp_guard.take().map(|c| {
+                (
+                    owned_vsp_url,
+                    self.source_account,
+                    self.change_account,
+                    self.dialer_epoch,
+                    c,
+                )
+            }),
         })
     }
 }
@@ -830,6 +926,7 @@ pub struct PreparedTicketFeeRetry {
     vsp_client: Option<Arc<VspClient>>,
     fee_acct: u32,
     change_acct: u32,
+    dialer_epoch: u64,
     vsp_sync: Option<PreparedVspSync>,
     ctx: Ctx,
     on_update: Option<Sender<()>>,
@@ -851,10 +948,12 @@ impl PreparedTicketFeeRetry {
 
         let mut resolved_vsp = None;
         let mut client = None;
+        let mut owned_guard = OwnedVspGuard(None);
+        let allow_wallet_cache = self.dialer_epoch == 0;
 
         // If the ticket already has a VSP record, prefer that VSP's client when
         // checking/confirming a paid fee or retrying an errored payment — while
-        // ensuring fee_acct / change_acct match the current privacy policy.
+        // ensuring fee_acct / change_acct and active dialer match current policy.
         let desired_policy = VspPolicy {
             max_fee: Amount(VSP_MAX_FEE_ATOMS),
             change_acct: self.change_acct,
@@ -871,40 +970,38 @@ impl PreparedTicketFeeRetry {
                 && active.policy() == desired_policy
             {
                 client = Some(Arc::clone(active));
-            } else if let Ok(existing) = self.wallet.lookup_vsp(host) {
-                if existing.policy() == desired_policy {
-                    client = Some(existing);
-                } else {
-                    let pub_key_b64 = self
-                        .existing_pub_key
-                        .as_deref()
-                        .filter(|pk| !pk.is_empty())
-                        .map(|pk| BASE64_STD.encode(pk))
-                        .unwrap_or_else(|| BASE64_STD.encode(existing.pub_key()));
-                    if let Ok((fresh, _)) = build_vsp_client_for_policy(
-                        &self.wallet,
-                        host,
-                        &pub_key_b64,
-                        self.fee_acct,
-                        self.change_acct,
-                    ) {
-                        client = Some(fresh);
-                    } else {
-                        client = Some(existing);
-                    }
-                }
-            } else if let Some(ref pk) = self.existing_pub_key
-                && !pk.is_empty()
-                && self.existing_fee_status == Some(1)
-                && let Ok((c, _)) = build_vsp_client_for_policy(
+            } else if allow_wallet_cache
+                && let Ok(existing) = self.wallet.lookup_vsp(host)
+                && existing.policy() == desired_policy
+            {
+                client = Some(existing);
+            } else if let Some(pub_key_b64) = self
+                .existing_pub_key
+                .as_deref()
+                .filter(|pk| !pk.is_empty())
+                .map(|pk| BASE64_STD.encode(pk))
+                .or_else(|| {
+                    self.wallet
+                        .lookup_vsp(host)
+                        .ok()
+                        .map(|e| BASE64_STD.encode(e.pub_key()))
+                })
+                && (self.existing_fee_status == Some(1) || self.wallet.lookup_vsp(host).is_ok())
+            {
+                // Propagate rebuild errors instead of silently falling back to a
+                // mismatched VspPolicy or stale dialer.
+                let (fresh, is_owned) = build_vsp_client_for_policy(
                     &self.wallet,
                     host,
-                    &BASE64_STD.encode(pk),
+                    &pub_key_b64,
                     self.fee_acct,
                     self.change_acct,
-                )
-            {
-                client = Some(c);
+                    allow_wallet_cache,
+                )?;
+                if is_owned {
+                    owned_guard.0 = Some(Arc::clone(&fresh));
+                }
+                client = Some(fresh);
             }
         }
 
@@ -925,13 +1022,17 @@ impl PreparedTicketFeeRetry {
                         outcome.chosen.host
                     ));
                 }
-                let (c, _) = build_vsp_client_for_policy(
+                let (c, is_owned) = build_vsp_client_for_policy(
                     &self.wallet,
                     &outcome.chosen.url,
                     &outcome.chosen.pub_key,
                     self.fee_acct,
                     self.change_acct,
+                    allow_wallet_cache,
                 )?;
+                if is_owned {
+                    owned_guard.0 = Some(Arc::clone(&c));
+                }
                 client = Some(c);
                 resolved_vsp = Some(outcome);
             }
@@ -1018,16 +1119,24 @@ pub struct VspVoteChoiceSyncOutcome {
 pub struct PreparedVspVoteChoiceSync {
     wallet: Arc<Wallet>,
     active_vsp: Option<Arc<VspClient>>,
+    dialer_epoch: u64,
+    fee_acct: u32,
+    change_acct: u32,
+    seq: u64,
+    latest_seq: Arc<AtomicU64>,
+    sync_lock: Arc<Mutex<()>>,
     label: String,
     on_update: Option<Sender<()>>,
 }
 
 impl PreparedVspVoteChoiceSync {
     /// Reads the wallet's latest persisted vote policies and pushes them to
-    /// every active (unspent, unexpired) VSP-managed ticket.
+    /// every active (unspent, unexpired) VSP-managed ticket, serialized and
+    /// aborting promptly if a newer vote-choice update superseded this job.
     #[must_use]
     pub fn execute(self) -> VspVoteChoiceSyncOutcome {
-        if self.wallet.locked() {
+        let _serial_guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.latest_seq.load(Ordering::Acquire) != self.seq || self.wallet.locked() {
             return VspVoteChoiceSyncOutcome {
                 label: self.label,
                 synced: 0,
@@ -1053,7 +1162,7 @@ impl PreparedVspVoteChoiceSync {
         for pol in self.wallet.treasury_key_policies() {
             if pol.ticket.is_none() && (pol.policy == 1 || pol.policy == 2) {
                 treasury_map.insert(
-                    hex_encode_lower(&pol.pi_key),
+                    encode_hex_lower(&pol.pi_key),
                     if pol.policy == 1 { "yes" } else { "no" }.to_string(),
                 );
             }
@@ -1067,37 +1176,71 @@ impl PreparedVspVoteChoiceSync {
         };
 
         let ctx = Ctx::background();
+        let allow_wallet_cache = self.dialer_epoch == 0;
+        let mut temp_clients: HashMap<String, Arc<VspClient>> = HashMap::new();
         let mut synced = 0usize;
         let mut failed = 0usize;
         for t in tickets {
+            if self.latest_seq.load(Ordering::Acquire) != self.seq {
+                break;
+            }
             if t.spent() || t.expired() {
                 continue;
             }
-            let ticket_host = t.vsp_ticket_info().ok().map(|i| i.host);
-            let client = match ticket_host.as_deref() {
-                Some(host) if !host.is_empty() => {
-                    if let Some(ref active) = self.active_vsp
-                        && active
-                            .url()
-                            .trim_end_matches('/')
-                            .eq_ignore_ascii_case(host.trim_end_matches('/'))
-                    {
-                        Some(Arc::clone(active))
-                    } else if let Ok(existing) = self.wallet.lookup_vsp(host) {
-                        Some(existing)
-                    } else {
-                        self.active_vsp.clone()
+            let Ok(info) = t.vsp_ticket_info() else {
+                failed = failed.saturating_add(1);
+                continue;
+            };
+            let host = info.host.trim();
+            if host.is_empty() {
+                // Never route a ticket with missing VSP host to an unrelated active_vsp.
+                failed = failed.saturating_add(1);
+                continue;
+            }
+            let norm_host = host.trim_end_matches('/').to_ascii_lowercase();
+            let client = if let Some(ref active) = self.active_vsp
+                && active
+                    .url()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(host.trim_end_matches('/'))
+            {
+                Some(Arc::clone(active))
+            } else if let Some(cached) = temp_clients.get(&norm_host) {
+                Some(Arc::clone(cached))
+            } else if allow_wallet_cache && let Ok(existing) = self.wallet.lookup_vsp(host) {
+                Some(existing)
+            } else if !info.pub_key.is_empty() {
+                let pk_b64 = BASE64_STD.encode(&info.pub_key);
+                match build_vsp_client_for_policy(
+                    &self.wallet,
+                    host,
+                    &pk_b64,
+                    self.fee_acct,
+                    self.change_acct,
+                    allow_wallet_cache,
+                ) {
+                    Ok((c, is_owned)) => {
+                        if is_owned {
+                            temp_clients.insert(norm_host, Arc::clone(&c));
+                        }
+                        Some(c)
                     }
+                    Err(_) => None,
                 }
-                _ => self.active_vsp.clone(),
+            } else {
+                None
             };
             let Some(client) = client else {
+                failed = failed.saturating_add(1);
                 continue;
             };
             match client.set_vote_choice(&ctx, &t, &agenda_map, &tspend_map, &treasury_map) {
                 Ok(()) => synced = synced.saturating_add(1),
                 Err(_) => failed = failed.saturating_add(1),
             }
+        }
+        for (_, c) in temp_clients {
+            c.stop();
         }
         if synced > 0
             && let Some(ref tx) = self.on_update
@@ -1228,6 +1371,7 @@ pub struct PreparedPoliteiaVote {
     network: String,
     token: String,
     choice: VoteChoice,
+    expected_vote_bits: Option<(u64, u64)>,
     owned_tickets: Vec<Hash>,
     dial: Option<DialFn>,
 }
@@ -1250,33 +1394,55 @@ impl PreparedPoliteiaVote {
     /// submits the ballot over one persistent HTTP/1.1 Keep-Alive TLS session.
     ///
     /// # Errors
-    /// Returns an error on network/TLS failure, signing failure, no eligible
-    /// wallet tickets, or if Politeia rejects all submitted votes.
+    /// Returns an error on network/TLS failure, invalid/mismatched vote bits,
+    /// signing failure, no eligible wallet tickets, or if Politeia rejects all
+    /// submitted votes.
     pub fn execute(self) -> Result<CompletedPoliteiaVote, String> {
         let mut client = PoliteiaClient::new(&self.network)?;
         let details = client.fetch_vote_details(&self.token, self.dial.as_ref())?;
-        let eligible_set: BTreeSet<&str> = details
-            .eligible_tickets
-            .iter()
-            .map(String::as_str)
-            .collect();
+        validate_vote_bits(details.yes_bit, details.no_bit)?;
+        if let Some((exp_yes, exp_no)) = self.expected_vote_bits {
+            validate_vote_bits(exp_yes, exp_no)?;
+            if (details.yes_bit, details.no_bit) != (exp_yes, exp_no) {
+                return Err(format!(
+                    "Politeia /details vote bits (yes={}, no={}) do not match synced proposal summary (yes={exp_yes}, no={exp_no})",
+                    details.yes_bit, details.no_bit
+                ));
+            }
+        }
 
         let bit = match self.choice {
             VoteChoice::Yes => details.yes_bit,
             VoteChoice::No => details.no_bit,
-            VoteChoice::Abstain => 0,
+            VoteChoice::Abstain => {
+                return Err("Select Yes or No to cast a Politeia vote".to_string());
+            }
         };
         let votebit_hex = format!("{bit:x}");
 
-        let mut signed_votes = Vec::new();
-        for th in self.owned_tickets {
-            let ticket_hex = th.to_string();
-            if !eligible_set.contains(ticket_hex.as_str()) {
+        // Index only wallet-owned tickets (typically small) instead of inserting
+        // tens of thousands of network-wide eligible ticket hashes into a BTreeSet.
+        let owned_hex: Vec<(Hash, String)> = self
+            .owned_tickets
+            .into_iter()
+            .map(|th| (th, th.to_string()))
+            .collect();
+        let owned_lookup: HashSet<&str> = owned_hex.iter().map(|(_, s)| s.as_str()).collect();
+        let mut matched_eligible: HashSet<&str> = HashSet::with_capacity(owned_lookup.len());
+        for elig in &details.eligible_tickets {
+            if owned_lookup.contains(elig.as_str()) {
+                matched_eligible.insert(elig.as_str());
+            }
+        }
+
+        let mut signed_votes = Vec::with_capacity(matched_eligible.len());
+        for (th, ticket_hex) in &owned_hex {
+            if !matched_eligible.contains(ticket_hex.as_str()) {
                 continue;
             }
             let vsp_ticket = self
                 .wallet
-                .new_vsp_ticket(th)
+                .new_vsp_ticket(*th)
                 .map_err(|err| format!("Failed to inspect ticket {ticket_hex}: {err}"))?;
             let msg = format!("{}{ticket_hex}{votebit_hex}", self.token);
             let sig = self
@@ -1285,9 +1451,9 @@ impl PreparedPoliteiaVote {
                 .map_err(|err| format!("Failed to sign Politeia ballot: {err}"))?;
             signed_votes.push(PoliteiaCastVote {
                 token: self.token.clone(),
-                ticket: ticket_hex,
+                ticket: ticket_hex.clone(),
                 votebit: votebit_hex.clone(),
-                signature: hex_encode_lower(&sig),
+                signature: encode_hex_lower(&sig),
             });
         }
 
@@ -1363,7 +1529,10 @@ pub struct PurseSession {
     tb_thread: Option<JoinHandle<()>>,
     active_vsp: Option<VspListing>,
     active_vsp_client: Option<Arc<VspClient>>,
-    extra_vsp_clients: Vec<Arc<VspClient>>,
+    extra_vsp_clients: HashMap<(String, u32, u32, u64), Arc<VspClient>>,
+    dialer_epoch: u64,
+    vsp_vote_sync_seq: Arc<AtomicU64>,
+    vsp_vote_sync_lock: Arc<Mutex<()>>,
     discovered_vsps: Vec<VspListing>,
     auto_vsp: bool,
     proposals: Vec<GovernanceProposal>,
@@ -1392,6 +1561,395 @@ pub struct PurseSession {
     snapshot_cache: Mutex<Option<CachedSnapshot>>,
 }
 
+/// `Send`-safe off-thread software send transaction job bound to previewed fee.
+pub struct PreparedSendTx {
+    wallet: Arc<Wallet>,
+    authored: AuthoredTx,
+    acct_name: String,
+    amount: Atoms,
+    has_op_return: bool,
+}
+
+impl PreparedSendTx {
+    /// Signs, validates fees, and broadcasts the prepared transaction off the UI thread.
+    ///
+    /// # Errors
+    /// Returns an actionable error if signing fails, fee safety checks fail, or
+    /// the network rejects/cannot broadcast the transaction.
+    pub fn execute(mut self) -> Result<String, String> {
+        let backend = self.wallet.network_backend().map_err(|e| {
+            format!(
+                "Network offline — cannot broadcast transaction: {}",
+                sanitize_wallet_error(&e.to_string())
+            )
+        })?;
+        let mut prev_scripts: PrevScripts = HashMap::with_capacity(self.authored.tx.tx_in.len());
+        for (tx_in, prev_script) in self
+            .authored
+            .tx
+            .tx_in
+            .iter()
+            .zip(self.authored.prev_scripts.iter())
+        {
+            prev_scripts.insert(outpoint_key(&tx_in.previous_out_point), prev_script.clone());
+        }
+        let empty_keys = BTreeMap::new();
+        let empty_scripts = HashMap::new();
+        let (sig_errs, sign_res) = self.wallet.sign_transaction(
+            &mut self.authored.tx,
+            SIG_HASH_ALL,
+            &prev_scripts,
+            &empty_keys,
+            &empty_scripts,
+        );
+        sign_res.map_err(|e| {
+            format!(
+                "Failed to sign transaction: {}",
+                sanitize_wallet_error(&e.to_string())
+            )
+        })?;
+        if let Some(first) = sig_errs.first() {
+            return Err(format!(
+                "Failed to sign input #{}: {}",
+                first.input_index, first.error
+            ));
+        }
+        self.wallet
+            .check_high_fees(self.authored.total_input, &self.authored.tx)
+            .map_err(|e| {
+                format!(
+                    "Send aborted (high fee safety check): {}",
+                    sanitize_wallet_error(&e.to_string())
+                )
+            })?;
+        let ctx = Ctx::background();
+        let hash = self
+            .wallet
+            .publish_transaction(&ctx, &self.authored.tx, &*backend)
+            .map_err(|e| format!("Send failed: {}", sanitize_wallet_error(&e.to_string())))?;
+        let short = truncate_middle(&hash.to_string(), 8, 6);
+        if self.has_op_return {
+            Ok(format!(
+                "Sent {} DCR with OP_RETURN from {} ({short})",
+                self.amount.format_precise(),
+                self.acct_name
+            ))
+        } else {
+            Ok(format!(
+                "Sent {} DCR from {} ({short})",
+                self.amount.format_precise(),
+                self.acct_name
+            ))
+        }
+    }
+}
+
+/// `Send`-safe off-thread hardware-wallet send job bound to previewed fee.
+pub struct PreparedHardwareSendTx {
+    wallet: Arc<Wallet>,
+    tx: MsgTx,
+    req: HardwareSignTxRequest,
+    acct_name: String,
+    amount: Atoms,
+}
+
+impl PreparedHardwareSendTx {
+    /// Requests on-device confirmation/signing, verifies signatures locally,
+    /// checks fees, and broadcasts the signed transaction off the UI thread.
+    ///
+    /// # Errors
+    /// Returns an error if device signing, cryptographic verification, or
+    /// network broadcast fails.
+    pub fn execute(mut self, device: &dyn HardwareSigner) -> Result<String, String> {
+        let total_input = Amount(
+            self.req
+                .inputs
+                .iter()
+                .map(|i| i.amount)
+                .fold(0i64, i64::saturating_add),
+        );
+        let has_op_return = self.req.outputs.iter().any(|o| o.op_return_data.is_some());
+        let backend = self.wallet.network_backend().map_err(|err| {
+            format!(
+                "Network offline — cannot broadcast signed tx: {}",
+                sanitize_wallet_error(&err.to_string())
+            )
+        })?;
+        let signed = device.sign_transaction(&self.req)?;
+        verify_hardware_signed_tx(&self.tx, &self.req, &signed)?;
+        for (tx_in, script_sig) in self.tx.tx_in.iter_mut().zip(signed.script_sigs) {
+            tx_in.signature_script = script_sig;
+        }
+        self.wallet
+            .check_high_fees(total_input, &self.tx)
+            .map_err(|err| {
+                format!(
+                    "Hardware send aborted (high fee safety check): {}",
+                    sanitize_wallet_error(&err.to_string())
+                )
+            })?;
+        let ctx = Ctx::background();
+        let hash = self
+            .wallet
+            .publish_transaction(&ctx, &self.tx, &*backend)
+            .map_err(|err| {
+                format!(
+                    "Broadcast of hardware-signed transaction failed: {}",
+                    sanitize_wallet_error(&err.to_string())
+                )
+            })?;
+        let short = truncate_middle(&hash.to_string(), 8, 6);
+        if has_op_return {
+            Ok(format!(
+                "Signed on {} & broadcast {} DCR with OP_RETURN from {} ({short})",
+                device.device_info().model,
+                self.amount.format_precise(),
+                self.acct_name
+            ))
+        } else {
+            Ok(format!(
+                "Signed on {} & broadcast {} DCR from {} ({short})",
+                device.device_info().model,
+                self.amount.format_precise(),
+                self.acct_name
+            ))
+        }
+    }
+}
+
+/// `Send`-safe off-thread hardware receive-address verification job.
+pub struct PreparedHardwareVerifyAddress {
+    network: koban_hw::HardwareNetwork,
+    path: DerivationPath,
+    expected_addr: String,
+}
+
+impl PreparedHardwareVerifyAddress {
+    /// Displays the receive address on `device` and verifies exact match.
+    ///
+    /// # Errors
+    /// Returns an error if the device declines or returns a mismatched address.
+    pub fn execute(self, device: &dyn HardwareSigner) -> Result<String, String> {
+        let displayed = device.display_address(self.network, &self.path)?;
+        if displayed != self.expected_addr {
+            return Err(format!(
+                "Hardware device mismatch! Device showed {displayed}, wallet expected {}",
+                self.expected_addr
+            ));
+        }
+        Ok(format!(
+            "Verified {displayed} on {} ({})",
+            device.device_info().model,
+            self.path
+        ))
+    }
+}
+
+/// `Send`-safe off-thread hardware message signing job verifying paired xpub
+/// identity and returned signature ownership.
+pub struct PreparedHardwareSignMessage {
+    params: Params,
+    network: koban_hw::HardwareNetwork,
+    address: String,
+    message: String,
+    path: DerivationPath,
+    account: Option<u32>,
+    expected_xpub: Option<String>,
+}
+
+impl PreparedHardwareSignMessage {
+    /// Verifies paired account xpub on `device`, signs the message, and verifies
+    /// the returned ECDSA signature against the requested address.
+    ///
+    /// # Errors
+    /// Returns an error if the device does not match the paired wallet, user
+    /// declines, or signature verification fails.
+    pub fn execute(self, device: &dyn HardwareSigner) -> Result<String, String> {
+        if let (Some(acct), Some(expected_xpub)) = (self.account, self.expected_xpub.as_deref()) {
+            let device_xpub = device.export_xpub(self.network, acct, false)?;
+            if device_xpub != expected_xpub {
+                return Err(
+                    "Connected hardware wallet does not match this paired wallet's account xpub"
+                        .to_string(),
+                );
+            }
+        }
+        let sig = device.sign_message(self.network, &self.path, &self.message)?;
+        let sig_b64 = BASE64_STD.encode(&sig);
+        let addr = decode_address(&self.address, &self.params)
+            .map_err(|_| "Invalid Decred address".to_string())?;
+        let valid = purse_verify_message(&self.message, &addr, &sig, &self.params)
+            .map_err(|err| format!("Verification error: {err}"))?;
+        if !valid {
+            return Err(
+                "Hardware signer returned a signature that failed verification against the requested address"
+                    .to_string(),
+            );
+        }
+        Ok(sig_b64)
+    }
+}
+
+/// `Send`-safe off-thread full-history CSV export job.
+pub struct PreparedHistoryCsvExport {
+    wallet: Arc<Wallet>,
+    params: Params,
+    exports_dir: PathBuf,
+}
+
+impl PreparedHistoryCsvExport {
+    /// Scans all wallet transactions and writes a private Decrediton-compatible CSV file.
+    ///
+    /// # Errors
+    /// Returns an error if writing the CSV file fails.
+    pub fn execute(self) -> Result<PathBuf, String> {
+        export_history_csv_from_wallet(&self.wallet, &self.params, &self.exports_dir)
+    }
+}
+
+/// `Send`-safe off-thread verified `wallet.redb` backup job.
+pub struct PreparedVerifiedBackup {
+    wallet: Arc<Wallet>,
+    dir_path: PathBuf,
+    network_dir: &'static str,
+}
+
+impl PreparedVerifiedBackup {
+    /// Creates an atomic compacted backup and runs `purse-udb` + BLAKE-256 verification.
+    /// Returns `(toast_message, backup_status_label)`.
+    ///
+    /// # Errors
+    /// Returns an error if backup creation or verification fails.
+    pub fn execute(self) -> Result<(String, String), String> {
+        run_verified_backup_from_wallet(&self.wallet, &self.dir_path, self.network_dir)
+    }
+}
+
+/// `Send`-safe off-thread privacy-aware UTXO consolidation job.
+pub struct PreparedUtxoConsolidation {
+    wallet: Arc<Wallet>,
+    params: Params,
+    mode: UtxoConsolidationMode,
+    max_inputs: i64,
+}
+
+impl PreparedUtxoConsolidation {
+    /// Scans non-mixed UTXOs, signs up to `max_inputs`, and broadcasts the consolidation tx.
+    ///
+    /// # Errors
+    /// Returns an error if locked, offline, or fewer than 2 qualifying UTXOs exist.
+    pub fn execute(self) -> Result<String, String> {
+        consolidate_utxos_on_wallet(&self.wallet, &self.params, self.mode, self.max_inputs)
+    }
+}
+
+/// Submits a file path or SHA-256 hex digest to `dcrtime` and returns a tracked
+/// [`TimestampRecord`] (reusable from both [`PurseSession`] and background workers).
+///
+/// # Errors
+/// Returns an error if hashing or submitting fails, or if the server omits or
+/// returns a mismatched digest.
+pub fn execute_dcrtime_submit(
+    server_url: &str,
+    server_host: String,
+    dial: Option<&DialFn>,
+    input: &str,
+) -> Result<TimestampRecord, String> {
+    let target = resolve_target_digest(input)?;
+    let mut client = DcrtimeClient::new();
+    let results =
+        client.timestamp_digests(server_url, std::slice::from_ref(&target.digest), dial)?;
+    let (echoed_digest, server_ts, _) = results
+        .into_iter()
+        .next()
+        .ok_or_else(|| "dcrtime returned an empty timestamp reply".to_string())?;
+    if !echoed_digest.eq_ignore_ascii_case(&target.digest) {
+        return Err("dcrtime server echoed a mismatched digest".to_string());
+    }
+    if let Ok(reports) =
+        client.verify_digests(server_url, std::slice::from_ref(&target.digest), dial)
+        && let Some(first) = reports
+            .iter()
+            .find(|r| r.digest.eq_ignore_ascii_case(&target.digest))
+        && first.state != DcrtimeAnchorState::NotFound
+    {
+        let mut merged = first.clone();
+        if merged.server_timestamp <= 0 && server_ts > 0 {
+            merged.server_timestamp = server_ts;
+        }
+        Ok(TimestampRecord::from_report(
+            target.label,
+            target.file_size,
+            server_host,
+            &merged,
+        ))
+    } else {
+        let synthetic = DcrtimeDigestReport {
+            digest: target.digest,
+            state: DcrtimeAnchorState::PendingServerFlush,
+            server_timestamp: server_ts,
+            flush_timestamp: 0,
+            chain_timestamp: 0,
+            transaction: String::new(),
+            merkle_root: String::new(),
+            merkle_verified: false,
+            anchor_verified: false,
+            num_leaves: 0,
+            proof_json: String::new(),
+        };
+        Ok(TimestampRecord::from_report(
+            target.label,
+            target.file_size,
+            server_host,
+            &synthetic,
+        ))
+    }
+}
+
+/// Verifies a file path or SHA-256 hex digest online against `dcrtime`, enforcing
+/// exact digest matching on the server's reply.
+///
+/// # Errors
+/// Returns an error if hashing or verification fails, or if the server returns no
+/// matching record for the requested digest.
+pub fn execute_dcrtime_verify(
+    server_url: &str,
+    server_host: String,
+    dial: Option<&DialFn>,
+    input: &str,
+) -> Result<TimestampRecord, String> {
+    let target = resolve_target_digest(input)?;
+    let mut client = DcrtimeClient::new();
+    let reports = client.verify_digests(server_url, std::slice::from_ref(&target.digest), dial)?;
+    let report = reports
+        .iter()
+        .find(|r| r.digest.eq_ignore_ascii_case(&target.digest))
+        .ok_or_else(|| "dcrtime server returned no matching verification record".to_string())?;
+    Ok(TimestampRecord::from_report(
+        target.label,
+        target.file_size,
+        server_host,
+        report,
+    ))
+}
+
+/// Verifies an arbitrary slice of SHA-256 digests against `dcrtime` in 64-digest chunks.
+///
+/// # Errors
+/// Returns an error if the server URL is invalid or any chunk request fails.
+pub fn verify_digests_chunked(
+    server_url: &str,
+    digests: &[String],
+    dial: Option<&DialFn>,
+) -> Result<Vec<DcrtimeDigestReport>, String> {
+    let mut client = DcrtimeClient::new();
+    let mut all_reports = Vec::with_capacity(digests.len());
+    for chunk in digests.chunks(64) {
+        all_reports.extend(client.verify_digests(server_url, chunk, dial)?);
+    }
+    Ok(all_reports)
+}
+
 struct CachedSnapshot {
     generation: u64,
     captured_at: Instant,
@@ -1402,6 +1960,39 @@ struct CachedSnapshot {
     sync_synced: bool,
     mix_stage: MixEpochStage,
     snapshot: WalletSnapshot,
+}
+
+/// RAII rollback guard that unloads and removes a newly created wallet directory
+/// if any post-create step (SLIP-0044 upgrade, birthday, metadata) fails.
+struct NewWalletRollback {
+    loader: Option<Arc<Loader>>,
+    dir_path: PathBuf,
+    committed: bool,
+}
+
+impl NewWalletRollback {
+    fn new(loader: Arc<Loader>, dir_path: PathBuf) -> Self {
+        Self {
+            loader: Some(loader),
+            dir_path,
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for NewWalletRollback {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Some(loader) = self.loader.take() {
+                let _ = loader.unload_wallet();
+            }
+            let _ = fs::remove_dir_all(&self.dir_path);
+        }
+    }
 }
 
 impl PurseSession {
@@ -1430,6 +2021,7 @@ impl PurseSession {
             dir_path.clone(),
             default_wallet_config(),
         ));
+        let mut rollback = NewWalletRollback::new(Arc::clone(&loader), dir_path.clone());
 
         let wallet = loader
             .create_new_wallet(
@@ -1470,6 +2062,7 @@ impl PurseSession {
             false,
             Atoms::from_dcr_cents(500, 0).0,
         )?;
+        rollback.commit();
         let entry = WalletEntry {
             slug,
             name: name.trim().to_string(),
@@ -1542,6 +2135,7 @@ impl PurseSession {
             dir_path.clone(),
             default_wallet_config(),
         ));
+        let mut rollback = NewWalletRollback::new(Arc::clone(&loader), dir_path.clone());
 
         let wallet = loader
             .create_new_wallet(
@@ -1589,6 +2183,7 @@ impl PurseSession {
             false,
             Atoms::from_dcr_cents(500, 0).0,
         )?;
+        rollback.commit();
         let entry = WalletEntry {
             slug,
             name: name.trim().to_string(),
@@ -1630,12 +2225,14 @@ impl PurseSession {
             dir_path.clone(),
             default_wallet_config(),
         ));
+        let mut rollback = NewWalletRollback::new(Arc::clone(&loader), dir_path.clone());
 
         let wallet = loader
             .create_watching_only_wallet(trimmed_xpub, INSECURE_PUB_PASSPHRASE.as_bytes())
             .map_err(|err| format!("Invalid extended public key: {err}"))?;
 
         WalletRegistry::write_wallet_meta(&dir_path, name, true, false, false, 0)?;
+        rollback.commit();
         let entry = WalletEntry {
             slug,
             name: name.trim().to_string(),
@@ -1678,6 +2275,7 @@ impl PurseSession {
             dir_path.clone(),
             default_wallet_config(),
         ));
+        let mut rollback = NewWalletRollback::new(Arc::clone(&loader), dir_path.clone());
         let wallet = loader
             .create_watching_only_wallet(&xpub, INSECURE_PUB_PASSPHRASE.as_bytes())
             .map_err(|err| format!("Failed to initialize hardware watch-only wallet: {err}"))?;
@@ -1692,6 +2290,7 @@ impl PurseSession {
             Some(info.vendor.as_str()),
             Some(&info.model),
         )?;
+        rollback.commit();
         let entry = WalletEntry {
             slug,
             name: name.trim().to_string(),
@@ -1800,7 +2399,10 @@ impl PurseSession {
             tb_thread: None,
             active_vsp: None,
             active_vsp_client: None,
-            extra_vsp_clients: Vec::new(),
+            extra_vsp_clients: HashMap::new(),
+            dialer_epoch: 0,
+            vsp_vote_sync_seq: Arc::new(AtomicU64::new(0)),
+            vsp_vote_sync_lock: Arc::new(Mutex::new(())),
             discovered_vsps: Vec::new(),
             auto_vsp,
             proposals: Vec::new(),
@@ -1861,16 +2463,132 @@ impl PurseSession {
         self.entry.hardware_model.as_deref()
     }
 
-    /// Updates UI theme preference.
+    /// Updates UI theme preference (patching the cached snapshot in-place to
+    /// avoid an unnecessary full `wallet.redb` reload).
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.theme = theme;
+        if let Ok(mut guard) = self.snapshot_cache.lock()
+            && let Some(ref mut cached) = *guard
+        {
+            cached.snapshot.theme = theme;
+        }
+    }
+
+    /// Toggles UI balance masking (patching the cached snapshot in-place to
+    /// avoid an unnecessary full `wallet.redb` reload).
+    pub fn toggle_hide_balances(&mut self) {
+        self.hide_balances = !self.hide_balances;
+        if let Ok(mut guard) = self.snapshot_cache.lock()
+            && let Some(ref mut cached) = *guard
+        {
+            cached.snapshot.hide_balances = self.hide_balances;
+        }
+    }
+
+    /// Marks the cached UI snapshot dirty so the next [`Self::snapshot`] call
+    /// re-reads fresh state from `wallet.redb`.
+    pub fn mark_dirty(&self) {
         self.invalidate_snapshot();
     }
 
-    /// Toggles UI balance masking.
-    pub fn toggle_hide_balances(&mut self) {
-        self.hide_balances = !self.hide_balances;
-        self.invalidate_snapshot();
+    /// Returns the currently displayed receive address without rebuilding a full snapshot.
+    #[must_use]
+    pub fn current_receive_address(&self) -> String {
+        let receive_acct = self.default_receive_account();
+        self.wallet
+            .current_address(receive_acct)
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "Syncing address...".to_string())
+    }
+
+    /// Returns a human-readable description of the account that incoming funds
+    /// on the current receive address actually route into.
+    #[must_use]
+    pub fn receive_account_display(&self) -> String {
+        let recv_acct = self.default_receive_account();
+        if let Ok(ar) = self.wallet.accounts()
+            && let Some(acct) = ar
+                .accounts
+                .iter()
+                .find(|a| a.properties.account_number == recv_acct)
+        {
+            let name = String::from_utf8_lossy(&acct.properties.account_name);
+            if name.eq_ignore_ascii_case("unmixed") {
+                return if self.auto_mix_enabled {
+                    "Unmixed (StakeShuffle)".to_string()
+                } else {
+                    "Unmixed Account".to_string()
+                };
+            }
+            if !name.is_empty() && !name.eq_ignore_ascii_case("default") {
+                return name.into_owned();
+            }
+        }
+        "Default Account".to_string()
+    }
+
+    /// Returns `(strict_privacy, block_explorer, network_display_name)` without
+    /// rebuilding a full snapshot.
+    #[must_use]
+    pub fn explorer_config(&self) -> (bool, BlockExplorer, &'static str) {
+        (
+            self.strict_privacy,
+            self.block_explorer,
+            self.entry.network.display_name(),
+        )
+    }
+
+    /// Returns `true` for plain watch-only wallets that have no paired hardware
+    /// signer and therefore cannot build or broadcast outgoing transactions.
+    #[must_use]
+    pub fn is_watch_only_without_hardware(&self) -> bool {
+        self.entry.watch_only && !self.is_hardware_wallet()
+    }
+
+    /// Returns the wallet's `exports/` directory path.
+    #[must_use]
+    pub fn wallet_exports_dir(&self) -> PathBuf {
+        self.entry.dir_path.join("exports")
+    }
+
+    /// Clones the currently tracked timestamp records for off-thread export.
+    #[must_use]
+    pub fn timestamps_snapshot(&self) -> Vec<TimestampRecord> {
+        self.timestamps.clone()
+    }
+
+    /// Updates `last_backup_label` after an off-thread [`PreparedVerifiedBackup`] completes.
+    pub fn apply_verified_backup_label(&mut self, label: String) {
+        self.last_backup_label = label;
+        if let Ok(mut guard) = self.snapshot_cache.lock()
+            && let Some(ref mut cached) = *guard
+        {
+            cached.snapshot.last_backup_label = self.last_backup_label.clone();
+        }
+    }
+
+    /// Verifies that the wallet's staking account, mixing mode, active VSP, and
+    /// ticket price still match the values the user confirmed in the ticket
+    /// purchase modal.
+    ///
+    /// # Errors
+    /// Returns an actionable error if any parameter drifted since preview.
+    pub fn check_ticket_preview_binding(
+        &self,
+        preview: &TicketPurchasePreview,
+    ) -> Result<(), String> {
+        let current = self.preview_buy_tickets(preview.count)?;
+        if current.source_account != preview.source_account
+            || current.mixing_enabled != preview.mixing_enabled
+            || current.vsp_label != preview.vsp_label
+            || current.ticket_price != preview.ticket_price
+        {
+            return Err(
+                "Staking parameters changed since preview (account, privacy mode, VSP, or ticket price) — please review and confirm again"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// Toggles Strict Privacy mode.
@@ -1894,26 +2612,14 @@ impl PurseSession {
         }
     }
 
-    /// Applies persisted global application settings onto this wallet session.
-    pub fn apply_settings(&mut self, settings: &AppSettings) {
-        self.theme = settings.theme;
-        self.block_explorer = settings.block_explorer;
-        self.socks5_addr = settings.socks5_addr.clone();
-        self.tor_isolation = settings.tor_isolation;
-        self.strict_privacy = settings.strict_privacy;
-        self.external_rpc_addr = settings.external_rpc_addr.clone();
-        self.external_rpc_user = settings.external_rpc_user.clone();
-        self.external_rpc_cert_path = settings.external_rpc_cert_path.clone();
-        if let Some(ref bridge) = self.arti_bridge {
-            bridge.set_stream_isolation(self.tor_isolation);
-        }
-        if settings.tor_mode != self.tor_mode {
-            let _ = self.set_tor_mode(settings.tor_mode);
-        }
-        if settings.sync_mode != self.sync_mode {
-            let _ = self.set_sync_mode(settings.sync_mode);
-        }
-        self.invalidate_snapshot();
+    /// Applies persisted global application settings onto this wallet session,
+    /// reloading Tor/SOCKS5/RPC dialers and performing at most a single sync
+    /// backend restart when any network/sync option changed.
+    ///
+    /// # Errors
+    /// Returns an error if Tor/SOCKS5 setup or restarting the sync backend fails.
+    pub fn apply_settings(&mut self, settings: &AppSettings) -> Result<(), String> {
+        self.apply_settings_inner(settings, false)
     }
 
     /// Enables chain synchronization and starts the configured sync backend.
@@ -1933,34 +2639,126 @@ impl PurseSession {
     /// # Errors
     /// Returns an error if Tor/SOCKS5 setup or starting the sync backend fails.
     pub fn activate_with_settings(&mut self, settings: &AppSettings) -> Result<(), String> {
+        self.apply_settings_inner(settings, true)
+    }
+
+    fn apply_settings_inner(
+        &mut self,
+        settings: &AppSettings,
+        force_start_sync: bool,
+    ) -> Result<(), String> {
+        let routing_changed = settings.tor_mode != self.tor_mode
+            || settings.socks5_addr != self.socks5_addr
+            || settings.tor_isolation != self.tor_isolation;
+        let rpc_changed = settings.sync_mode != self.sync_mode
+            || settings.external_rpc_addr != self.external_rpc_addr
+            || settings.external_rpc_user != self.external_rpc_user
+            || settings.external_rpc_cert_path != self.external_rpc_cert_path;
+
         self.theme = settings.theme;
         self.block_explorer = settings.block_explorer;
-        self.socks5_addr = settings.socks5_addr.clone();
-        self.tor_isolation = settings.tor_isolation;
         self.strict_privacy = settings.strict_privacy;
-        self.external_rpc_addr = settings.external_rpc_addr.clone();
-        self.external_rpc_user = settings.external_rpc_user.clone();
-        self.external_rpc_cert_path = settings.external_rpc_cert_path.clone();
+
+        let prev_socks5 = std::mem::replace(&mut self.socks5_addr, settings.socks5_addr.clone());
+        let prev_iso = std::mem::replace(&mut self.tor_isolation, settings.tor_isolation);
+        let prev_rpc_addr = std::mem::replace(
+            &mut self.external_rpc_addr,
+            settings.external_rpc_addr.clone(),
+        );
+        let prev_rpc_user = std::mem::replace(
+            &mut self.external_rpc_user,
+            settings.external_rpc_user.clone(),
+        );
+        let prev_rpc_cert = std::mem::replace(
+            &mut self.external_rpc_cert_path,
+            settings.external_rpc_cert_path.clone(),
+        );
+        let prev_sync_mode = self.sync_mode;
+
+        // Defer sync restart until both Tor routing and sync mode are configured
+        // so we launch the sync backend at most once.
+        let prev_enabled = self.start_sync_enabled;
+        let target_enabled = force_start_sync || prev_enabled;
+        self.start_sync_enabled = false;
+
         if let Some(ref bridge) = self.arti_bridge {
             bridge.set_stream_isolation(self.tor_isolation);
         }
-        // Keep sync deferred while applying Tor/sync mode so we only launch the
-        // sync backend once, after all privacy/proxy settings are active.
-        let prev_enabled = self.start_sync_enabled;
-        self.start_sync_enabled = false;
-        if settings.tor_mode != self.tor_mode
-            && let Err(err) = self.set_tor_mode(settings.tor_mode)
-        {
+
+        let tor_res = if settings.tor_mode != self.tor_mode {
+            self.set_tor_mode(settings.tor_mode).map(|_| ())
+        } else if routing_changed {
+            self.active_dial_fn().map(|dial| {
+                self.wallet.set_dialer(dial);
+                self.rebuild_vsp_clients_for_dialer_change();
+            })
+        } else {
+            Ok(())
+        };
+
+        if let Err(err) = tor_res {
+            self.socks5_addr = prev_socks5;
+            self.tor_isolation = prev_iso;
+            if let Some(ref bridge) = self.arti_bridge {
+                bridge.set_stream_isolation(prev_iso);
+            }
+            self.external_rpc_addr = prev_rpc_addr;
+            self.external_rpc_user = prev_rpc_user;
+            self.external_rpc_cert_path = prev_rpc_cert;
             self.start_sync_enabled = prev_enabled;
             self.invalidate_snapshot();
             return Err(err);
         }
-        if settings.sync_mode != self.sync_mode {
-            self.sync_mode = settings.sync_mode;
-        }
-        self.start_sync_enabled = true;
+
+        self.sync_mode = settings.sync_mode;
+        self.start_sync_enabled = target_enabled;
         self.invalidate_snapshot();
-        self.restart_sync_backend()
+
+        if target_enabled
+            && (force_start_sync || routing_changed || rpc_changed)
+            && let Err(err) = self.restart_sync_backend()
+        {
+            self.sync_mode = prev_sync_mode;
+            self.external_rpc_addr = prev_rpc_addr;
+            self.external_rpc_user = prev_rpc_user;
+            self.external_rpc_cert_path = prev_rpc_cert;
+            self.invalidate_snapshot();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn build_dial_fn_for_config(
+        &self,
+        tor_mode: TorMode,
+        socks5_addr: &str,
+        tor_isolation: bool,
+    ) -> Result<Option<DialFn>, String> {
+        match tor_mode {
+            TorMode::Direct => Ok(None),
+            TorMode::BuiltInArti => {
+                let bridge = self.arti_bridge.as_ref().ok_or_else(|| {
+                    "Built-In Tor (Arti) is not running — clearnet blocked".to_string()
+                })?;
+                Ok(Some(bridge.dial_fn()))
+            }
+            TorMode::ExternalSocks5 => {
+                let addr = socks5_addr.trim();
+                if addr.is_empty() || !addr.contains(':') {
+                    return Err(
+                        "External SOCKS5 proxy address must be in host:port format".to_string()
+                    );
+                }
+                let proxy = SocksProxy {
+                    addr: addr.to_string(),
+                    username: String::new(),
+                    password: String::new(),
+                    tor_isolation,
+                    circuit_limit: 32,
+                };
+                Ok(Some(build_dial_fn(Some(proxy))))
+            }
+        }
     }
 
     /// Returns the active [`DialFn`] matching the wallet's Tor / SOCKS5 policy.
@@ -1972,60 +2770,107 @@ impl PurseSession {
     /// Returns an error if Built-In Tor is selected but the bridge is not running,
     /// or if the configured SOCKS5 address is empty.
     pub fn active_dial_fn(&self) -> Result<Option<DialFn>, String> {
-        match self.tor_mode {
-            TorMode::Direct => Ok(None),
-            TorMode::BuiltInArti => {
-                let bridge = self.arti_bridge.as_ref().ok_or_else(|| {
-                    "Built-In Tor (Arti) is not running — clearnet blocked".to_string()
-                })?;
-                Ok(Some(bridge.dial_fn()))
+        self.build_dial_fn_for_config(self.tor_mode, &self.socks5_addr, self.tor_isolation)
+    }
+
+    /// Rebuilds cached VSP clients and restarts the ticket buyer whenever the
+    /// wallet's outbound Tor/SOCKS5 dialer changes so no VSP requests leak over
+    /// a stale clearnet or previous-proxy dialer.
+    fn rebuild_vsp_clients_for_dialer_change(&mut self) {
+        self.dialer_epoch = self.dialer_epoch.saturating_add(1);
+        for (_, client) in self.extra_vsp_clients.drain() {
+            client.stop();
+        }
+        self.active_vsp_client = None;
+        self.wallet.stop_vsp_clients();
+
+        if let Some(listing) = self.active_vsp.clone() {
+            let (fee_acct, _) = self.default_staking_account();
+            let change_acct = self.default_change_account(fee_acct);
+            if let Ok(client) = self.ensure_vsp_client_for_policy(&listing, fee_acct, change_acct) {
+                self.active_vsp_client = Some(client);
             }
-            TorMode::ExternalSocks5 => {
-                let addr = self.socks5_addr.trim();
-                if addr.is_empty() {
-                    return Err("External SOCKS5 proxy address is empty".to_string());
-                }
-                let proxy = SocksProxy {
-                    addr: addr.to_string(),
-                    username: String::new(),
-                    password: String::new(),
-                    tor_isolation: self.tor_isolation,
-                    circuit_limit: 32,
-                };
-                Ok(Some(build_dial_fn(Some(proxy))))
+        }
+        if self.tb_cancel.is_some() || (self.auto_staking_enabled && !self.wallet.locked()) {
+            self.stop_ticket_buyer();
+            if self.auto_staking_enabled
+                && !self.wallet.locked()
+                && (!self.requires_vsp() || self.active_vsp_client.is_some())
+            {
+                let _ = self.start_ticket_buyer();
             }
         }
     }
 
     /// Switches network privacy routing (`Direct`, `BuiltInArti`, or `ExternalSocks5`),
-    /// starts/stops the embedded Arti Tor bridge as needed, updates `Wallet::set_dialer`,
-    /// and restarts the active sync backend so no clearnet sockets linger.
+    /// validating and starting the target transport BEFORE mutating session state
+    /// or tearing down an existing bridge, updating `Wallet::set_dialer`,
+    /// rebuilding VSP clients/ticket buyer for the new dialer epoch, and
+    /// restarting the active sync backend so no clearnet sockets linger.
     ///
     /// # Errors
-    /// Returns an error if the embedded Arti bridge fails to bind or start.
+    /// Returns an error if the target transport cannot be validated or started.
     pub fn set_tor_mode(&mut self, mode: TorMode) -> Result<String, String> {
-        self.tor_mode = mode;
+        if mode == self.tor_mode && (mode != TorMode::BuiltInArti || self.arti_bridge.is_some()) {
+            return Ok(match mode {
+                TorMode::Direct => "Network routing already set to Direct".to_string(),
+                TorMode::BuiltInArti => "Built-In Tor (Arti) is already active".to_string(),
+                TorMode::ExternalSocks5 => {
+                    let iso = if self.tor_isolation { "on" } else { "off" };
+                    format!(
+                        "External SOCKS5 proxy already active ({} · stream isolation {iso})",
+                        self.socks5_addr
+                    )
+                }
+            });
+        }
+
+        let prev_mode = self.tor_mode;
         match mode {
             TorMode::Direct => {
+                self.tor_mode = TorMode::Direct;
                 if let Some(mut bridge) = self.arti_bridge.take() {
                     bridge.shutdown();
                 }
                 self.wallet.set_dialer(None);
+                self.rebuild_vsp_clients_for_dialer_change();
                 self.restart_sync_backend()?;
                 Ok("Network routing set to Direct".to_string())
             }
             TorMode::BuiltInArti => {
+                // Start Arti BEFORE mutating self.tor_mode; if moving away from
+                // clearnet fails, fail closed by stopping clearnet sync so we do
+                // not silently continue dialing clearnet.
                 if self.arti_bridge.is_none() {
                     let tor_dir = self.app_root_dir().join("arti");
-                    let bridge = ArtiBridge::start(tor_dir, self.on_update.clone())?;
-                    bridge.set_stream_isolation(self.tor_isolation);
-                    self.arti_bridge = Some(bridge);
+                    match ArtiBridge::start(tor_dir, self.on_update.clone()) {
+                        Ok(bridge) => {
+                            bridge.set_stream_isolation(self.tor_isolation);
+                            self.arti_bridge = Some(bridge);
+                        }
+                        Err(err) => {
+                            if prev_mode == TorMode::Direct {
+                                self.stop_sync_backend();
+                            }
+                            self.invalidate_snapshot();
+                            return Err(err);
+                        }
+                    }
                 } else if let Some(ref bridge) = self.arti_bridge {
                     bridge.set_stream_isolation(self.tor_isolation);
                 }
-                let dial = self.active_dial_fn()?;
+                let dial = self.build_dial_fn_for_config(
+                    TorMode::BuiltInArti,
+                    &self.socks5_addr,
+                    self.tor_isolation,
+                )?;
+                self.tor_mode = TorMode::BuiltInArti;
                 self.wallet.set_dialer(dial);
-                self.restart_sync_backend()?;
+                self.rebuild_vsp_clients_for_dialer_change();
+                if let Err(err) = self.restart_sync_backend() {
+                    self.invalidate_snapshot();
+                    return Err(err);
+                }
                 let addr = self
                     .arti_bridge
                     .as_ref()
@@ -2036,14 +2881,22 @@ impl PurseSession {
                 ))
             }
             TorMode::ExternalSocks5 => {
+                // Validate SOCKS5 address and build dialer BEFORE shutting down any active ArtiBridge.
+                let dial = self.build_dial_fn_for_config(
+                    TorMode::ExternalSocks5,
+                    &self.socks5_addr,
+                    self.tor_isolation,
+                )?;
                 if let Some(mut bridge) = self.arti_bridge.take() {
                     bridge.shutdown();
                 }
-                let dial = self.active_dial_fn()?;
+                self.tor_mode = TorMode::ExternalSocks5;
                 self.wallet.set_dialer(dial);
+                self.rebuild_vsp_clients_for_dialer_change();
                 self.restart_sync_backend()?;
+                let iso = if self.tor_isolation { "on" } else { "off" };
                 Ok(format!(
-                    "External SOCKS5 proxy active ({} · stream isolation on)",
+                    "External SOCKS5 proxy active ({} · stream isolation {iso})",
                     self.socks5_addr
                 ))
             }
@@ -2053,7 +2906,7 @@ impl PurseSession {
     /// Updates the external SOCKS5 proxy `host:port` and reloads the dialer if active.
     ///
     /// # Errors
-    /// Returns an error if the address is missing a `host:port` separator.
+    /// Returns an error if the address is missing a `host:port` separator or reload fails.
     pub fn set_socks5_addr(&mut self, addr: &str) -> Result<String, String> {
         let trimmed = addr.trim();
         if !trimmed.contains(':') {
@@ -2062,30 +2915,67 @@ impl PurseSession {
                     .to_string(),
             );
         }
-        self.socks5_addr = trimmed.to_string();
+        if trimmed == self.socks5_addr {
+            return Ok(format!("SOCKS5 proxy address unchanged ({trimmed})"));
+        }
+        let prev_addr = self.socks5_addr.clone();
         if self.tor_mode == TorMode::ExternalSocks5 {
-            let dial = self.active_dial_fn()?;
-            self.wallet.set_dialer(dial);
-            self.restart_sync_backend()?;
+            let new_dial = self.build_dial_fn_for_config(
+                TorMode::ExternalSocks5,
+                trimmed,
+                self.tor_isolation,
+            )?;
+            self.socks5_addr = trimmed.to_string();
+            self.wallet.set_dialer(new_dial);
+            if let Err(err) = self.restart_sync_backend() {
+                self.socks5_addr = prev_addr;
+                if let Ok(old_dial) = self.active_dial_fn() {
+                    self.wallet.set_dialer(old_dial);
+                }
+                let _ = self.restart_sync_backend();
+                self.invalidate_snapshot();
+                return Err(err);
+            }
+            self.rebuild_vsp_clients_for_dialer_change();
+        } else {
+            self.socks5_addr = trimmed.to_string();
         }
         self.invalidate_snapshot();
         Ok(format!("SOCKS5 proxy address saved ({trimmed})"))
     }
 
     /// Toggles Tor Stream Isolation for both Built-In Tor (Arti) and External SOCKS5,
-    /// reloading the active dialer and sync backend as needed.
+    /// reloading the active dialer, VSP clients, and sync backend as needed with
+    /// full rollback on failure.
     ///
     /// # Errors
     /// Returns an error if reloading the active proxy dialer or sync backend fails.
     pub fn toggle_tor_isolation(&mut self) -> Result<&'static str, String> {
-        self.tor_isolation = !self.tor_isolation;
-        if let Some(ref bridge) = self.arti_bridge {
-            bridge.set_stream_isolation(self.tor_isolation);
-        }
+        let prev_iso = self.tor_isolation;
+        let next_iso = !prev_iso;
         if self.tor_mode == TorMode::ExternalSocks5 {
-            let dial = self.active_dial_fn()?;
-            self.wallet.set_dialer(dial);
-            self.restart_sync_backend()?;
+            let new_dial = self.build_dial_fn_for_config(
+                TorMode::ExternalSocks5,
+                &self.socks5_addr,
+                next_iso,
+            )?;
+            self.tor_isolation = next_iso;
+            self.wallet.set_dialer(new_dial);
+            if let Err(err) = self.restart_sync_backend() {
+                self.tor_isolation = prev_iso;
+                if let Ok(old_dial) = self.active_dial_fn() {
+                    self.wallet.set_dialer(old_dial);
+                }
+                let _ = self.restart_sync_backend();
+                self.invalidate_snapshot();
+                return Err(err);
+            }
+            self.rebuild_vsp_clients_for_dialer_change();
+        } else {
+            self.tor_isolation = next_iso;
+            if let Some(ref bridge) = self.arti_bridge {
+                bridge.set_stream_isolation(next_iso);
+            }
         }
         self.invalidate_snapshot();
         if self.tor_isolation {
@@ -2100,6 +2990,20 @@ impl PurseSession {
     /// # Errors
     /// Returns an error if the requested backend cannot be launched (e.g., `dcroxide` not installed).
     pub fn set_sync_mode(&mut self, mode: SyncBackendMode) -> Result<String, String> {
+        if mode == self.sync_mode {
+            return Ok(match mode {
+                SyncBackendMode::Spv => "Sync backend is already Built-In SPV".to_string(),
+                SyncBackendMode::ManagedDcroxide => {
+                    "Sync backend is already Managed dcroxide full node".to_string()
+                }
+                SyncBackendMode::ExternalRpc => {
+                    format!(
+                        "Sync backend is already External RPC ({})",
+                        self.external_rpc_addr
+                    )
+                }
+            });
+        }
         let prev = self.sync_mode;
         self.sync_mode = mode;
         if let Err(err) = self.restart_sync_backend() {
@@ -2136,14 +3040,34 @@ impl PurseSession {
         if trimmed.is_empty() {
             return Err("External RPC host:port cannot be empty".to_string());
         }
+        let user_trimmed = user.trim();
         let cert_trimmed = cert_path.trim();
+        if trimmed == self.external_rpc_addr
+            && user_trimmed == self.external_rpc_user
+            && pass == self.external_rpc_pass.as_str()
+            && cert_trimmed == self.external_rpc_cert_path
+        {
+            return Ok(format!("External RPC endpoint unchanged ({trimmed})"));
+        }
         let _ = resolve_external_rpc_tls(trimmed, cert_trimmed)?;
-        self.external_rpc_addr = trimmed.to_string();
-        self.external_rpc_user = user.trim().to_string();
-        self.external_rpc_pass = Zeroizing::new(pass.to_string());
-        self.external_rpc_cert_path = cert_trimmed.to_string();
-        if self.sync_mode == SyncBackendMode::ExternalRpc {
-            self.restart_sync_backend()?;
+        let prev_addr = std::mem::replace(&mut self.external_rpc_addr, trimmed.to_string());
+        let prev_user = std::mem::replace(&mut self.external_rpc_user, user_trimmed.to_string());
+        let prev_pass = std::mem::replace(
+            &mut self.external_rpc_pass,
+            Zeroizing::new(pass.to_string()),
+        );
+        let prev_cert =
+            std::mem::replace(&mut self.external_rpc_cert_path, cert_trimmed.to_string());
+        if self.sync_mode == SyncBackendMode::ExternalRpc
+            && let Err(err) = self.restart_sync_backend()
+        {
+            self.external_rpc_addr = prev_addr;
+            self.external_rpc_user = prev_user;
+            self.external_rpc_pass = prev_pass;
+            self.external_rpc_cert_path = prev_cert;
+            let _ = self.restart_sync_backend();
+            self.invalidate_snapshot();
+            return Err(err);
         }
         self.invalidate_snapshot();
         Ok(format!("External RPC endpoint configured ({trimmed})"))
@@ -2203,7 +3127,7 @@ impl PurseSession {
             ));
         }
         if let Some(ref mut node) = self.managed_node {
-            let st = node.status();
+            let st = node.telemetry_snapshot();
             let net = self.entry.network.dir_name();
             let node_log = app_root
                 .join("dcroxide")
@@ -2216,8 +3140,8 @@ impl PurseSession {
                 "[node] {} (rpc {} · running={})",
                 st.stage, st.rpc_addr, st.running
             ));
-            for l in st.recent_logs.iter().rev().take(24).rev() {
-                lines.push(l.clone());
+            for l in node.recent_logs_tail(24) {
+                lines.push(l);
             }
         } else {
             let sync = self
@@ -2232,16 +3156,8 @@ impl PurseSession {
                 format_with_commas(u64::from(sync.block_height))
             ));
         }
-        if let Ok(raw) = fs::read_to_string(&wallet_log) {
-            let tail: Vec<&str> = raw
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .rev()
-                .take(24)
-                .collect();
-            for line in tail.into_iter().rev() {
-                lines.push(line.to_string());
-            }
+        for line in read_tail_non_empty_lines(&wallet_log, 24) {
+            lines.push(line);
         }
         lines
     }
@@ -2397,7 +3313,7 @@ impl PurseSession {
                 let rpc_addr = self.external_rpc_addr.clone();
                 let default_port = default_rpc_port(self.entry.network).to_string();
                 let rpc_user = self.external_rpc_user.clone();
-                let rpc_pass = (*self.external_rpc_pass).clone();
+                let rpc_pass = self.external_rpc_pass.clone();
                 let cert_path = self.external_rpc_cert_path.clone();
                 let (ca, insecure) = resolve_external_rpc_tls(&rpc_addr, &cert_path)?;
 
@@ -2417,7 +3333,7 @@ impl PurseSession {
                         address: rpc_addr.clone(),
                         default_port: default_port.clone(),
                         user: rpc_user.clone(),
-                        pass: rpc_pass.clone(),
+                        pass: rpc_pass.as_str().to_string(),
                         dial: dial.clone(),
                         ca: ca.clone(),
                         client_cert: Vec::new(),
@@ -2450,10 +3366,15 @@ impl PurseSession {
 
         let mut resumed = Vec::new();
         let mut waiting_for_vsp = false;
-        if self.auto_mix_enabled {
-            let _ = self.ensure_privacy_accounts();
-            self.refresh_active_vsp_policy();
-            if !self.mix_paused && self.start_mix_workers().is_ok() {
+        if self.auto_mix_enabled
+            && let Ok((mixed_acct, unmixed_acct)) = self.ensure_privacy_accounts()
+        {
+            let _ = self.refresh_active_vsp_policy_for_accounts(mixed_acct, unmixed_acct);
+            if !self.mix_paused
+                && self
+                    .start_mix_workers_with_accounts(mixed_acct, unmixed_acct)
+                    .is_ok()
+            {
                 resumed.push("StakeShuffle");
             }
         }
@@ -2555,9 +3476,7 @@ impl PurseSession {
         if self.tor_mode != TorMode::BuiltInArti {
             return true;
         }
-        self.arti_bridge
-            .as_ref()
-            .is_some_and(|bridge| bridge.status().ready)
+        self.arti_bridge.as_ref().is_some_and(ArtiBridge::is_ready)
     }
 
     /// Prepares a `Send`-safe background VSP directory/pinned-VSP sync handle.
@@ -2565,6 +3484,10 @@ impl PurseSession {
     /// # Errors
     /// Returns an error on Simnet or if the configured Tor/SOCKS5 dialer cannot be built.
     pub fn prepare_vsp_sync(&self) -> Result<PreparedVspSync, String> {
+        self.prepare_vsp_sync_inner(true)
+    }
+
+    fn prepare_vsp_sync_inner(&self, fetch_directory: bool) -> Result<PreparedVspSync, String> {
         if !self.requires_vsp() {
             return Err(
                 "Simnet has no public VSP directory — enter a local vspd URL in Choose VSP"
@@ -2577,6 +3500,7 @@ impl PurseSession {
             auto_vsp: self.auto_vsp,
             preferred_vsp_url: self.entry.preferred_vsp_url.clone(),
             custom_url: None,
+            fetch_directory,
             dial,
         })
     }
@@ -2596,6 +3520,7 @@ impl PurseSession {
             auto_vsp: false,
             preferred_vsp_url: None,
             custom_url: Some(trimmed.to_string()),
+            fetch_directory: false,
             dial,
         })
     }
@@ -2704,21 +3629,24 @@ impl PurseSession {
     /// `Ok(None)` when the caller should run [`Self::prepare_vsp_sync`] off-thread.
     ///
     /// # Errors
-    /// Returns an error if metadata persistence or VSP activation fails.
+    /// Returns an error if selection, activation, or metadata persistence fails.
     pub fn enable_auto_vsp_local(
         &mut self,
     ) -> Result<Option<(String, Option<PreparedVspTicketSync>)>, String> {
-        self.auto_vsp = true;
-        self.entry.preferred_vsp_url = None;
-        self.persist_meta()?;
-        self.invalidate_snapshot();
         if self.discovered_vsps.is_empty() {
+            self.auto_vsp = true;
+            self.entry.preferred_vsp_url = None;
+            self.persist_meta()?;
+            self.invalidate_snapshot();
             return Ok(None);
         }
         let best = select_best_vsp(&self.discovered_vsps)
             .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
             .clone();
         self.activate_vsp_listing(best.clone())?;
+        self.auto_vsp = true;
+        self.entry.preferred_vsp_url = None;
+        self.persist_meta()?;
         self.invalidate_snapshot();
         let ticket_sync = self.prepare_vsp_ticket_sync();
         Ok(Some((
@@ -2795,36 +3723,53 @@ impl PurseSession {
         Ok(msg)
     }
 
-    fn activate_vsp_listing(&mut self, listing: VspListing) -> Result<(), String> {
-        let (fee_acct, _) = self.default_staking_account();
-        let change_acct = self.default_change_account(fee_acct);
+    fn ensure_vsp_client_for_policy(
+        &mut self,
+        listing: &VspListing,
+        fee_acct: u32,
+        change_acct: u32,
+    ) -> Result<Arc<VspClient>, String> {
+        let key = normalized_vsp_cache_key(&listing.url, fee_acct, change_acct, self.dialer_epoch);
+        if let Some(cached) = self.extra_vsp_clients.get(&key) {
+            return Ok(Arc::clone(cached));
+        }
         let (client, is_owned) = build_vsp_client_for_policy(
             &self.wallet,
             &listing.url,
             &listing.pub_key,
             fee_acct,
             change_acct,
+            self.dialer_epoch == 0,
         )?;
         if is_owned {
-            self.extra_vsp_clients.push(Arc::clone(&client));
+            self.extra_vsp_clients.insert(key, Arc::clone(&client));
         }
+        Ok(client)
+    }
+
+    fn activate_vsp_listing(&mut self, listing: VspListing) -> Result<(), String> {
+        let (fee_acct, _) = self.default_staking_account();
+        let change_acct = self.default_change_account(fee_acct);
+        let client = self.ensure_vsp_client_for_policy(&listing, fee_acct, change_acct)?;
         self.active_vsp = Some(listing);
         self.active_vsp_client = Some(client);
         if self.auto_staking_enabled && !self.wallet.locked() {
             self.stop_ticket_buyer();
-            let _ = self.start_ticket_buyer();
+            self.start_ticket_buyer()?;
         }
         Ok(())
     }
 
     /// Rebuilds the active `VspClient` whenever the wallet's staking/change
     /// account routing changes (e.g. toggling Automatic StakeShuffle Privacy).
-    fn refresh_active_vsp_policy(&mut self) {
+    fn refresh_active_vsp_policy_for_accounts(
+        &mut self,
+        fee_acct: u32,
+        change_acct: u32,
+    ) -> Result<(), String> {
         let Some(listing) = self.active_vsp.clone() else {
-            return;
+            return Ok(());
         };
-        let (fee_acct, _) = self.default_staking_account();
-        let change_acct = self.default_change_account(fee_acct);
         let desired = VspPolicy {
             max_fee: Amount(VSP_MAX_FEE_ATOMS),
             change_acct,
@@ -2835,20 +3780,11 @@ impl PurseSession {
             .as_ref()
             .is_some_and(|c| c.policy() == desired)
         {
-            return;
+            return Ok(());
         }
-        if let Ok((client, is_owned)) = build_vsp_client_for_policy(
-            &self.wallet,
-            &listing.url,
-            &listing.pub_key,
-            fee_acct,
-            change_acct,
-        ) {
-            if is_owned {
-                self.extra_vsp_clients.push(Arc::clone(&client));
-            }
-            self.active_vsp_client = Some(client);
-        }
+        let client = self.ensure_vsp_client_for_policy(&listing, fee_acct, change_acct)?;
+        self.active_vsp_client = Some(client);
+        Ok(())
     }
 
     /// Enables Auto-Staking assuming any required VSP is already connected.
@@ -2921,14 +3857,22 @@ impl PurseSession {
     /// Returns an error if the entered DCR value is invalid.
     pub fn set_liquid_reserve(&mut self, value: &str) -> Result<String, String> {
         let atoms = Atoms::parse_dcr(value).map_err(str::to_string)?;
+        let prev = self.liquid_reserve;
         self.liquid_reserve = atoms;
         self.entry.liquid_reserve_atoms = atoms.0;
         self.persist_meta()?;
-        self.invalidate_snapshot();
         if self.auto_staking_enabled && !self.wallet.locked() {
             self.stop_ticket_buyer();
-            let _ = self.start_ticket_buyer();
+            if let Err(err) = self.start_ticket_buyer() {
+                self.liquid_reserve = prev;
+                self.entry.liquid_reserve_atoms = prev.0;
+                let _ = self.persist_meta();
+                let _ = self.start_ticket_buyer();
+                self.invalidate_snapshot();
+                return Err(err);
+            }
         }
+        self.invalidate_snapshot();
         Ok(format!(
             "Liquid reserve updated to {} DCR",
             atoms.format_short()
@@ -2959,15 +3903,13 @@ impl PurseSession {
         let _backend = self.wallet.network_backend().map_err(|_| {
             "Wallet must be synced to the network before purchasing tickets".to_string()
         })?;
-        let stake_info = self.wallet.stake_info().unwrap_or_default();
-        let ticket_price = if stake_info.sdiff.0 > 0 {
-            Atoms(stake_info.sdiff.0)
-        } else {
-            self.wallet
-                .next_stake_difficulty()
-                .map(|a| Atoms(a.0))
-                .unwrap_or(Atoms::ZERO)
-        };
+        // Compute current ticket price directly from headers (O(1)) instead of
+        // walking the entire historical ticket store via `stake_info()`.
+        let ticket_price = self
+            .wallet
+            .next_stake_difficulty()
+            .map(|a| Atoms(a.0))
+            .unwrap_or(Atoms::ZERO);
         if ticket_price.0 <= 0 {
             return Err(
                 "Current ticket price is unavailable — wait for sync to finish".to_string(),
@@ -2979,8 +3921,9 @@ impl PurseSession {
                 .checked_mul(i64::from(count))
                 .ok_or_else(|| "Total ticket cost overflows range".to_string())?,
         );
-        let (source_account, source_account_name) = self.default_staking_account();
         let raw_balances = self.wallet.account_balances(1).unwrap_or_default();
+        let (source_account, source_account_name) =
+            self.default_staking_account_with_sdiff(ticket_price.0, &raw_balances);
         let raw_spendable = raw_balances
             .iter()
             .find(|b| b.account == source_account)
@@ -3011,11 +3954,16 @@ impl PurseSession {
         };
         let relay_fee = self.wallet.relay_fee();
         let needed_each = ticket_split_needed_atoms(ticket_price.0, relay_fee);
+        let min_fee_utxo = estimated_vsp_fee_utxo_atoms(
+            ticket_price.0,
+            self.active_vsp.as_ref().map(|v| v.fee_percent),
+            relay_fee,
+        );
         let max_affordable = if self.auto_mix_enabled && self.requires_vsp() {
             max_mixed_vsp_affordable_tickets(
                 &unlocked_values,
                 needed_each,
-                MIN_VSP_FEE_UTXO_ATOMS,
+                min_fee_utxo,
                 relay_fee,
                 max_limit,
             )
@@ -3024,7 +3972,7 @@ impl PurseSession {
                 &unlocked_values,
                 needed_each,
                 self.requires_vsp(),
-                MIN_VSP_FEE_UTXO_ATOMS,
+                min_fee_utxo,
                 relay_fee,
                 max_limit,
             )
@@ -3122,9 +4070,9 @@ impl PurseSession {
     ///
     /// # Errors
     /// Returns an error if locked, watch-only, offline, `count` is invalid, or
-    /// the VSP dialer cannot be prepared.
+    /// the privacy accounts / VSP client cannot be prepared.
     pub fn prepare_buy_tickets(
-        &self,
+        &mut self,
         count: u32,
     ) -> Result<(PreparedTicketPurchase, StakingTaskCancel), String> {
         if self.wallet.watching_only() {
@@ -3153,32 +4101,37 @@ impl PurseSession {
         let _backend = self.wallet.network_backend().map_err(|_| {
             "Wallet must be synced to the network before purchasing tickets".to_string()
         })?;
-        if self.auto_mix_enabled {
-            let _ = self.ensure_privacy_accounts();
-        }
-        let (source_account, source_account_name) = self.default_staking_account();
-        let change_account = self.default_change_account(source_account);
+        let (source_account, source_account_name, change_account) = if self.auto_mix_enabled {
+            let (mixed_acct, unmixed_acct) = self.ensure_privacy_accounts()?;
+            (mixed_acct, "mixed".to_string(), unmixed_acct)
+        } else {
+            let (src, name) = self.default_staking_account();
+            let chg = self.default_change_account(src);
+            (src, name, chg)
+        };
         let desired_policy = VspPolicy {
             max_fee: Amount(VSP_MAX_FEE_ATOMS),
             change_acct: change_account,
             fee_acct: source_account,
         };
-        let vsp_client = match (&self.active_vsp_client, &self.active_vsp) {
-            (Some(c), _) if c.policy() == desired_policy => Some(Arc::clone(c)),
-            (Some(_), Some(listing)) => build_vsp_client_for_policy(
-                &self.wallet,
-                &listing.url,
-                &listing.pub_key,
-                source_account,
-                change_account,
-            )
-            .ok()
-            .map(|(c, _)| c),
-            (Some(c), None) => Some(Arc::clone(c)),
-            (None, _) => None,
+        let vsp_client = if let Some(listing) = self.active_vsp.clone() {
+            if self
+                .active_vsp_client
+                .as_ref()
+                .is_some_and(|c| c.policy() == desired_policy)
+            {
+                self.active_vsp_client.clone()
+            } else {
+                let c =
+                    self.ensure_vsp_client_for_policy(&listing, source_account, change_account)?;
+                self.active_vsp_client = Some(Arc::clone(&c));
+                Some(c)
+            }
+        } else {
+            self.active_vsp_client.clone()
         };
         let vsp_sync = if self.requires_vsp() && vsp_client.is_none() {
-            Some(self.prepare_vsp_sync()?)
+            Some(self.prepare_vsp_sync_inner(false)?)
         } else {
             None
         };
@@ -3192,6 +4145,8 @@ impl PurseSession {
                 change_account,
                 mixing: self.auto_mix_enabled,
                 vsp_client,
+                vsp_fee_percent: self.active_vsp.as_ref().map(|v| v.fee_percent),
+                dialer_epoch: self.dialer_epoch,
                 requires_vsp: self.requires_vsp(),
                 vsp_sync,
                 ctx,
@@ -3203,8 +4158,15 @@ impl PurseSession {
 
     /// Applies the completed outcome of a background [`PreparedTicketPurchase`].
     pub fn apply_ticket_purchase(&mut self, outcome: TicketPurchaseOutcome) -> String {
-        if let Some(owned) = outcome.owned_vsp_client {
-            self.extra_vsp_clients.push(owned);
+        if let Some((url, fee_acct, change_acct, epoch, owned)) = outcome.owned_vsp_client {
+            if epoch == self.dialer_epoch {
+                let key = normalized_vsp_cache_key(&url, fee_acct, change_acct, epoch);
+                if let Some(prev) = self.extra_vsp_clients.insert(key, owned) {
+                    prev.stop();
+                }
+            } else {
+                owned.stop();
+            }
         }
         if let Some(vsp_outcome) = outcome.resolved_vsp {
             let _ = self.apply_vsp_sync(vsp_outcome);
@@ -3223,11 +4185,10 @@ impl PurseSession {
     }
 
     /// Prepares a `Send`-safe background VSP registration / fee retry request for
-    /// a single ticket hash.
+    /// a single ticket hash without performing WIF decryption on the UI thread.
     ///
     /// # Errors
-    /// Returns an error if watch-only, locked, the hash is invalid, or the
-    /// ticket is already spent/expired.
+    /// Returns an error if watch-only, locked, or the hash is invalid.
     pub fn prepare_retry_ticket_fee(
         &self,
         full_hash: &str,
@@ -3241,25 +4202,22 @@ impl PurseSession {
         let ticket_hash = Hash::from_str(full_hash.trim())
             .map_err(|err| format!("Invalid ticket hash: {err}"))?;
         let short_hash = truncate_middle(full_hash.trim(), 6, 4);
-        let vt = self
-            .wallet
-            .new_vsp_ticket(ticket_hash)
-            .map_err(|err| format!("Ticket {short_hash} not found in wallet: {err}"))?;
-        if vt.spent() || vt.expired() {
-            return Err(format!(
-                "Ticket {short_hash} is already spent or expired and cannot be registered with a VSP"
-            ));
-        }
-        let (existing_host, existing_pub_key, existing_fee_status) = match vt.vsp_ticket_info() {
+        // Read VSP ticket metadata directly from redb (no WIF decryption on UI thread);
+        // spent/expired verification runs inside PreparedTicketFeeRetry::execute off-thread.
+        let vsp_meta = self.wallet.store().view(|tx| {
+            let mut r = tx;
+            get_vsp_ticket(&mut r, &Hash32(ticket_hash.0))
+        });
+        let (existing_host, existing_pub_key, existing_fee_status) = match vsp_meta {
             Ok(info) => (
-                Some(info.host),
+                Some(String::from_utf8_lossy(&info.host).into_owned()),
                 Some(info.pub_key),
                 Some(info.fee_tx_status),
             ),
             Err(_) => (None, None, None),
         };
         let vsp_sync = if self.active_vsp_client.is_none() && self.requires_vsp() {
-            Some(self.prepare_vsp_sync()?)
+            Some(self.prepare_vsp_sync_inner(false)?)
         } else {
             None
         };
@@ -3277,6 +4235,7 @@ impl PurseSession {
                 vsp_client: self.active_vsp_client.clone(),
                 fee_acct,
                 change_acct,
+                dialer_epoch: self.dialer_epoch,
                 vsp_sync,
                 ctx,
                 on_update: self.on_update.clone(),
@@ -3318,12 +4277,14 @@ impl PurseSession {
             return Err("Unlock wallet to start Auto-Staking".to_string());
         };
         let pass_copy = Zeroizing::new((**pass).clone());
-        if self.auto_mix_enabled {
-            let _ = self.ensure_privacy_accounts();
-        }
-        self.refresh_active_vsp_policy();
-        let (account, _) = self.default_staking_account();
-        let change_account = self.default_change_account(account);
+        let (account, change_account) = if self.auto_mix_enabled {
+            self.ensure_privacy_accounts()?
+        } else {
+            let (acct, _) = self.default_staking_account();
+            let chg = self.default_change_account(acct);
+            (acct, chg)
+        };
+        self.refresh_active_vsp_policy_for_accounts(account, change_account)?;
         let cfg = TicketBuyerConfig {
             buy_tickets: true,
             account,
@@ -3401,7 +4362,7 @@ impl PurseSession {
             .map(|p| (p.token.clone(), p.user_vote))
             .collect();
 
-        let live_ticket_count = self.live_ticket_hashes().len() as u32;
+        let live_ticket_count = self.live_ticket_count();
         self.proposal_vote_bits.clear();
         self.proposals = fetched
             .into_iter()
@@ -3410,9 +4371,11 @@ impl PurseSession {
                     .insert(p.token.clone(), (p.yes_bit, p.no_bit));
                 let status = match p.status {
                     PoliteiaVoteStatus::VotingActive => ProposalStatus::VotingActive,
+                    PoliteiaVoteStatus::Finished => ProposalStatus::Finished,
                     PoliteiaVoteStatus::Approved => ProposalStatus::Approved,
                     PoliteiaVoteStatus::Rejected => ProposalStatus::Rejected,
                     PoliteiaVoteStatus::PreVote => ProposalStatus::PreVote,
+                    PoliteiaVoteStatus::Unknown => ProposalStatus::Unknown,
                 };
                 let total_votes = p.yes_votes.saturating_add(p.no_votes);
                 let yes_tenths = if total_votes > 0 {
@@ -3501,10 +4464,38 @@ impl PurseSession {
         if self.strict_privacy {
             return Err("Politeia voting is disabled in Strict Privacy Mode".to_string());
         }
+        let Some(token) = self.proposals.get(index).map(|p| p.token.clone()) else {
+            return Err("Selected proposal not found".to_string());
+        };
+        self.prepare_vote_proposal_by_token(&token, choice)
+    }
+
+    /// Validates local wallet/proposal preconditions by immutable Politeia
+    /// `token` and captures a `Send`-safe [`PreparedPoliteiaVote`] carrying the
+    /// expected `(yes_bit, no_bit)` from the synced proposal summary.
+    ///
+    /// # Errors
+    /// Returns an error if locked, watch-only, in Strict Privacy Mode, on an
+    /// unsupported network, or if the proposal is not open for voting.
+    pub fn prepare_vote_proposal_by_token(
+        &self,
+        token: &str,
+        choice: VoteChoice,
+    ) -> Result<PreparedPoliteiaVote, String> {
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets cannot sign Politeia ticket votes".to_string());
+        }
+        if self.wallet.locked() {
+            return Err("Unlock wallet before casting Politeia votes".to_string());
+        }
+        if self.strict_privacy {
+            return Err("Politeia voting is disabled in Strict Privacy Mode".to_string());
+        }
         if choice == VoteChoice::Abstain {
             return Err("Select Yes or No to cast a Politeia vote".to_string());
         }
-        let Some(prop) = self.proposals.get(index) else {
+        let needle = token.trim();
+        let Some(prop) = self.proposals.iter().find(|p| p.token == needle) else {
             return Err("Selected proposal not found".to_string());
         };
         if prop.status != ProposalStatus::VotingActive {
@@ -3518,11 +4509,13 @@ impl PurseSession {
         }
         let dial = self.active_dial_fn()?;
         let owned_tickets = self.live_ticket_hashes();
+        let expected_vote_bits = self.proposal_vote_bits.get(&prop.token).copied();
         Ok(PreparedPoliteiaVote {
             wallet: Arc::clone(&self.wallet),
             network: network.to_string(),
             token: prop.token.clone(),
             choice,
+            expected_vote_bits,
             owned_tickets,
             dial,
         })
@@ -3569,6 +4562,25 @@ impl PurseSession {
     ) -> Result<(String, Option<PreparedVspVoteChoiceSync>), String> {
         let agendas = self.read_agendas();
         let Some(agenda) = agendas.get(index) else {
+            return Err("Consensus agenda not found".to_string());
+        };
+        self.set_agenda_vote_by_id_async(&agenda.id, choice)
+    }
+
+    /// Updates and persists the wallet's consensus agenda vote choice by stable
+    /// agenda ID without blocking on VSP HTTP I/O, returning an optional
+    /// serialized background [`PreparedVspVoteChoiceSync`] job.
+    ///
+    /// # Errors
+    /// Returns an error if `agenda_id` is unknown or persistence fails.
+    pub fn set_agenda_vote_by_id_async(
+        &mut self,
+        agenda_id: &str,
+        choice: VoteChoice,
+    ) -> Result<(String, Option<PreparedVspVoteChoiceSync>), String> {
+        let agendas = self.read_agendas();
+        let needle = agenda_id.trim();
+        let Some(agenda) = agendas.iter().find(|a| a.id == needle) else {
             return Err("Consensus agenda not found".to_string());
         };
         let choice_id = match choice {
@@ -3635,14 +4647,34 @@ impl PurseSession {
         let Some(tx) = tspends.get(index) else {
             return Err("Treasury spend transaction not found in wallet cache".to_string());
         };
-        let hash = tx.tx_hash();
+        let hash_str = tx.tx_hash().to_string();
+        self.set_tspend_vote_by_hash_async(&hash_str, choice)
+    }
+
+    /// Updates and persists the wallet's vote policy for an active mempool
+    /// decentralized treasury spend (`tspend`) identified by its immutable
+    /// transaction hash without blocking on VSP HTTP I/O.
+    ///
+    /// # Errors
+    /// Returns an error if the hash is invalid, not in the wallet cache, or saving fails.
+    pub fn set_tspend_vote_by_hash_async(
+        &mut self,
+        tx_hash_str: &str,
+        choice: VoteChoice,
+    ) -> Result<(String, Option<PreparedVspVoteChoiceSync>), String> {
+        let target_hash = Hash::from_str(tx_hash_str.trim())
+            .map_err(|_| "Invalid treasury spend transaction hash".to_string())?;
+        let tspends = self.wallet.get_all_tspends();
+        if !tspends.iter().any(|tx| tx.tx_hash() == target_hash) {
+            return Err("Treasury spend transaction not found in wallet cache".to_string());
+        }
         let policy_byte: u8 = match choice {
             VoteChoice::Abstain => 0,
             VoteChoice::Yes => 1,
             VoteChoice::No => 2,
         };
         self.wallet
-            .set_tspend_policy(&hash, policy_byte, None)
+            .set_tspend_policy(&target_hash, policy_byte, None)
             .map_err(|err| format!("Failed to save treasury spend policy: {err}"))?;
         self.invalidate_snapshot();
 
@@ -3651,7 +4683,7 @@ impl PurseSession {
             VoteChoice::Yes => "Approve",
             VoteChoice::No => "Reject",
         };
-        let short = truncate_middle(&hash.to_string(), 10, 6);
+        let short = truncate_middle(&target_hash.to_string(), 10, 6);
         let sync_label = format!("TSpend {short} ({label})");
         let bg_job = self.prepare_vsp_vote_choice_sync(sync_label);
         let msg = if bg_job.is_some() {
@@ -3681,21 +4713,47 @@ impl PurseSession {
         Ok(msg)
     }
 
+    fn has_active_vsp_tickets_fast(&self) -> bool {
+        let active_hashes = self.active_ticket_hashes();
+        if active_hashes.is_empty() {
+            return false;
+        }
+        self.wallet
+            .store()
+            .view(|rtx| {
+                let mut r = rtx;
+                for h in &active_hashes {
+                    if let Ok(rec) = get_vsp_ticket(&mut r, &Hash32(h.0))
+                        && (rec.fee_tx_status == VSP_FEE_PROCESS_PAID
+                            || rec.fee_tx_status == VSP_FEE_PROCESS_CONFIRMED)
+                    {
+                        return Ok::<bool, PurseAnyError>(true);
+                    }
+                }
+                Ok(false)
+            })
+            .unwrap_or(false)
+    }
+
     fn prepare_vsp_vote_choice_sync(&self, label: String) -> Option<PreparedVspVoteChoiceSync> {
         if self.wallet.locked() {
             return None;
         }
-        let has_active_vsp_tickets = self
-            .wallet
-            .processed_tickets()
-            .ok()
-            .is_some_and(|tickets| tickets.iter().any(|t| !t.spent() && !t.expired()));
-        if !has_active_vsp_tickets {
+        if !self.has_active_vsp_tickets_fast() {
             return None;
         }
+        let seq = self.vsp_vote_sync_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let (fee_acct, _) = self.default_staking_account();
+        let change_acct = self.default_change_account(fee_acct);
         Some(PreparedVspVoteChoiceSync {
             wallet: Arc::clone(&self.wallet),
             active_vsp: self.active_vsp_client.clone(),
+            dialer_epoch: self.dialer_epoch,
+            fee_acct,
+            change_acct,
+            seq,
+            latest_seq: Arc::clone(&self.vsp_vote_sync_seq),
+            sync_lock: Arc::clone(&self.vsp_vote_sync_lock),
             label,
             on_update: self.on_update.clone(),
         })
@@ -3784,6 +4842,7 @@ impl PurseSession {
                 TreasurySpend {
                     hash: truncate_middle(&hash_str, 10, 6),
                     label: format!("Treasury Spend {}", truncate_middle(&hash_str, 6, 6)),
+                    full_hash: hash_str,
                     amount: Atoms(total_atoms),
                     expires_in,
                     choice,
@@ -3792,19 +4851,80 @@ impl PurseSession {
             .collect()
     }
 
-    fn live_ticket_hashes(&self) -> Vec<Hash> {
+    fn active_ticket_window_start(&self) -> i32 {
+        let (_, tip) = self.wallet.main_chain_tip();
+        let window = i32::try_from(
+            u64::from(self.params.ticket_expiry)
+                .saturating_add(u64::from(self.params.ticket_maturity))
+                .saturating_add(16),
+        )
+        .unwrap_or(i32::MAX);
+        tip.saturating_sub(window).max(0)
+    }
+
+    fn active_ticket_hashes(&self) -> Vec<Hash> {
+        let start = self.active_ticket_window_start();
         let mut hashes = Vec::new();
-        let _ = self.wallet.get_tickets(None, None, |summaries, _hdr| {
-            for s in summaries {
-                if matches!(
-                    s.status,
-                    PurseTicketStatus::Live | PurseTicketStatus::Unspent
-                ) {
-                    hashes.push(s.ticket.hash);
+        let _ = self.wallet.get_tickets(
+            Some(BlockIdentifier::from_height(start)),
+            Some(BlockIdentifier::from_height(-1)),
+            |summaries, _hdr| {
+                for s in summaries {
+                    if matches!(
+                        s.status,
+                        PurseTicketStatus::Live
+                            | PurseTicketStatus::Unspent
+                            | PurseTicketStatus::Immature
+                            | PurseTicketStatus::Unmined
+                    ) {
+                        hashes.push(s.ticket.hash);
+                    }
                 }
-            }
-            Ok(false)
-        });
+                Ok(false)
+            },
+        );
+        hashes
+    }
+
+    fn live_ticket_count(&self) -> u32 {
+        let start = self.active_ticket_window_start();
+        let mut count = 0u32;
+        let _ = self.wallet.get_tickets(
+            Some(BlockIdentifier::from_height(start)),
+            Some(BlockIdentifier::from_height(-1)),
+            |summaries, _hdr| {
+                for s in summaries {
+                    if matches!(
+                        s.status,
+                        PurseTicketStatus::Live | PurseTicketStatus::Unspent
+                    ) {
+                        count = count.saturating_add(1);
+                    }
+                }
+                Ok(false)
+            },
+        );
+        count
+    }
+
+    fn live_ticket_hashes(&self) -> Vec<Hash> {
+        let start = self.active_ticket_window_start();
+        let mut hashes = Vec::new();
+        let _ = self.wallet.get_tickets(
+            Some(BlockIdentifier::from_height(start)),
+            Some(BlockIdentifier::from_height(-1)),
+            |summaries, _hdr| {
+                for s in summaries {
+                    if matches!(
+                        s.status,
+                        PurseTicketStatus::Live | PurseTicketStatus::Unspent
+                    ) {
+                        hashes.push(s.ticket.hash);
+                    }
+                }
+                Ok(false)
+            },
+        );
         hashes
     }
 
@@ -3814,7 +4934,7 @@ impl PurseSession {
     /// - Starts the background `Wallet::run` + `Wallet::mix_account` threads.
     ///
     /// # Errors
-    /// Returns an error if watch-only, locked, or account setup fails.
+    /// Returns an error if watch-only, locked, or account/worker setup fails.
     pub fn toggle_auto_mix(&mut self) -> Result<String, String> {
         if self.wallet.watching_only() {
             return Err("Watch-only wallets cannot participate in StakeShuffle mixing".to_string());
@@ -3824,7 +4944,9 @@ impl PurseSession {
             self.mix_paused = false;
             self.entry.auto_mix = false;
             self.stop_mix_workers();
-            self.refresh_active_vsp_policy();
+            let (fee_acct, _) = self.default_staking_account();
+            let change_acct = self.default_change_account(fee_acct);
+            let _ = self.refresh_active_vsp_policy_for_accounts(fee_acct, change_acct);
             if self.auto_staking_enabled && !self.wallet.locked() {
                 self.stop_ticket_buyer();
                 let _ = self.start_ticket_buyer();
@@ -3839,15 +4961,28 @@ impl PurseSession {
         }
 
         let (mixed_acct, unmixed_acct) = self.ensure_privacy_accounts()?;
+        // Start workers and refresh VSP policy BEFORE committing auto_mix_enabled
+        // and persisting wallet.meta so any error rolls back cleanly.
+        self.start_mix_workers_with_accounts(mixed_acct, unmixed_acct)?;
         self.auto_mix_enabled = true;
         self.mix_paused = false;
         self.entry.auto_mix = true;
-        self.persist_meta()?;
-        self.start_mix_workers()?;
-        self.refresh_active_vsp_policy();
-        if self.auto_staking_enabled && !self.wallet.locked() {
-            self.stop_ticket_buyer();
-            let _ = self.start_ticket_buyer();
+        if let Err(err) = self
+            .refresh_active_vsp_policy_for_accounts(mixed_acct, unmixed_acct)
+            .and_then(|()| {
+                if self.auto_staking_enabled && !self.wallet.locked() {
+                    self.stop_ticket_buyer();
+                    self.start_ticket_buyer()?;
+                }
+                self.persist_meta()
+            })
+        {
+            self.stop_mix_workers();
+            self.auto_mix_enabled = false;
+            self.entry.auto_mix = false;
+            let _ = self.persist_meta();
+            self.invalidate_snapshot();
+            return Err(err);
         }
         self.invalidate_snapshot();
         Ok(format!(
@@ -3859,7 +4994,7 @@ impl PurseSession {
     /// privacy account routing intact.
     ///
     /// # Errors
-    /// Returns an error if locked when resuming.
+    /// Returns an error if locked when resuming or worker spawn fails.
     pub fn toggle_mix_pause(&mut self) -> Result<&'static str, String> {
         if !self.auto_mix_enabled {
             self.toggle_auto_mix()?;
@@ -3869,8 +5004,8 @@ impl PurseSession {
             if self.wallet.locked() {
                 return Err("Unlock wallet to resume StakeShuffle mixing".to_string());
             }
-            self.mix_paused = false;
             self.start_mix_workers()?;
+            self.mix_paused = false;
             self.invalidate_snapshot();
             Ok("StakeShuffle mixing resumed")
         } else {
@@ -3920,6 +5055,17 @@ impl PurseSession {
             return Ok(());
         }
         let (mixed_acct, unmixed_acct) = self.ensure_privacy_accounts()?;
+        self.start_mix_workers_with_accounts(mixed_acct, unmixed_acct)
+    }
+
+    fn start_mix_workers_with_accounts(
+        &mut self,
+        mixed_acct: u32,
+        unmixed_acct: u32,
+    ) -> Result<(), String> {
+        if self.mix_cancel.is_some() {
+            return Ok(());
+        }
         let (mix_ctx, mix_cancel) = Ctx::background().with_cancel();
 
         // When live SPV or RPC sync is active, `purse-spv` / `purse-rpcsync`
@@ -3948,7 +5094,7 @@ impl PurseSession {
         let mix_state = Arc::clone(&self.mix_state);
         let sync_state = Arc::clone(&self.sync_state);
         let notify = self.on_update.clone();
-        let driver_handle = thread::Builder::new()
+        let driver_handle = match thread::Builder::new()
             .name("koban-mix-driver".to_string())
             .spawn(move || {
                 run_mix_driver(
@@ -3960,8 +5106,17 @@ impl PurseSession {
                     sync_state,
                     notify,
                 );
-            })
-            .map_err(|err| format!("Failed to spawn mix driver thread: {err}"))?;
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                // Cancel and join any already-spawned mix-client thread so it is never orphaned.
+                mix_cancel.cancel();
+                if let Some(ch) = client_handle {
+                    let _ = ch.join();
+                }
+                return Err(format!("Failed to spawn mix driver thread: {err}"));
+            }
+        };
 
         self.mix_cancel = Some(mix_cancel);
         self.mix_client_thread = client_handle;
@@ -4009,6 +5164,11 @@ impl PurseSession {
         if clean.is_empty() {
             return Err("Account name cannot be empty".to_string());
         }
+        if is_reserved_privacy_account_name(clean) {
+            return Err(format!(
+                "Account name \"{clean}\" is reserved for StakeShuffle privacy and staking roles"
+            ));
+        }
         if self.wallet.locked() {
             return Err("Unlock wallet before creating an account".to_string());
         }
@@ -4024,11 +5184,30 @@ impl PurseSession {
     /// Renames an existing BIP0044 account.
     ///
     /// # Errors
-    /// Returns an error if the name is empty, duplicate, or invalid.
+    /// Returns an error if the name is empty, duplicate, reserved, or invalid.
     pub fn rename_account(&self, account: u32, new_name: &str) -> Result<String, String> {
         let clean = new_name.trim();
         if clean.is_empty() {
             return Err("New account name cannot be empty".to_string());
+        }
+        if is_reserved_privacy_account_name(clean) {
+            return Err(format!(
+                "Account name \"{clean}\" is reserved for StakeShuffle privacy and staking roles"
+            ));
+        }
+        if let Ok(accts) = self.wallet.accounts()
+            && let Some(existing) = accts
+                .accounts
+                .iter()
+                .find(|a| a.properties.account_number == account)
+        {
+            let current_name = String::from_utf8_lossy(&existing.properties.account_name);
+            if is_reserved_privacy_account_name(current_name.trim()) {
+                return Err(format!(
+                    "Reserved account \"{}\" cannot be renamed",
+                    current_name.trim()
+                ));
+            }
         }
         self.wallet
             .rename_account(account, clean.as_bytes())
@@ -4263,7 +5442,9 @@ impl PurseSession {
             Err(err) if err.is_kind(PurseErrorKind::InsufficientBalance) => {
                 match self.try_author_sweep(acct_idx, version, pk_script, &op_return_only) {
                     Ok((mut sweep, max_val)) if max_val > 0 && amount.0 <= max_val => {
-                        Self::finalize_sweep_amount(&mut sweep, amount.0);
+                        Self::finalize_sweep_amount_checked(
+                            &mut sweep, amount.0, max_val, relay_fee,
+                        )?;
                         sweep
                     }
                     Ok((sweep, max_val)) => {
@@ -4308,6 +5489,185 @@ impl PurseSession {
             source_account_name: acct_name,
             op_return_hex,
             op_return_text,
+        })
+    }
+
+    /// Builds a `Send`-safe [`PreparedSendTx`] for off-thread signing and
+    /// broadcast, verifying that the authored network fee has not spiked above
+    /// `previewed_fee` between confirmation and broadcast.
+    ///
+    /// # Errors
+    /// Returns an actionable error if locked, watch-only, invalid, insufficient
+    /// funds, or if the network fee exceeded the previewed tolerance.
+    pub fn prepare_send_dcr_from_account(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        source_account: Option<u32>,
+        previewed_fee: Option<Atoms>,
+    ) -> Result<PreparedSendTx, String> {
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets cannot send transactions".to_string());
+        }
+        if self.wallet.locked() {
+            return Err("Unlock wallet before sending DCR".to_string());
+        }
+        let parsed = parse_decred_uri(recipient_raw);
+        let addr = decode_address(&parsed.address, &self.params)
+            .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
+        let amount = resolve_send_amount(parsed.amount.as_deref(), amount_str)?;
+        if amount.0 <= 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        let relay_fee = self.wallet.relay_fee();
+        let (version, pk_script) = addr.payment_script();
+        if is_dust_p2pkh_like(amount.0, pk_script.len(), relay_fee) {
+            return Err("Amount is below the Decred network dust threshold".to_string());
+        }
+        let op_return_bytes = resolve_op_return_payload_with_mode(
+            parsed.op_return_hex.as_deref(),
+            parsed.memo.as_deref(),
+            op_return_raw,
+            OpReturnInputMode::Hex,
+        )?;
+        let mut outputs = vec![TxOut {
+            value: amount.0,
+            version,
+            pk_script: pk_script.clone(),
+        }];
+        let mut op_return_only = Vec::new();
+        let has_op_return = op_return_bytes.is_some();
+        if let Some(ref data) = op_return_bytes {
+            let op_script = build_op_return_script(data)?;
+            let op_out = TxOut {
+                value: 0,
+                version: 0,
+                pk_script: op_script,
+            };
+            outputs.push(op_out.clone());
+            op_return_only.push(op_out);
+        }
+        let (acct_idx, acct_name) = self.resolve_spend_account(source_account)?;
+        let change_acct = self.default_change_account(acct_idx);
+        let ctx = Ctx::background();
+        let mut rng = ProcessRandom;
+        let mut placeholder_change = StaticScriptChangeSource::p2pkh_placeholder();
+        let authored = match self.wallet.new_unsigned_transaction(
+            &outputs,
+            relay_fee,
+            acct_idx,
+            1,
+            OutputSelectionAlgorithm::Default,
+            Some(&mut placeholder_change),
+            None,
+            &mut rng,
+        ) {
+            Ok(mut dry) => {
+                if dry.change_index >= 0 {
+                    let chg_idx = usize::try_from(dry.change_index)
+                        .map_err(|_| "Invalid change output index".to_string())?;
+                    let change_addr =
+                        self.wallet
+                            .new_change_address(&ctx, change_acct)
+                            .map_err(|err| {
+                                format!(
+                                    "Failed to derive change address: {}",
+                                    sanitize_wallet_error(&err.to_string())
+                                )
+                            })?;
+                    let (chg_ver, chg_script) = change_addr.payment_script();
+                    let matches_placeholder = dry.tx.tx_out.get(chg_idx).is_some_and(|out| {
+                        out.pk_script.len() == chg_script.len() && out.version == chg_ver
+                    });
+                    if matches_placeholder {
+                        let out = &mut dry.tx.tx_out[chg_idx];
+                        out.pk_script = chg_script;
+                        out.version = chg_ver;
+                        dry
+                    } else {
+                        let mut real_change = StaticScriptChangeSource::new(chg_script, chg_ver);
+                        self.wallet
+                            .new_unsigned_transaction(
+                                &outputs,
+                                relay_fee,
+                                acct_idx,
+                                1,
+                                OutputSelectionAlgorithm::Default,
+                                Some(&mut real_change),
+                                None,
+                                &mut rng,
+                            )
+                            .map_err(|err| {
+                                format!(
+                                    "Cannot build unsigned transaction: {}",
+                                    sanitize_wallet_error(&err.to_string())
+                                )
+                            })?
+                    }
+                } else {
+                    dry
+                }
+            }
+            Err(err) if err.is_kind(PurseErrorKind::InsufficientBalance) => {
+                match self.try_author_sweep(acct_idx, version, pk_script, &op_return_only) {
+                    Ok((mut sweep, max_val)) if max_val > 0 && amount.0 <= max_val => {
+                        Self::finalize_sweep_amount_checked(
+                            &mut sweep, amount.0, max_val, relay_fee,
+                        )?;
+                        sweep
+                    }
+                    Ok((sweep, max_val)) => {
+                        let sweep_info = (max_val > 0).then(|| {
+                            (
+                                Atoms(max_val),
+                                Atoms(sweep.total_input.0.saturating_sub(max_val).max(0)),
+                            )
+                        });
+                        return Err(self.diagnose_insufficient_balance(
+                            acct_idx,
+                            &acct_name,
+                            Some(amount),
+                            sweep_info,
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(self.diagnose_insufficient_balance(
+                            acct_idx,
+                            &acct_name,
+                            Some(amount),
+                            None,
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Cannot build transaction: {}",
+                    sanitize_wallet_error(&err.to_string())
+                ));
+            }
+        };
+        if let Some(expected_fee) = previewed_fee {
+            let total_out: i64 = authored.tx.tx_out.iter().map(|o| o.value).sum();
+            let actual_fee = authored.total_input.0.saturating_sub(total_out).max(0);
+            let max_allowed = expected_fee
+                .0
+                .saturating_add((expected_fee.0 / 4).max(10_000));
+            if actual_fee > max_allowed {
+                return Err(format!(
+                    "Network fee changed since preview ({} DCR vs {} DCR previewed) — please review and send again",
+                    Atoms(actual_fee).format_precise(),
+                    expected_fee.format_precise()
+                ));
+            }
+        }
+        Ok(PreparedSendTx {
+            wallet: Arc::clone(&self.wallet),
+            authored,
+            acct_name,
+            amount,
+            has_op_return,
         })
     }
 
@@ -4422,7 +5782,15 @@ impl PurseSession {
             Err(err) if err.is_kind(PurseErrorKind::InsufficientBalance) => {
                 match self.try_author_sweep(acct_idx, version, pk_script, &op_return_only) {
                     Ok((mut sweep, max_val)) if max_val > 0 && amount.0 <= max_val => {
-                        Self::finalize_sweep_amount(&mut sweep, amount.0);
+                        Self::finalize_sweep_amount_checked(
+                            &mut sweep, amount.0, max_val, relay_fee,
+                        )?;
+                        let backend = self.wallet.network_backend().map_err(|e| {
+                            format!(
+                                "Network offline — cannot broadcast transaction: {}",
+                                sanitize_wallet_error(&e.to_string())
+                            )
+                        })?;
                         let mut prev_scripts: PrevScripts =
                             HashMap::with_capacity(sweep.tx.tx_in.len());
                         for (tx_in, prev_script) in
@@ -4462,12 +5830,6 @@ impl PurseSession {
                                     sanitize_wallet_error(&e.to_string())
                                 )
                             })?;
-                        let backend = self.wallet.network_backend().map_err(|e| {
-                            format!(
-                                "Network offline — cannot broadcast transaction: {}",
-                                sanitize_wallet_error(&e.to_string())
-                            )
-                        })?;
                         self.wallet
                             .publish_transaction(&ctx, &sweep.tx, &*backend)
                             .map_err(|e| {
@@ -4520,6 +5882,28 @@ impl PurseSession {
         }
     }
 
+    /// Prepares a `Send`-safe [`PreparedHardwareVerifyAddress`] job for off-thread
+    /// receive-address verification on the paired hardware wallet.
+    ///
+    /// # Errors
+    /// Returns an error if the active receive address cannot be derived.
+    pub fn prepare_verify_receive_on_device(
+        &self,
+    ) -> Result<PreparedHardwareVerifyAddress, String> {
+        let receive_acct = self.default_receive_account();
+        let addr = self
+            .wallet
+            .current_address(receive_acct)
+            .map_err(|e| format!("Failed to read active receive address: {e}"))?;
+        let expected_addr = addr.to_string();
+        let path = self.resolve_address_derivation(&addr)?;
+        Ok(PreparedHardwareVerifyAddress {
+            network: self.entry.network.to_hw_network(),
+            path,
+            expected_addr,
+        })
+    }
+
     /// Displays the current receive address on a connected Trezor/Ledger screen
     /// and verifies that the device-derived address matches the wallet byte-for-byte.
     ///
@@ -4530,26 +5914,10 @@ impl PurseSession {
         &self,
         device: &dyn HardwareSigner,
     ) -> Result<String, String> {
-        let receive_acct = self.default_receive_account();
-        let addr = self
-            .wallet
-            .current_address(receive_acct)
-            .map_err(|e| format!("Failed to read active receive address: {e}"))?;
-        let addr_str = addr.to_string();
-        let path = self.resolve_address_derivation(&addr)?;
-        let displayed = device.display_address(self.entry.network.to_hw_network(), &path)?;
-        if displayed != addr_str {
-            return Err(format!(
-                "Hardware device mismatch! Device showed {displayed}, wallet expected {addr_str}"
-            ));
-        }
-        Ok(format!(
-            "Verified {displayed} on {} ({path})",
-            device.device_info().model
-        ))
+        self.prepare_verify_receive_on_device()?.execute(device)
     }
 
-    fn find_wallet_address(&self, addr: &Address) -> Option<(u32, String, u32, u32, bool)> {
+    fn find_wallet_address(&self, addr: &Address) -> Option<(u32, String, u32, Option<u32>, bool)> {
         if let Ok(known) = self.wallet.known_address(addr) {
             let account = known.managed().account();
             let account_name = String::from_utf8_lossy(known.account_name()).into_owned();
@@ -4558,7 +5926,13 @@ impl PurseSession {
             } else {
                 EXTERNAL_BRANCH
             };
-            let child = known.managed().index().unwrap_or(0);
+            // Imported non-HD addresses have no BIP-44 child index; keep None
+            // so hardware derivation never fabricates child index 0.
+            let child = if account == IMPORTED_ADDR_ACCOUNT {
+                None
+            } else {
+                known.managed().index()
+            };
             return Some((account, account_name, branch, child, true));
         }
 
@@ -4592,7 +5966,8 @@ impl PurseSession {
         let gap_lookahead = self.wallet.gap_limit().max(20);
         for (acct, acct_name, last_ext, last_int) in acct_rows {
             let next_idxs = self.wallet.bip0044_branch_next_indexes(acct).ok();
-            let acct_xpub_fallback = self.wallet.account_xpub(acct).ok();
+            let mut acct_xpub_fallback = None;
+            let mut acct_xpub_loaded = false;
             let branches = [
                 (
                     EXTERNAL_BRANCH,
@@ -4625,21 +6000,28 @@ impl PurseSession {
                 if let Ok(cand) = self.wallet.address_at_idx(acct, branch, next_idx)
                     && cand.address() == addr
                 {
-                    return Some((acct, acct_name, branch, next_idx, false));
+                    return Some((acct, acct_name, branch, Some(next_idx), false));
                 }
 
-                let branch_key_fallback = acct_xpub_fallback
-                    .as_ref()
-                    .and_then(|xpub| xpub.child(branch).ok());
+                let mut branch_key_fallback = None;
                 for idx in start..=end {
                     if idx == next_idx {
                         continue;
                     }
                     if let Ok(cand) = self.wallet.address_at_idx(acct, branch, idx) {
                         if cand.address() == addr {
-                            return Some((acct, acct_name, branch, idx, false));
+                            return Some((acct, acct_name, branch, Some(idx), false));
                         }
                         continue;
+                    }
+                    if !acct_xpub_loaded {
+                        acct_xpub_fallback = self.wallet.account_xpub(acct).ok();
+                        acct_xpub_loaded = true;
+                    }
+                    if branch_key_fallback.is_none() {
+                        branch_key_fallback = acct_xpub_fallback
+                            .as_ref()
+                            .and_then(|xpub| xpub.child(branch).ok());
                     }
                     if let Some(ref bk) = branch_key_fallback
                         && let Ok(child) = bk.child(idx)
@@ -4649,7 +6031,7 @@ impl PurseSession {
                             new_address_pub_key_hash_ecdsa_secp256k1_v0(&pkh, &self.params)
                             && cand == *addr
                         {
-                            return Some((acct, acct_name, branch, idx, false));
+                            return Some((acct, acct_name, branch, Some(idx), false));
                         }
                     }
                 }
@@ -4660,12 +6042,17 @@ impl PurseSession {
 
     fn resolve_address_derivation(&self, addr: &Address) -> Result<DerivationPath, String> {
         let hw_net = self.entry.network.to_hw_network();
-        if let Some((acct, _, branch, index, _)) = self.find_wallet_address(addr) {
-            return Ok(DerivationPath::bip44_address(hw_net, acct, branch, index));
+        match self.find_wallet_address(addr) {
+            Some((acct, _, branch, Some(index), _)) => {
+                Ok(DerivationPath::bip44_address(hw_net, acct, branch, index))
+            }
+            Some((_, _, _, None, _)) => Err(format!(
+                "Address {addr} is an imported non-HD address with no BIP-44 hardware derivation path"
+            )),
+            None => Err(format!(
+                "Could not resolve BIP-44 derivation path for address {addr}"
+            )),
         }
-        Err(format!(
-            "Could not resolve BIP-44 derivation path for address {addr}"
-        ))
     }
 
     /// Builds an unsigned `MsgTx` and matching [`HardwareSignTxRequest`] with
@@ -4840,7 +6227,9 @@ impl PurseSession {
             Err(err) if err.is_kind(PurseErrorKind::InsufficientBalance) => {
                 match self.try_author_sweep(acct_idx, version, pk_script, &op_return_only) {
                     Ok((mut sweep, max_val)) if max_val > 0 && amount.0 <= max_val => {
-                        Self::finalize_sweep_amount(&mut sweep, amount.0);
+                        Self::finalize_sweep_amount_checked(
+                            &mut sweep, amount.0, max_val, relay_fee,
+                        )?;
                         sweep
                     }
                     Ok((sweep, max_val)) => {
@@ -4875,13 +6264,18 @@ impl PurseSession {
             }
         };
 
-        let prev_hashes: Vec<Hash> = authored
-            .tx
-            .tx_in
-            .iter()
-            .map(|i| i.previous_out_point.hash)
+        let mut unique_prev_hashes: Vec<Hash> = Vec::with_capacity(authored.tx.tx_in.len());
+        let mut seen_prev_hashes: HashSet<Hash> = HashSet::with_capacity(authored.tx.tx_in.len());
+        for inp in &authored.tx.tx_in {
+            if seen_prev_hashes.insert(inp.previous_out_point.hash) {
+                unique_prev_hashes.push(inp.previous_out_point.hash);
+            }
+        }
+        let (prev_txs, _, _) = self.wallet.get_transactions_by_hashes(&unique_prev_hashes);
+        let prev_tx_map: HashMap<Hash, MsgTx> = prev_txs
+            .into_iter()
+            .map(|ptx| (ptx.tx_hash(), ptx))
             .collect();
-        let (prev_txs, _, _) = self.wallet.get_transactions_by_hashes(&prev_hashes);
         let hw_net = self.entry.network.to_hw_network();
 
         let mut hw_inputs = Vec::with_capacity(authored.tx.tx_in.len());
@@ -4893,9 +6287,8 @@ impl PurseSession {
             let in_addr = new_address_pub_key_hash_ecdsa_secp256k1_v0(pkh, &self.params)
                 .map_err(|e| format!("Invalid input #{idx} address: {e}"))?;
             let derivation = self.resolve_address_derivation(&in_addr)?;
-            let prev_tx = prev_txs
-                .iter()
-                .find(|ptx| ptx.tx_hash() == tx_in.previous_out_point.hash)
+            let prev_tx = prev_tx_map
+                .get(&tx_in.previous_out_point.hash)
                 .cloned()
                 .map(|ptx| PrevTxData {
                     hash: *tx_in.previous_out_point.hash.as_bytes(),
@@ -4999,6 +6392,54 @@ impl PurseSession {
         self.send_dcr_hardware_from_account(recipient_raw, amount_str, op_return_raw, None, device)
     }
 
+    /// Prepares a `Send`-safe [`PreparedHardwareSendTx`] job for off-thread
+    /// on-device signing and broadcast, checking that the authored fee has not
+    /// spiked above `previewed_fee`.
+    ///
+    /// # Errors
+    /// Returns an error if authoring fails or the network fee exceeded tolerance.
+    pub fn prepare_hardware_send_from_account(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        source_account: Option<u32>,
+        previewed_fee: Option<Atoms>,
+    ) -> Result<PreparedHardwareSendTx, String> {
+        let (tx, req, acct_name, amount) = self.build_hardware_sign_request_from_account(
+            recipient_raw,
+            amount_str,
+            op_return_raw,
+            source_account,
+        )?;
+        if let Some(expected_fee) = previewed_fee {
+            let total_in: i64 = req
+                .inputs
+                .iter()
+                .map(|i| i.amount)
+                .fold(0i64, i64::saturating_add);
+            let total_out: i64 = tx.tx_out.iter().map(|o| o.value).sum();
+            let actual_fee = total_in.saturating_sub(total_out).max(0);
+            let max_allowed = expected_fee
+                .0
+                .saturating_add((expected_fee.0 / 4).max(10_000));
+            if actual_fee > max_allowed {
+                return Err(format!(
+                    "Network fee changed since preview ({} DCR vs {} DCR previewed) — please review and send again",
+                    Atoms(actual_fee).format_precise(),
+                    expected_fee.format_precise()
+                ));
+            }
+        }
+        Ok(PreparedHardwareSendTx {
+            wallet: Arc::clone(&self.wallet),
+            tx,
+            req,
+            acct_name,
+            amount,
+        })
+    }
+
     /// Authors an unsigned transaction from `source_account` (or the smart
     /// default spend account when `None`), signs every input on the connected
     /// Trezor/Ledger hardware device, and broadcasts the signed transaction.
@@ -5014,49 +6455,17 @@ impl PurseSession {
         source_account: Option<u32>,
         device: &dyn HardwareSigner,
     ) -> Result<String, String> {
-        let (mut tx, req, acct_name, amount) = self.build_hardware_sign_request_from_account(
-            recipient_raw,
-            amount_str,
-            op_return_raw,
-            source_account,
-        )?;
-        let has_op_return = req.outputs.iter().any(|o| o.op_return_data.is_some());
-        let signed = device.sign_transaction(&req)?;
-        verify_hardware_signed_tx(&req, &signed)?;
-        for (tx_in, script_sig) in tx.tx_in.iter_mut().zip(signed.script_sigs) {
-            tx_in.signature_script = script_sig;
-        }
+        let msg = self
+            .prepare_hardware_send_from_account(
+                recipient_raw,
+                amount_str,
+                op_return_raw,
+                source_account,
+                None,
+            )?
+            .execute(device)?;
         self.invalidate_snapshot();
-        let backend = self.wallet.network_backend().map_err(|err| {
-            format!(
-                "Network offline — cannot broadcast signed tx: {}",
-                sanitize_wallet_error(&err.to_string())
-            )
-        })?;
-        let ctx = Ctx::background();
-        let hash = self
-            .wallet
-            .publish_transaction(&ctx, &tx, &*backend)
-            .map_err(|err| {
-                format!(
-                    "Broadcast of hardware-signed transaction failed: {}",
-                    sanitize_wallet_error(&err.to_string())
-                )
-            })?;
-        let short = truncate_middle(&hash.to_string(), 8, 6);
-        if has_op_return {
-            Ok(format!(
-                "Signed on {} & broadcast {} DCR with OP_RETURN from {acct_name} ({short})",
-                device.device_info().model,
-                amount.format_precise()
-            ))
-        } else {
-            Ok(format!(
-                "Signed on {} & broadcast {} DCR from {acct_name} ({short})",
-                device.device_info().model,
-                amount.format_precise()
-            ))
-        }
+        Ok(msg)
     }
 
     fn try_author_sweep(
@@ -5087,9 +6496,27 @@ impl PurseSession {
     }
 
     /// Sets the exact recipient output amount on a 1-output sweep transaction,
+    /// guarding against burning a concurrent UTXO surplus into miner fees,
     /// places the recipient output first (ahead of any `OP_RETURN` output), and
     /// clears `change_index` so hardware signers treat it as an external output.
-    fn finalize_sweep_amount(authored: &mut AuthoredTx, amount_atoms: i64) {
+    fn finalize_sweep_amount_checked(
+        authored: &mut AuthoredTx,
+        amount_atoms: i64,
+        max_val: i64,
+        relay_fee: Amount,
+    ) -> Result<(), String> {
+        // Only absorb a dust-sized remainder (at most a P2PKH dust output plus
+        // the ~36-byte change output relay fee) when sweeping without change.
+        // If a UTXO confirmed or unlocked concurrently so max_val - amount is
+        // larger, fail closed rather than silently burning surplus as miner fee.
+        let max_absorbable_surplus = fee_for_serialize_size(relay_fee, 650).max(15_000);
+        let surplus = max_val.saturating_sub(amount_atoms);
+        if surplus < 0 || surplus > max_absorbable_surplus {
+            return Err(format!(
+                "Wallet UTXO set changed while preparing sweep ({} DCR surplus would become fee) — please retry sending",
+                Atoms(surplus.max(0)).format_precise()
+            ));
+        }
         if let Ok(sweep_idx) = usize::try_from(authored.change_index)
             && let Some(out) = authored.tx.tx_out.get_mut(sweep_idx)
         {
@@ -5099,6 +6526,7 @@ impl PurseSession {
             }
         }
         authored.change_index = -1;
+        Ok(())
     }
 
     fn diagnose_insufficient_balance(
@@ -5214,6 +6642,12 @@ impl PurseSession {
                 Atoms(unconfirmed).format_precise()
             );
         }
+        if spendable > 0 {
+            return format!(
+                "Remaining UTXOs in \"{acct_name}\" ({} DCR) are too small to cover the network relay fee without dust",
+                Atoms(spendable).format_precise()
+            );
+        }
         if let Some((other_name, other_amt)) = best_other {
             return format!(
                 "Account \"{acct_name}\" has 0.0000 DCR spendable — select \"{other_name}\" ({} DCR available) under From Account",
@@ -5226,30 +6660,53 @@ impl PurseSession {
                 Atoms(immature).format_precise()
             );
         }
-        if spendable > 0 {
-            return format!(
-                "Remaining UTXOs in \"{acct_name}\" ({} DCR) are too small to cover the network relay fee without dust",
-                Atoms(spendable).format_precise()
-            );
-        }
         format!("Account \"{acct_name}\" has no confirmed spendable funds (0.0000 DCR available)")
     }
 
-    /// Signs a message using the connected Trezor/Ledger hardware wallet.
+    /// Prepares a `Send`-safe [`PreparedHardwareSignMessage`] job for off-thread
+    /// message signing on the paired hardware device.
     ///
     /// # Errors
-    /// Returns an error if the address is unknown or device signing fails.
+    /// Returns an error if the address is invalid or not owned by this wallet.
+    pub fn prepare_sign_message_hardware(
+        &self,
+        address_str: &str,
+        message: &str,
+    ) -> Result<PreparedHardwareSignMessage, String> {
+        let trimmed = address_str.trim();
+        let addr = decode_address(trimmed, &self.params)
+            .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
+        let path = self.resolve_address_derivation(&addr)?;
+        let account = path
+            .as_slice()
+            .get(2)
+            .map(|&raw_acct| raw_acct & !koban_hw::HARDENED);
+        let expected_xpub = account.and_then(|acct| self.account_xpub(acct).ok());
+        Ok(PreparedHardwareSignMessage {
+            params: self.params.clone(),
+            network: self.entry.network.to_hw_network(),
+            address: trimmed.to_string(),
+            message: message.to_string(),
+            path,
+            account,
+            expected_xpub,
+        })
+    }
+
+    /// Signs a message using the connected Trezor/Ledger hardware wallet,
+    /// verifying both paired account xpub ownership and the returned signature.
+    ///
+    /// # Errors
+    /// Returns an error if the address is unknown, the connected hardware
+    /// wallet does not match the paired account xpub, or signature verification fails.
     pub fn sign_message_hardware(
         &self,
         address_str: &str,
         message: &str,
         device: &dyn HardwareSigner,
     ) -> Result<String, String> {
-        let addr = decode_address(address_str.trim(), &self.params)
-            .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
-        let path = self.resolve_address_derivation(&addr)?;
-        let sig = device.sign_message(self.entry.network.to_hw_network(), &path, message)?;
-        Ok(BASE64_STD.encode(sig))
+        self.prepare_sign_message_hardware(address_str, message)?
+            .execute(device)
     }
 
     /// Abandons an unmined transaction via `Wallet::abandon_transaction`.
@@ -5295,7 +6752,9 @@ impl PurseSession {
             self.cached_passphrase = Some(new_secret);
             if self.tb_cancel.is_some() || self.auto_staking_enabled {
                 self.stop_ticket_buyer();
-                let _ = self.start_ticket_buyer();
+                self.start_ticket_buyer().map_err(|err| {
+                    format!("Private passphrase updated, but failed to restart Auto-Staking: {err}")
+                })?;
             }
         }
         Ok("Private passphrase updated")
@@ -5315,17 +6774,16 @@ impl PurseSession {
     /// Consolidates confirmed non-mixed UTXOs according to `mode`.
     ///
     /// The `"mixed"` StakeShuffle account (and `"voting"`) is strictly excluded
-    /// across all modes so CoinJoin denominations and independent round
-    /// anonymity sets are never collapsed.
+    /// Prepares a `Send`-safe [`PreparedUtxoConsolidation`] job for off-thread
+    /// privacy-aware UTXO consolidation.
     ///
     /// # Errors
-    /// Returns an error if watch-only, locked, offline, or fewer than two
-    /// qualifying UTXOs exist in non-mixed accounts.
-    pub fn consolidate_utxos_with_mode(
+    /// Returns an error if watch-only or locked.
+    pub fn prepare_consolidate_utxos(
         &self,
         mode: UtxoConsolidationMode,
         max_inputs: i64,
-    ) -> Result<String, String> {
+    ) -> Result<PreparedUtxoConsolidation, String> {
         if self.wallet.watching_only() {
             return Err(
                 "Automated UTXO consolidation requires a software wallet with local signing keys"
@@ -5335,145 +6793,33 @@ impl PurseSession {
         if self.wallet.locked() {
             return Err("Unlock wallet before consolidating UTXOs".to_string());
         }
-        let (non_mixed_accounts, has_mixed) = self.non_mixed_consolidatable_accounts();
-        if non_mixed_accounts.is_empty() {
-            return Err(
-                "Mixed outputs stay in StakeShuffle denominations to preserve CoinJoin privacy — no non-mixed account available to consolidate"
-                    .to_string(),
-            );
-        }
-        let cap = usize::try_from(max_inputs.max(2)).unwrap_or(50);
-
-        match mode {
-            UtxoConsolidationMode::SameAddress => {
-                let mut best: Option<(u32, String, Vec<PurseInput>)> = None;
-                for (acct_idx, acct_name) in &non_mixed_accounts {
-                    let inputs = self.eligible_account_inputs(*acct_idx)?;
-                    let mut by_script: BTreeMap<(u16, Vec<u8>), Vec<PurseInput>> = BTreeMap::new();
-                    for inp in inputs {
-                        by_script
-                            .entry((inp.prev_out.version, inp.prev_out.pk_script.clone()))
-                            .or_default()
-                            .push(inp);
-                    }
-                    for group in by_script.into_values() {
-                        if group.len() >= 2 && best.as_ref().is_none_or(|b| group.len() > b.2.len())
-                        {
-                            best = Some((*acct_idx, acct_name.clone(), group));
-                        }
-                    }
-                }
-                let Some((acct_idx, acct_name, group)) = best else {
-                    return Err(if has_mixed {
-                        "No reused-address UTXOs found in non-mixed accounts (mixed coins are kept untouched in StakeShuffle denominations)"
-                            .to_string()
-                    } else {
-                        "No address has 2 or more confirmed UTXOs to consolidate without linking separate addresses"
-                            .to_string()
-                    });
-                };
-                let (hash, spent_count, out_atoms) =
-                    self.consolidate_input_subset(acct_idx, &group, cap)?;
-                Ok(format!(
-                    "Consolidated {spent_count} same-address UTXOs ({} DCR) in {acct_name} ({})",
-                    out_atoms.format_short(),
-                    truncate_middle(&hash.to_string(), 8, 6)
-                ))
-            }
-            UtxoConsolidationMode::UnmixableDust => {
-                let threshold = smallest_mix_change(self.wallet.relay_fee());
-                let mut best: Option<(u32, String, Vec<PurseInput>)> = None;
-                for (acct_idx, acct_name) in &non_mixed_accounts {
-                    let dust: Vec<PurseInput> = self
-                        .eligible_account_inputs(*acct_idx)?
-                        .into_iter()
-                        .filter(|inp| inp.prev_out.value > 0 && inp.prev_out.value < threshold.0)
-                        .collect();
-                    if dust.len() >= 2 && best.as_ref().is_none_or(|b| dust.len() > b.2.len()) {
-                        best = Some((*acct_idx, acct_name.clone(), dust));
-                    }
-                }
-                let Some((acct_idx, acct_name, dust)) = best else {
-                    return Err(format!(
-                        "Fewer than 2 unmixable dust UTXOs (< {} DCR) found in non-mixed accounts",
-                        Atoms(threshold.0).format_short()
-                    ));
-                };
-                let (hash, spent_count, out_atoms) =
-                    self.consolidate_input_subset(acct_idx, &dust, cap)?;
-                Ok(format!(
-                    "Rescued {spent_count} unmixable dust UTXOs into {} DCR in {acct_name} ({})",
-                    out_atoms.format_short(),
-                    truncate_middle(&hash.to_string(), 8, 6)
-                ))
-            }
-            UtxoConsolidationMode::FullNonMixed => {
-                let mut best: Option<(u32, String, usize)> = None;
-                for (acct_idx, acct_name) in &non_mixed_accounts {
-                    let count = self.eligible_account_inputs(*acct_idx)?.len();
-                    if count >= 2 && best.as_ref().is_none_or(|b| count > b.2) {
-                        best = Some((*acct_idx, acct_name.clone(), count));
-                    }
-                }
-                let Some((acct_idx, acct_name, _)) = best else {
-                    return Err(if has_mixed {
-                        "Mixed outputs are protected from consolidation to preserve StakeShuffle CoinJoin privacy (fewer than 2 UTXOs in non-mixed accounts)"
-                            .to_string()
-                    } else {
-                        "Consolidation skipped: fewer than 2 confirmed UTXOs available".to_string()
-                    });
-                };
-                let ctx = Ctx::background();
-                let hash = self
-                    .wallet
-                    .consolidate(&ctx, max_inputs.max(2), acct_idx, None)
-                    .map_err(|err| format!("Consolidation skipped: {err}"))?;
-                Ok(format!(
-                    "Consolidated non-mixed UTXOs in {acct_name} ({})",
-                    truncate_middle(&hash.to_string(), 8, 6)
-                ))
-            }
-        }
+        Ok(PreparedUtxoConsolidation {
+            wallet: Arc::clone(&self.wallet),
+            params: self.params.clone(),
+            mode,
+            max_inputs,
+        })
     }
 
-    fn non_mixed_consolidatable_accounts(&self) -> (Vec<(u32, String)>, bool) {
-        let Ok(ar) = self.wallet.accounts() else {
-            return (vec![(0, "default".to_string())], false);
-        };
-        if ar.accounts.is_empty() {
-            return (vec![(0, "default".to_string())], false);
-        }
-        let mut has_mixed = false;
-        let mut eligible: Vec<(u8, u32, String)> = Vec::new();
-        for acct in ar.accounts {
-            let num = acct.properties.account_number;
-            if num == IMPORTED_ADDR_ACCOUNT {
-                continue;
-            }
-            let name_bytes = &acct.properties.account_name;
-            if name_bytes.eq_ignore_ascii_case(b"mixed") {
-                has_mixed = true;
-                continue;
-            }
-            if name_bytes.eq_ignore_ascii_case(b"voting") {
-                continue;
-            }
-            let name = String::from_utf8_lossy(name_bytes).to_string();
-            let priority = if name_bytes.eq_ignore_ascii_case(b"unmixed") {
-                0
-            } else if num == 0 || name_bytes.eq_ignore_ascii_case(b"default") {
-                1
-            } else {
-                2
-            };
-            eligible.push((priority, num, name));
-        }
-        eligible.sort_by_key(|(prio, num, _)| (*prio, *num));
-        let ordered = eligible
-            .into_iter()
-            .map(|(_, num, name)| (num, name))
-            .collect();
-        (ordered, has_mixed)
+    /// Consolidates fragmented UTXOs using the requested privacy-aware `mode`.
+    ///
+    /// StakeShuffle `"mixed"` outputs and `"voting"` accounts are **never**
+    /// consolidated across all modes so CoinJoin denominations and independent
+    /// round anonymity sets are never collapsed.
+    ///
+    /// # Errors
+    /// Returns an error if watch-only, locked, offline, or fewer than two
+    /// qualifying UTXOs exist in non-mixed accounts.
+    pub fn consolidate_utxos_with_mode(
+        &self,
+        mode: UtxoConsolidationMode,
+        max_inputs: i64,
+    ) -> Result<String, String> {
+        let msg = self
+            .prepare_consolidate_utxos(mode, max_inputs)?
+            .execute()?;
+        self.invalidate_snapshot();
+        Ok(msg)
     }
 
     fn unlocked_eligible_inputs(
@@ -5481,164 +6827,37 @@ impl PurseSession {
         account: u32,
         min_conf: i32,
     ) -> Result<Vec<PurseInput>, String> {
-        let held = self.wallet.hold_outpoints();
-        let res = self.wallet.store().view(|rtx| {
-            let mut r = rtx;
-            let (_, tip) = self.wallet.tx_store().main_chain_tip(&mut r)?;
-            self.wallet
-                .find_eligible_outputs(&mut r, &held, account, min_conf, tip)
-        });
-        drop(held);
-        res.map_err(|err| format!("Failed to read eligible UTXOs: {err}"))
+        unlocked_eligible_inputs_for_wallet(&self.wallet, account, min_conf)
     }
 
-    fn eligible_account_inputs(&self, account: u32) -> Result<Vec<PurseInput>, String> {
-        self.unlocked_eligible_inputs(account, CONSOLIDATION_MIN_CONF)
-    }
-
-    fn consolidate_input_subset(
+    fn unlocked_eligible_inputs_for_accounts(
         &self,
-        account: u32,
-        candidates: &[PurseInput],
-        max_inputs: usize,
-    ) -> Result<(Hash, usize, Atoms), String> {
-        const REDEEM_P2PKH_SIG_SCRIPT_SIZE: i64 = 1 + 73 + 1 + 33;
-
-        if candidates.len() < 2 || max_inputs < 2 {
-            return Err("Consolidation skipped: fewer than 2 qualifying UTXOs".to_string());
-        }
-        let backend = self
-            .wallet
-            .network_backend()
-            .map_err(|err| format!("Network offline — cannot broadcast consolidation: {err}"))?;
-        let ctx = Ctx::background();
-        let change_addr = self
-            .wallet
-            .new_change_address(&ctx, account)
-            .map_err(|err| format!("Failed to derive internal consolidation address: {err}"))?;
-        let (vers, pk_script) = change_addr.payment_script();
-        let pk_script_len = pk_script.len();
-
-        let mut msgtx = MsgTx::default();
-        msgtx.tx_out.push(TxOut {
-            value: 0,
-            version: vers,
-            pk_script,
-        });
-
-        let maximum_tx_size = if self.params.net == CurrencyNet::MAIN_NET {
-            MAINNET_CONSOLIDATION_MAX_TX_SIZE
-        } else {
-            i64::try_from(self.params.max_tx_size).unwrap_or(i64::MAX)
-        };
-
-        let mut total_added: i64 = 0;
-        let mut sz_est: i64 = 0;
-        let mut prev_scripts: PrevScripts = HashMap::new();
-        for inp in candidates.iter().take(max_inputs) {
-            msgtx.tx_in.push(TxIn {
-                previous_out_point: inp.outpoint,
-                sequence: u32::MAX,
-                value_in: inp.prev_out.value,
-                block_height: 0,
-                block_index: u32::MAX,
-                signature_script: Vec::new(),
-            });
-            // Each unsigned P2PKH TxIn carries a 1-byte varint(0) empty script;
-            // the signed worst-case script is 108 bytes with a 1-byte varint(108).
-            let candidate_sz = (msgtx.serialize_size() as i64).saturating_add(
-                (msgtx.tx_in.len() as i64).saturating_mul(REDEEM_P2PKH_SIG_SCRIPT_SIZE),
-            );
-            if candidate_sz > maximum_tx_size {
-                msgtx.tx_in.pop();
-                break;
-            }
-            sz_est = candidate_sz;
-            total_added = total_added.saturating_add(inp.prev_out.value);
-            prev_scripts.insert(outpoint_key(&inp.outpoint), inp.prev_out.pk_script.clone());
-        }
-
-        if msgtx.tx_in.len() < 2 {
-            return Err(
-                "Consolidation skipped: transaction size limit reached before 2 inputs".to_string(),
-            );
-        }
-
-        let fee_rate = self.wallet.relay_fee();
-        let fee_est = fee_for_serialize_size(fee_rate, sz_est);
-        let out_val = total_added.saturating_sub(fee_est);
-        if out_val <= 0 || is_dust_p2pkh_like(out_val, pk_script_len, fee_rate) {
-            return Err(
-                "Selected UTXOs are too small to cover the consolidation fee without producing dust"
-                    .to_string(),
-            );
-        }
-        msgtx.tx_out[0].value = out_val;
-
-        let empty_keys = BTreeMap::new();
-        let empty_scripts = HashMap::new();
-        let (sig_errs, sign_res) = self.wallet.sign_transaction(
-            &mut msgtx,
-            SIG_HASH_ALL,
-            &prev_scripts,
-            &empty_keys,
-            &empty_scripts,
-        );
-        sign_res.map_err(|err| format!("Failed to sign consolidation transaction: {err}"))?;
-        if let Some(first) = sig_errs.first() {
-            return Err(format!(
-                "Failed to sign consolidation input #{}: {}",
-                first.input_index, first.error
-            ));
-        }
-
-        self.wallet
-            .check_high_fees(Amount(total_added), &msgtx)
-            .map_err(|err| format!("Consolidation aborted (high fee safety check): {err}"))?;
-
-        let hash = self
-            .wallet
-            .publish_transaction(&ctx, &msgtx, &*backend)
-            .map_err(|err| format!("Consolidation broadcast failed: {err}"))?;
-        self.invalidate_snapshot();
-
-        Ok((hash, msgtx.tx_in.len(), Atoms(out_val)))
+        accounts: &[u32],
+        min_conf: i32,
+    ) -> Result<HashMap<u32, Vec<PurseInput>>, String> {
+        unlocked_eligible_inputs_for_accounts_on_wallet(&self.wallet, accounts, min_conf)
     }
 
     /// Exports wallet transaction history to an RFC-4180 CSV file under
-    /// `<wallet-dir>/exports/`.
+    /// Prepares a `Send`-safe [`PreparedHistoryCsvExport`] job to run full
+    /// transaction history CSV export off the UI thread.
+    #[must_use]
+    pub fn prepare_export_history_csv(&self) -> PreparedHistoryCsvExport {
+        PreparedHistoryCsvExport {
+            wallet: Arc::clone(&self.wallet),
+            params: self.params.clone(),
+            exports_dir: self.entry.dir_path.join("exports"),
+        }
+    }
+
+    /// Exports the full transaction history to a Decrediton-compatible CSV in
+    /// `<wallet-dir>/exports/` with private permissions (`0o700`/`0o600`) and
+    /// non-overwriting `create_new` creation.
     ///
     /// # Errors
     /// Returns an error if the export file cannot be written.
     pub fn export_history_csv(&self) -> Result<PathBuf, String> {
-        let exports_dir = self.entry.dir_path.join("exports");
-        fs::create_dir_all(&exports_dir)
-            .map_err(|err| format!("Failed to create exports directory: {err}"))?;
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let path = exports_dir.join(format!("koban-history-{now_secs}.csv"));
-        let (_, tip_height) = self.wallet.main_chain_tip();
-        let acct_names: HashMap<u32, String> = self
-            .wallet
-            .accounts()
-            .map(|ar| {
-                ar.accounts
-                    .into_iter()
-                    .map(|a| {
-                        (
-                            a.properties.account_number,
-                            String::from_utf8_lossy(&a.properties.account_name).into_owned(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let all_txs = self.read_recent_transactions(tip_height, &acct_names, None);
-        let csv = format_transactions_csv(&all_txs);
-        fs::write(&path, csv).map_err(|err| format!("Failed to write CSV export: {err}"))?;
-        Ok(path)
+        self.prepare_export_history_csv().execute()
     }
 
     /// Validates a Decred address against the active network and checks whether
@@ -5675,7 +6894,7 @@ impl PurseSession {
         }
         let addr = decode_address(addr_str.trim(), &self.params)
             .map_err(|_| "Invalid Decred address".to_string())?;
-        if let Some((acct, _, branch, child, false)) = self.find_wallet_address(&addr) {
+        if let Some((acct, _, branch, Some(child), false)) = self.find_wallet_address(&addr) {
             let ctx = Ctx::background();
             let _ = self
                 .wallet
@@ -5702,52 +6921,56 @@ impl PurseSession {
             .map_err(|err| format!("Verification error: {err}"))
     }
 
+    /// Prepares a `Send`-safe [`PreparedVerifiedBackup`] job for off-thread
+    /// compacted `wallet.redb` backup and BLAKE-256 verification.
+    #[must_use]
+    pub fn prepare_verified_backup(&self) -> PreparedVerifiedBackup {
+        PreparedVerifiedBackup {
+            wallet: Arc::clone(&self.wallet),
+            dir_path: self.entry.dir_path.clone(),
+            network_dir: self.entry.network.dir_name(),
+        }
+    }
+
     /// Runs a live atomic compacted backup of `wallet.redb` via `purse-store`
     /// and verifies its BLAKE-256 digest and `purse-udb` consistency checks.
     ///
     /// # Errors
     /// Returns an error if the snapshot or verification fails.
     pub fn run_verified_backup(&mut self) -> Result<String, String> {
-        let backups_dir = self.entry.dir_path.join("backups");
-        let scratch_dir = self.entry.dir_path.join(".verify-scratch");
-
-        let now_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        let now_secs = now_nanos / 1_000_000_000;
-        let filename = format!("koban-backup-{now_secs}.redb");
-        let info = BackupInfo {
-            network: self.entry.network.dir_name(),
-            version: concat!("dcr-koban-", env!("CARGO_PKG_VERSION")),
-            time: now_nanos,
-        };
-
-        let backup = self
-            .wallet
-            .store()
-            .backup(&backups_dir, &filename, &info)
-            .map_err(|err| format!("Backup failed: {err}"))?;
-
-        let verify_res = verify_udb_backup(
-            &backup.path,
-            &scratch_dir,
-            Some(self.entry.network.dir_name()),
-        );
-        let _ = fs::remove_dir_all(&scratch_dir);
-        verify_res.map_err(|err| format!("Backup verification failed: {err}"))?;
-
-        self.last_backup_label = format!("Verified {filename} · BLAKE-256 OK");
-        self.invalidate_snapshot();
-        Ok(format!(
-            "Created and verified {} (BLAKE-256 + UDB checks passed)",
-            filename
-        ))
+        let (msg, label) = self.prepare_verified_backup().execute()?;
+        self.apply_verified_backup_label(label);
+        Ok(msg)
     }
 
     fn load_timestamps(wallet_dir: &std::path::Path) -> Vec<TimestampRecord> {
+        const MAX_TIMESTAMPS_JSON_BYTES: usize = 16 * 1024 * 1024;
         let path = wallet_dir.join("timestamps.json");
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(lmeta) = fs::symlink_metadata(&path) else {
+            return Vec::new();
+        };
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return Vec::new();
+        }
+        let Ok(file) = File::open(&path) else {
+            return Vec::new();
+        };
+        let Ok(meta) = file.metadata() else {
+            return Vec::new();
+        };
+        if !meta.is_file() || meta.len() > MAX_TIMESTAMPS_JSON_BYTES as u64 {
+            return Vec::new();
+        }
+        let mut raw_bytes = Vec::new();
+        if file
+            .take((MAX_TIMESTAMPS_JSON_BYTES + 1) as u64)
+            .read_to_end(&mut raw_bytes)
+            .is_err()
+            || raw_bytes.len() > MAX_TIMESTAMPS_JSON_BYTES
+        {
+            return Vec::new();
+        }
+        let Ok(raw) = String::from_utf8(raw_bytes) else {
             return Vec::new();
         };
         let mut list: Vec<TimestampRecord> = match serde_json::from_str(&raw) {
@@ -5757,9 +6980,17 @@ impl PurseSession {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let backup = wallet_dir.join(format!("timestamps.json.corrupt-{ts}"));
-                let _ =
-                    fs::rename(&path, &backup).or_else(|_| fs::copy(&path, &backup).map(|_| ()));
+                for suffix in 0u32..32 {
+                    let backup = if suffix == 0 {
+                        wallet_dir.join(format!("timestamps.json.corrupt-{ts}"))
+                    } else {
+                        wallet_dir.join(format!("timestamps.json.corrupt-{ts}-{suffix}"))
+                    };
+                    if fs::symlink_metadata(&backup).is_err() {
+                        let _ = fs::rename(&path, &backup);
+                        break;
+                    }
+                }
                 return Vec::new();
             }
         };
@@ -5786,25 +7017,23 @@ impl PurseSession {
 
     fn save_timestamps(&self) -> Result<(), String> {
         let path = self.entry.dir_path.join("timestamps.json");
-        let tmp = self.entry.dir_path.join("timestamps.json.tmp");
         let json = serde_json::to_string_pretty(&self.timestamps)
             .map_err(|err| format!("Failed to serialize timestamps ledger: {err}"))?;
-        fs::write(&tmp, json).map_err(|err| format!("Failed to write timestamps ledger: {err}"))?;
-        fs::rename(&tmp, &path).map_err(|err| format!("Failed to commit timestamps ledger: {err}"))
+        atomic_write_private(&path, json.as_bytes())
     }
 
     fn dcrtime_server_host(&self) -> &'static str {
         match self.entry.network {
-            NetworkKind::Mainnet => DCRTIME_MAINNET_HOST,
-            NetworkKind::Testnet3 => DCRTIME_TESTNET_HOST,
+            NetworkKind::Mainnet => default_server_host(false),
+            NetworkKind::Testnet3 => default_server_host(true),
             NetworkKind::Simnet => "Unavailable on Simnet",
         }
     }
 
     fn dcrtime_server_url(&self) -> Result<&'static str, String> {
         match self.entry.network {
-            NetworkKind::Mainnet => Ok(DCRTIME_MAINNET_URL),
-            NetworkKind::Testnet3 => Ok(DCRTIME_TESTNET_URL),
+            NetworkKind::Mainnet => Ok(default_server_url(false)),
+            NetworkKind::Testnet3 => Ok(default_server_url(true)),
             NetworkKind::Simnet => {
                 Err("dcrtime is only available on Mainnet and Testnet3".to_string())
             }
@@ -5817,6 +7046,13 @@ impl PurseSession {
             .iter()
             .position(|existing| existing.digest.eq_ignore_ascii_case(&record.digest))
         {
+            // Never downgrade an already-anchored, Merkle-verified record.
+            if self.timestamps[pos].status == TimestampStatus::Anchored
+                && self.timestamps[pos].merkle_verified
+                && record.status != TimestampStatus::Anchored
+            {
+                return;
+            }
             let existing = self.timestamps.remove(pos);
             if record.label.starts_with("SHA-256 ·") && !existing.label.starts_with("SHA-256 ·") {
                 record.label = existing.label;
@@ -5932,12 +7168,16 @@ impl PurseSession {
         let mut newly_anchored_labels = Vec::new();
         let mut changed = false;
 
+        let mut by_digest: HashMap<String, usize> = HashMap::with_capacity(self.timestamps.len());
+        for (idx, rec) in self.timestamps.iter().enumerate() {
+            by_digest
+                .entry(rec.digest.to_ascii_lowercase())
+                .or_insert(idx);
+        }
+
         for report in reports {
-            if let Some(existing) = self
-                .timestamps
-                .iter_mut()
-                .find(|r| r.digest.eq_ignore_ascii_case(&report.digest))
-            {
+            if let Some(&idx) = by_digest.get(&report.digest.to_ascii_lowercase()) {
+                let existing = &mut self.timestamps[idx];
                 let was_anchored = existing.status == TimestampStatus::Anchored;
                 if was_anchored
                     && existing.merkle_verified
@@ -6043,24 +7283,31 @@ impl PurseSession {
         let (server_url, server_host, dial) = self.prepare_dcrtime_context()?;
         let target = resolve_target_digest(input)?;
 
-        let results = timestamp_digests(
+        let mut client = DcrtimeClient::new();
+        let results = client.timestamp_digests(
             &server_url,
             std::slice::from_ref(&target.digest),
             dial.as_ref(),
         )?;
-        let (_, server_ts, _already_existed) = results
+        let (_, server_ts, already_existed) = results
             .into_iter()
-            .next()
-            .ok_or_else(|| "dcrtime returned an empty timestamp reply".to_string())?;
+            .find(|(d, _, _)| d.eq_ignore_ascii_case(&target.digest))
+            .ok_or_else(|| "dcrtime reply did not match requested digest".to_string())?;
 
-        let record = if let Ok(reports) = verify_digests(
-            &server_url,
-            std::slice::from_ref(&target.digest),
-            dial.as_ref(),
-        ) && let Some(first) = reports.first()
+        // Skip redundant /v2/verify/batch round-trip for freshly queued digests
+        // (RESULT_OK): brand-new digests cannot be anchored until the next hourly flush.
+        let record = if already_existed
+            && let Ok(reports) = client.verify_digests(
+                &server_url,
+                std::slice::from_ref(&target.digest),
+                dial.as_ref(),
+            )
+            && let Some(first) = reports
+                .into_iter()
+                .find(|r| r.digest.eq_ignore_ascii_case(&target.digest))
             && first.state != DcrtimeAnchorState::NotFound
         {
-            let mut merged = first.clone();
+            let mut merged = first;
             if merged.server_timestamp <= 0 && server_ts > 0 {
                 merged.server_timestamp = server_ts;
             }
@@ -6113,24 +7360,30 @@ impl PurseSession {
         let (server_url, server_host, dial) = self.prepare_dcrtime_context()?;
         let target = resolve_target_digest(trimmed)?;
 
-        let reports = verify_digests(
+        let mut client = DcrtimeClient::new();
+        let reports = client.verify_digests(
             &server_url,
             std::slice::from_ref(&target.digest),
             dial.as_ref(),
         )?;
         let report = reports
-            .first()
-            .ok_or_else(|| "dcrtime server returned no verification record".to_string())?;
+            .into_iter()
+            .find(|r| r.digest.eq_ignore_ascii_case(&target.digest))
+            .ok_or_else(|| {
+                "dcrtime server returned no matching verification record for requested digest"
+                    .to_string()
+            })?;
         let record =
-            TimestampRecord::from_report(target.label, target.file_size, server_host, report);
+            TimestampRecord::from_report(target.label, target.file_size, server_host, &report);
 
         self.apply_verified_timestamp(&record)?;
         Ok(record)
     }
 
     /// Batch-queries `dcrtime` `/v2/verify/batch` for all tracked timestamps in
-    /// this wallet (chunked in batches of 64), promoting queued or confirming
-    /// entries to `Anchored` once confirmed on-chain and locally Merkle-verified.
+    /// this wallet (chunked in batches of 64 over a single Keep-Alive TLS
+    /// connection), promoting queued or confirming entries to `Anchored` once
+    /// confirmed on-chain and locally Merkle-verified.
     ///
     /// # Errors
     /// Returns an error in Strict Privacy Mode, on Simnet, or on network failure.
@@ -6141,52 +7394,56 @@ impl PurseSession {
         }
 
         let digests = self.tracked_timestamp_digests();
+        let mut client = DcrtimeClient::new();
         let mut reports = Vec::with_capacity(digests.len());
         for chunk in digests.chunks(64) {
-            reports.extend(verify_digests(&server_url, chunk, dial.as_ref())?);
+            reports.extend(client.verify_digests(&server_url, chunk, dial.as_ref())?);
         }
         self.apply_refreshed_timestamps(&server_host, &reports)
     }
 
-    /// Exports a `dcrtime` JSON proof file to `<wallet-dir>/proofs/<short>.dcrtime.json`.
+    /// Exports a `dcrtime` JSON proof file to `<wallet-dir>/proofs/<short>.dcrtime.json`
+    /// with private permissions and collision-safe creation.
     ///
     /// # Errors
-    /// Returns an error if no proof JSON is available yet or the file cannot be written.
+    /// Returns an error if the digest is invalid, no valid proof JSON is
+    /// available, or the file cannot be written.
     pub fn export_timestamp_proof(
         &self,
         digest: &str,
         fallback_json: &str,
     ) -> Result<PathBuf, String> {
-        let proof = self
+        let norm_digest = normalize_sha256_hex(digest).ok_or_else(|| {
+            "Cannot export proof: invalid 64-character SHA-256 digest".to_string()
+        })?;
+        let stored = self
             .timestamps
             .iter()
-            .find(|r| r.digest.eq_ignore_ascii_case(digest.trim()))
+            .find(|r| r.digest.eq_ignore_ascii_case(&norm_digest))
             .map(|r| r.proof_json.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| fallback_json.trim());
-        if proof.is_empty() {
-            return Err(
-                "No proof JSON is available yet — refresh after dcrtime flushes the hourly batch"
-                    .to_string(),
-            );
-        }
-        let proofs_dir = self.entry.dir_path.join("proofs");
-        fs::create_dir_all(&proofs_dir)
-            .map_err(|err| format!("Failed to create proofs directory: {err}"))?;
-        let prefix: String = digest
-            .trim()
-            .chars()
-            .filter(|c| c.is_ascii_hexdigit())
-            .take(16)
-            .collect();
-        let stem = if prefix.is_empty() {
-            "proof".to_string()
+            .filter(|s| !s.trim().is_empty());
+        let proof = if let Some(s) = stored {
+            s
         } else {
-            prefix.to_ascii_lowercase()
+            let trimmed = fallback_json.trim();
+            if trimmed.is_empty() {
+                return Err(
+                    "No proof JSON is available yet — refresh after dcrtime flushes the hourly batch"
+                        .to_string(),
+                );
+            }
+            let parsed = parse_and_verify_proof_json(trimmed)?;
+            if !parsed.digest.eq_ignore_ascii_case(&norm_digest) {
+                return Err(
+                    "Fallback proof JSON digest does not match the selected timestamp entry"
+                        .to_string(),
+                );
+            }
+            trimmed
         };
-        let dest = proofs_dir.join(format!("{stem}.dcrtime.json"));
-        fs::write(&dest, proof).map_err(|err| format!("Failed to write proof file: {err}"))?;
-        Ok(dest)
+        let proofs_dir = self.entry.dir_path.join("proofs");
+        let stem = &norm_digest[..16];
+        write_private_unique_export(&proofs_dir, stem, "dcrtime.json", proof.as_bytes())
     }
 
     /// Exports the full tracked `dcrtime` timestamp list as an RFC-4180 CSV file
@@ -6199,17 +7456,17 @@ impl PurseSession {
             return Err("No tracked timestamps to export".to_string());
         }
         let exports_dir = self.entry.dir_path.join("exports");
-        fs::create_dir_all(&exports_dir)
-            .map_err(|err| format!("Failed to create exports directory: {err}"))?;
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let path = exports_dir.join(format!("koban-timestamps-{now_secs}.csv"));
         let csv = format_timestamps_csv(&self.timestamps);
-        fs::write(&path, csv)
-            .map_err(|err| format!("Failed to write timestamps CSV export: {err}"))?;
-        Ok(path)
+        write_private_unique_export(
+            &exports_dir,
+            &format!("koban-timestamps-{now_secs}"),
+            "csv",
+            csv.as_bytes(),
+        )
     }
 
     /// Exports the full tracked `dcrtime` timestamp list (including embedded
@@ -6222,17 +7479,17 @@ impl PurseSession {
             return Err("No tracked timestamps to export".to_string());
         }
         let exports_dir = self.entry.dir_path.join("exports");
-        fs::create_dir_all(&exports_dir)
-            .map_err(|err| format!("Failed to create exports directory: {err}"))?;
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let path = exports_dir.join(format!("koban-timestamps-{now_secs}.json"));
         let json = format_timestamps_json(&self.timestamps, now_secs as i64)?;
-        fs::write(&path, json)
-            .map_err(|err| format!("Failed to write timestamps JSON export: {err}"))?;
-        Ok(path)
+        write_private_unique_export(
+            &exports_dir,
+            &format!("koban-timestamps-{now_secs}"),
+            "json",
+            json.as_bytes(),
+        )
     }
 
     /// Reads a fresh, consistent [`WalletSnapshot`] directly from `wallet.redb`
@@ -6603,15 +7860,12 @@ impl PurseSession {
         snapshot
     }
 
-    fn classify_ticket_vsp(&self, ticket_hash: Hash) -> (String, bool, bool) {
-        // Read VSP ticket metadata directly from the `vsp` DB bucket rather than
-        // going through `Wallet::new_vsp_ticket`, which decrypts the voting WIF
-        // private key and fails whenever the wallet is locked or watch-only.
-        let vsp_rec = self.wallet.store().view(|tx| {
-            let mut r = tx;
-            get_vsp_ticket(&mut r, &Hash32(ticket_hash.0))
-        });
-        match vsp_rec {
+    fn classify_ticket_vsp_in_tx(
+        &self,
+        mut r: &purse_store::ReadTx,
+        ticket_hash: Hash,
+    ) -> (String, bool, bool) {
+        match get_vsp_ticket(&mut r, &Hash32(ticket_hash.0)) {
             Ok(rec) => {
                 let host = String::from_utf8_lossy(&rec.host);
                 let clean_host = host
@@ -6628,11 +7882,35 @@ impl PurseSession {
         }
     }
 
+    #[cfg(test)]
+    fn classify_ticket_vsp(&self, ticket_hash: Hash) -> (String, bool, bool) {
+        self.wallet
+            .store()
+            .view(|tx| {
+                Ok::<(String, bool, bool), PurseAnyError>(
+                    self.classify_ticket_vsp_in_tx(tx, ticket_hash),
+                )
+            })
+            .unwrap_or_else(|_| {
+                if !self.requires_vsp() {
+                    ("Solo".to_string(), true, true)
+                } else {
+                    ("No VSP".to_string(), false, false)
+                }
+            })
+    }
+
     fn read_tickets_and_rewards(&self) -> (Vec<TicketRecord>, Vec<(i64, i64)>, WalletTicketCounts) {
         const MAX_DISPLAY_TICKETS: usize = 100;
-        let mut active_attention = Vec::new();
-        let mut active_paid = Vec::new();
-        let mut historical = Vec::new();
+        struct RawTicketRow {
+            hash: Hash,
+            status: TicketStatus,
+            price: i64,
+            timestamp: i64,
+            is_active: bool,
+        }
+        let mut candidates: Vec<RawTicketRow> = Vec::new();
+        let mut historical_seen = 0usize;
         let mut vote_rewards = Vec::new();
         let mut counts = WalletTicketCounts::default();
         let _ = self.wallet.get_tickets(
@@ -6681,49 +7959,73 @@ impl PurseSession {
                         TicketStatus::Voted | TicketStatus::Revoked => {}
                     }
 
-                    let need_row = is_active || historical.len() < MAX_DISPLAY_TICKETS;
-                    if !need_row {
-                        continue;
-                    }
-
-                    let (vsp_host, vsp_registered, fee_paid) =
-                        self.classify_ticket_vsp(s.ticket.hash);
-                    if is_active {
-                        if fee_paid {
-                            counts.active_fee_paid = counts.active_fee_paid.saturating_add(1);
+                    if !is_active {
+                        if historical_seen >= MAX_DISPLAY_TICKETS {
+                            continue;
                         }
-                        if !vsp_registered {
-                            counts.active_unregistered =
-                                counts.active_unregistered.saturating_add(1);
-                        }
+                        historical_seen += 1;
                     }
-
-                    let full_hash = s.ticket.hash.to_string();
-                    let short_hash = truncate_middle(&full_hash, 6, 4);
                     let price: i64 = s.ticket.my_outputs.first().map(|o| o.amount.0).unwrap_or(0);
-                    let rec = TicketRecord {
-                        short_hash,
-                        full_hash,
+                    candidates.push(RawTicketRow {
+                        hash: s.ticket.hash,
                         status,
-                        purchase_price: Atoms(price),
-                        vsp_host,
-                        vsp_registered,
-                        fee_paid,
-                        age: format_unix_approx(s.ticket.timestamp),
-                    };
-                    if is_active {
-                        if !vsp_registered || !fee_paid {
-                            active_attention.push(rec);
-                        } else if active_paid.len() < MAX_DISPLAY_TICKETS {
-                            active_paid.push(rec);
-                        }
-                    } else if historical.len() < MAX_DISPLAY_TICKETS {
-                        historical.push(rec);
-                    }
+                        price,
+                        timestamp: s.ticket.timestamp,
+                        is_active,
+                    });
                 }
                 Ok(false)
             },
         );
+
+        // Batch all VSP ticket metadata lookups inside ONE redb read transaction.
+        let mut active_attention = Vec::new();
+        let mut active_paid = Vec::new();
+        let mut historical = Vec::new();
+        let _ = self.wallet.store().view(|tx| {
+            for item in candidates {
+                let (vsp_host, vsp_registered, fee_paid) =
+                    self.classify_ticket_vsp_in_tx(tx, item.hash);
+                if item.is_active {
+                    if fee_paid {
+                        counts.active_fee_paid = counts.active_fee_paid.saturating_add(1);
+                    }
+                    if !vsp_registered {
+                        counts.active_unregistered = counts.active_unregistered.saturating_add(1);
+                    }
+                }
+                let keep = if item.is_active {
+                    !vsp_registered || !fee_paid || active_paid.len() < MAX_DISPLAY_TICKETS
+                } else {
+                    historical.len() < MAX_DISPLAY_TICKETS
+                };
+                if !keep {
+                    continue;
+                }
+                let full_hash = item.hash.to_string();
+                let short_hash = truncate_middle(&full_hash, 6, 4);
+                let rec = TicketRecord {
+                    short_hash,
+                    full_hash,
+                    status: item.status,
+                    purchase_price: Atoms(item.price),
+                    vsp_host,
+                    vsp_registered,
+                    fee_paid,
+                    age: format_unix_approx(item.timestamp),
+                };
+                if item.is_active {
+                    if !vsp_registered || !fee_paid {
+                        active_attention.push(rec);
+                    } else if active_paid.len() < MAX_DISPLAY_TICKETS {
+                        active_paid.push(rec);
+                    }
+                } else if historical.len() < MAX_DISPLAY_TICKETS {
+                    historical.push(rec);
+                }
+            }
+            Ok::<(), PurseAnyError>(())
+        });
 
         let mut out = active_attention;
         let remaining = MAX_DISPLAY_TICKETS.saturating_sub(out.len());
@@ -6743,6 +8045,21 @@ impl PurseSession {
     }
 
     fn default_staking_account(&self) -> (u32, String) {
+        let sdiff = self
+            .wallet
+            .next_stake_difficulty()
+            .ok()
+            .map(|a| a.0)
+            .unwrap_or(0);
+        let balances = self.wallet.account_balances(1).unwrap_or_default();
+        self.default_staking_account_with_sdiff(sdiff, &balances)
+    }
+
+    fn default_staking_account_with_sdiff(
+        &self,
+        sdiff_atoms: i64,
+        balances: &[Balances],
+    ) -> (u32, String) {
         if self.auto_mix_enabled {
             if let Ok(ar) = self.wallet.accounts()
                 && let Some(mixed) = ar
@@ -6757,26 +8074,35 @@ impl PurseSession {
 
         // When Auto-Privacy is off, avoid letting small leftover dust in
         // `default` or `unmixed` shadow a funded `mixed` account for staking.
-        let min_ticket_needed = self
-            .wallet
-            .stake_info()
-            .ok()
-            .map(|s| s.sdiff.0)
-            .filter(|&p| p > 0)
-            .or_else(|| {
-                self.wallet
-                    .next_stake_difficulty()
-                    .ok()
-                    .map(|a| a.0)
-                    .filter(|&p| p > 0)
-            })
-            .map(|p| ticket_split_needed_atoms(p, self.wallet.relay_fee()))
-            .unwrap_or(0);
+        let min_ticket_needed = if sdiff_atoms > 0 {
+            ticket_split_needed_atoms(sdiff_atoms, self.wallet.relay_fee())
+        } else {
+            0
+        };
 
         if min_ticket_needed > 0
             && let Ok(ar) = self.wallet.accounts()
         {
-            let balances = self.wallet.account_balances(1).unwrap_or_default();
+            let funded_accts: Vec<u32> = ar
+                .accounts
+                .iter()
+                .filter(|a| !a.properties.account_name.eq_ignore_ascii_case(b"voting"))
+                .filter_map(|a| {
+                    let num = a.properties.account_number;
+                    let spendable = balances
+                        .iter()
+                        .find(|b| b.account == num)
+                        .map(|b| b.spendable.0)
+                        .unwrap_or(0);
+                    (spendable >= min_ticket_needed).then_some(num)
+                })
+                .collect();
+            let unlocked_map = if funded_accts.is_empty() {
+                HashMap::new()
+            } else {
+                self.unlocked_eligible_inputs_for_accounts(&funded_accts, 1)
+                    .unwrap_or_default()
+            };
             let mut best: Option<(u8, i64, u32, String)> = None;
             for a in &ar.accounts {
                 let num = a.properties.account_number;
@@ -6792,8 +8118,8 @@ impl PurseSession {
                 if spendable < min_ticket_needed {
                     continue;
                 }
-                let unlocked = self
-                    .unlocked_eligible_inputs(num, 1)
+                let unlocked = unlocked_map
+                    .get(&num)
                     .map(|inputs| {
                         inputs
                             .iter()
@@ -6826,6 +8152,7 @@ impl PurseSession {
             if let Some((_, _, num, name)) = best {
                 return (num, name);
             }
+            return self.default_spend_account_from(&ar, balances);
         }
 
         self.default_spend_account()
@@ -6852,6 +8179,27 @@ impl PurseSession {
             spendable: i64,
             total: i64,
         }
+
+        let funded_accts: Vec<u32> = ar
+            .accounts
+            .iter()
+            .filter(|a| !a.properties.account_name.eq_ignore_ascii_case(b"voting"))
+            .filter_map(|a| {
+                let num = a.properties.account_number;
+                let spendable = balances
+                    .iter()
+                    .find(|b| b.account == num)
+                    .map(|b| b.spendable.0)
+                    .unwrap_or(0);
+                (spendable > 0).then_some(num)
+            })
+            .collect();
+        let unlocked_map = if funded_accts.is_empty() {
+            HashMap::new()
+        } else {
+            self.unlocked_eligible_inputs_for_accounts(&funded_accts, 1)
+                .unwrap_or_default()
+        };
 
         let mut candidates: Vec<Candidate> = Vec::new();
         for a in &ar.accounts {
@@ -6891,7 +8239,8 @@ impl PurseSession {
                 3
             };
             let unlocked = if bal.spendable.0 > 0 {
-                self.unlocked_eligible_inputs(num, 1)
+                unlocked_map
+                    .get(&num)
                     .map(|inputs| {
                         inputs
                             .iter()
@@ -6999,277 +8348,695 @@ impl PurseSession {
         acct_names: &std::collections::HashMap<u32, String>,
         limit: Option<usize>,
     ) -> Vec<TxRecord> {
-        let mut out = Vec::new();
-        let _ = self.wallet.get_transactions(
-            Some(BlockIdentifier::from_height(-1)),
-            Some(BlockIdentifier::from_height(0)),
-            |block| {
-                let block_height = block.header.as_ref().map(|h| h.height);
-                let block_timestamp = block
-                    .header
-                    .as_ref()
-                    .map(|h| i64::from(h.timestamp))
-                    .filter(|&t| t > 0);
-                let confirmations = block_height.map_or(0, |h| {
-                    let h_i32 = i32::try_from(h).unwrap_or(0);
-                    if tip_height >= h_i32 {
-                        u32::try_from(tip_height - h_i32 + 1).unwrap_or(1)
-                    } else {
-                        0
-                    }
+        read_recent_transactions_from_wallet(
+            &self.wallet,
+            &self.params,
+            tip_height,
+            acct_names,
+            limit,
+        )
+    }
+}
+
+fn export_history_csv_from_wallet(
+    wallet: &Wallet,
+    params: &Params,
+    exports_dir: &Path,
+) -> Result<PathBuf, String> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (_, tip_height) = wallet.main_chain_tip();
+    let acct_names: HashMap<u32, String> = wallet
+        .accounts()
+        .map(|ar| {
+            ar.accounts
+                .into_iter()
+                .map(|a| {
+                    (
+                        a.properties.account_number,
+                        String::from_utf8_lossy(&a.properties.account_name).into_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let all_txs =
+        read_recent_transactions_from_wallet(wallet, params, tip_height, &acct_names, None);
+    let csv = format_transactions_csv(&all_txs);
+    write_private_unique_export(
+        exports_dir,
+        &format!("koban-history-{now_secs}"),
+        "csv",
+        csv.as_bytes(),
+    )
+}
+
+fn run_verified_backup_from_wallet(
+    wallet: &Wallet,
+    dir_path: &Path,
+    network_dir: &'static str,
+) -> Result<(String, String), String> {
+    let backups_dir = dir_path.join("backups");
+    ensure_private_dir(&backups_dir)?;
+    let scratch_dir = dir_path.join(".verify-scratch");
+
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    let now_secs = now_nanos / 1_000_000_000;
+    let mut filename = format!("koban-backup-{now_secs}.redb");
+    if backups_dir.join(&filename).exists() {
+        let millis = (now_nanos / 1_000_000) % 1000;
+        filename = format!("koban-backup-{now_secs}-{millis:03}.redb");
+    }
+    let info = BackupInfo {
+        network: network_dir,
+        version: concat!("dcr-koban-", env!("CARGO_PKG_VERSION")),
+        time: now_nanos,
+    };
+
+    let backup = wallet
+        .store()
+        .backup(&backups_dir, &filename, &info)
+        .map_err(|err| format!("Backup failed: {err}"))?;
+
+    let verify_res = verify_udb_backup(&backup.path, &scratch_dir, Some(network_dir));
+    let _ = fs::remove_dir_all(&scratch_dir);
+    if let Err(err) = verify_res {
+        let _ = fs::remove_file(&backup.path);
+        return Err(format!("Backup verification failed: {err}"));
+    }
+
+    let label = format!("Verified {filename} · BLAKE-256 OK");
+    let msg = format!("Created and verified {filename} (BLAKE-256 + UDB checks passed)");
+    Ok((msg, label))
+}
+
+fn non_mixed_consolidatable_accounts_on_wallet(
+    wallet: &Wallet,
+) -> Result<(Vec<(u32, String)>, bool), String> {
+    let ar = wallet
+        .accounts()
+        .map_err(|err| format!("Failed to read wallet accounts for consolidation: {err}"))?;
+    if ar.accounts.is_empty() {
+        return Err("No wallet accounts available for consolidation".to_string());
+    }
+    let mut has_mixed = false;
+    let mut eligible: Vec<(u8, u32, String)> = Vec::new();
+    for acct in ar.accounts {
+        let num = acct.properties.account_number;
+        if num == IMPORTED_ADDR_ACCOUNT {
+            continue;
+        }
+        let name_bytes = &acct.properties.account_name;
+        if name_bytes.eq_ignore_ascii_case(b"mixed") {
+            has_mixed = true;
+            continue;
+        }
+        if name_bytes.eq_ignore_ascii_case(b"voting") {
+            continue;
+        }
+        let name = String::from_utf8_lossy(name_bytes).to_string();
+        let priority = if name_bytes.eq_ignore_ascii_case(b"unmixed") {
+            0
+        } else if num == 0 || name_bytes.eq_ignore_ascii_case(b"default") {
+            1
+        } else {
+            2
+        };
+        eligible.push((priority, num, name));
+    }
+    eligible.sort_by_key(|(prio, num, _)| (*prio, *num));
+    let ordered = eligible
+        .into_iter()
+        .map(|(_, num, name)| (num, name))
+        .collect();
+    Ok((ordered, has_mixed))
+}
+
+fn unlocked_eligible_inputs_for_accounts_on_wallet(
+    wallet: &Wallet,
+    accounts: &[u32],
+    min_conf: i32,
+) -> Result<HashMap<u32, Vec<PurseInput>>, String> {
+    let held = wallet.hold_outpoints();
+    let res = wallet.store().view(|rtx| {
+        let mut r = rtx;
+        let (_, tip) = wallet.tx_store().main_chain_tip(&mut r)?;
+        let mut by_acct = HashMap::with_capacity(accounts.len());
+        for &acct in accounts {
+            let inputs = wallet.find_eligible_outputs(&mut r, &held, acct, min_conf, tip)?;
+            by_acct.insert(acct, inputs);
+        }
+        Ok::<HashMap<u32, Vec<PurseInput>>, PurseAnyError>(by_acct)
+    });
+    drop(held);
+    res.map_err(|err| format!("Failed to read eligible UTXOs: {err}"))
+}
+
+fn consolidate_input_subset_on_wallet(
+    wallet: &Wallet,
+    params: &Params,
+    account: u32,
+    candidates: &[PurseInput],
+    max_inputs: usize,
+) -> Result<(Hash, usize, Atoms), String> {
+    const REDEEM_P2PKH_SIG_SCRIPT_SIZE: i64 = 1 + 73 + 1 + 33;
+    const PER_INPUT_UNSIGNED_BYTES: i64 = 41 + 17;
+
+    if candidates.len() < 2 || max_inputs < 2 {
+        return Err("Consolidation skipped: fewer than 2 qualifying UTXOs".to_string());
+    }
+    let backend = wallet.network_backend().map_err(|err| {
+        format!(
+            "Network offline — cannot broadcast consolidation: {}",
+            sanitize_wallet_error(&err.to_string())
+        )
+    })?;
+    let ctx = Ctx::background();
+    let change_addr = wallet
+        .new_change_address(&ctx, account)
+        .map_err(|err| format!("Failed to derive internal consolidation address: {err}"))?;
+    let (vers, pk_script) = change_addr.payment_script();
+    let pk_script_len = pk_script.len();
+
+    let cap = candidates.len().min(max_inputs);
+    let mut msgtx = MsgTx::default();
+    msgtx.tx_in.reserve(cap);
+    msgtx.tx_out.push(TxOut {
+        value: 0,
+        version: vers,
+        pk_script,
+    });
+
+    let maximum_tx_size = if params.net == CurrencyNet::MAIN_NET {
+        MAINNET_CONSOLIDATION_MAX_TX_SIZE
+    } else {
+        i64::try_from(params.max_tx_size).unwrap_or(i64::MAX)
+    };
+
+    let base_zero_in_sz = (msgtx.serialize_size() as i64).saturating_sub(2);
+    let mut total_added: i64 = 0;
+    let mut sz_est: i64 = 0;
+    let mut prev_scripts: PrevScripts = HashMap::with_capacity(cap);
+    for inp in candidates.iter().take(max_inputs) {
+        let next_n = msgtx.tx_in.len() + 1;
+        let n_i64 = next_n as i64;
+        let in_count_varint = var_int_serialize_size(next_n as u64) as i64;
+        let candidate_sz = base_zero_in_sz
+            .saturating_add(in_count_varint.saturating_mul(2))
+            .saturating_add(
+                n_i64.saturating_mul(PER_INPUT_UNSIGNED_BYTES + REDEEM_P2PKH_SIG_SCRIPT_SIZE),
+            );
+        if candidate_sz > maximum_tx_size {
+            break;
+        }
+        msgtx.tx_in.push(TxIn {
+            previous_out_point: inp.outpoint,
+            sequence: u32::MAX,
+            value_in: inp.prev_out.value,
+            block_height: 0,
+            block_index: u32::MAX,
+            signature_script: Vec::new(),
+        });
+        sz_est = candidate_sz;
+        total_added = total_added.saturating_add(inp.prev_out.value);
+        prev_scripts.insert(outpoint_key(&inp.outpoint), inp.prev_out.pk_script.clone());
+    }
+
+    if msgtx.tx_in.len() < 2 {
+        return Err(
+            "Consolidation skipped: transaction size limit reached before 2 inputs".to_string(),
+        );
+    }
+
+    let fee_rate = wallet.relay_fee();
+    let fee_est = fee_for_serialize_size(fee_rate, sz_est);
+    let out_val = total_added.saturating_sub(fee_est);
+    if out_val <= 0 || is_dust_p2pkh_like(out_val, pk_script_len, fee_rate) {
+        return Err(
+            "Selected UTXOs are too small to cover the consolidation fee without producing dust"
+                .to_string(),
+        );
+    }
+    msgtx.tx_out[0].value = out_val;
+
+    let empty_keys = BTreeMap::new();
+    let empty_scripts = HashMap::new();
+    let (sig_errs, sign_res) = wallet.sign_transaction(
+        &mut msgtx,
+        SIG_HASH_ALL,
+        &prev_scripts,
+        &empty_keys,
+        &empty_scripts,
+    );
+    sign_res.map_err(|err| format!("Failed to sign consolidation transaction: {err}"))?;
+    if let Some(first) = sig_errs.first() {
+        return Err(format!(
+            "Failed to sign consolidation input #{}: {}",
+            first.input_index, first.error
+        ));
+    }
+
+    wallet
+        .check_high_fees(Amount(total_added), &msgtx)
+        .map_err(|err| format!("Consolidation aborted (high fee safety check): {err}"))?;
+
+    let hash = wallet
+        .publish_transaction(&ctx, &msgtx, &*backend)
+        .map_err(|err| format!("Consolidation broadcast failed: {err}"))?;
+
+    Ok((hash, msgtx.tx_in.len(), Atoms(out_val)))
+}
+
+fn consolidate_utxos_on_wallet(
+    wallet: &Wallet,
+    params: &Params,
+    mode: UtxoConsolidationMode,
+    max_inputs: i64,
+) -> Result<String, String> {
+    if wallet.watching_only() {
+        return Err(
+            "Automated UTXO consolidation requires a software wallet with local signing keys"
+                .to_string(),
+        );
+    }
+    if wallet.locked() {
+        return Err("Unlock wallet before consolidating UTXOs".to_string());
+    }
+    let (non_mixed_accounts, has_mixed) = non_mixed_consolidatable_accounts_on_wallet(wallet)?;
+    if non_mixed_accounts.is_empty() {
+        return Err(
+            "Mixed outputs stay in StakeShuffle denominations to preserve CoinJoin privacy — no non-mixed account available to consolidate"
+                .to_string(),
+        );
+    }
+    let cap = usize::try_from(max_inputs.max(2)).unwrap_or(50);
+    let acct_ids: Vec<u32> = non_mixed_accounts.iter().map(|(id, _)| *id).collect();
+    let mut eligible_by_acct =
+        unlocked_eligible_inputs_for_accounts_on_wallet(wallet, &acct_ids, CONSOLIDATION_MIN_CONF)?;
+
+    match mode {
+        UtxoConsolidationMode::SameAddress => {
+            let mut best: Option<(u32, String, Vec<PurseInput>)> = None;
+            for (acct_idx, acct_name) in &non_mixed_accounts {
+                let inputs = eligible_by_acct.remove(acct_idx).unwrap_or_default();
+                let mut by_script: HashMap<(u16, &[u8]), Vec<usize>> = HashMap::new();
+                for (i, inp) in inputs.iter().enumerate() {
+                    by_script
+                        .entry((inp.prev_out.version, inp.prev_out.pk_script.as_slice()))
+                        .or_default()
+                        .push(i);
+                }
+                let best_indices = by_script
+                    .into_iter()
+                    .filter(|(_, idxs)| idxs.len() >= 2)
+                    .max_by(|(ka, ia), (kb, ib)| ia.len().cmp(&ib.len()).then_with(|| kb.cmp(ka)))
+                    .map(|(_, idxs)| idxs);
+                if let Some(idxs) = best_indices
+                    && best.as_ref().is_none_or(|b| idxs.len() > b.2.len())
+                {
+                    let group: Vec<PurseInput> =
+                        idxs.into_iter().map(|i| inputs[i].clone()).collect();
+                    best = Some((*acct_idx, acct_name.clone(), group));
+                }
+            }
+            let Some((acct_idx, acct_name, group)) = best else {
+                return Err(if has_mixed {
+                    "No reused-address UTXOs found in non-mixed accounts (mixed coins are kept untouched in StakeShuffle denominations)"
+                        .to_string()
+                } else {
+                    "No address has 2 or more confirmed UTXOs to consolidate without linking separate addresses"
+                        .to_string()
                 });
+            };
+            let (hash, spent_count, out_atoms) =
+                consolidate_input_subset_on_wallet(wallet, params, acct_idx, &group, cap)?;
+            Ok(format!(
+                "Consolidated {spent_count} same-address UTXOs ({} DCR) in {acct_name} ({})",
+                out_atoms.format_short(),
+                truncate_middle(&hash.to_string(), 8, 6)
+            ))
+        }
+        UtxoConsolidationMode::UnmixableDust => {
+            let threshold = smallest_mix_change(wallet.relay_fee());
+            let mut best: Option<(u32, String, Vec<PurseInput>)> = None;
+            for (acct_idx, acct_name) in &non_mixed_accounts {
+                let dust: Vec<PurseInput> = eligible_by_acct
+                    .remove(acct_idx)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|inp| inp.prev_out.value > 0 && inp.prev_out.value < threshold.0)
+                    .collect();
+                if dust.len() >= 2 && best.as_ref().is_none_or(|b| dust.len() > b.2.len()) {
+                    best = Some((*acct_idx, acct_name.clone(), dust));
+                }
+            }
+            let Some((acct_idx, acct_name, dust)) = best else {
+                return Err(format!(
+                    "Fewer than 2 unmixable dust UTXOs (< {} DCR) found in non-mixed accounts",
+                    Atoms(threshold.0).format_short()
+                ));
+            };
+            let (hash, spent_count, out_atoms) =
+                consolidate_input_subset_on_wallet(wallet, params, acct_idx, &dust, cap)?;
+            Ok(format!(
+                "Rescued {spent_count} unmixable dust UTXOs into {} DCR in {acct_name} ({})",
+                out_atoms.format_short(),
+                truncate_middle(&hash.to_string(), 8, 6)
+            ))
+        }
+        UtxoConsolidationMode::FullNonMixed => {
+            let mut best: Option<(u32, String, usize)> = None;
+            for (acct_idx, acct_name) in &non_mixed_accounts {
+                let count = eligible_by_acct.get(acct_idx).map_or(0, Vec::len);
+                if count >= 2 && best.as_ref().is_none_or(|b| count > b.2) {
+                    best = Some((*acct_idx, acct_name.clone(), count));
+                }
+            }
+            let Some((acct_idx, acct_name, _)) = best else {
+                return Err(if has_mixed {
+                    "Mixed outputs are protected from consolidation to preserve StakeShuffle CoinJoin privacy (fewer than 2 UTXOs in non-mixed accounts)"
+                        .to_string()
+                } else {
+                    "Consolidation skipped: fewer than 2 confirmed UTXOs available".to_string()
+                });
+            };
+            let ctx = Ctx::background();
+            let hash = wallet
+                .consolidate(&ctx, max_inputs.max(2), acct_idx, None)
+                .map_err(|err| {
+                    format!(
+                        "Consolidation skipped: {}",
+                        sanitize_wallet_error(&err.to_string())
+                    )
+                })?;
+            Ok(format!(
+                "Consolidated non-mixed UTXOs in {acct_name} ({})",
+                truncate_middle(&hash.to_string(), 8, 6)
+            ))
+        }
+    }
+}
 
-                for tx in block.transactions {
-                    if limit.is_some_and(|max| out.len() >= max) {
-                        break;
-                    }
-                    let total_in: i64 = tx.my_inputs.iter().map(|i| i.previous_amount.0).sum();
-                    let total_out: i64 = tx.my_outputs.iter().map(|o| o.amount.0).sum();
-                    let net = total_out.saturating_sub(total_in);
-                    let parsed_tx = MsgTx::from_bytes(&tx.transaction)
+fn read_recent_transactions_from_wallet(
+    wallet: &Wallet,
+    params: &Params,
+    tip_height: i32,
+    acct_names: &std::collections::HashMap<u32, String>,
+    limit: Option<usize>,
+) -> Vec<TxRecord> {
+    let mut out = Vec::new();
+    let _ = wallet.get_transactions(
+        Some(BlockIdentifier::from_height(-1)),
+        Some(BlockIdentifier::from_height(0)),
+        |block| {
+            let block_height = block.header.as_ref().map(|h| h.height);
+            let block_timestamp = block
+                .header
+                .as_ref()
+                .map(|h| i64::from(h.timestamp))
+                .filter(|&t| t > 0);
+            let confirmations = block_height.map_or(0, |h| {
+                let tip_i64 = i64::from(tip_height);
+                let h_i64 = i64::from(h);
+                if tip_i64 >= h_i64 {
+                    u32::try_from(tip_i64.saturating_sub(h_i64).saturating_add(1))
+                        .unwrap_or(u32::MAX)
+                } else {
+                    0
+                }
+            });
+
+            for tx in block.transactions {
+                if limit.is_some_and(|max| out.len() >= max) {
+                    break;
+                }
+                let total_in: i64 = tx.my_inputs.iter().map(|i| i.previous_amount.0).sum();
+                let total_out: i64 = tx.my_outputs.iter().map(|o| o.amount.0).sum();
+                let net = total_out.saturating_sub(total_in);
+                // Parse full MsgTx bytes only when needed (Regular, TicketPurchase, or Vote with net <= 0).
+                let needs_parsed_tx = matches!(
+                    tx.tx_type,
+                    TransactionType::Regular | TransactionType::TicketPurchase
+                ) || (tx.tx_type == TransactionType::Vote && net <= 0);
+                let parsed_tx = if needs_parsed_tx {
+                    MsgTx::from_bytes(&tx.transaction)
                         .ok()
-                        .map(|(parsed, _)| parsed);
-                    let coinjoin_info = if tx.tx_type == TransactionType::Regular {
-                        parsed_tx
-                            .as_ref()
-                            .map(possible_coinjoin)
-                            .filter(|(is_cj, _, _)| *is_cj)
-                    } else {
-                        None
-                    };
+                        .map(|(parsed, _)| parsed)
+                } else {
+                    None
+                };
+                let coinjoin_info = if tx.tx_type == TransactionType::Regular {
+                    parsed_tx
+                        .as_ref()
+                        .map(possible_coinjoin)
+                        .filter(|(is_cj, _, _)| *is_cj)
+                } else {
+                    None
+                };
 
-                    let push_unique = |list: &mut Vec<String>, addr: String| {
-                        if !addr.is_empty() && !list.contains(&addr) {
-                            list.push(addr);
+                let mut seen_addrs: HashSet<String> = HashSet::new();
+                let mut first_addr: Option<String> = None;
+                let push_unique =
+                    |seen: &mut HashSet<String>, first: &mut Option<String>, addr: String| {
+                        if !addr.is_empty() && seen.insert(addr.clone()) && first.is_none() {
+                            *first = Some(addr);
                         }
                     };
-                    let decode_my_out_addr = |addr_opt: Option<&Address>, script: &[u8]| {
-                        addr_opt.map(ToString::to_string).or_else(|| {
-                            extract_addrs(0, script, &self.params)
-                                .1
-                                .into_iter()
-                                .next()
-                                .map(|a| a.to_string())
-                        })
-                    };
+                let decode_my_out_addr = |addr_opt: Option<&Address>, script: &[u8]| {
+                    addr_opt.map(ToString::to_string).or_else(|| {
+                        extract_addrs(0, script, params)
+                            .1
+                            .into_iter()
+                            .next()
+                            .map(|a| a.to_string())
+                    })
+                };
 
-                    let (kind, display_amount, address, counterparty) =
-                        if let Some((_, mix_amt, mix_cnt)) = coinjoin_info {
-                            let my_mixed: i64 = tx
-                                .my_outputs
-                                .iter()
-                                .filter(|o| o.amount.0 == mix_amt)
-                                .map(|o| o.amount.0)
-                                .sum();
-                            let vol = if my_mixed > 0 { my_mixed } else { mix_amt };
-                            let mix_addr = tx
-                                .my_outputs
-                                .iter()
-                                .find(|o| o.amount.0 == mix_amt)
-                                .or_else(|| tx.my_outputs.first())
-                                .and_then(|o| {
-                                    decode_my_out_addr(o.address.as_ref(), &o.output_script)
-                                })
-                                .unwrap_or_default();
-                            (
-                                TxKind::CoinJoinMix,
-                                Atoms(vol),
-                                mix_addr,
-                                format!("{} mixed outputs", format_with_commas(mix_cnt as u64)),
-                            )
-                        } else {
-                            let kind = match tx.tx_type {
-                                TransactionType::TicketPurchase => TxKind::TicketPurchase,
-                                TransactionType::Vote => TxKind::TicketVote,
-                                TransactionType::Revocation => TxKind::SelfTransfer,
-                                TransactionType::Regular | TransactionType::Coinbase => {
-                                    if total_in == 0 {
-                                        TxKind::Received
-                                    } else if net < 0 {
-                                        TxKind::Sent
-                                    } else {
-                                        TxKind::SelfTransfer
-                                    }
+                let (kind, display_amount, address, counterparty) =
+                    if let Some((_, mix_amt, mix_cnt)) = coinjoin_info {
+                        let my_mixed: i64 = tx
+                            .my_outputs
+                            .iter()
+                            .filter(|o| o.amount.0 == mix_amt)
+                            .map(|o| o.amount.0)
+                            .sum();
+                        let vol = if my_mixed > 0 { my_mixed } else { mix_amt };
+                        let mix_addr = tx
+                            .my_outputs
+                            .iter()
+                            .find(|o| o.amount.0 == mix_amt)
+                            .or_else(|| tx.my_outputs.first())
+                            .and_then(|o| decode_my_out_addr(o.address.as_ref(), &o.output_script))
+                            .unwrap_or_default();
+                        (
+                            TxKind::CoinJoinMix,
+                            Atoms(vol),
+                            mix_addr,
+                            format!("{} mixed outputs", format_with_commas(mix_cnt as u64)),
+                        )
+                    } else {
+                        let kind = match tx.tx_type {
+                            TransactionType::TicketPurchase => TxKind::TicketPurchase,
+                            TransactionType::Vote => TxKind::TicketVote,
+                            TransactionType::Revocation => TxKind::SelfTransfer,
+                            TransactionType::Regular | TransactionType::Coinbase => {
+                                if total_in == 0 {
+                                    TxKind::Received
+                                } else if net < 0 {
+                                    TxKind::Sent
+                                } else {
+                                    TxKind::SelfTransfer
                                 }
-                            };
-                            let mut addrs: Vec<String> = Vec::new();
-                            match kind {
-                                TxKind::Sent => {
-                                    if let Some(ref msg) = parsed_tx {
-                                        for (vout_idx, tx_out) in msg.tx_out.iter().enumerate() {
-                                            if tx
-                                                .my_outputs
-                                                .iter()
-                                                .any(|mine| mine.index as usize == vout_idx)
-                                            {
-                                                continue;
-                                            }
-                                            let (_, extracted) = extract_addrs(
-                                                tx_out.version,
-                                                &tx_out.pk_script,
-                                                &self.params,
-                                            );
-                                            for a in extracted {
-                                                push_unique(&mut addrs, a.to_string());
-                                            }
+                            }
+                        };
+                        match kind {
+                            TxKind::Sent => {
+                                if let Some(ref msg) = parsed_tx {
+                                    let mut mine_cursor = 0usize;
+                                    for (vout_idx, tx_out) in msg.tx_out.iter().enumerate() {
+                                        while mine_cursor < tx.my_outputs.len()
+                                            && (tx.my_outputs[mine_cursor].index as usize)
+                                                < vout_idx
+                                        {
+                                            mine_cursor += 1;
                                         }
-                                    }
-                                    // Self-send / same-wallet transfer fallback (skip internal change when external output exists).
-                                    if addrs.is_empty() {
-                                        for o in tx.my_outputs.iter().filter(|o| !o.internal) {
-                                            if let Some(a) = decode_my_out_addr(
-                                                o.address.as_ref(),
-                                                &o.output_script,
-                                            ) {
-                                                push_unique(&mut addrs, a);
-                                            }
+                                        if mine_cursor < tx.my_outputs.len()
+                                            && (tx.my_outputs[mine_cursor].index as usize)
+                                                == vout_idx
+                                        {
+                                            continue;
                                         }
-                                    }
-                                    if addrs.is_empty() {
-                                        for o in &tx.my_outputs {
-                                            if let Some(a) = decode_my_out_addr(
-                                                o.address.as_ref(),
-                                                &o.output_script,
-                                            ) {
-                                                push_unique(&mut addrs, a);
-                                            }
-                                        }
-                                    }
-                                }
-                                TxKind::TicketPurchase => {
-                                    if let Some(ref msg) = parsed_tx
-                                        && let Some(first_out) = msg.tx_out.first()
-                                    {
                                         let (_, extracted) = extract_addrs(
-                                            first_out.version,
-                                            &first_out.pk_script,
-                                            &self.params,
+                                            tx_out.version,
+                                            &tx_out.pk_script,
+                                            params,
                                         );
                                         for a in extracted {
-                                            push_unique(&mut addrs, a.to_string());
-                                        }
-                                    }
-                                    if addrs.is_empty() {
-                                        for o in &tx.my_outputs {
-                                            if let Some(a) = decode_my_out_addr(
-                                                o.address.as_ref(),
-                                                &o.output_script,
-                                            ) {
-                                                push_unique(&mut addrs, a);
-                                            }
+                                            push_unique(
+                                                &mut seen_addrs,
+                                                &mut first_addr,
+                                                a.to_string(),
+                                            );
                                         }
                                     }
                                 }
-                                TxKind::Received
-                                | TxKind::SelfTransfer
-                                | TxKind::TicketVote
-                                | TxKind::CoinJoinMix => {
+                                // Self-send / same-wallet transfer fallback (skip internal change when external output exists).
+                                if seen_addrs.is_empty() {
                                     for o in tx.my_outputs.iter().filter(|o| !o.internal) {
                                         if let Some(a) =
                                             decode_my_out_addr(o.address.as_ref(), &o.output_script)
                                         {
-                                            push_unique(&mut addrs, a);
+                                            push_unique(&mut seen_addrs, &mut first_addr, a);
                                         }
                                     }
-                                    if addrs.is_empty() {
-                                        for o in &tx.my_outputs {
-                                            if let Some(a) = decode_my_out_addr(
-                                                o.address.as_ref(),
-                                                &o.output_script,
-                                            ) {
-                                                push_unique(&mut addrs, a);
-                                            }
+                                }
+                                if seen_addrs.is_empty() {
+                                    for o in &tx.my_outputs {
+                                        if let Some(a) =
+                                            decode_my_out_addr(o.address.as_ref(), &o.output_script)
+                                        {
+                                            push_unique(&mut seen_addrs, &mut first_addr, a);
                                         }
                                     }
                                 }
                             }
-                            let primary_addr = addrs.first().cloned().unwrap_or_default();
-                            let cp = match addrs.as_slice() {
-                                [] => block_height.map_or_else(
-                                    || "Mempool".to_string(),
-                                    |h| format!("Block #{}", format_with_commas(u64::from(h))),
-                                ),
-                                [only] => only.clone(),
-                                [first, rest @ ..] => format!("{first} (+{} more)", rest.len()),
-                            };
-                            let amount_atoms = match kind {
-                                // An SStx ticket purchase pays Output 0 (OP_SSTX voting rights)
-                                // back to the wallet, so `total_out - total_in` equals only the
-                                // tiny mining fee (`-0.00003 DCR` -> `-0.0000 DCR`). Report the
-                                // actual ticket cost locked into Output 0 while keeping `fee`
-                                // for the mining fee.
-                                TxKind::TicketPurchase => {
-                                    let ticket_cost = parsed_tx
-                                        .as_ref()
-                                        .and_then(|msg| msg.tx_out.first().map(|o| o.value))
-                                        .filter(|&v| v > 0)
-                                        .or_else(|| {
-                                            tx.my_outputs
-                                                .first()
-                                                .map(|o| o.amount.0)
-                                                .filter(|&v| v > 0)
-                                        });
-                                    ticket_cost.map_or(Atoms(net), |cost| Atoms(-cost))
-                                }
-                                // An SSGen vote pays stakebase subsidy + principal; fall back
-                                // to the stakebase input value if net delta is non-positive.
-                                TxKind::TicketVote => {
-                                    if net > 0 {
-                                        Atoms(net)
-                                    } else {
-                                        let subsidy = parsed_tx
-                                            .as_ref()
-                                            .and_then(|msg| {
-                                                msg.tx_in.first().map(|i| i.value_in.max(0))
-                                            })
-                                            .unwrap_or(0);
-                                        Atoms(subsidy.max(net))
+                            TxKind::TicketPurchase => {
+                                if let Some(ref msg) = parsed_tx
+                                    && let Some(first_out) = msg.tx_out.first()
+                                {
+                                    let (_, extracted) = extract_addrs(
+                                        first_out.version,
+                                        &first_out.pk_script,
+                                        params,
+                                    );
+                                    for a in extracted {
+                                        push_unique(
+                                            &mut seen_addrs,
+                                            &mut first_addr,
+                                            a.to_string(),
+                                        );
                                     }
                                 }
-                                _ => Atoms(net),
-                            };
-                            (kind, amount_atoms, primary_addr, cp)
+                                if seen_addrs.is_empty() {
+                                    for o in &tx.my_outputs {
+                                        if let Some(a) =
+                                            decode_my_out_addr(o.address.as_ref(), &o.output_script)
+                                        {
+                                            push_unique(&mut seen_addrs, &mut first_addr, a);
+                                        }
+                                    }
+                                }
+                            }
+                            TxKind::Received
+                            | TxKind::SelfTransfer
+                            | TxKind::TicketVote
+                            | TxKind::CoinJoinMix => {
+                                for o in tx.my_outputs.iter().filter(|o| !o.internal) {
+                                    if let Some(a) =
+                                        decode_my_out_addr(o.address.as_ref(), &o.output_script)
+                                    {
+                                        push_unique(&mut seen_addrs, &mut first_addr, a);
+                                    }
+                                }
+                                if seen_addrs.is_empty() {
+                                    for o in &tx.my_outputs {
+                                        if let Some(a) =
+                                            decode_my_out_addr(o.address.as_ref(), &o.output_script)
+                                        {
+                                            push_unique(&mut seen_addrs, &mut first_addr, a);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let primary_addr = first_addr.unwrap_or_default();
+                        let cp = match seen_addrs.len() {
+                            0 => block_height.map_or_else(
+                                || "Mempool".to_string(),
+                                |h| format!("Block #{}", format_with_commas(u64::from(h))),
+                            ),
+                            1 => primary_addr.clone(),
+                            n => format!("{primary_addr} (+{} more)", n - 1),
                         };
-                    let acct_idx = if matches!(kind, TxKind::Sent | TxKind::TicketPurchase) {
-                        tx.my_inputs
-                            .first()
-                            .map(|i| i.previous_account)
-                            .or_else(|| tx.my_outputs.first().map(|o| o.account))
-                            .unwrap_or(0)
-                    } else {
-                        tx.my_outputs
-                            .first()
-                            .map(|o| o.account)
-                            .or_else(|| tx.my_inputs.first().map(|i| i.previous_account))
-                            .unwrap_or(0)
+                        let amount_atoms = match kind {
+                            // An SStx ticket purchase pays Output 0 (OP_SSTX voting rights)
+                            // back to the wallet, so `total_out - total_in` equals only the
+                            // tiny mining fee (`-0.00003 DCR` -> `-0.0000 DCR`). Report the
+                            // actual ticket cost locked into Output 0 while keeping `fee`
+                            // for the mining fee.
+                            TxKind::TicketPurchase => {
+                                let ticket_cost = parsed_tx
+                                    .as_ref()
+                                    .and_then(|msg| msg.tx_out.first().map(|o| o.value))
+                                    .filter(|&v| v > 0)
+                                    .or_else(|| {
+                                        tx.my_outputs.first().map(|o| o.amount.0).filter(|&v| v > 0)
+                                    });
+                                ticket_cost.map_or(Atoms(net), |cost| Atoms(-cost))
+                            }
+                            // An SSGen vote pays stakebase subsidy + principal; fall back
+                            // to the stakebase input value if net delta is non-positive.
+                            TxKind::TicketVote => {
+                                if net > 0 {
+                                    Atoms(net)
+                                } else {
+                                    let subsidy = parsed_tx
+                                        .as_ref()
+                                        .and_then(|msg| {
+                                            msg.tx_in.first().map(|i| i.value_in.max(0))
+                                        })
+                                        .unwrap_or(0);
+                                    Atoms(subsidy.max(net))
+                                }
+                            }
+                            _ => Atoms(net),
+                        };
+                        (kind, amount_atoms, primary_addr, cp)
                     };
-                    let account = acct_names
-                        .get(&acct_idx)
-                        .cloned()
-                        .unwrap_or_else(|| "default".to_string());
-                    let txid = tx.hash.to_string();
-                    let short_txid = truncate_middle(&txid, 6, 4);
-                    let tx_timestamp = block_timestamp.unwrap_or(tx.timestamp);
-                    out.push(TxRecord {
-                        txid,
-                        short_txid,
-                        kind,
-                        amount: display_amount,
-                        fee: Atoms(tx.fee.0),
-                        timestamp: format_unix_approx(tx_timestamp),
-                        timestamp_unix: tx_timestamp,
-                        account,
-                        confirmations,
-                        block_height,
-                        address,
-                        counterparty,
-                    });
-                }
-                Ok(limit.is_some_and(|max| out.len() >= max))
-            },
-        );
-        out
-    }
+                let acct_idx = if matches!(kind, TxKind::Sent | TxKind::TicketPurchase) {
+                    tx.my_inputs
+                        .first()
+                        .map(|i| i.previous_account)
+                        .or_else(|| tx.my_outputs.first().map(|o| o.account))
+                        .unwrap_or(0)
+                } else {
+                    tx.my_outputs
+                        .first()
+                        .map(|o| o.account)
+                        .or_else(|| tx.my_inputs.first().map(|i| i.previous_account))
+                        .unwrap_or(0)
+                };
+                let account = acct_names
+                    .get(&acct_idx)
+                    .cloned()
+                    .unwrap_or_else(|| "default".to_string());
+                let txid = tx.hash.to_string();
+                let short_txid = truncate_middle(&txid, 6, 4);
+                let tx_timestamp = block_timestamp.unwrap_or(tx.timestamp);
+                out.push(TxRecord {
+                    txid,
+                    short_txid,
+                    kind,
+                    amount: display_amount,
+                    fee: Atoms(tx.fee.0),
+                    timestamp: format_unix_approx(tx_timestamp),
+                    timestamp_unix: tx_timestamp,
+                    account,
+                    confirmations,
+                    block_height,
+                    address,
+                    counterparty,
+                });
+            }
+            Ok(limit.is_some_and(|max| out.len() >= max))
+        },
+    );
+    out
 }
 
 impl Drop for PurseSession {
@@ -7281,7 +9048,7 @@ impl Drop for PurseSession {
         if let Some(mut bridge) = self.arti_bridge.take() {
             bridge.shutdown();
         }
-        for client in self.extra_vsp_clients.drain(..) {
+        for (_, client) in self.extra_vsp_clients.drain() {
             client.stop();
         }
         self.active_vsp_client = None;
@@ -7305,14 +9072,107 @@ fn format_wallet_open_error(name: &str, err: &dyn std::fmt::Display) -> String {
     }
 }
 
-fn hex_encode_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+/// Writes an export file into `dir` (`0o700` on Unix) using `create_new(true)`
+/// (`0o600` on Unix) with collision suffixes and `sync_all()` so same-second
+/// exports never clobber existing files or follow symlinks.
+fn write_private_unique_export(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    data: &[u8],
+) -> Result<PathBuf, String> {
+    ensure_private_dir(dir)?;
+    for attempt in 0u32..64 {
+        let filename = if attempt == 0 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-{attempt}.{ext}")
+        };
+        let path = dir.join(filename);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("Failed to write export {}: {err}", path.display()));
+                }
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("Failed to create export {}: {err}", path.display()));
+            }
+        }
     }
-    out
+    Err(format!(
+        "Failed to allocate unique export filename under {}",
+        dir.display()
+    ))
+}
+
+/// Reads the last `max_lines` non-empty lines from `path` by seeking near the
+/// end of the file (instead of reading multi-megabyte log files into memory).
+fn read_tail_non_empty_lines(path: &Path, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let Ok(lmeta) = fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Vec::new();
+    }
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut window: u64 = 64 * 1024;
+    let max_window: u64 = 512 * 1024;
+    loop {
+        let start = len.saturating_sub(window);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        if std::io::Read::by_ref(&mut file)
+            .take(window.saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&buf);
+        // If we started mid-file, skip the partial first line so we only return complete lines.
+        let body = if start > 0 {
+            text.split_once('\n').map_or("", |(_, rest)| rest)
+        } else {
+            text.as_ref()
+        };
+        let tail: Vec<String> = body
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .rev()
+            .take(max_lines)
+            .map(ToString::to_string)
+            .collect();
+        if tail.len() >= max_lines || start == 0 || window >= max_window {
+            return tail.into_iter().rev().collect();
+        }
+        window = window.saturating_mul(2).min(max_window);
+    }
 }
 
 fn format_next_stake_window(tip_height: i32, params: &Params) -> String {
@@ -7378,34 +9238,32 @@ fn mix_source_accounts(wallet: &Wallet, unmixed_acct: u32, mixed_acct: u32) -> V
     accounts
 }
 
-fn count_eligible_mix_outputs(wallet: &Wallet, accounts: &[u32]) -> usize {
+fn count_eligible_mix_outputs_by_account(wallet: &Wallet, accounts: &[u32]) -> Vec<(u32, usize)> {
     const OP_SSTXCHANGE_BYTE: u8 = 0xbd;
     let min_mix = smallest_mix_change(wallet.relay_fee()).0;
     let held = wallet.hold_outpoints();
-    let count = wallet
+    let per_acct = wallet
         .store()
         .view(|rtx| {
             let mut r = rtx;
             let (_, tip) = wallet.tx_store().main_chain_tip(&mut r)?;
-            let mut total = 0usize;
+            let mut out = Vec::with_capacity(accounts.len());
             for &acct in accounts {
                 let inputs = wallet.find_eligible_outputs(&mut r, &held, acct, 2, tip)?;
-                total = total.saturating_add(
-                    inputs
-                        .iter()
-                        .filter(|inp| {
-                            inp.prev_out.value >= min_mix
-                                && inp.prev_out.pk_script.first().copied()
-                                    != Some(OP_SSTXCHANGE_BYTE)
-                        })
-                        .count(),
-                );
+                let count = inputs
+                    .iter()
+                    .filter(|inp| {
+                        inp.prev_out.value >= min_mix
+                            && inp.prev_out.pk_script.first().copied() != Some(OP_SSTXCHANGE_BYTE)
+                    })
+                    .count();
+                out.push((acct, count));
             }
-            Ok::<usize, PurseAnyError>(total)
+            Ok::<Vec<(u32, usize)>, PurseAnyError>(out)
         })
-        .unwrap_or(0);
+        .unwrap_or_default();
     drop(held);
-    count
+    per_acct
 }
 
 fn run_mix_driver(
@@ -7442,7 +9300,8 @@ fn run_mix_driver(
         }
 
         let src_accts = mix_source_accounts(&wallet, unmixed_acct, mixed_acct);
-        let eligible_count = count_eligible_mix_outputs(&wallet, &src_accts);
+        let per_acct_counts = count_eligible_mix_outputs_by_account(&wallet, &src_accts);
+        let eligible_count: usize = per_acct_counts.iter().map(|(_, c)| *c).sum();
         if eligible_count == 0 {
             let balances_0 = wallet.account_balances(0).unwrap_or_default();
             let balances_2 = wallet.account_balances(2).unwrap_or_default();
@@ -7485,9 +9344,9 @@ fn run_mix_driver(
         }
         ping();
 
-        let active_accts: Vec<u32> = src_accts
+        let active_accts: Vec<u32> = per_acct_counts
             .into_iter()
-            .filter(|&acct| count_eligible_mix_outputs(&wallet, &[acct]) > 0)
+            .filter_map(|(acct, count)| (count > 0).then_some(acct))
             .collect();
         let first_err: Mutex<Option<String>> = Mutex::new(None);
         thread::scope(|scope| {
@@ -7555,15 +9414,16 @@ fn run_mix_driver(
 }
 
 fn sleep_cancelable(ctx: &Ctx, dur: Duration) -> bool {
-    let step = Duration::from_millis(150);
-    let mut elapsed = Duration::ZERO;
-    while elapsed < dur {
-        if ctx.is_done() {
-            return true;
-        }
-        thread::sleep(step);
-        elapsed += step;
+    if ctx.is_done() {
+        return true;
     }
+    if let Some(rx) = ctx.done_rx() {
+        match rx.recv_timeout(dur) {
+            Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return true,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => return ctx.is_done(),
+        }
+    }
+    thread::sleep(dur);
     ctx.is_done()
 }
 
@@ -7666,13 +9526,13 @@ fn build_rpc_callbacks(
     notify: Option<Sender<()>>,
 ) -> RpcCallbacks {
     let ping = move || {
-        snapshot_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(ref tx) = notify {
             let _ = tx.try_send(());
         }
     };
 
     let s_synced = Arc::clone(&state);
+    let g_synced = snapshot_gen;
     let p_synced = ping.clone();
     let synced = Arc::new(move |is_synced: bool| {
         if let Ok(mut g) = s_synced.lock() {
@@ -7683,6 +9543,7 @@ fn build_rpc_callbacks(
                 "RPC Syncing...".to_string()
             };
         }
+        g_synced.fetch_add(1, Ordering::AcqRel);
         p_synced();
     });
 
@@ -7849,10 +9710,13 @@ fn build_spv_notifications(
 }
 
 fn truncate_middle(s: &str, head: usize, tail: usize) -> String {
-    if s.len() <= head + tail + 3 {
+    let total = s.chars().count();
+    if total <= head.saturating_add(tail).saturating_add(3) {
         return s.to_string();
     }
-    format!("{}...{}", &s[..head], &s[s.len() - tail..])
+    let prefix: String = s.chars().take(head).collect();
+    let suffix: String = s.chars().skip(total.saturating_sub(tail)).collect();
+    format!("{prefix}...{suffix}")
 }
 
 /// Computes Decred's relay fee for a serialized transaction size (`dcrwallet` `FeeForSerializeSize`).
@@ -7906,10 +9770,32 @@ fn format_unix_approx(unix_secs: i64) -> String {
 
 fn is_loopback_rpc_addr(addr: &str) -> bool {
     let trimmed = addr.trim();
-    let host = if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else if let Some((h, _port)) = trimmed.rsplit_once(':') {
-        if h.contains(':') { trimmed } else { h }
+    if trimmed.is_empty() || trimmed.contains(['@', '/', '\\', '?', '#']) {
+        return false;
+    }
+    let host = if let Some(after_open) = trimmed.strip_prefix('[') {
+        let Some((h, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() {
+            let Some(port_str) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return false;
+            }
+        }
+        h
+    } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
+        if h.contains(':') {
+            // Bare IPv6 address without brackets (e.g. "::1").
+            trimmed
+        } else {
+            if port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return false;
+            }
+            h
+        }
     } else {
         trimmed
     };
@@ -7932,12 +9818,53 @@ fn resolve_external_rpc_tls(rpc_addr: &str, cert_path: &str) -> Result<(Vec<u8>,
     Ok((ca, false))
 }
 
+fn is_unsafe_display_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{061C}'
+        )
+}
+
+fn redact_url_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let auth_end = rest
+            .find(['/', ' ', '\t', '\r', '\n', ')', ']', '"', '\''])
+            .unwrap_or(rest.len());
+        let auth = &rest[..auth_end];
+        if let Some(at_pos) = auth.rfind('@') {
+            out.push_str("[redacted]@");
+            out.push_str(&auth[at_pos + 1..]);
+        } else {
+            out.push_str(auth);
+        }
+        rest = &rest[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn sanitize_wallet_error(raw: &str) -> String {
+    const MAX_SANITIZED_CHARS: usize = 512;
     let single_line: String = raw
         .replace(":\n\t", ": ")
         .replace("\n\t", ": ")
         .replace(['\r', '\n'], " ");
-    let collapsed = single_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned: String = single_line
+        .chars()
+        .filter(|&c| !is_unsafe_display_char(c))
+        .collect();
+    let redacted = redact_url_credentials(&cleaned);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut s = collapsed.as_str();
     for prefix in [
         "wallet.NewUnsignedTransaction: ",
@@ -7957,7 +9884,12 @@ fn sanitize_wallet_error(raw: &str) -> String {
             s = rest;
         }
     }
-    s.trim().to_string()
+    let trimmed = s.trim();
+    if let Some((byte_idx, _)) = trimmed.char_indices().nth(MAX_SANITIZED_CHARS) {
+        format!("{}...", trimmed[..byte_idx].trim_end())
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn find_unmixed_account(ar: &AccountsResult) -> Option<u32> {
@@ -7968,31 +9900,66 @@ fn find_unmixed_account(ar: &AccountsResult) -> Option<u32> {
 }
 
 fn verify_hardware_signed_tx(
+    unsigned_tx: &MsgTx,
     req: &HardwareSignTxRequest,
     signed: &HardwareSignedTx,
 ) -> Result<(), String> {
-    if signed.script_sigs.len() != req.inputs.len() || signed.pubkeys.len() != req.inputs.len() {
+    if signed.script_sigs.len() != req.inputs.len()
+        || signed.pubkeys.len() != req.inputs.len()
+        || signed.signatures.len() != req.inputs.len()
+        || unsigned_tx.tx_in.len() != req.inputs.len()
+    {
         return Err("Hardware signer returned mismatched input signature count".to_string());
     }
+    let mut candidate_tx = unsigned_tx.clone();
     for (i, inp) in req.inputs.iter().enumerate() {
-        let pk = &signed.pubkeys[i];
-        let script_sig = &signed.script_sigs[i];
-        if inp.prev_script_version == 0
-            && let Some(expected_pkh) = extract_pub_key_hash_v0(&inp.prev_script_pk)
-        {
-            if pk.len() != 33 || hash160(pk) != expected_pkh {
-                return Err(format!(
-                    "Hardware signer returned a public key that does not match input #{i}'s expected P2PKH script"
-                ));
-            }
-            if !script_sig.ends_with(pk) {
-                return Err(format!(
-                    "Hardware signer scriptSig for input #{i} does not commit to the verified public key"
-                ));
-            }
+        if inp.prev_script_version != 0 {
+            return Err(format!(
+                "Hardware signing verification rejected unsupported script version {} on input #{i}",
+                inp.prev_script_version
+            ));
         }
+        let expected_pkh = extract_pub_key_hash_v0(&inp.prev_script_pk).ok_or_else(|| {
+            format!("Hardware signing verification rejected non-P2PKH script on input #{i}")
+        })?;
+        let pk = &signed.pubkeys[i];
+        let sig = &signed.signatures[i];
+        let script_sig = &signed.script_sigs[i];
+        let pk_arr: &[u8; 33] = pk.as_slice().try_into().map_err(|_| {
+            format!("Hardware signer returned a non-33-byte compressed public key for input #{i}")
+        })?;
+        if hash160(pk_arr) != expected_pkh {
+            return Err(format!(
+                "Hardware signer returned a public key that does not match input #{i}'s expected P2PKH script"
+            ));
+        }
+        let expected_script_sig = try_build_p2pkh_script_sig(sig, pk_arr).map_err(|err| {
+            format!("Hardware signer returned invalid signature for input #{i}: {err}")
+        })?;
+        if *script_sig != expected_script_sig {
+            return Err(format!(
+                "Hardware signer scriptSig for input #{i} is not a canonical P2PKH signature push"
+            ));
+        }
+        candidate_tx.tx_in[i].signature_script = script_sig.clone();
+    }
+
+    let flags =
+        ScriptFlags(ScriptFlags::VERIFY_CLEAN_STACK.0 | ScriptFlags::VERIFY_SIG_PUSH_ONLY.0);
+    for (i, inp) in req.inputs.iter().enumerate() {
+        let mut engine = ScriptEngine::new(&inp.prev_script_pk, &candidate_tx, i, flags, 0)
+            .map_err(|err| format!("Failed to initialize script verifier for input #{i}: {err}"))?;
+        engine.execute().map_err(|err| {
+            format!("Hardware signer produced an invalid ECDSA signature for input #{i}: {err}")
+        })?;
     }
     Ok(())
+}
+
+fn is_reserved_privacy_account_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("mixed")
+        || name.eq_ignore_ascii_case("unmixed")
+        || name.eq_ignore_ascii_case("voting")
 }
 
 #[cfg(test)]
@@ -8113,6 +10080,16 @@ mod tests {
 
         let backup_msg = session.run_verified_backup().unwrap();
         assert!(backup_msg.contains("BLAKE-256"));
+        let backup_dir = session.entry().dir_path.join("backups");
+        let backup_files: Vec<_> = fs::read_dir(&backup_dir)
+            .expect("backups dir must exist")
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_file())
+            .collect();
+        assert!(
+            !backup_files.is_empty(),
+            "run_verified_backup must write a verified backup file to disk"
+        );
 
         let entry = session.entry().clone();
         drop(session);
@@ -8357,6 +10334,12 @@ mod tests {
 
         session.unlock("old-pass-123").unwrap();
         session.toggle_auto_staking().unwrap();
+        let old_tb_tid = session
+            .tb_thread
+            .as_ref()
+            .expect("ticket buyer thread handle")
+            .thread()
+            .id();
         assert_eq!(
             session.cached_passphrase.as_deref().map(Vec::as_slice),
             Some(b"old-pass-123".as_slice())
@@ -8369,6 +10352,16 @@ mod tests {
             session.cached_passphrase.as_deref().map(Vec::as_slice),
             Some(b"new-pass-456".as_slice()),
             "cached_passphrase must update to the new passphrase after change_private_passphrase"
+        );
+        let new_tb_tid = session
+            .tb_thread
+            .as_ref()
+            .expect("restarted ticket buyer thread handle")
+            .thread()
+            .id();
+        assert_ne!(
+            old_tb_tid, new_tb_tid,
+            "previous ticket buyer worker must stop and restart with the new passphrase"
         );
         assert!(
             session.tb_cancel.is_some(),
@@ -8455,7 +10448,7 @@ mod tests {
         let (prev_hash, prev_height) = session.wallet.main_chain_tip();
         let height = u32::try_from(prev_height.max(0)).unwrap_or(0) + 1;
         let mut tx_out = Vec::with_capacity(outputs.len());
-        let mut touched_accounts = BTreeSet::new();
+        let mut touched_accounts = std::collections::BTreeSet::new();
         for &(acct, addr_idx, value) in outputs {
             touched_accounts.insert(acct);
             let (version, pk_script) = session
@@ -8719,7 +10712,11 @@ mod tests {
         assert!(mix_accts.contains(&unmixed_acct));
         assert!(mix_accts.contains(&0));
         assert!(
-            count_eligible_mix_outputs(&session.wallet, &mix_accts) >= 1,
+            count_eligible_mix_outputs_by_account(&session.wallet, &mix_accts)
+                .iter()
+                .map(|(_, count)| *count)
+                .sum::<usize>()
+                >= 1,
             "funded default (#0) outputs must be detected as eligible for StakeShuffle mixing"
         );
 
@@ -9107,19 +11104,44 @@ mod tests {
     }
 
     #[test]
-    fn verify_hardware_signed_tx_rejects_mismatched_pubkey_hash() {
-        let valid_pk = [0x02u8; 33];
-        let pkh = hash160(&valid_pk);
-        let mut p2pkh = Vec::with_capacity(25);
-        p2pkh.extend_from_slice(&[0x76, 0xa9, 0x14]);
-        p2pkh.extend_from_slice(&pkh);
-        p2pkh.extend_from_slice(&[0x88, 0xac]);
+    fn verify_hardware_signed_tx_verifies_ecdsa_and_rejects_mismatched_pubkey_hash() {
+        use koban_hw::mock::MockHardwareSigner;
+        let hw = MockHardwareSigner::new_test_device();
+        let deriv = DerivationPath::bip44_address(koban_hw::HardwareNetwork::Mainnet, 0, 0, 0);
+        let addr_str = hw
+            .display_address(koban_hw::HardwareNetwork::Mainnet, &deriv)
+            .expect("derive mock hw addr");
+        let addr = decode_address(&addr_str, &NetworkKind::Mainnet.chain_params()).unwrap();
+        let (_, p2pkh) = addr.payment_script();
 
-        let req = HardwareSignTxRequest {
-            network: koban_hw::HardwareNetwork::Mainnet,
-            tx_version: 1,
+        let tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: dcroxide_wire::OutPoint {
+                    hash: Hash([0x11; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000_000,
+                block_height: 10,
+                block_index: 1,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 99_990_000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
             lock_time: 0,
             expiry: 0,
+            ..MsgTx::default()
+        };
+        let req = HardwareSignTxRequest {
+            network: koban_hw::HardwareNetwork::Mainnet,
+            tx_version: tx.version,
+            lock_time: tx.lock_time,
+            expiry: tx.expiry,
             inputs: vec![HardwareTxInput {
                 prev_hash: [0x11; 32],
                 prev_index: 0,
@@ -9128,37 +11150,39 @@ mod tests {
                 sequence: u32::MAX,
                 block_height: 10,
                 block_index: 1,
-                prev_script_pk: p2pkh,
+                prev_script_pk: p2pkh.clone(),
                 prev_script_version: 0,
-                derivation: DerivationPath::bip44_address(
-                    koban_hw::HardwareNetwork::Mainnet,
-                    0,
-                    0,
-                    0,
-                ),
+                derivation: deriv,
                 prev_tx: None,
             }],
-            outputs: Vec::new(),
+            outputs: vec![HardwareTxOutput {
+                amount: 99_990_000,
+                script_pk: p2pkh,
+                script_version: 0,
+                address: Some(addr_str),
+                change_derivation: None,
+                op_return_data: None,
+            }],
         };
 
-        let good_script = koban_hw::build_p2pkh_script_sig(&[0x30, 0x06, 0x01], &valid_pk);
-        let good = HardwareSignedTx {
-            signatures: vec![vec![0x30, 0x06, 0x01]],
-            pubkeys: vec![valid_pk.to_vec()],
-            script_sigs: vec![good_script],
-            serialized_tx: None,
-        };
-        assert!(verify_hardware_signed_tx(&req, &good).is_ok());
+        let good = hw.sign_transaction(&req).expect("mock hw real ECDSA sign");
+        assert!(verify_hardware_signed_tx(&tx, &req, &good).is_ok());
 
+        // Tampering with the transaction output must fail ECDSA verification.
+        let mut tampered_tx = tx.clone();
+        tampered_tx.tx_out[0].value = 1;
+        assert!(verify_hardware_signed_tx(&tampered_tx, &req, &good).is_err());
+
+        // Mismatched pubkey must fail verification.
         let wrong_pk = [0x03u8; 33];
-        let bad_script = koban_hw::build_p2pkh_script_sig(&[0x30, 0x06, 0x01], &wrong_pk);
+        let bad_script = koban_hw::build_p2pkh_script_sig(&good.signatures[0], &wrong_pk);
         let bad = HardwareSignedTx {
-            signatures: vec![vec![0x30, 0x06, 0x01]],
+            signatures: good.signatures.clone(),
             pubkeys: vec![wrong_pk.to_vec()],
             script_sigs: vec![bad_script],
             serialized_tx: None,
         };
-        assert!(verify_hardware_signed_tx(&req, &bad).is_err());
+        assert!(verify_hardware_signed_tx(&tx, &req, &bad).is_err());
     }
 
     #[test]
@@ -9172,12 +11196,21 @@ mod tests {
         let loaded = PurseSession::load_timestamps(&dir);
         assert!(loaded.is_empty());
         assert!(!ts_path.exists());
-        let has_backup = fs::read_dir(&dir).unwrap().filter_map(Result::ok).any(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("timestamps.json.corrupt-")
-        });
-        assert!(has_backup, "corrupt timestamps.json must be preserved");
+        let backup_path = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("timestamps.json.corrupt-"))
+            })
+            .expect("corrupt timestamps.json must be preserved");
+        assert_eq!(
+            fs::read_to_string(&backup_path).unwrap(),
+            "{ not valid json",
+            "preserved corrupt backup must match original content"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -9543,7 +11576,7 @@ mod tests {
 
     #[test]
     fn simnet_unregistered_ticket_remains_solo_and_cancel_aborts_purchase() {
-        let (dir, session, _backend, _mixed_acct, _unmixed_acct) =
+        let (dir, mut session, _backend, _mixed_acct, _unmixed_acct) =
             setup_consolidation_test_wallet("simnet-solo-cancel");
         assert!(!session.requires_vsp());
         assert_eq!(
@@ -9691,11 +11724,26 @@ mod tests {
 
         // Start Auto-Staking while Auto-Privacy is OFF.
         session.enable_auto_staking_ready().unwrap();
-        assert!(session.tb_cancel.is_some());
+        let initial_tb_tid = session
+            .tb_thread
+            .as_ref()
+            .expect("initial ticket buyer handle")
+            .thread()
+            .id();
 
         // Toggle Auto-Privacy ON: VSP policy MUST switch to (fee_acct=mixed, change_acct=unmixed)
         // bypassing Wallet::vsp()'s permanent URL cache, and Auto-Staking must remain running.
         session.toggle_auto_mix().unwrap();
+        let mixed_tb_tid = session
+            .tb_thread
+            .as_ref()
+            .expect("restarted ticket buyer handle after enabling Auto-Privacy")
+            .thread()
+            .id();
+        assert_ne!(
+            initial_tb_tid, mixed_tb_tid,
+            "enabling Auto-Privacy must stop and restart the pre-privacy ticket buyer"
+        );
         let (mixed_acct, unmixed_acct) = session.ensure_privacy_accounts().unwrap();
         let mixed_policy = session
             .active_vsp_client
@@ -9711,10 +11759,7 @@ mod tests {
             "VSP change_acct must update to unmixed after enabling Auto-Privacy"
         );
         assert_eq!(mixed_policy.max_fee, Amount(VSP_MAX_FEE_ATOMS));
-        assert!(
-            session.tb_cancel.is_some(),
-            "Auto-Staking must restart cleanly with mixed config after enabling Auto-Privacy"
-        );
+        assert!(session.tb_cancel.is_some());
 
         let (prepared, _cancel) = session.prepare_buy_tickets(1).unwrap();
         assert!(prepared.mixing);
@@ -9731,6 +11776,16 @@ mod tests {
         // Toggle Auto-Privacy OFF: fee_acct reverts to default (#0), change_acct
         // stays routed to `unmixed` (never `mixed`), and TB remains active.
         session.toggle_auto_mix().unwrap();
+        let off_tb_tid = session
+            .tb_thread
+            .as_ref()
+            .expect("restarted ticket buyer handle after disabling Auto-Privacy")
+            .thread()
+            .id();
+        assert_ne!(
+            mixed_tb_tid, off_tb_tid,
+            "disabling Auto-Privacy must stop and restart the mixed ticket buyer"
+        );
         let off_policy = session
             .active_vsp_client
             .as_ref()

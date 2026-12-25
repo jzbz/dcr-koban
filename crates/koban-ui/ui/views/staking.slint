@@ -19,9 +19,9 @@ export component StakingView inherits ScrollView {
     in property <string> staked-locked-label: "3,140.00 DCR locked";
     in property <string> ticket-price-label: "224.35 DCR";
     in property <string> next-window-label: "Next window in 4h 12m";
-    in property <string> total-rewards-label: "+84.62 DCR";
+    in property <string> total-rewards-label: "+0.00 DCR";
     in property <string> est-apy-label: "Est. — APY";
-    in property <string> vsp-fee-summary: "14 / 14 Paid";
+    in property <string> vsp-fee-summary: "0 / 0 Paid";
     in property <string> vsp-fee-subtitle: "No live tickets";
     in property <bool> vsp-fee-warning: false;
     in property <bool> staking-busy: false;
@@ -48,6 +48,13 @@ export component StakingView inherits ScrollView {
     property <bool> show-vsp-picker: false;
     in-out property <string> custom-vsp-input: "";
 
+    function toggle-vsp-picker() {
+        root.show-vsp-picker = !root.show-vsp-picker;
+        if root.show-vsp-picker && root.vsps.length == 0 {
+            root.sync-vsps();
+        }
+    }
+
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
 
@@ -59,7 +66,7 @@ export component StakingView inherits ScrollView {
         spacing: 18px;
         alignment: start;
 
-        // Unified Auto-Staking Hero Card with Folded VSP Selector & Buy Ticket CTA (#3)
+        // Unified Auto-Staking Hero Card with Folded VSP Selector & Buy Ticket CTA
         KobanCard {
             gold-accent: true;
 
@@ -99,12 +106,7 @@ export component StakingView inherits ScrollView {
 
                                 TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => {
-                                        root.show-vsp-picker = !root.show-vsp-picker;
-                                        if root.show-vsp-picker && root.vsps.length == 0 {
-                                            root.sync-vsps();
-                                        }
-                                    }
+                                    clicked => { root.toggle-vsp-picker(); }
                                 }
                             }
 
@@ -112,12 +114,7 @@ export component StakingView inherits ScrollView {
                                 label: show-vsp-picker ? "Hide VSPs ▴" : "Choose VSP ▾";
                                 variant: 1;
                                 compact: true;
-                                clicked => {
-                                    root.show-vsp-picker = !root.show-vsp-picker;
-                                    if root.show-vsp-picker && root.vsps.length == 0 {
-                                        root.sync-vsps();
-                                    }
-                                }
+                                clicked => { root.toggle-vsp-picker(); }
                             }
                         }
                     }
@@ -163,6 +160,7 @@ export component StakingView inherits ScrollView {
                                 width: 170px;
                                 height: 36px;
                                 text <=> root.liquid-reserve-input;
+                                password: root.hide-balances;
                                 placeholder: "500.00";
                                 accepted(v) => { root.apply-liquid-reserve(v); }
                             }
@@ -591,19 +589,17 @@ export component StakingView inherits ScrollView {
                     }
                 }
 
-                VerticalLayout {
+                if !hide-balances && tickets.length > 0 : VerticalLayout {
                     spacing: 0px;
 
                     for t in tickets : Rectangle {
-                        property <bool> visible-row:
-                            !hide-balances
-                            && (ticket-filter == 0
-                                || (ticket-filter == 1 && t.status-code == 0)
-                                || (ticket-filter == 2 && t.status-code == 1)
-                                || (ticket-filter == 3 && t.status-code == 2)
-                                || (ticket-filter == 4 && t.status-code == 3));
-
                         height: self.visible-row ? 50px : 0px;
+                        property <bool> visible-row:
+                            ticket-filter == 0
+                            || (ticket-filter == 1 && t.status-code == 0)
+                            || (ticket-filter == 2 && t.status-code == 1)
+                            || (ticket-filter == 3 && t.status-code == 2)
+                            || (ticket-filter == 4 && t.status-code == 3);
                         visible: self.visible-row;
                         clip: true;
 
@@ -623,7 +619,6 @@ export component StakingView inherits ScrollView {
                                 y: 0px;
                                 width: parent.w * 0.14 - 6px;
                                 height: parent.height;
-                                clip: true;
 
                                 KobanPill {
                                     x: 0px;

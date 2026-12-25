@@ -8,36 +8,39 @@
 //! sessions (`PurseSession`), the Multi-Wallet Launcher, real QR rendering,
 //! OS clipboard, SPV background notifications, and the Slint UI (`koban-ui`).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
-use std::io::{Read as _, Write as _};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Sender, bounded};
 use koban_core::{
-    AccountRole, AppSettings, BlockExplorer, CompletedPoliteiaVote, DcrtimeAnchorState,
-    DcrtimeDigestReport, GeneratedSeed, HardwareDeviceInfo, HardwareSigner, HardwareVendor,
-    HashedTarget, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage,
-    MockWalletEngine, NetworkKind, OpReturnInputMode, PoliteiaProposal, PreparedVspTicketSync,
+    AccountRole, AppSettings, Atoms, BlockExplorer, CompletedPoliteiaVote, DcrtimeDigestReport,
+    GeneratedSeed, HardwareDeviceInfo, HardwareSigner, HardwareVendor, HashedTarget,
+    MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage, MockWalletEngine,
+    NetworkKind, OpReturnInputMode, PoliteiaProposal, PreparedVspTicketSync,
     PreparedVspVoteChoiceSync, ProposalStatus, PurseSession, SeedFormat, SendPreview,
     StakingTaskCancel, SyncBackendMode, ThemeMode, TicketPurchaseOutcome, TicketPurchasePreview,
     TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind, TxRecord,
     UtxoConsolidationMode, VoteChoice, VspSyncOutcome, VspVoteChoiceSyncOutcome, WalletEntry,
-    WalletRegistry, WalletSnapshot, build_receive_payment_uri, discover_devices, encode_hex_lower,
-    enumerate_devices, fetch_dcr_usd_cents, format_byte_size, format_op_return_input_status,
+    WalletRegistry, WalletSnapshot, build_receive_payment_uri, discover_devices, enumerate_devices,
+    execute_dcrtime_submit, execute_dcrtime_verify, fetch_dcr_usd_cents, format_byte_size,
+    format_op_return_input_status, format_timestamps_csv, format_timestamps_json,
     format_transactions_csv, format_with_commas, matches_wallet_delete_confirmation,
     normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
-    parse_formatted_seed_backup, parse_ticket_count, resolve_target_digest, resolve_uri_op_return,
-    short_hex_id, timestamp_digests, try_read_proof_json_input, verify_digests,
+    parse_formatted_seed_backup, parse_ticket_count, random_token_hex_64, resolve_target_digest,
+    resolve_uri_op_return, short_hex_id, try_read_proof_json_input, unescape_file_uri,
+    verify_digests_chunked, write_private_file,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
@@ -497,21 +500,25 @@ enum PoliteiaBgEvent {
         result: Result<TimestampRecord, String>,
     },
     TimestampVerifyFinished {
-        wallet_key: Option<String>,
+        wallet_key: String,
+        offline_proof: bool,
         result: Result<TimestampRecord, String>,
     },
     TimestampRefreshFinished {
         wallet_key: String,
+        seq: u64,
         server_host: String,
         silent: bool,
         result: Result<Vec<DcrtimeDigestReport>, String>,
     },
     StakingStatus {
         wallet_key: String,
+        seq: u64,
         status: String,
     },
     VspSyncFinished {
         wallet_key: String,
+        seq: u64,
         purpose: VspSyncPurpose,
         result: Result<VspSyncOutcome, String>,
     },
@@ -521,10 +528,12 @@ enum PoliteiaBgEvent {
     },
     TicketPurchaseFinished {
         wallet_key: String,
+        seq: u64,
         result: Result<TicketPurchaseOutcome, String>,
     },
     TicketFeeRetryFinished {
         wallet_key: String,
+        seq: u64,
         result: Result<(String, Option<VspSyncOutcome>), String>,
     },
     VspVoteChoiceSyncFinished {
@@ -532,11 +541,45 @@ enum PoliteiaBgEvent {
         seq: u64,
         outcome: VspVoteChoiceSyncOutcome,
     },
+    SendFinished {
+        wallet_key: String,
+        seq: u64,
+        result: Result<String, String>,
+    },
+    BackupFinished {
+        wallet_key: String,
+        seq: u64,
+        result: Result<(String, String), String>,
+    },
+    ConsolidationFinished {
+        wallet_key: String,
+        seq: u64,
+        result: Result<String, String>,
+    },
+    ExportFinished {
+        wallet_key: Option<String>,
+        label: &'static str,
+        result: Result<PathBuf, String>,
+    },
+    HardwareScanFinished {
+        devices: Vec<HardwareDeviceInfo>,
+    },
+    HardwareVerifyFinished {
+        wallet_key: String,
+        seq: u64,
+        result: Result<String, String>,
+    },
+    HardwareSignMsgFinished {
+        wallet_key: String,
+        seq: u64,
+        result: Result<String, String>,
+    },
 }
 
 struct AppState {
     registry: WalletRegistry,
     settings: AppSettings,
+    settings_warning: Option<String>,
     wallets: Vec<WalletEntry>,
     hardware_devices: Vec<HardwareDeviceInfo>,
     seed_format: SeedFormat,
@@ -546,30 +589,45 @@ struct AppState {
     pending_delete_wallet: Option<WalletEntry>,
     pending_payment_uri: Option<String>,
     tx_search_query: String,
+    tx_active_filter: i32,
+    selected_txid: String,
     receive_request_amount: String,
     last_qr_key: Option<(String, ThemeMode)>,
     last_gauge_key: Option<(u8, ThemeMode)>,
     last_snapshot: Option<WalletSnapshot>,
+    last_synced_wallet_key: Option<String>,
+    last_liquid_reserve_synced: Option<Atoms>,
     command_actions: Vec<CommandPaletteAction>,
+    session_epoch: u64,
+    active_workers: HashMap<String, usize>,
     politeia_sync_wallet: Option<String>,
     politeia_vote_in_flight: bool,
     rate_refresh_in_flight: bool,
+    send_in_flight: bool,
+    backup_in_flight: bool,
+    consolidate_in_flight: bool,
+    hw_op_in_flight: bool,
     vsp_sync_wallet: Option<String>,
+    vsp_sync_seq: u64,
     vsp_auto_restore_tried: Option<String>,
     vsp_vote_choice_seq: u64,
     staking_op_wallet: Option<String>,
+    staking_op_seq: u64,
     staking_status_text: String,
     staking_cancel: Option<StakingTaskCancel>,
     vote_notify_wallet: Option<String>,
     seen_vote_txids: HashSet<String>,
     vote_notify_armed: bool,
     pending_vote_notifications: Vec<TxRecord>,
-    timestamp_preview_seq: u64,
+    timestamp_preview_seq: Arc<AtomicU64>,
+    timestamp_preview_busy: Arc<AtomicBool>,
     timestamp_refresh_wallet: Option<String>,
+    timestamp_refresh_seq: u64,
     last_timestamp_auto_refresh: Option<(String, Instant)>,
     last_active_route: i32,
     politeia_events: Arc<Mutex<Vec<PoliteiaBgEvent>>>,
     clipboard: Option<arboard::Clipboard>,
+    seed_clipboard_timer: slint::Timer,
     backend: ActiveBackend,
     spv_notify_tx: Sender<()>,
 }
@@ -578,49 +636,104 @@ impl AppState {
     fn new(spv_notify_tx: Sender<()>, pending_payment_uri: Option<String>) -> Self {
         let data_dir = WalletRegistry::default_data_dir();
         let _ = koban_core::init_persistent_logging(&data_dir);
-        let settings = AppSettings::load(&data_dir);
+        let (settings, settings_warning) = AppSettings::load_checked(&data_dir);
         let registry = WalletRegistry::new(data_dir);
         let wallets = registry.list_wallets();
         let seed_format = SeedFormat::Bip39Words24;
-        let pending_seed = GeneratedSeed::generate_with_format(seed_format).ok();
         Self {
             registry,
             settings,
+            settings_warning,
             wallets,
             hardware_devices: Vec::new(),
             seed_format,
-            pending_seed,
+            pending_seed: None,
             pending_send: None,
             pending_ticket_purchase: None,
             pending_delete_wallet: None,
             pending_payment_uri,
             tx_search_query: String::new(),
+            tx_active_filter: 0,
+            selected_txid: String::new(),
             receive_request_amount: String::new(),
             last_qr_key: None,
             last_gauge_key: None,
             last_snapshot: None,
+            last_synced_wallet_key: None,
+            last_liquid_reserve_synced: None,
             command_actions: Vec::new(),
+            session_epoch: 1,
+            active_workers: HashMap::new(),
             politeia_sync_wallet: None,
             politeia_vote_in_flight: false,
             rate_refresh_in_flight: false,
+            send_in_flight: false,
+            backup_in_flight: false,
+            consolidate_in_flight: false,
+            hw_op_in_flight: false,
             vsp_sync_wallet: None,
+            vsp_sync_seq: 0,
             vsp_auto_restore_tried: None,
             vsp_vote_choice_seq: 0,
             staking_op_wallet: None,
+            staking_op_seq: 0,
             staking_status_text: String::new(),
             staking_cancel: None,
             vote_notify_wallet: None,
             seen_vote_txids: HashSet::new(),
             vote_notify_armed: false,
             pending_vote_notifications: Vec::new(),
-            timestamp_preview_seq: 0,
+            timestamp_preview_seq: Arc::new(AtomicU64::new(0)),
+            timestamp_preview_busy: Arc::new(AtomicBool::new(false)),
             timestamp_refresh_wallet: None,
+            timestamp_refresh_seq: 0,
             last_timestamp_auto_refresh: None,
             last_active_route: 0,
             politeia_events: Arc::new(Mutex::new(Vec::new())),
             clipboard: None,
+            seed_clipboard_timer: slint::Timer::default(),
             backend: ActiveBackend::None,
             spv_notify_tx,
+        }
+    }
+
+    fn inc_worker(&mut self, wallet_key: &str) {
+        *self
+            .active_workers
+            .entry(wallet_key.to_string())
+            .or_insert(0) += 1;
+    }
+
+    fn dec_worker(&mut self, wallet_key: &str) {
+        if let Some(cnt) = self.active_workers.get_mut(wallet_key) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.active_workers.remove(wallet_key);
+            }
+        }
+    }
+
+    fn active_worker_count(&self, wallet_key: &str) -> usize {
+        self.active_workers.get(wallet_key).copied().unwrap_or(0)
+    }
+
+    fn active_live_wallet_key(&self) -> Option<String> {
+        match &self.backend {
+            ActiveBackend::Live(live) => Some(live.entry().storage_key()),
+            _ => None,
+        }
+    }
+
+    fn is_matching_live_wallet(&self, wallet_key: &str) -> bool {
+        matches!(
+            &self.backend,
+            ActiveBackend::Live(live) if live.entry().storage_key() == wallet_key
+        )
+    }
+
+    fn ensure_pending_seed(&mut self) {
+        if self.pending_seed.is_none() {
+            self.pending_seed = GeneratedSeed::generate_with_format(self.seed_format).ok();
         }
     }
 
@@ -628,6 +741,11 @@ impl AppState {
         if let Some(cancel) = self.staking_cancel.take() {
             cancel.cancel();
         }
+        self.session_epoch = self.session_epoch.wrapping_add(1);
+        self.staking_op_seq = self.staking_op_seq.wrapping_add(1);
+        self.vsp_sync_seq = self.vsp_sync_seq.wrapping_add(1);
+        self.timestamp_refresh_seq = self.timestamp_refresh_seq.wrapping_add(1);
+        self.vsp_vote_choice_seq = self.vsp_vote_choice_seq.wrapping_add(1);
         self.staking_op_wallet = None;
         self.vsp_sync_wallet = None;
         self.vsp_auto_restore_tried = None;
@@ -682,9 +800,12 @@ fn is_decred_payment_uri(raw: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case(b"decred:"))
 }
 
-fn startup_payment_uri_from_args<I: IntoIterator<Item = String>>(args: I) -> Option<String> {
+fn startup_payment_uri_from_os_args<I: IntoIterator<Item = std::ffi::OsString>>(
+    args: I,
+) -> Option<String> {
     args.into_iter()
         .skip(1)
+        .filter_map(|arg| arg.into_string().ok())
         .find(|arg| is_decred_payment_uri(arg))
 }
 
@@ -789,7 +910,8 @@ fn apply_pending_payment_uri(ui: &MainWindow, state: &mut AppState) -> bool {
 }
 
 const URI_IPC_COOKIE_FILE: &str = "uri-ipc.cookie";
-const URI_IPC_MAX_BYTES: u64 = 4096;
+const URI_IPC_LOCK_FILE: &str = "uri-ipc.lock";
+const URI_IPC_MAX_BYTES: usize = 4096;
 const URI_IPC_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -813,34 +935,45 @@ fn parse_uri_ipc_cookie(contents: &str) -> Option<(u16, String)> {
     Some((port, token.to_string()))
 }
 
-fn write_private_cookie(path: &Path, contents: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn write_private_cookie(path: &Path, contents: &str) -> Result<(), String> {
+    write_private_file(path, contents.as_bytes())
+}
+
+fn read_ipc_line_with_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len().saturating_add(n) > max_bytes {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
     }
-    let tmp = path.with_extension("cookie.tmp");
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, path)
+    (!buf.is_empty()).then_some(buf)
 }
 
 /// Attempts to forward a `decred:` payment URI to an already-running Decred Koban
 /// instance listening on localhost via its authenticated cookie file.
 fn try_forward_payment_uri(data_dir: &Path, uri: &str) -> bool {
-    if !is_decred_payment_uri(uri) || uri.len() > (URI_IPC_MAX_BYTES as usize).saturating_sub(128) {
+    if !is_decred_payment_uri(uri) || uri.len() > URI_IPC_MAX_BYTES.saturating_sub(128) {
         return false;
     }
     let cookie_path = data_dir.join(URI_IPC_COOKIE_FILE);
@@ -854,7 +987,7 @@ fn try_forward_payment_uri(data_dir: &Path, uri: &str) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, URI_IPC_TIMEOUT) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(URI_IPC_TIMEOUT));
+    let deadline = Instant::now() + URI_IPC_TIMEOUT;
     let _ = stream.set_write_timeout(Some(URI_IPC_TIMEOUT));
     let payload = format!("{token} {}\n", uri.trim());
     if stream.write_all(payload.as_bytes()).is_err() || stream.flush().is_err() {
@@ -862,13 +995,32 @@ fn try_forward_payment_uri(data_dir: &Path, uri: &str) -> bool {
     }
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut reply = [0u8; 16];
-    let Ok(n) = stream.read(&mut reply) else {
-        return false;
-    };
-    &reply[..n] == b"OK\n"
+    let mut total = 0usize;
+    while total < reply.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut reply[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if reply[..total].ends_with(b"\n") {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    &reply[..total] == b"OK\n"
 }
 
 struct PaymentUriIpcGuard {
+    _lock_file: File,
     cookie_path: PathBuf,
     cookie_contents: String,
     port: u16,
@@ -878,21 +1030,34 @@ struct PaymentUriIpcGuard {
 impl PaymentUriIpcGuard {
     fn start<F>(data_dir: &Path, on_uri: F) -> Option<Self>
     where
-        F: Fn(String) + Send + Sync + 'static,
+        F: Fn(String) -> bool + Send + Sync + 'static,
     {
+        fs::create_dir_all(data_dir).ok()?;
+        let lock_path = data_dir.join(URI_IPC_LOCK_FILE);
+        let mut lock_opts = fs::OpenOptions::new();
+        lock_opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            lock_opts.mode(0o600);
+        }
+        let lock_file = lock_opts.open(&lock_path).ok()?;
+        // Hold an exclusive lock so a secondary instance without a URI argument
+        // does not overwrite or delete the primary instance's active cookie.
+        if lock_file.try_lock().is_err() {
+            return None;
+        }
+
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).ok()?;
         let port = listener.local_addr().ok()?.port();
-        let seed = GeneratedSeed::generate().ok()?;
-        let token = encode_hex_lower(&seed.bytes.as_bytes()[..32]);
-        let cookie_contents = format!("{port} {token}\n");
+        let token = random_token_hex_64().ok()?;
+        let cookie_contents = format!("{port} {}\n", token.as_str());
         let cookie_path = data_dir.join(URI_IPC_COOKIE_FILE);
-        write_private_cookie(&cookie_path, &cookie_contents).ok()?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
-        let token_bytes = token.into_bytes();
         let on_uri = Arc::new(on_uri);
-        let _ = thread::Builder::new()
+        thread::Builder::new()
             .name("koban-uri-ipc".to_string())
             .spawn(move || {
                 for incoming in listener.incoming() {
@@ -902,17 +1067,14 @@ impl PaymentUriIpcGuard {
                     let Ok(mut stream) = incoming else {
                         continue;
                     };
-                    let _ = stream.set_read_timeout(Some(URI_IPC_TIMEOUT));
+                    let deadline = Instant::now() + URI_IPC_TIMEOUT;
                     let _ = stream.set_write_timeout(Some(URI_IPC_TIMEOUT));
-                    let mut buf = Vec::new();
-                    let read_res = (&mut stream)
-                        .take(URI_IPC_MAX_BYTES + 1)
-                        .read_to_end(&mut buf);
-                    if read_res.is_err() || buf.len() > URI_IPC_MAX_BYTES as usize || buf.is_empty()
-                    {
+                    let Some(buf) =
+                        read_ipc_line_with_deadline(&mut stream, deadline, URI_IPC_MAX_BYTES)
+                    else {
                         let _ = stream.write_all(b"ERR\n");
                         continue;
-                    }
+                    };
                     let Ok(text) = std::str::from_utf8(&buf) else {
                         let _ = stream.write_all(b"ERR\n");
                         continue;
@@ -925,18 +1087,32 @@ impl PaymentUriIpcGuard {
                         let _ = stream.write_all(b"ERR\n");
                         continue;
                     };
-                    if !constant_time_eq(rx_token.as_bytes(), &token_bytes)
+                    if !constant_time_eq(rx_token.as_bytes(), token.as_bytes())
                         || !is_decred_payment_uri(rx_uri)
                     {
                         let _ = stream.write_all(b"ERR\n");
                         continue;
                     }
-                    on_uri(rx_uri.trim().to_string());
-                    let _ = stream.write_all(b"OK\n");
+                    if on_uri(rx_uri.trim().to_string()) {
+                        let _ = stream.write_all(b"OK\n");
+                    } else {
+                        let _ = stream.write_all(b"ERR\n");
+                    }
                 }
-            });
+            })
+            .ok()?;
+
+        if write_private_cookie(&cookie_path, &cookie_contents).is_err() {
+            shutdown.store(true, Ordering::Release);
+            let _ = TcpStream::connect_timeout(
+                &SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(50),
+            );
+            return None;
+        }
 
         Some(Self {
+            _lock_file: lock_file,
             cookie_path,
             cookie_contents,
             port,
@@ -961,7 +1137,7 @@ impl Drop for PaymentUriIpcGuard {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
-    let startup_uri = startup_payment_uri_from_args(std::env::args());
+    let startup_uri = startup_payment_uri_from_os_args(std::env::args_os());
     let data_dir = WalletRegistry::default_data_dir();
     if let Some(ref uri) = startup_uri
         && try_forward_payment_uri(&data_dir, uri)
@@ -983,6 +1159,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     let _ = win.show();
                 }
             });
+            true
+        } else {
+            false
         }
     });
 
@@ -990,11 +1169,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let s = state.borrow();
         ui.global::<Theme>()
             .set_theme_mode(s.settings.theme.ui_code());
-        ui.set_external_rpc_addr(s.settings.external_rpc_addr.clone().into());
-        ui.set_external_rpc_user(s.settings.external_rpc_user.clone().into());
-        ui.set_external_rpc_cert(s.settings.external_rpc_cert_path.clone().into());
+        ui.set_external_rpc_addr(s.settings.external_rpc_addr.as_str().into());
+        ui.set_external_rpc_user(s.settings.external_rpc_user.as_str().into());
+        ui.set_external_rpc_cert(s.settings.external_rpc_cert_path.as_str().into());
         ui.set_build_git_hash(BUILD_GIT_HASH.into());
-        sync_launcher(&ui, &s);
+        ui.set_sync_backend_label(sync_backend_display_label(s.settings.sync_mode).into());
     }
     wire_callbacks(&ui, &state);
 
@@ -1066,8 +1245,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Auto-open the user's last active wallet (or sole existing wallet on disk)
     // so running a new build goes straight into their wallet instead of the
-    // onboarding Launcher. If another instance already holds the DB lock,
-    // `on_open_wallet` stays on the Launcher and surfaces a clear banner.
+    // onboarding Launcher. Generate the onboarding recovery seed lazily only if
+    // the Launcher stays visible after startup auto-open.
     let startup_wallet_idx = {
         let s = state.borrow();
         WalletRegistry::resolve_startup_wallet_index(&s.wallets, &s.settings.last_wallet)
@@ -1076,6 +1255,18 @@ fn main() -> Result<(), slint::PlatformError> {
         && let Ok(idx_i32) = i32::try_from(idx)
     {
         ui.invoke_open_wallet(idx_i32);
+    }
+    if ui.get_show_launcher() {
+        let mut s = state.borrow_mut();
+        s.ensure_pending_seed();
+        sync_launcher(&ui, &s);
+    }
+    if let Some(warn) = state.borrow_mut().settings_warning.take() {
+        show_toast(
+            &ui,
+            &format!("Settings warning (fail-closed privacy defaults applied): {warn}"),
+            true,
+        );
     }
 
     let ui_weak = ui.as_weak();
@@ -1126,28 +1317,28 @@ fn main() -> Result<(), slint::PlatformError> {
                 s.last_active_route = route;
                 maybe_auto_refresh_timestamps(&ui_weak, &mut s, entered_timestamps);
             }
-            if let Ok(uri) = ipc_uri_rx.try_recv()
-                && let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade())
-            {
-                let mut s = st.borrow_mut();
-                s.pending_payment_uri = Some(uri);
-                let can_send_now = match &s.backend {
-                    ActiveBackend::Demo(_) => true,
-                    ActiveBackend::Live(live) => {
-                        !live.entry().watch_only || live.is_hardware_wallet()
+            while let Ok(uri) = ipc_uri_rx.try_recv() {
+                if let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade()) {
+                    let mut s = st.borrow_mut();
+                    s.pending_payment_uri = Some(uri);
+                    let can_send_now = match &s.backend {
+                        ActiveBackend::Demo(_) => true,
+                        ActiveBackend::Live(live) => {
+                            !live.entry().watch_only || live.is_hardware_wallet()
+                        }
+                        ActiveBackend::None => false,
+                    };
+                    if can_send_now && !win.get_show_launcher() {
+                        let _ = apply_pending_payment_uri(&win, &mut s);
+                    } else {
+                        show_toast(
+                            &win,
+                            "Received decred: payment URI — open a wallet to review before sending",
+                            false,
+                        );
                     }
-                    ActiveBackend::None => false,
-                };
-                if can_send_now && !win.get_show_launcher() {
-                    let _ = apply_pending_payment_uri(&win, &mut s);
-                } else {
-                    show_toast(
-                        &win,
-                        "Received decred: payment URI — open a wallet to review before sending",
-                        false,
-                    );
+                    let _ = win.show();
                 }
-                let _ = win.show();
             }
         },
     );
@@ -1197,7 +1388,7 @@ fn copy_to_clipboard(w: &MainWindow, state: &mut AppState, text: &str) -> Result
         }
     }
     if let Some(cb) = state.clipboard.as_mut() {
-        if cb.set_text(text.to_string()).is_ok() {
+        if cb.set_text(Cow::Borrowed(text)).is_ok() {
             return Ok(());
         }
         state.clipboard = None;
@@ -1205,7 +1396,7 @@ fn copy_to_clipboard(w: &MainWindow, state: &mut AppState, text: &str) -> Result
     match arboard::Clipboard::new() {
         Ok(mut cb) => {
             let res = cb
-                .set_text(text.to_string())
+                .set_text(Cow::Borrowed(text))
                 .map_err(|err| format!("Failed to write clipboard: {err}"));
             state.clipboard = Some(cb);
             res
@@ -1214,13 +1405,40 @@ fn copy_to_clipboard(w: &MainWindow, state: &mut AppState, text: &str) -> Result
     }
 }
 
+fn clear_clipboard_if_matching(w: &MainWindow, state: &mut AppState, expected: &str) {
+    if is_native_wayland_session() {
+        w.invoke_write_clipboard(SharedString::new());
+        return;
+    }
+    if let Some(cb) = state.clipboard.as_mut()
+        && let Ok(current) = cb.get_text()
+        && current == expected
+    {
+        let _ = cb.clear();
+    }
+}
+
+fn encode_qr_code(payload: &str) -> Result<QrCode, String> {
+    QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::H)
+        .or_else(|_| QrCode::new(payload.as_bytes()))
+        .map_err(|err| format!("Failed to encode QR code: {err}"))
+}
+
+fn theme_qr_dark_rgb(theme: ThemeMode) -> Rgb8Pixel {
+    match theme {
+        ThemeMode::DecredBlue => Rgb8Pixel::new(6, 17, 51),
+        ThemeMode::DecredModern => Rgb8Pixel::new(8, 11, 18),
+        ThemeMode::Stealth => Rgb8Pixel::new(9, 10, 13),
+        ThemeMode::ObsidianGold | ThemeMode::WashiInk => Rgb8Pixel::new(17, 21, 30),
+    }
+}
+
 fn render_qr_image(payload: &str, theme: ThemeMode) -> Image {
-    if payload.trim().is_empty() {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
         return Image::default();
     }
-    let Ok(code) = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::H)
-        .or_else(|_| QrCode::new(payload.as_bytes()))
-    else {
+    let Ok(code) = encode_qr_code(trimmed) else {
         return Image::default();
     };
     let width = code.width();
@@ -1228,28 +1446,25 @@ fn render_qr_image(payload: &str, theme: ThemeMode) -> Image {
     let modules = width + quiet * 2;
     let scale = 6usize;
     let total = modules * scale;
-    let dark_px = match theme {
-        ThemeMode::DecredBlue => Rgb8Pixel::new(6, 17, 51),
-        ThemeMode::DecredModern => Rgb8Pixel::new(8, 11, 18),
-        ThemeMode::Stealth => Rgb8Pixel::new(9, 10, 13),
-        ThemeMode::ObsidianGold | ThemeMode::WashiInk => Rgb8Pixel::new(17, 21, 30),
-    };
+    let dark_px = theme_qr_dark_rgb(theme);
+    let white_px = Rgb8Pixel::new(255, 255, 255);
     let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(total as u32, total as u32);
     let pixels = buf.make_mut_slice();
-    for py in 0..total {
-        let my = py / scale;
-        for px in 0..total {
-            let mx = px / scale;
-            let dark = if mx >= quiet && my >= quiet && mx < width + quiet && my < width + quiet {
-                matches!(code[(mx - quiet, my - quiet)], QrColor::Dark)
-            } else {
-                false
-            };
-            pixels[py * total + px] = if dark {
-                dark_px
-            } else {
-                Rgb8Pixel::new(255, 255, 255)
-            };
+    pixels.fill(white_px);
+    for my in 0..width {
+        let base_row = (my + quiet) * scale;
+        let first_row_start = base_row * total;
+        for mx in 0..width {
+            if matches!(code[(mx, my)], QrColor::Dark) {
+                let col_start = first_row_start + (mx + quiet) * scale;
+                pixels[col_start..col_start + scale].fill(dark_px);
+            }
+        }
+        let (head, tail) = pixels.split_at_mut(first_row_start + total);
+        let src_row = &head[first_row_start..];
+        for rep in 1..scale {
+            let dst_start = (rep - 1) * total;
+            tail[dst_start..dst_start + total].copy_from_slice(src_row);
         }
     }
     Image::from_rgb8(buf)
@@ -1260,9 +1475,7 @@ fn build_branded_qr_svg(payload: &str, theme: ThemeMode) -> Result<String, Strin
     if trimmed.is_empty() {
         return Err("No Receive address or payment URI is active".to_string());
     }
-    let code = QrCode::with_error_correction_level(trimmed.as_bytes(), EcLevel::H)
-        .or_else(|_| QrCode::new(trimmed.as_bytes()))
-        .map_err(|err| format!("Failed to encode QR code: {err}"))?;
+    let code = encode_qr_code(trimmed)?;
 
     let n = code.width();
     let quiet_px = 64.0_f64;
@@ -1392,15 +1605,12 @@ fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Str
         return Err("Invalid RGBA8 pixel buffer dimensions for PNG export".to_string());
     }
 
-    let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
-    for row in rgba.chunks_exact(row_bytes) {
-        raw_scanlines.push(0u8); // Filter type 0 (None)
-        raw_scanlines.extend_from_slice(row);
-    }
-
     let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    zlib.write_all(&raw_scanlines)
-        .map_err(|err| format!("PNG zlib compression failed: {err}"))?;
+    for row in rgba.chunks_exact(row_bytes) {
+        zlib.write_all(&[0u8])
+            .and_then(|()| zlib.write_all(row))
+            .map_err(|err| format!("PNG zlib compression failed: {err}"))?;
+    }
     let idat = zlib
         .finish()
         .map_err(|err| format!("PNG zlib finalize failed: {err}"))?;
@@ -1475,7 +1685,8 @@ fn default_qr_export_dir(fallback_root: &Path) -> PathBuf {
 fn refresh_receive_qr_and_uri(ui: &MainWindow, receive_address: &str, state: &mut AppState) {
     let uri = build_receive_payment_uri(receive_address, &state.receive_request_amount);
     let theme = ThemeMode::from_ui_code(ui.global::<Theme>().get_theme_mode());
-    ui.set_receive_payment_uri(uri.clone().into());
+    ui.set_has_valid_request_amount(uri.contains("?amount="));
+    ui.set_receive_payment_uri(uri.as_str().into());
     let key = (uri.clone(), theme);
     if state.last_qr_key.as_ref() != Some(&key) {
         state.last_qr_key = Some(key);
@@ -1484,10 +1695,18 @@ fn refresh_receive_qr_and_uri(ui: &MainWindow, receive_address: &str, state: &mu
 }
 
 fn refresh_command_palette(ui: &MainWindow, state: &mut AppState, query: &str) {
-    let snap = state.last_snapshot.clone().or_else(|| state.snapshot());
+    if state.last_snapshot.is_none()
+        && let Some(snap) = state.snapshot()
+    {
+        state.last_snapshot = Some(snap);
+    }
     let current_theme = ThemeMode::from_ui_code(ui.global::<Theme>().get_theme_mode());
-    let entries =
-        build_command_palette_entries(query, snap.as_ref(), ui.get_rail_collapsed(), current_theme);
+    let entries = build_command_palette_entries(
+        query,
+        state.last_snapshot.as_ref(),
+        ui.get_rail_collapsed(),
+        current_theme,
+    );
     let mut items = Vec::with_capacity(entries.len());
     state.command_actions.clear();
     for (item, action) in entries {
@@ -1495,6 +1714,14 @@ fn refresh_command_palette(ui: &MainWindow, state: &mut AppState, query: &str) {
         state.command_actions.push(action);
     }
     ui.set_command_items(ModelRc::new(VecModel::from(items)));
+}
+
+fn sync_backend_display_label(mode: SyncBackendMode) -> &'static str {
+    match mode {
+        SyncBackendMode::Spv => "SPV sync",
+        SyncBackendMode::ManagedDcroxide => "Managed dcroxide",
+        SyncBackendMode::ExternalRpc => "External RPC",
+    }
 }
 
 /// Generates a scalable vector radial ring gauge rasterized by Slint's built-in
@@ -1545,6 +1772,76 @@ fn render_ring_gauge_image(percent: u8, theme: ThemeMode, stroke_units: f32) -> 
     Image::load_from_svg_data(svg.as_bytes()).unwrap_or_default()
 }
 
+fn clear_send_composer_inputs(w: &MainWindow) {
+    w.set_send_recipient_input(SharedString::new());
+    w.set_send_amount_input(SharedString::new());
+    w.set_send_op_return_input(SharedString::new());
+    w.set_send_op_return_mode(OpReturnInputMode::Text.to_ui_code());
+    let (status, is_err) = format_op_return_input_status("", OpReturnInputMode::Text);
+    w.set_send_op_return_status(status.into());
+    w.set_send_op_return_is_error(is_err);
+}
+
+fn clear_session_transient_state(s: &mut AppState, w: &MainWindow) {
+    s.pending_send = None;
+    s.pending_ticket_purchase = None;
+    s.tx_search_query.clear();
+    s.tx_active_filter = 0;
+    s.selected_txid.clear();
+    s.last_liquid_reserve_synced = None;
+    clear_send_composer_inputs(w);
+    w.set_show_send_confirm(false);
+    w.set_show_ticket_confirm(false);
+    w.set_buy_ticket_count("1".into());
+    w.set_send_source_account(-1);
+    w.set_tx_active_filter(0);
+    w.set_selected_tx_index(-1);
+    w.set_selected_txid(SharedString::new());
+    w.set_last_signature(SharedString::new());
+}
+
+struct WalletOpenUiOptions<'a> {
+    err_toast: &'a str,
+    ok_toast: &'a str,
+    refresh_list: bool,
+    auto_restore_vsp: bool,
+}
+
+fn finish_live_wallet_open(
+    ui_weak: &slint::Weak<MainWindow>,
+    s: &mut AppState,
+    session: PurseSession,
+    start_err: Option<String>,
+    opts: WalletOpenUiOptions<'_>,
+) {
+    s.backend = ActiveBackend::Live(Box::new(session));
+    s.pending_seed = None;
+    s.last_snapshot = None;
+    s.last_synced_wallet_key = None;
+    if opts.refresh_list {
+        s.refresh_wallet_list();
+    }
+    if let Some(w) = ui_weak.upgrade() {
+        clear_session_transient_state(s, &w);
+        sync_launcher(&w, s);
+        if let Some(snap) = s.snapshot() {
+            sync_ui(&w, &snap, s);
+        }
+        if opts.auto_restore_vsp {
+            maybe_auto_restore_vsp(ui_weak, &w, s);
+        }
+        w.set_has_active_wallet(true);
+        w.set_launcher_error(SharedString::new());
+        w.set_show_launcher(false);
+        let loaded_uri = apply_pending_payment_uri(&w, s);
+        if let Some(err) = start_err {
+            show_toast(&w, &format!("{} ({err})", opts.err_toast), true);
+        } else if !loaded_uri {
+            show_toast(&w, opts.ok_toast, false);
+        }
+    }
+}
+
 fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     // Open Interactive Demo
     {
@@ -1554,19 +1851,17 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             s.clear_staking_tasks();
             s.backend = ActiveBackend::Demo(Box::new(MockWalletEngine::new()));
-            s.pending_send = None;
-            s.pending_ticket_purchase = None;
-            s.tx_search_query.clear();
+            s.pending_seed = None;
+            s.last_snapshot = None;
+            s.last_synced_wallet_key = None;
             if let Some(w) = ui_weak.upgrade() {
-                w.set_show_send_confirm(false);
-                w.set_show_ticket_confirm(false);
-                w.set_buy_ticket_count("1".into());
+                clear_session_transient_state(&mut s, &w);
+                sync_seed_columns(&w, &s);
                 if let Some(snap) = s.snapshot() {
                     sync_ui(&w, &snap, &mut s);
                 }
                 w.set_has_active_wallet(true);
                 w.set_launcher_error(SharedString::new());
-                w.set_send_source_account(-1);
                 w.set_show_launcher(false);
                 if !apply_pending_payment_uri(&w, &mut s) {
                     show_toast(&w, "Interactive Demo loaded (mock data)", false);
@@ -1583,49 +1878,39 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             let entry = usize::try_from(idx)
                 .ok()
-                .and_then(|i| s.wallets.get(i).cloned())
-                .map(WalletRegistry::reload_entry);
+                .and_then(|i| s.wallets.get(i).cloned());
             let Some(entry) = entry else {
                 return;
             };
-            s.clear_staking_tasks();
-            s.backend = ActiveBackend::None;
-            s.pending_send = None;
-            s.pending_ticket_purchase = None;
-            s.tx_search_query.clear();
+            let target_key = entry.storage_key();
+            if s.is_matching_live_wallet(&target_key) {
+                if let Some(w) = ui_weak.upgrade() {
+                    w.set_launcher_error(SharedString::new());
+                    w.set_show_launcher(false);
+                }
+                return;
+            }
             let notify = Some(s.spv_notify_tx.clone());
             match PurseSession::open_existing(entry, false, notify) {
                 Ok(mut session) => {
+                    s.clear_staking_tasks();
+                    s.backend = ActiveBackend::None;
                     let start_err = activate_live_session(&mut session, &s.settings);
                     let name = session.entry().name.clone();
                     let storage_key = session.entry().storage_key();
-                    s.backend = ActiveBackend::Live(Box::new(session));
-                    s.pending_seed = None;
                     s.remember_active_wallet(storage_key);
-                    if let Some(w) = ui_weak.upgrade() {
-                        sync_launcher(&w, &s);
-                        if let Some(snap) = s.snapshot() {
-                            sync_ui(&w, &snap, &mut s);
-                        }
-                        maybe_auto_restore_vsp(&ui_weak, &w, &mut s);
-                        w.set_has_active_wallet(true);
-                        w.set_launcher_error(SharedString::new());
-                        w.set_send_source_account(-1);
-                        w.set_show_send_confirm(false);
-                        w.set_show_ticket_confirm(false);
-                        w.set_buy_ticket_count("1".into());
-                        w.set_show_launcher(false);
-                        let loaded_uri = apply_pending_payment_uri(&w, &mut s);
-                        if let Some(err) = start_err {
-                            show_toast(
-                                &w,
-                                &format!("Opened \"{name}\" (sync paused: {err})"),
-                                true,
-                            );
-                        } else if !loaded_uri {
-                            show_toast(&w, &format!("Opened \"{name}\" — sync started"), false);
-                        }
-                    }
+                    finish_live_wallet_open(
+                        &ui_weak,
+                        &mut s,
+                        session,
+                        start_err,
+                        WalletOpenUiOptions {
+                            err_toast: &format!("Opened \"{name}\" — sync paused"),
+                            ok_toast: &format!("Opened \"{name}\" — sync started"),
+                            refresh_list: false,
+                            auto_restore_vsp: true,
+                        },
+                    );
                 }
                 Err(err) => {
                     if let Some(w) = ui_weak.upgrade() {
@@ -1716,17 +2001,22 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             }
             let target_key = entry.storage_key();
-            let deleting_active = matches!(
-                &s.backend,
-                ActiveBackend::Live(live) if live.entry().storage_key() == target_key
-            );
-            if deleting_active
-                && (s.staking_op_wallet.as_deref() == Some(target_key.as_str())
-                    || s.politeia_vote_in_flight)
+            let deleting_active = s.is_matching_live_wallet(&target_key);
+            if s.active_worker_count(&target_key) > 0
+                || s.staking_op_wallet.as_deref() == Some(target_key.as_str())
+                || s.vsp_sync_wallet.as_deref() == Some(target_key.as_str())
+                || s.politeia_sync_wallet.as_deref() == Some(target_key.as_str())
+                || s.timestamp_refresh_wallet.as_deref() == Some(target_key.as_str())
+                || (deleting_active && s.politeia_vote_in_flight)
             {
+                if deleting_active
+                    && let Some(cancel) = s.staking_cancel.take()
+                {
+                    cancel.cancel();
+                }
                 show_toast(
                     &w,
-                    "Wait for the active staking or voting operation to finish before deleting this wallet",
+                    "Wait for background sync, staking, voting, or export workers on this wallet to finish before deleting",
                     true,
                 );
                 return;
@@ -1734,10 +2024,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             if deleting_active {
                 s.clear_staking_tasks();
                 s.backend = ActiveBackend::None;
-                s.pending_send = None;
-                s.pending_ticket_purchase = None;
                 s.last_snapshot = None;
-                s.tx_search_query.clear();
+                s.last_synced_wallet_key = None;
+                clear_session_transient_state(&mut s, &w);
             }
 
             let res = s.registry.delete_wallet(&entry);
@@ -1753,12 +2042,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         s.save_settings_or_toast(&w);
                     }
                     s.refresh_wallet_list();
+                    s.ensure_pending_seed();
                     sync_launcher(&w, &s);
                     if deleting_active {
                         w.set_has_active_wallet(false);
                         w.set_wallet_is_demo(false);
-                        w.set_show_send_confirm(false);
-                        w.set_show_ticket_confirm(false);
                         w.set_show_unlock_modal(false);
                         w.set_show_command_palette(false);
                         w.set_launcher_error(SharedString::new());
@@ -1776,10 +2064,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 }
                 Err(err) => {
                     s.refresh_wallet_list();
+                    s.ensure_pending_seed();
                     sync_launcher(&w, &s);
                     if deleting_active {
                         w.set_has_active_wallet(false);
                         w.set_wallet_is_demo(false);
+                        w.set_show_unlock_modal(false);
+                        w.set_show_command_palette(false);
                         w.set_show_launcher(true);
                     }
                     show_toast(&w, &err, true);
@@ -1788,7 +2079,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Copy Generated Recovery Seed + UTC Birthday in 3 Columns to OS Clipboard
+    // Copy Generated Recovery Seed + UTC Birthday in 3 Columns to OS Clipboard (45s auto-clear)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -1806,7 +2097,28 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             match copy_to_clipboard(&w, &mut s, formatted.as_str()) {
-                Ok(()) => show_toast(&w, "Recovery seed & birthday copied to clipboard", false),
+                Ok(()) => {
+                    let ui_clear = ui_weak.clone();
+                    let st_clear = Rc::downgrade(&st);
+                    let expected_seed = formatted;
+                    s.seed_clipboard_timer.start(
+                        slint::TimerMode::SingleShot,
+                        Duration::from_secs(45),
+                        move || {
+                            if let (Some(win), Some(st_ref)) =
+                                (ui_clear.upgrade(), st_clear.upgrade())
+                            {
+                                let mut s = st_ref.borrow_mut();
+                                clear_clipboard_if_matching(&win, &mut s, expected_seed.as_str());
+                            }
+                        },
+                    );
+                    show_toast(
+                        &w,
+                        "Recovery seed & birthday copied to clipboard (auto-clears in 45s)",
+                        false,
+                    );
+                }
                 Err(err) => show_toast(&w, &err, true),
             }
         });
@@ -1820,7 +2132,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             s.pending_seed = GeneratedSeed::generate_with_format(s.seed_format).ok();
             if let Some(w) = ui_weak.upgrade() {
-                sync_launcher(&w, &s);
+                sync_seed_columns(&w, &s);
             }
         });
     }
@@ -1838,7 +2150,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             }
             if let Some(w) = ui_weak.upgrade() {
                 w.set_launcher_error(SharedString::new());
-                sync_launcher(&w, &s);
+                sync_seed_columns(&w, &s);
             }
         });
     }
@@ -1902,8 +2214,6 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
 
                 let net = NetworkKind::from_ui_code(net_code);
                 let notify = Some(s.spv_notify_tx.clone());
-                s.clear_staking_tasks();
-                s.backend = ActiveBackend::None;
 
                 match PurseSession::create_new(
                     &s.registry,
@@ -1917,39 +2227,27 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     Ok(mut session) => {
                         drop(derived_seed);
                         drop(seed);
+                        s.clear_staking_tasks();
+                        s.backend = ActiveBackend::None;
                         let start_err = activate_live_session(&mut session, &s.settings);
                         let wallet_name = session.entry().name.clone();
                         let storage_key = session.entry().storage_key();
-                        s.backend = ActiveBackend::Live(Box::new(session));
-                        s.refresh_wallet_list();
                         s.remember_active_wallet(storage_key);
-                        if let Some(w) = ui_weak.upgrade() {
-                            sync_launcher(&w, &s);
-                            if let Some(snap) = s.snapshot() {
-                                sync_ui(&w, &snap, &mut s);
-                            }
-                            w.set_has_active_wallet(true);
-                            w.set_launcher_error(SharedString::new());
-                            w.set_send_source_account(-1);
-                w.set_show_launcher(false);
-                            let loaded_uri = apply_pending_payment_uri(&w, &mut s);
-                            if let Some(err) = start_err {
-                                show_toast(
-                                    &w,
-                                    &format!("Created \"{wallet_name}\" (sync paused: {err})"),
-                                    true,
-                                );
-                            } else if !loaded_uri {
-                                show_toast(
-                                    &w,
-                                    &format!(
-                                        "Created \"{wallet_name}\" on {} — sync active",
-                                        net.display_name()
-                                    ),
-                                    false,
-                                );
-                            }
-                        }
+                        finish_live_wallet_open(
+                            &ui_weak,
+                            &mut s,
+                            session,
+                            start_err,
+                            WalletOpenUiOptions {
+                                err_toast: &format!("Created \"{wallet_name}\" — sync paused"),
+                                ok_toast: &format!(
+                                    "Created \"{wallet_name}\" on {} — sync active",
+                                    net.display_name()
+                                ),
+                                refresh_list: true,
+                                auto_restore_vsp: false,
+                            },
+                        );
                     }
                     Err(err) => {
                         drop(derived_seed);
@@ -1999,8 +2297,6 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 let mut s = st.borrow_mut();
                 let net = NetworkKind::from_ui_code(net_code);
                 let notify = Some(s.spv_notify_tx.clone());
-                s.clear_staking_tasks();
-                s.backend = ActiveBackend::None;
 
                 match PurseSession::restore_from_seed_with_options(
                     &s.registry,
@@ -2014,37 +2310,26 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     notify,
                 ) {
                     Ok(mut session) => {
+                        s.clear_staking_tasks();
+                        s.backend = ActiveBackend::None;
                         let start_err = activate_live_session(&mut session, &s.settings);
                         let wallet_name = session.entry().name.clone();
                         let storage_key = session.entry().storage_key();
-                        s.backend = ActiveBackend::Live(Box::new(session));
-                        s.pending_seed = None;
-                        s.refresh_wallet_list();
                         s.remember_active_wallet(storage_key);
-                        if let Some(w) = ui_weak.upgrade() {
-                            sync_launcher(&w, &s);
-                            if let Some(snap) = s.snapshot() {
-                                sync_ui(&w, &snap, &mut s);
-                            }
-                            w.set_has_active_wallet(true);
-                            w.set_launcher_error(SharedString::new());
-                            w.set_send_source_account(-1);
-                            w.set_show_launcher(false);
-                            let loaded_uri = apply_pending_payment_uri(&w, &mut s);
-                            if let Some(err) = start_err {
-                                show_toast(
-                                    &w,
-                                    &format!("Restored \"{wallet_name}\" (sync paused: {err})"),
-                                    true,
-                                );
-                            } else if !loaded_uri {
-                                show_toast(
-                                    &w,
-                                    &format!("Restored \"{wallet_name}\" — discovering accounts"),
-                                    false,
-                                );
-                            }
-                        }
+                        finish_live_wallet_open(
+                            &ui_weak,
+                            &mut s,
+                            session,
+                            start_err,
+                            WalletOpenUiOptions {
+                                err_toast: &format!("Restored \"{wallet_name}\" — sync paused"),
+                                ok_toast: &format!(
+                                    "Restored \"{wallet_name}\" — discovering accounts"
+                                ),
+                                refresh_list: true,
+                                auto_restore_vsp: false,
+                            },
+                        );
                     }
                     Err(err) => {
                         if let Some(w) = ui_weak.upgrade() {
@@ -2064,8 +2349,6 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             let net = NetworkKind::from_ui_code(net_code);
             let notify = Some(s.spv_notify_tx.clone());
-            s.clear_staking_tasks();
-            s.backend = ActiveBackend::None;
 
             match PurseSession::create_watch_only(
                 &s.registry,
@@ -2076,37 +2359,26 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 notify,
             ) {
                 Ok(mut session) => {
+                    s.clear_staking_tasks();
+                    s.backend = ActiveBackend::None;
                     let start_err = activate_live_session(&mut session, &s.settings);
                     let wallet_name = session.entry().name.clone();
                     let storage_key = session.entry().storage_key();
-                    s.backend = ActiveBackend::Live(Box::new(session));
-                    s.refresh_wallet_list();
                     s.remember_active_wallet(storage_key);
-                    if let Some(w) = ui_weak.upgrade() {
-                        sync_launcher(&w, &s);
-                        if let Some(snap) = s.snapshot() {
-                            sync_ui(&w, &snap, &mut s);
-                        }
-                        w.set_has_active_wallet(true);
-                        w.set_launcher_error(SharedString::new());
-                        w.set_send_source_account(-1);
-                w.set_show_launcher(false);
-                        if let Some(err) = start_err {
-                            show_toast(
-                                &w,
-                                &format!(
-                                    "Created watch-only wallet \"{wallet_name}\" (sync paused: {err})"
-                                ),
-                                true,
-                            );
-                        } else {
-                            show_toast(
-                                &w,
-                                &format!("Created watch-only wallet \"{wallet_name}\""),
-                                false,
-                            );
-                        }
-                    }
+                    finish_live_wallet_open(
+                        &ui_weak,
+                        &mut s,
+                        session,
+                        start_err,
+                        WalletOpenUiOptions {
+                            err_toast: &format!(
+                                "Created watch-only wallet \"{wallet_name}\" — sync paused"
+                            ),
+                            ok_toast: &format!("Created watch-only wallet \"{wallet_name}\""),
+                            refresh_list: true,
+                            auto_restore_vsp: false,
+                        },
+                    );
                 }
                 Err(err) => {
                     if let Some(w) = ui_weak.upgrade() {
@@ -2117,32 +2389,38 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Scan connected Trezor & Ledger hardware wallets (Bridge + USB HID + Speculos)
+    // Scan connected Trezor & Ledger hardware wallets off-thread (Bridge + USB HID + Speculos)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_scan_hardware(move || {
             let mut s = st.borrow_mut();
-            s.hardware_devices = enumerate_devices();
-            if let Some(w) = ui_weak.upgrade() {
-                sync_hardware_list(&w, &s);
-                w.set_launcher_error(SharedString::new());
-                if s.hardware_devices.is_empty() {
-                    show_toast(
-                        &w,
-                        "No Trezor or Ledger found — connect USB (or open Decred app on Ledger)",
-                        false,
-                    );
-                } else {
-                    show_toast(
-                        &w,
-                        &format!(
-                            "Detected {} hardware device(s)",
-                            format_with_commas(s.hardware_devices.len() as u64)
-                        ),
-                        false,
-                    );
-                }
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            if s.hw_op_in_flight {
+                return;
+            }
+            s.hw_op_in_flight = true;
+            w.set_launcher_error(SharedString::new());
+            let events = Arc::clone(&s.politeia_events);
+            let ui_cb = ui_weak.clone();
+            if let Err(err) = thread::Builder::new()
+                .name("koban-hw-scan".to_string())
+                .spawn(move || {
+                    let devices = enumerate_devices();
+                    if let Ok(mut g) = events.lock() {
+                        g.push(PoliteiaBgEvent::HardwareScanFinished { devices });
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = ui_cb.upgrade() {
+                            win.invoke_drain_politeia_events();
+                        }
+                    });
+                })
+            {
+                s.hw_op_in_flight = false;
+                show_toast(&w, &format!("Failed to start USB scan worker: {err}"), true);
             }
         });
     }
@@ -2176,8 +2454,6 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             let net = NetworkKind::from_ui_code(net_code);
             let notify = Some(s.spv_notify_tx.clone());
-            s.clear_staking_tasks();
-            s.backend = ActiveBackend::None;
 
             match PurseSession::create_hardware_wallet(
                 &s.registry,
@@ -2188,43 +2464,29 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 notify,
             ) {
                 Ok(mut session) => {
+                    s.clear_staking_tasks();
+                    s.backend = ActiveBackend::None;
                     let start_err = activate_live_session(&mut session, &s.settings);
                     let wallet_name = session.entry().name.clone();
                     let storage_key = session.entry().storage_key();
                     let hw_model = info.model.clone();
-                    s.backend = ActiveBackend::Live(Box::new(session));
-                    s.pending_seed = None;
-                    s.refresh_wallet_list();
                     s.remember_active_wallet(storage_key);
-                    if let Some(w) = ui_weak.upgrade() {
-                        sync_launcher(&w, &s);
-                        if let Some(snap) = s.snapshot() {
-                            sync_ui(&w, &snap, &mut s);
-                        }
-                        w.set_has_active_wallet(true);
-                        w.set_launcher_error(SharedString::new());
-                        w.set_send_source_account(-1);
-                        w.set_show_send_confirm(false);
-                        w.set_show_ticket_confirm(false);
-                        w.set_buy_ticket_count("1".into());
-                        w.set_show_launcher(false);
-                        let loaded_uri = apply_pending_payment_uri(&w, &mut s);
-                        if let Some(err) = start_err {
-                            show_toast(
-                                &w,
-                                &format!(
-                                    "Paired {hw_model} as \"{wallet_name}\" (sync paused: {err})"
-                                ),
-                                true,
-                            );
-                        } else if !loaded_uri {
-                            show_toast(
-                                &w,
-                                &format!("Paired {hw_model} as \"{wallet_name}\" — sync started"),
-                                false,
-                            );
-                        }
-                    }
+                    finish_live_wallet_open(
+                        &ui_weak,
+                        &mut s,
+                        session,
+                        start_err,
+                        WalletOpenUiOptions {
+                            err_toast: &format!(
+                                "Paired {hw_model} as \"{wallet_name}\" — sync paused"
+                            ),
+                            ok_toast: &format!(
+                                "Paired {hw_model} as \"{wallet_name}\" — sync started"
+                            ),
+                            refresh_list: true,
+                            auto_restore_vsp: false,
+                        },
+                    );
                 }
                 Err(err) => {
                     if let Some(w) = ui_weak.upgrade() {
@@ -2235,25 +2497,83 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Verify Receive Address on connected Trezor / Ledger screen
+    // Verify Receive Address on connected Trezor / Ledger screen (off-thread)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_verify_receive_on_device(move || {
-            let s = st.borrow();
+            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &s.backend {
+            if s.hw_op_in_flight {
+                show_toast(
+                    &w,
+                    "A hardware wallet operation is already in progress",
+                    false,
+                );
+                return;
+            }
+            let (wallet_key, vendor, job) = match &s.backend {
                 ActiveBackend::Live(live) if live.is_hardware_wallet() => {
-                    connect_matching_hardware(live.hardware_vendor())
-                        .and_then(|dev| live.verify_receive_address_on_device(dev.as_ref()))
+                    match live.prepare_verify_receive_on_device() {
+                        Ok(job) => (
+                            live.entry().storage_key(),
+                            live.hardware_vendor().map(str::to_string),
+                            job,
+                        ),
+                        Err(err) => {
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    }
                 }
-                _ => Err("Active wallet is not paired with a hardware device".to_string()),
+                _ => {
+                    show_toast(
+                        &w,
+                        "Active wallet is not paired with a hardware device",
+                        true,
+                    );
+                    return;
+                }
             };
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => show_toast(&w, &err, true),
+            s.hw_op_in_flight = true;
+            s.inc_worker(&wallet_key);
+            let seq = s.session_epoch;
+            let events = Arc::clone(&s.politeia_events);
+            let ui_cb = ui_weak.clone();
+            let wk_spawn = wallet_key.clone();
+            show_toast(
+                &w,
+                "Check your hardware wallet screen to verify the receive address…",
+                false,
+            );
+            if let Err(err) = thread::Builder::new()
+                .name("koban-hw-verify".to_string())
+                .spawn(move || {
+                    let result = connect_matching_hardware(vendor.as_deref())
+                        .and_then(|dev| job.execute(dev.as_ref()));
+                    if let Ok(mut g) = events.lock() {
+                        g.push(PoliteiaBgEvent::HardwareVerifyFinished {
+                            wallet_key: wk_spawn,
+                            seq,
+                            result,
+                        });
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = ui_cb.upgrade() {
+                            win.invoke_drain_politeia_events();
+                        }
+                    });
+                })
+            {
+                s.hw_op_in_flight = false;
+                s.dec_worker(&wallet_key);
+                show_toast(
+                    &w,
+                    &format!("Failed to start hardware verify worker: {err}"),
+                    true,
+                );
             }
         });
     }
@@ -2274,8 +2594,20 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             if let Some(w) = ui_weak.upgrade() {
                 s.save_settings_or_toast(&w);
                 w.global::<Theme>().set_theme_mode(theme.ui_code());
-                if let Some(snap) = s.snapshot() {
-                    sync_ui(&w, &snap, &mut s);
+                if let Some(ref mut snap) = s.last_snapshot {
+                    snap.theme = theme;
+                }
+                let addr = w.get_receive_address().to_string();
+                refresh_receive_qr_and_uri(&w, &addr, &mut s);
+                let pct = s
+                    .last_snapshot
+                    .as_ref()
+                    .map_or(0u8, |sn| sn.balances.privacy_percent());
+                let gauge_key = (pct, theme);
+                if s.last_gauge_key != Some(gauge_key) {
+                    s.last_gauge_key = Some(gauge_key);
+                    w.set_privacy_gauge_image(render_ring_gauge_image(pct, theme, 11.5));
+                    w.set_mini_privacy_gauge_image(render_ring_gauge_image(pct, theme, 15.5));
                 }
             } else {
                 let _ = s.save_settings();
@@ -2294,10 +2626,18 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => live.toggle_hide_balances(),
                 ActiveBackend::None => {}
             }
-            if let Some(w) = ui_weak.upgrade()
-                && let Some(snap) = s.snapshot()
-            {
-                sync_ui(&w, &snap, &mut s);
+            let hidden = match &mut s.last_snapshot {
+                Some(snap) => {
+                    snap.hide_balances = !snap.hide_balances;
+                    snap.hide_balances
+                }
+                None => s.snapshot().is_some_and(|sn| sn.hide_balances),
+            };
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_hide_balances(hidden);
+                if let Some(preview) = s.pending_ticket_purchase.clone() {
+                    apply_ticket_preview_to_ui(&w, &preview, hidden);
+                }
             }
         });
     }
@@ -2324,7 +2664,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     show_toast(&w, msg, false);
                 }
                 ActiveBackend::Live(live) => {
-                    if live.snapshot().locked {
+                    if live.is_locked() {
                         w.set_show_unlock_modal(true);
                     } else {
                         let msg = live.lock();
@@ -2364,8 +2704,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         sync_ui(&w, &snap, &mut s);
                     }
                     // Restore saved/Auto-VSP off-thread (or sync unprocessed
-                    // tickets if the VSP was already connected while locked).
-                    if let ActiveBackend::Live(live) = &s.backend {
+                    // tickets if the VSP was already connected while locked),
+                    // gating on Tor readiness so fail-closed Tor never races.
+                    if let ActiveBackend::Live(live) = &s.backend
+                        && live.is_tor_ready()
+                    {
                         let wallet_key = live.entry().storage_key();
                         if live.requires_vsp() && !live.has_active_vsp() {
                             s.vsp_auto_restore_tried = None;
@@ -2377,12 +2720,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 None,
                             );
                         } else if let Some(ticket_sync) = live.prepare_vsp_ticket_sync() {
-                            spawn_vsp_ticket_sync(
-                                &ui_weak,
-                                wallet_key,
-                                ticket_sync,
-                                Arc::clone(&s.politeia_events),
-                            );
+                            spawn_vsp_ticket_sync(&ui_weak, &w, &mut s, wallet_key, ticket_sync);
                         }
                     }
                     show_toast(&w, msg, false);
@@ -2397,13 +2735,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_select_send_account(move |acct_idx| {
-            let mut s = st.borrow_mut();
+            let s = st.borrow();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
             w.set_send_source_account(acct_idx);
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
+            if let Some(ref snap) = s.last_snapshot {
+                sync_selected_send_account(&w, snap);
             }
         });
     }
@@ -2497,12 +2835,19 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             match preview_res {
                 Ok(p) => {
                     let amt_exact = p.amount.format_exact();
-                    w.set_confirm_send_recipient(p.recipient.clone().into());
+                    let total_atoms = Atoms(p.amount.0.saturating_add(p.estimated_fee.0));
+                    w.set_confirm_send_recipient(p.recipient.as_str().into());
                     w.set_confirm_send_amount(format!("{} DCR", p.amount.format_precise()).into());
                     w.set_confirm_send_fee(
                         format!("{} DCR", p.estimated_fee.format_precise()).into(),
                     );
-                    w.set_confirm_send_account(p.source_account_name.clone().into());
+                    w.set_confirm_send_total(
+                        format!("{} DCR", total_atoms.format_precise()).into(),
+                    );
+                    w.set_confirm_send_account(p.source_account_name.as_str().into());
+                    w.set_confirm_send_account_is_mixed(
+                        p.source_account_name.eq_ignore_ascii_case("mixed"),
+                    );
                     let (op_text_display, op_hex_display) =
                         match (&p.op_return_text, &p.op_return_hex) {
                             (Some(text), Some(hex)) => (
@@ -2524,7 +2869,21 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Confirm & Broadcast Send
+    // Cancel Send / Ticket Confirmation Modals -> clear pending Rust state
+    {
+        let st = Rc::clone(state);
+        ui.on_cancel_send_confirm(move || {
+            st.borrow_mut().pending_send = None;
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        ui.on_cancel_ticket_confirm(move || {
+            st.borrow_mut().pending_ticket_purchase = None;
+        });
+    }
+
+    // Confirm & Broadcast Send (off-thread for live software & hardware wallets)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -2538,57 +2897,187 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             let op_hex = preview.op_return_hex.as_deref().unwrap_or("");
             let src_acct = Some(preview.source_account);
-            let res = match &mut s.backend {
+            let s = &mut *s;
+            match &mut s.backend {
                 ActiveBackend::Demo(mock) => {
-                    mock.send_dcr_from_account(&preview.recipient, &amt_str, op_hex, src_acct)
+                    let res =
+                        mock.send_dcr_from_account(&preview.recipient, &amt_str, op_hex, src_acct);
+                    if res.is_ok()
+                        && let Some(snap) = s.snapshot()
+                    {
+                        sync_ui(&w, &snap, s);
+                    }
+                    match res {
+                        Ok(msg) => {
+                            clear_send_composer_inputs(&w);
+                            show_toast(&w, &msg, false);
+                        }
+                        Err(err) => show_toast(&w, &err, true),
+                    }
                 }
                 ActiveBackend::Live(live) if live.is_hardware_wallet() => {
-                    connect_matching_hardware(live.hardware_vendor()).and_then(|dev| {
-                        live.send_dcr_hardware_from_account(
-                            &preview.recipient,
-                            &amt_str,
-                            op_hex,
-                            src_acct,
-                            dev.as_ref(),
-                        )
-                    })
+                    if s.send_in_flight || s.hw_op_in_flight {
+                        show_toast(
+                            &w,
+                            "A transaction or hardware operation is already in progress",
+                            true,
+                        );
+                        return;
+                    }
+                    let wallet_key = live.entry().storage_key();
+                    let vendor = live.hardware_vendor().map(str::to_string);
+                    let prepared = match live.prepare_hardware_send_from_account(
+                        &preview.recipient,
+                        &amt_str,
+                        op_hex,
+                        src_acct,
+                        Some(preview.estimated_fee),
+                    ) {
+                        Ok(job) => job,
+                        Err(err) => {
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    };
+                    s.send_in_flight = true;
+                    s.hw_op_in_flight = true;
+                    s.inc_worker(&wallet_key);
+                    let seq = s.session_epoch;
+                    let events = Arc::clone(&s.politeia_events);
+                    let ui_cb = ui_weak.clone();
+                    let wk_spawn = wallet_key.clone();
+                    show_toast(
+                        &w,
+                        "Confirm and sign transaction on your hardware wallet…",
+                        false,
+                    );
+                    if let Err(err) = thread::Builder::new()
+                        .name("koban-hw-send".to_string())
+                        .spawn(move || {
+                            let result = connect_matching_hardware(vendor.as_deref())
+                                .and_then(|dev| prepared.execute(dev.as_ref()));
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::SendFinished {
+                                    wallet_key: wk_spawn,
+                                    seq,
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_cb.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        })
+                    {
+                        s.send_in_flight = false;
+                        s.hw_op_in_flight = false;
+                        s.dec_worker(&wallet_key);
+                        show_toast(
+                            &w,
+                            &format!("Failed to start hardware send worker: {err}"),
+                            true,
+                        );
+                    }
                 }
                 ActiveBackend::Live(live) => {
-                    live.send_dcr_from_account(&preview.recipient, &amt_str, op_hex, src_acct)
+                    if s.send_in_flight {
+                        show_toast(&w, "A transaction broadcast is already in progress", true);
+                        return;
+                    }
+                    let wallet_key = live.entry().storage_key();
+                    let prepared = match live.prepare_send_dcr_from_account(
+                        &preview.recipient,
+                        &amt_str,
+                        op_hex,
+                        src_acct,
+                        Some(preview.estimated_fee),
+                    ) {
+                        Ok(job) => job,
+                        Err(err) => {
+                            if err.contains("Unlock wallet") {
+                                w.set_show_unlock_modal(true);
+                            }
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    };
+                    s.send_in_flight = true;
+                    s.inc_worker(&wallet_key);
+                    let seq = s.session_epoch;
+                    let events = Arc::clone(&s.politeia_events);
+                    let ui_cb = ui_weak.clone();
+                    let wk_spawn = wallet_key.clone();
+                    show_toast(&w, "Signing and broadcasting transaction…", false);
+                    if let Err(err) = thread::Builder::new()
+                        .name("koban-send-tx".to_string())
+                        .spawn(move || {
+                            let result = prepared.execute();
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::SendFinished {
+                                    wallet_key: wk_spawn,
+                                    seq,
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_cb.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        })
+                    {
+                        s.send_in_flight = false;
+                        s.dec_worker(&wallet_key);
+                        show_toast(&w, &format!("Failed to start send worker: {err}"), true);
+                    }
                 }
-                ActiveBackend::None => return,
-            };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => {
-                    w.set_send_recipient_input(SharedString::new());
-                    w.set_send_amount_input(SharedString::new());
-                    w.set_send_op_return_input(SharedString::new());
-                    w.set_confirm_send_op_return(SharedString::new());
-                    w.set_confirm_send_op_return_text(SharedString::new());
-                    w.set_send_op_return_status("0 / 256 B".into());
-                    w.set_send_op_return_is_error(false);
-                    show_toast(&w, &msg, false);
-                }
-                Err(err) => show_toast(&w, &err, true),
+                ActiveBackend::None => {}
             }
         });
     }
 
-    // Live History Search
+    // Live History Search, Filter & Stable Selection
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_search_changed(move |query| {
             let mut s = st.borrow_mut();
             s.tx_search_query = query.to_string();
-            if let Some(w) = ui_weak.upgrade()
-                && let Some(snap) = s.last_snapshot.clone().or_else(|| s.snapshot())
-            {
-                sync_ui(&w, &snap, &mut s);
+            if let Some(w) = ui_weak.upgrade() {
+                if s.last_snapshot.is_none()
+                    && let Some(snap) = s.snapshot()
+                {
+                    s.last_snapshot = Some(snap);
+                }
+                if let Some(ref snap) = s.last_snapshot {
+                    sync_transactions_model(&w, snap, &s);
+                }
             }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_tx_filter_changed(move |filter_code| {
+            let mut s = st.borrow_mut();
+            s.tx_active_filter = filter_code;
+            if let Some(w) = ui_weak.upgrade() {
+                if s.last_snapshot.is_none()
+                    && let Some(snap) = s.snapshot()
+                {
+                    s.last_snapshot = Some(snap);
+                }
+                if let Some(ref snap) = s.last_snapshot {
+                    sync_transactions_model(&w, snap, &s);
+                }
+            }
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        ui.on_tx_selected(move |txid| {
+            st.borrow_mut().selected_txid = txid.to_string();
         });
     }
 
@@ -2606,8 +3095,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => live.abandon_transaction(txid.as_str()),
                 ActiveBackend::None => return,
             };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
+            if res.is_ok() {
+                s.selected_txid.clear();
+                w.set_selected_txid(SharedString::new());
+                w.set_selected_tx_index(-1);
+                if let Some(snap) = s.snapshot() {
+                    sync_ui(&w, &snap, &mut s);
+                }
             }
             match res {
                 Ok(msg) => show_toast(&w, &msg, false),
@@ -2630,14 +3124,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => live.next_receive_address(),
                 ActiveBackend::None => return,
             };
-            let displayed = if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-                Some(snap.receive_address)
-            } else {
-                None
-            };
             match res {
                 Ok(addr) => {
+                    let displayed = if let Some(snap) = s.snapshot() {
+                        sync_ui(&w, &snap, &mut s);
+                        Some(snap.receive_address)
+                    } else {
+                        None
+                    };
                     let shown = displayed.as_deref().unwrap_or(addr.as_str());
                     show_toast(&w, &format!("Derived fresh address {shown}"), false);
                 }
@@ -2653,11 +3147,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             let mut s = st.borrow_mut();
-            if let Some(snap) = s.snapshot() {
-                match copy_to_clipboard(&w, &mut s, &snap.receive_address) {
-                    Ok(()) => show_toast(&w, "Receive address copied to clipboard", false),
-                    Err(err) => show_toast(&w, &err, true),
-                }
+            let addr = match &s.backend {
+                ActiveBackend::Live(live) => live.current_receive_address(),
+                ActiveBackend::Demo(mock) => mock.snapshot().receive_address.clone(),
+                ActiveBackend::None => return,
+            };
+            match copy_to_clipboard(&w, &mut s, &addr) {
+                Ok(()) => show_toast(&w, "Receive address copied to clipboard", false),
+                Err(err) => show_toast(&w, &err, true),
             }
         });
     }
@@ -2681,10 +3178,21 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let Some(snap) = st.borrow().snapshot() else {
-                return;
+            let (strict_privacy, explorer, network_name) = {
+                let s = st.borrow();
+                match &s.backend {
+                    ActiveBackend::Live(live) => {
+                        let (sp, exp, net) = live.explorer_config();
+                        (sp, exp, net.to_string())
+                    }
+                    ActiveBackend::Demo(mock) => {
+                        let n = &mock.snapshot().network;
+                        (n.strict_privacy, n.block_explorer, n.network_name.clone())
+                    }
+                    ActiveBackend::None => return,
+                }
             };
-            if snap.network.strict_privacy {
+            if strict_privacy {
                 show_toast(
                     &w,
                     "External explorer links are disabled in Strict Privacy Mode",
@@ -2692,18 +3200,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 );
                 return;
             }
-            match snap
-                .network
-                .block_explorer
-                .tx_url(&snap.network.network_name, txid.as_str())
-            {
+            match explorer.tx_url(&network_name, txid.as_str()) {
                 Some(url) => match webbrowser::open(&url) {
                     Ok(()) => show_toast(
                         &w,
-                        &format!(
-                            "Opened transaction on {}",
-                            snap.network.block_explorer.label()
-                        ),
+                        &format!("Opened transaction on {}", explorer.label()),
                         false,
                     ),
                     Err(err) => show_toast(&w, &format!("Could not open browser: {err}"), true),
@@ -2717,35 +3218,84 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Real Decrediton-compatible CSV Export
+    // Real Decrediton-compatible CSV Export (off-thread)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_export_csv(move || {
-            let s = st.borrow();
+            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &s.backend {
-                ActiveBackend::Live(live) => live.export_history_csv(),
+            let events = Arc::clone(&s.politeia_events);
+            let ui_cb = ui_weak.clone();
+            match &s.backend {
+                ActiveBackend::Live(live) => {
+                    let wallet_key = live.entry().storage_key();
+                    let job = live.prepare_export_history_csv();
+                    s.inc_worker(&wallet_key);
+                    let wk_spawn = wallet_key.clone();
+                    if let Err(err) = thread::Builder::new()
+                        .name("koban-export-csv".to_string())
+                        .spawn(move || {
+                            let result = job.execute();
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::ExportFinished {
+                                    wallet_key: Some(wk_spawn),
+                                    label: "CSV",
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_cb.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        })
+                    {
+                        s.dec_worker(&wallet_key);
+                        show_toast(
+                            &w,
+                            &format!("Failed to start CSV export worker: {err}"),
+                            true,
+                        );
+                    }
+                }
                 ActiveBackend::Demo(mock) => {
                     let dir = s.registry.root_dir().join("exports");
-                    let _ = fs::create_dir_all(&dir);
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let path = dir.join(format!("koban-demo-history-{ts}.csv"));
-                    let csv = format_transactions_csv(&mock.snapshot().transactions);
-                    fs::write(&path, csv)
-                        .map(|()| path)
-                        .map_err(|err| format!("CSV export failed: {err}"))
+                    let txs = mock.snapshot().transactions.clone();
+                    if let Err(err) = thread::Builder::new()
+                        .name("koban-export-csv".to_string())
+                        .spawn(move || {
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let path = dir.join(format!("koban-demo-history-{ts}.csv"));
+                            let csv = format_transactions_csv(&txs);
+                            let result = write_private_file(&path, csv.as_bytes()).map(|()| path);
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::ExportFinished {
+                                    wallet_key: None,
+                                    label: "CSV",
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_cb.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        })
+                    {
+                        show_toast(
+                            &w,
+                            &format!("Failed to start CSV export worker: {err}"),
+                            true,
+                        );
+                    }
                 }
-                ActiveBackend::None => return,
-            };
-            match res {
-                Ok(path) => show_toast(&w, &format!("Exported CSV to {}", path.display()), false),
-                Err(err) => show_toast(&w, &err, true),
+                ActiveBackend::None => {}
             }
         });
     }
@@ -2786,14 +3336,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => live.toggle_auto_staking(),
                 ActiveBackend::None => return,
             };
-            if let Some(snap) = s.snapshot() {
+            if res.is_ok()
+                && let Some(snap) = s.snapshot()
+            {
                 sync_ui(&w, &snap, &mut s);
             }
             match res {
-                Ok(msg) => {
-                    s.refresh_wallet_list();
-                    show_toast(&w, &msg, false);
-                }
+                Ok(msg) => show_toast(&w, &msg, false),
                 Err(err) => {
                     if err.contains("Unlock wallet") {
                         w.set_show_unlock_modal(true);
@@ -2816,14 +3365,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => live.set_liquid_reserve(val.as_str()),
                 ActiveBackend::None => return,
             };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
+            if res.is_ok() {
+                s.last_liquid_reserve_synced = None;
+                if let Some(snap) = s.snapshot() {
+                    sync_ui(&w, &snap, &mut s);
+                }
             }
             match res {
-                Ok(msg) => {
-                    s.refresh_wallet_list();
-                    show_toast(&w, &msg, false);
-                }
+                Ok(msg) => show_toast(&w, &msg, false),
                 Err(err) => show_toast(&w, &err, true),
             }
         });
@@ -2872,7 +3421,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     let count_str = preview.count.to_string();
                     w.set_buy_ticket_count(count_str.clone().into());
                     w.set_confirm_ticket_count_input(count_str.into());
-                    apply_ticket_preview_to_ui(&w, &preview);
+                    apply_ticket_preview_to_ui(&w, &preview, w.get_hide_balances());
                     s.pending_ticket_purchase = Some(preview);
                     w.set_show_ticket_confirm(true);
                 }
@@ -2956,7 +3505,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             match &mut s.backend {
                 ActiveBackend::Demo(mock) => {
                     let res = mock.buy_tickets_now(preview.count);
-                    if let Some(snap) = s.snapshot() {
+                    if res.is_ok()
+                        && let Some(snap) = s.snapshot()
+                    {
                         sync_ui(&w, &snap, &mut s);
                     }
                     match res {
@@ -2978,6 +3529,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         show_toast(&w, "A staking operation is already in progress", true);
                         return;
                     }
+                    if let Err(err) = live.check_ticket_preview_binding(&preview) {
+                        show_toast(&w, &err, true);
+                        return;
+                    }
                     let wallet_key = live.entry().storage_key();
                     match live.prepare_buy_tickets(preview.count) {
                         Ok((prepared, cancel)) => {
@@ -2989,9 +3544,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             } else {
                                 format!("Purchasing {} staking ticket(s)...", preview.count)
                             };
+                            s.staking_op_seq = s.staking_op_seq.wrapping_add(1);
+                            let seq = s.staking_op_seq;
                             s.staking_op_wallet = Some(wallet_key.clone());
                             s.staking_cancel = Some(cancel);
                             s.staking_status_text = initial_status.clone();
+                            s.inc_worker(&wallet_key);
                             sync_staking_status(&w, &s);
                             show_toast(&w, &initial_status, false);
 
@@ -3008,6 +3566,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                         if let Ok(mut g) = events_stage.lock() {
                                             g.push(PoliteiaBgEvent::StakingStatus {
                                                 wallet_key: wk_stage.clone(),
+                                                seq,
                                                 status: stage.to_string(),
                                             });
                                         }
@@ -3021,6 +3580,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     if let Ok(mut g) = events.lock() {
                                         g.push(PoliteiaBgEvent::TicketPurchaseFinished {
                                             wallet_key: wk_spawn,
+                                            seq,
                                             result,
                                         });
                                     }
@@ -3034,6 +3594,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 s.staking_op_wallet = None;
                                 s.staking_cancel = None;
                                 s.staking_status_text.clear();
+                                s.dec_worker(&wallet_key);
                                 sync_staking_status(&w, &s);
                                 show_toast(
                                     &w,
@@ -3082,7 +3643,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             match &mut s.backend {
                 ActiveBackend::Demo(mock) => {
                     let res = mock.retry_ticket_fee(full_hash.as_str());
-                    if let Some(snap) = s.snapshot() {
+                    if res.is_ok()
+                        && let Some(snap) = s.snapshot()
+                    {
                         sync_ui(&w, &snap, &mut s);
                     }
                     match res {
@@ -3100,9 +3663,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         Ok((prepared, cancel)) => {
                             let initial_status =
                                 "Registering ticket & submitting VSP fee...".to_string();
+                            s.staking_op_seq = s.staking_op_seq.wrapping_add(1);
+                            let seq = s.staking_op_seq;
                             s.staking_op_wallet = Some(wallet_key.clone());
                             s.staking_cancel = Some(cancel);
                             s.staking_status_text = initial_status.clone();
+                            s.inc_worker(&wallet_key);
                             sync_staking_status(&w, &s);
                             show_toast(&w, &initial_status, false);
 
@@ -3119,6 +3685,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                         if let Ok(mut g) = events_stage.lock() {
                                             g.push(PoliteiaBgEvent::StakingStatus {
                                                 wallet_key: wk_stage.clone(),
+                                                seq,
                                                 status: stage.to_string(),
                                             });
                                         }
@@ -3132,6 +3699,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     if let Ok(mut g) = events.lock() {
                                         g.push(PoliteiaBgEvent::TicketFeeRetryFinished {
                                             wallet_key: wk_spawn,
+                                            seq,
                                             result,
                                         });
                                     }
@@ -3145,6 +3713,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 s.staking_op_wallet = None;
                                 s.staking_cancel = None;
                                 s.staking_status_text.clear();
+                                s.dec_worker(&wallet_key);
                                 sync_staking_status(&w, &s);
                                 show_toast(
                                     &w,
@@ -3202,8 +3771,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             match &mut s.backend {
                 ActiveBackend::Demo(mock) => {
                     let res = mock.select_vsp(index);
-                    if let Some(snap) = s.snapshot() {
-                        sync_ui(&w, &snap, &mut s);
+                    if res.is_ok() {
+                        s.pending_ticket_purchase = None;
+                        w.set_show_ticket_confirm(false);
+                        if let Some(snap) = s.snapshot() {
+                            sync_ui(&w, &snap, &mut s);
+                        }
                     }
                     match res {
                         Ok(msg) => show_toast(&w, &msg, false),
@@ -3214,16 +3787,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     let wallet_key = live.entry().storage_key();
                     match live.select_vsp_local(index) {
                         Ok((msg, ticket_sync)) => {
+                            s.pending_ticket_purchase = None;
+                            w.set_show_ticket_confirm(false);
                             if let Some(snap) = s.snapshot() {
                                 sync_ui(&w, &snap, &mut s);
                             }
                             if let Some(job) = ticket_sync {
-                                spawn_vsp_ticket_sync(
-                                    &ui_weak,
-                                    wallet_key,
-                                    job,
-                                    Arc::clone(&s.politeia_events),
-                                );
+                                spawn_vsp_ticket_sync(&ui_weak, &w, &mut s, wallet_key, job);
                             }
                             show_toast(&w, &msg, false);
                         }
@@ -3245,6 +3815,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             match &mut s.backend {
                 ActiveBackend::Demo(mock) => {
                     let msg = mock.enable_auto_vsp();
+                    s.pending_ticket_purchase = None;
+                    w.set_show_ticket_confirm(false);
                     if let Some(snap) = s.snapshot() {
                         sync_ui(&w, &snap, &mut s);
                     }
@@ -3254,20 +3826,19 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     let wallet_key = live.entry().storage_key();
                     match live.enable_auto_vsp_local() {
                         Ok(Some((msg, ticket_sync))) => {
+                            s.pending_ticket_purchase = None;
+                            w.set_show_ticket_confirm(false);
                             if let Some(snap) = s.snapshot() {
                                 sync_ui(&w, &snap, &mut s);
                             }
                             if let Some(job) = ticket_sync {
-                                spawn_vsp_ticket_sync(
-                                    &ui_weak,
-                                    wallet_key,
-                                    job,
-                                    Arc::clone(&s.politeia_events),
-                                );
+                                spawn_vsp_ticket_sync(&ui_weak, &w, &mut s, wallet_key, job);
                             }
                             show_toast(&w, &msg, false);
                         }
                         Ok(None) => {
+                            s.pending_ticket_purchase = None;
+                            w.set_show_ticket_confirm(false);
                             if let Some(snap) = s.snapshot() {
                                 sync_ui(&w, &snap, &mut s);
                             }
@@ -3294,10 +3865,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            s.pending_ticket_purchase = None;
+            w.set_show_ticket_confirm(false);
             match &mut s.backend {
                 ActiveBackend::Demo(mock) => {
                     let res = mock.set_custom_vsp(url.as_str());
-                    if let Some(snap) = s.snapshot() {
+                    if res.is_ok()
+                        && let Some(snap) = s.snapshot()
+                    {
                         sync_ui(&w, &snap, &mut s);
                     }
                     match res {
@@ -3333,14 +3908,15 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => live.toggle_auto_mix(),
                 ActiveBackend::None => return,
             };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
+            if res.is_ok() {
+                s.pending_ticket_purchase = None;
+                w.set_show_ticket_confirm(false);
+                if let Some(snap) = s.snapshot() {
+                    sync_ui(&w, &snap, &mut s);
+                }
             }
             match res {
-                Ok(msg) => {
-                    s.refresh_wallet_list();
-                    show_toast(&w, &msg, false);
-                }
+                Ok(msg) => show_toast(&w, &msg, false),
                 Err(err) => {
                     if err.contains("Unlock wallet") {
                         w.set_show_unlock_modal(true);
@@ -3363,14 +3939,15 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => live.toggle_mix_pause(),
                 ActiveBackend::None => return,
             };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
+            if res.is_ok() {
+                s.pending_ticket_purchase = None;
+                w.set_show_ticket_confirm(false);
+                if let Some(snap) = s.snapshot() {
+                    sync_ui(&w, &snap, &mut s);
+                }
             }
             match res {
-                Ok(msg) => {
-                    s.refresh_wallet_list();
-                    show_toast(&w, msg, false);
-                }
+                Ok(msg) => show_toast(&w, msg, false),
                 Err(err) => {
                     if err.contains("Unlock wallet") {
                         w.set_show_unlock_modal(true);
@@ -3381,7 +3958,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Governance callbacks (async Politeia sync + signed castballot, Consensus Agendas, Treasury Spends)
+    // Background worker event drain (Politeia, VSP, Staking, dcrtime, Send, Backup, Hardware, Export)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -3395,17 +3972,21 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 .lock()
                 .map(|mut g| std::mem::take(&mut *g))
                 .unwrap_or_default();
+            let strict_now = s.settings.strict_privacy;
+            let mut needs_sync_ui = false;
+            let mut needs_staking_status_sync = false;
             for ev in pending {
                 match ev {
                     PoliteiaBgEvent::SyncFinished { wallet_key, result } => {
+                        s.dec_worker(&wallet_key);
                         if s.politeia_sync_wallet.as_deref() == Some(wallet_key.as_str()) {
                             s.politeia_sync_wallet = None;
                         }
-                        let matching_live = matches!(
-                            &s.backend,
-                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
-                        );
-                        if matching_live {
+                        if strict_now {
+                            w.set_politeia_syncing(false);
+                            continue;
+                        }
+                        if s.is_matching_live_wallet(&wallet_key) {
                             match result {
                                 Ok(fetched) => {
                                     let msg = match &mut s.backend {
@@ -3414,33 +3995,23 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                         }
                                         _ => continue,
                                     };
-                                    if let Some(snap) = s.snapshot() {
-                                        sync_ui(&w, &snap, &mut s);
-                                    }
+                                    needs_sync_ui = true;
                                     show_toast(&w, &msg, false);
                                 }
                                 Err(err) => {
-                                    if let Some(snap) = s.snapshot() {
-                                        sync_ui(&w, &snap, &mut s);
-                                    } else {
-                                        w.set_politeia_syncing(false);
-                                    }
+                                    w.set_politeia_syncing(false);
+                                    needs_sync_ui = true;
                                     show_toast(&w, &err, true);
                                 }
                             }
-                        } else if let Some(snap) = s.snapshot() {
-                            sync_ui(&w, &snap, &mut s);
                         } else {
                             w.set_politeia_syncing(false);
                         }
                     }
                     PoliteiaBgEvent::VoteFinished { wallet_key, result } => {
+                        s.dec_worker(&wallet_key);
                         s.politeia_vote_in_flight = false;
-                        let matching_live = matches!(
-                            &s.backend,
-                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
-                        );
-                        if !matching_live {
+                        if !s.is_matching_live_wallet(&wallet_key) {
                             continue;
                         }
                         match result {
@@ -3448,9 +4019,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 if let ActiveBackend::Live(sess) = &mut s.backend {
                                     sess.apply_politeia_vote(&completed);
                                 }
-                                if let Some(snap) = s.snapshot() {
-                                    sync_ui(&w, &snap, &mut s);
-                                }
+                                needs_sync_ui = true;
                                 show_toast(&w, &completed.message, false);
                             }
                             Err(err) => {
@@ -3462,12 +4031,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         }
                     }
                     PoliteiaBgEvent::RateFinished { wallet_key, result } => {
+                        s.dec_worker(&wallet_key);
                         s.rate_refresh_in_flight = false;
-                        let matching_live = matches!(
-                            &s.backend,
-                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
-                        );
-                        if !matching_live {
+                        if strict_now || !s.is_matching_live_wallet(&wallet_key) {
                             continue;
                         }
                         match result {
@@ -3476,9 +4042,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     ActiveBackend::Live(sess) => sess.apply_exchange_rate(cents),
                                     _ => continue,
                                 };
-                                if let Some(snap) = s.snapshot() {
-                                    sync_ui(&w, &snap, &mut s);
-                                }
+                                needs_sync_ui = true;
                                 show_toast(&w, &msg, false);
                             }
                             Err(err) => show_toast(&w, &err, true),
@@ -3489,21 +4053,26 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         size_str,
                         result,
                     } => {
-                        if seq != s.timestamp_preview_seq {
+                        if seq != s.timestamp_preview_seq.load(Ordering::Acquire) {
                             continue;
                         }
-                        if let Ok(t) = result {
-                            w.set_timestamp_preview_label(t.label.into());
-                            w.set_timestamp_preview_size(size_str.into());
-                            w.set_timestamp_preview_digest(t.digest.into());
+                        match result {
+                            Ok(t) => {
+                                w.set_timestamp_preview_label(t.label.into());
+                                w.set_timestamp_preview_size(size_str.into());
+                                w.set_timestamp_preview_digest(t.digest.into());
+                            }
+                            Err(_) => {
+                                w.set_timestamp_preview_size(
+                                    format!("{size_str} · hashed on submit").into(),
+                                );
+                                w.set_timestamp_preview_digest(SharedString::default());
+                            }
                         }
                     }
                     PoliteiaBgEvent::TimestampSubmitFinished { wallet_key, result } => {
-                        let matching_live = matches!(
-                            &s.backend,
-                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
-                        );
-                        if !matching_live {
+                        s.dec_worker(&wallet_key);
+                        if strict_now || !s.is_matching_live_wallet(&wallet_key) {
                             continue;
                         }
                         match result {
@@ -3518,34 +4087,33 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     s.last_timestamp_auto_refresh =
                                         Some((wallet_key.clone(), Instant::now()));
                                 }
-                                if let Some(snap) = s.snapshot() {
-                                    sync_ui(&w, &snap, &mut s);
-                                }
+                                needs_sync_ui = true;
                                 present_timestamp_submit_result(&w, &rec);
                             }
                             Err(err) => show_toast(&w, &err, true),
                         }
                     }
-                    PoliteiaBgEvent::TimestampVerifyFinished { wallet_key, result } => {
-                        if let Some(ref expected) = wallet_key {
-                            let matching_live = matches!(
-                                &s.backend,
-                                ActiveBackend::Live(sess) if sess.entry().storage_key() == *expected
-                            );
-                            if !matching_live {
-                                continue;
-                            }
+                    PoliteiaBgEvent::TimestampVerifyFinished {
+                        wallet_key,
+                        offline_proof,
+                        result,
+                    } => {
+                        s.dec_worker(&wallet_key);
+                        if !offline_proof
+                            && (strict_now || !s.is_matching_live_wallet(&wallet_key))
+                        {
+                            continue;
                         }
                         match result {
                             Ok(rec) => {
-                                if wallet_key.is_some()
+                                if !offline_proof
                                     && let ActiveBackend::Live(sess) = &mut s.backend
                                     && let Err(err) = sess.apply_verified_timestamp(&rec)
                                 {
                                     show_toast(&w, &err, true);
                                 }
-                                if let Some(snap) = s.snapshot() {
-                                    sync_ui(&w, &snap, &mut s);
+                                if !offline_proof {
+                                    needs_sync_ui = true;
                                 }
                                 present_timestamp_verify_result(&w, &rec);
                             }
@@ -3554,18 +4122,21 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     }
                     PoliteiaBgEvent::TimestampRefreshFinished {
                         wallet_key,
+                        seq,
                         server_host,
                         silent,
                         result,
                     } => {
-                        if s.timestamp_refresh_wallet.as_deref() == Some(wallet_key.as_str()) {
+                        s.dec_worker(&wallet_key);
+                        if seq == s.timestamp_refresh_seq
+                            && s.timestamp_refresh_wallet.as_deref() == Some(wallet_key.as_str())
+                        {
                             s.timestamp_refresh_wallet = None;
                         }
-                        let matching_live = matches!(
-                            &s.backend,
-                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
-                        );
-                        if !matching_live {
+                        if strict_now
+                            || seq != s.timestamp_refresh_seq
+                            || !s.is_matching_live_wallet(&wallet_key)
+                        {
                             continue;
                         }
                         s.last_timestamp_auto_refresh = Some((wallet_key, Instant::now()));
@@ -3578,10 +4149,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 };
                                 match res {
                                     Ok(summary) => {
-                                        if summary.changed
-                                            && let Some(snap) = s.snapshot()
-                                        {
-                                            sync_ui(&w, &snap, &mut s);
+                                        if summary.changed {
+                                            needs_sync_ui = true;
                                         }
                                         if silent {
                                             match summary.newly_anchored_labels.as_slice() {
@@ -3627,33 +4196,33 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             }
                         }
                     }
-                    PoliteiaBgEvent::StakingStatus { wallet_key, status } => {
-                        let matching_live = matches!(
-                            &s.backend,
-                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
-                        );
-                        if matching_live {
+                    PoliteiaBgEvent::StakingStatus {
+                        wallet_key,
+                        seq,
+                        status,
+                    } => {
+                        if seq == s.staking_op_seq && s.is_matching_live_wallet(&wallet_key) {
                             s.staking_status_text = status;
-                            sync_staking_status(&w, &s);
+                            needs_staking_status_sync = true;
                         }
                     }
                     PoliteiaBgEvent::VspSyncFinished {
                         wallet_key,
+                        seq,
                         purpose,
                         result,
                     } => {
-                        if s.vsp_sync_wallet.as_deref() == Some(wallet_key.as_str()) {
+                        s.dec_worker(&wallet_key);
+                        if seq == s.vsp_sync_seq
+                            && s.vsp_sync_wallet.as_deref() == Some(wallet_key.as_str())
+                        {
                             s.vsp_sync_wallet = None;
                             if s.staking_op_wallet.is_none() {
                                 s.staking_status_text.clear();
                             }
                         }
-                        let matching_live = matches!(
-                            &s.backend,
-                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
-                        );
-                        if !matching_live {
-                            sync_staking_status(&w, &s);
+                        if seq != s.vsp_sync_seq || !s.is_matching_live_wallet(&wallet_key) {
+                            needs_staking_status_sync = true;
                             continue;
                         }
                         match result {
@@ -3667,9 +4236,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                         if let Some(job) = ticket_sync {
                                             spawn_vsp_ticket_sync(
                                                 &ui_weak,
+                                                &w,
+                                                &mut s,
                                                 wallet_key.clone(),
                                                 job,
-                                                Arc::clone(&s.politeia_events),
                                             );
                                         }
                                         let final_res =
@@ -3683,9 +4253,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                             } else {
                                                 Ok(vsp_msg)
                                             };
-                                        if let Some(snap) = s.snapshot() {
-                                            sync_ui(&w, &snap, &mut s);
-                                        }
+                                        needs_sync_ui = true;
                                         match final_res {
                                             Ok(msg) => {
                                                 if purpose != VspSyncPurpose::AutoRestore {
@@ -3707,17 +4275,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                         }
                                     }
                                     Err(err) => {
-                                        if let Some(snap) = s.snapshot() {
-                                            sync_ui(&w, &snap, &mut s);
-                                        }
+                                        needs_sync_ui = true;
                                         show_toast(&w, &err, true);
                                     }
                                 }
                             }
                             Err(err) => {
-                                if let Some(snap) = s.snapshot() {
-                                    sync_ui(&w, &snap, &mut s);
-                                }
+                                needs_sync_ui = true;
                                 let auto_waiting = matches!(
                                     &s.backend,
                                     ActiveBackend::Live(sess)
@@ -3746,31 +4310,28 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         wallet_key,
                         synced_count,
                     } => {
-                        let matching_live = matches!(
-                            &s.backend,
-                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
-                        );
-                        if matching_live
-                            && synced_count > 0
-                            && let Some(snap) = s.snapshot()
-                        {
-                            sync_ui(&w, &snap, &mut s);
+                        s.dec_worker(&wallet_key);
+                        if s.is_matching_live_wallet(&wallet_key) && synced_count > 0 {
+                            needs_sync_ui = true;
                         }
                     }
-                    PoliteiaBgEvent::TicketPurchaseFinished { wallet_key, result } => {
-                        if s.staking_op_wallet.as_deref() == Some(wallet_key.as_str()) {
+                    PoliteiaBgEvent::TicketPurchaseFinished {
+                        wallet_key,
+                        seq,
+                        result,
+                    } => {
+                        s.dec_worker(&wallet_key);
+                        if seq == s.staking_op_seq
+                            && s.staking_op_wallet.as_deref() == Some(wallet_key.as_str())
+                        {
                             s.staking_op_wallet = None;
                             s.staking_cancel = None;
                             if s.vsp_sync_wallet.is_none() {
                                 s.staking_status_text.clear();
                             }
                         }
-                        let matching_live = matches!(
-                            &s.backend,
-                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
-                        );
-                        if !matching_live {
-                            sync_staking_status(&w, &s);
+                        if seq != s.staking_op_seq || !s.is_matching_live_wallet(&wallet_key) {
+                            needs_staking_status_sync = true;
                             continue;
                         }
                         match result {
@@ -3781,17 +4342,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     }
                                     _ => continue,
                                 };
-                                if let Some(snap) = s.snapshot() {
-                                    sync_ui(&w, &snap, &mut s);
-                                }
+                                needs_sync_ui = true;
                                 w.set_buy_ticket_count("1".into());
                                 w.set_confirm_ticket_count_input("1".into());
                                 show_toast(&w, &msg, false);
                             }
                             Err(err) => {
-                                if let Some(snap) = s.snapshot() {
-                                    sync_ui(&w, &snap, &mut s);
-                                }
+                                needs_sync_ui = true;
                                 if err.contains("Unlock wallet") {
                                     w.set_show_unlock_modal(true);
                                 }
@@ -3799,20 +4356,23 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             }
                         }
                     }
-                    PoliteiaBgEvent::TicketFeeRetryFinished { wallet_key, result } => {
-                        if s.staking_op_wallet.as_deref() == Some(wallet_key.as_str()) {
+                    PoliteiaBgEvent::TicketFeeRetryFinished {
+                        wallet_key,
+                        seq,
+                        result,
+                    } => {
+                        s.dec_worker(&wallet_key);
+                        if seq == s.staking_op_seq
+                            && s.staking_op_wallet.as_deref() == Some(wallet_key.as_str())
+                        {
                             s.staking_op_wallet = None;
                             s.staking_cancel = None;
                             if s.vsp_sync_wallet.is_none() {
                                 s.staking_status_text.clear();
                             }
                         }
-                        let matching_live = matches!(
-                            &s.backend,
-                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
-                        );
-                        if !matching_live {
-                            sync_staking_status(&w, &s);
+                        if seq != s.staking_op_seq || !s.is_matching_live_wallet(&wallet_key) {
+                            needs_staking_status_sync = true;
                             continue;
                         }
                         match result {
@@ -3820,15 +4380,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 if let ActiveBackend::Live(sess) = &mut s.backend {
                                     sess.apply_ticket_fee_retry(resolved_vsp);
                                 }
-                                if let Some(snap) = s.snapshot() {
-                                    sync_ui(&w, &snap, &mut s);
-                                }
+                                needs_sync_ui = true;
                                 show_toast(&w, &msg, false);
                             }
                             Err(err) => {
-                                if let Some(snap) = s.snapshot() {
-                                    sync_ui(&w, &snap, &mut s);
-                                }
+                                needs_sync_ui = true;
                                 if err.contains("Unlock wallet") {
                                     w.set_show_unlock_modal(true);
                                 }
@@ -3841,11 +4397,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         seq,
                         outcome,
                     } => {
-                        let matching_live = matches!(
-                            &s.backend,
-                            ActiveBackend::Live(sess) if sess.entry().storage_key() == wallet_key
-                        );
-                        if !matching_live || seq != s.vsp_vote_choice_seq {
+                        s.dec_worker(&wallet_key);
+                        if !s.is_matching_live_wallet(&wallet_key) || seq != s.vsp_vote_choice_seq {
                             continue;
                         }
                         if outcome.synced > 0 && outcome.failed == 0 {
@@ -3877,7 +4430,157 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             );
                         }
                     }
+                    PoliteiaBgEvent::SendFinished {
+                        wallet_key,
+                        seq,
+                        result,
+                    } => {
+                        s.dec_worker(&wallet_key);
+                        s.send_in_flight = false;
+                        s.hw_op_in_flight = false;
+                        if seq != s.session_epoch || !s.is_matching_live_wallet(&wallet_key) {
+                            continue;
+                        }
+                        match result {
+                            Ok(msg) => {
+                                if let ActiveBackend::Live(sess) = &s.backend {
+                                    sess.mark_dirty();
+                                }
+                                clear_send_composer_inputs(&w);
+                                needs_sync_ui = true;
+                                show_toast(&w, &msg, false);
+                            }
+                            Err(err) => {
+                                if err.contains("Unlock wallet") {
+                                    w.set_show_unlock_modal(true);
+                                }
+                                show_toast(&w, &err, true);
+                            }
+                        }
+                    }
+                    PoliteiaBgEvent::BackupFinished {
+                        wallet_key,
+                        seq,
+                        result,
+                    } => {
+                        s.dec_worker(&wallet_key);
+                        s.backup_in_flight = false;
+                        if seq != s.session_epoch || !s.is_matching_live_wallet(&wallet_key) {
+                            continue;
+                        }
+                        match result {
+                            Ok((msg, label)) => {
+                                if let ActiveBackend::Live(sess) = &mut s.backend {
+                                    sess.apply_verified_backup_label(label.clone());
+                                }
+                                w.set_last_backup_label(label.into());
+                                show_toast(&w, &msg, false);
+                            }
+                            Err(err) => show_toast(&w, &err, true),
+                        }
+                    }
+                    PoliteiaBgEvent::ConsolidationFinished {
+                        wallet_key,
+                        seq,
+                        result,
+                    } => {
+                        s.dec_worker(&wallet_key);
+                        s.consolidate_in_flight = false;
+                        if seq != s.session_epoch || !s.is_matching_live_wallet(&wallet_key) {
+                            continue;
+                        }
+                        match result {
+                            Ok(msg) => {
+                                if let ActiveBackend::Live(sess) = &s.backend {
+                                    sess.mark_dirty();
+                                }
+                                needs_sync_ui = true;
+                                show_toast(&w, &msg, false);
+                            }
+                            Err(err) => show_toast(&w, &err, true),
+                        }
+                    }
+                    PoliteiaBgEvent::ExportFinished {
+                        wallet_key,
+                        label,
+                        result,
+                    } => {
+                        if let Some(ref wk) = wallet_key {
+                            s.dec_worker(wk);
+                        }
+                        match result {
+                            Ok(path) => show_toast(
+                                &w,
+                                &format!("Exported {label} to {}", path.display()),
+                                false,
+                            ),
+                            Err(err) => show_toast(&w, &err, true),
+                        }
+                    }
+                    PoliteiaBgEvent::HardwareScanFinished { devices } => {
+                        s.hw_op_in_flight = false;
+                        let count = devices.len();
+                        s.hardware_devices = devices;
+                        sync_hardware_list(&w, &s);
+                        if count == 0 {
+                            show_toast(
+                                &w,
+                                "No Trezor or Ledger found — connect via USB, unlock device, and open the Decred app",
+                                true,
+                            );
+                        } else {
+                            show_toast(
+                                &w,
+                                &format!("Detected {count} hardware wallet device(s)"),
+                                false,
+                            );
+                        }
+                    }
+                    PoliteiaBgEvent::HardwareVerifyFinished {
+                        wallet_key,
+                        seq,
+                        result,
+                    } => {
+                        s.dec_worker(&wallet_key);
+                        s.hw_op_in_flight = false;
+                        if seq != s.session_epoch || !s.is_matching_live_wallet(&wallet_key) {
+                            continue;
+                        }
+                        match result {
+                            Ok(msg) => show_toast(&w, &msg, false),
+                            Err(err) => show_toast(&w, &err, true),
+                        }
+                    }
+                    PoliteiaBgEvent::HardwareSignMsgFinished {
+                        wallet_key,
+                        seq,
+                        result,
+                    } => {
+                        s.dec_worker(&wallet_key);
+                        s.hw_op_in_flight = false;
+                        if seq != s.session_epoch || !s.is_matching_live_wallet(&wallet_key) {
+                            continue;
+                        }
+                        match result {
+                            Ok(sig) => {
+                                w.set_last_signature(sig.into());
+                                show_toast(
+                                    &w,
+                                    "Message signed on hardware wallet — click Copy Signature to share",
+                                    false,
+                                );
+                            }
+                            Err(err) => show_toast(&w, &err, true),
+                        }
+                    }
                 }
+            }
+            if needs_sync_ui {
+                if let Some(snap) = s.snapshot() {
+                    sync_ui(&w, &snap, &mut s);
+                }
+            } else if needs_staking_status_sync {
+                sync_staking_status(&w, &s);
             }
         });
     }
@@ -3911,6 +4614,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         match sess.prepare_politeia_sync() {
                             Ok(prepared) => {
                                 s.politeia_sync_wallet = Some(wallet_key.clone());
+                                s.inc_worker(&wallet_key);
                                 w.set_politeia_syncing(true);
                                 show_toast(&w, "Syncing Politeia proposals...", false);
                                 (wallet_key, prepared, Arc::clone(&s.politeia_events))
@@ -3930,11 +4634,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             if let Err(err) = thread::Builder::new()
                 .name("koban-politeia-sync".to_string())
                 .spawn(move || {
-                    let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepared.fetch()))
-                            .unwrap_or_else(|_| {
-                                Err("Politeia sync worker panicked unexpectedly".to_string())
-                            });
+                    let result = prepared.fetch();
                     if let Ok(mut g) = events.lock() {
                         g.push(PoliteiaBgEvent::SyncFinished {
                             wallet_key: wallet_key_spawn,
@@ -3949,6 +4649,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 })
             {
                 let mut s = st.borrow_mut();
+                s.dec_worker(&wallet_key);
                 if s.politeia_sync_wallet.as_deref() == Some(wallet_key.as_str()) {
                     s.politeia_sync_wallet = None;
                 }
@@ -3964,22 +4665,20 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
-        ui.on_vote_proposal(move |idx, choice_code| {
+        ui.on_vote_proposal(move |token, choice_code| {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
             let choice = decode_vote_choice(choice_code);
-            let Ok(index) = usize::try_from(idx) else {
-                show_toast(&w, "Invalid proposal index", true);
-                return;
-            };
             let bg_job = {
                 let mut s = st.borrow_mut();
                 let vote_in_flight = s.politeia_vote_in_flight;
                 match &mut s.backend {
                     ActiveBackend::Demo(mock) => {
-                        let res = mock.vote_proposal(index, choice);
-                        if let Some(snap) = s.snapshot() {
+                        let res = mock.vote_proposal_by_token(token.as_str(), choice);
+                        if res.is_ok()
+                            && let Some(snap) = s.snapshot()
+                        {
                             sync_ui(&w, &snap, &mut s);
                         }
                         match res {
@@ -4002,9 +4701,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             return;
                         }
                         let wallet_key = sess.entry().storage_key();
-                        match sess.prepare_vote_proposal(index, choice) {
+                        match sess.prepare_vote_proposal_by_token(token.as_str(), choice) {
                             Ok(prepared) => {
                                 s.politeia_vote_in_flight = true;
+                                s.inc_worker(&wallet_key);
                                 show_toast(
                                     &w,
                                     "Submitting signed Politeia ticket ballot...",
@@ -4026,17 +4726,16 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
 
             let (wallet_key, prepared, events) = bg_job;
             let ui_cb = ui_weak.clone();
+            let wk_spawn = wallet_key.clone();
             if let Err(err) = thread::Builder::new()
                 .name("koban-politeia-vote".to_string())
                 .spawn(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        prepared.execute()
-                    }))
-                    .unwrap_or_else(|_| {
-                        Err("Politeia vote worker panicked unexpectedly".to_string())
-                    });
+                    let result = prepared.execute();
                     if let Ok(mut g) = events.lock() {
-                        g.push(PoliteiaBgEvent::VoteFinished { wallet_key, result });
+                        g.push(PoliteiaBgEvent::VoteFinished {
+                            wallet_key: wk_spawn,
+                            result,
+                        });
                     }
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(win) = ui_cb.upgrade() {
@@ -4045,7 +4744,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     });
                 })
             {
-                st.borrow_mut().politeia_vote_in_flight = false;
+                let mut s = st.borrow_mut();
+                s.dec_worker(&wallet_key);
+                s.politeia_vote_in_flight = false;
                 show_toast(
                     &w,
                     &format!("Failed to start Politeia vote thread: {err}"),
@@ -4057,104 +4758,76 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
-        ui.on_vote_agenda(move |idx, choice_code| {
+        ui.on_vote_agenda(move |agenda_id, choice_code| {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
             let choice = decode_vote_choice(choice_code);
-            let bg_task = {
-                let mut s = st.borrow_mut();
-                let res = usize::try_from(idx)
-                    .map_err(|_| "Invalid agenda index".to_string())
-                    .and_then(|i| match &mut s.backend {
-                        ActiveBackend::Demo(mock) => {
-                            mock.vote_agenda(i, choice).map(|msg| (msg, None, None))
-                        }
-                        ActiveBackend::Live(sess) => {
-                            let wk = sess.entry().storage_key();
-                            sess.set_agenda_vote_async(i, choice)
-                                .map(|(msg, job)| (msg, job, Some(wk)))
-                        }
-                        ActiveBackend::None => Err("No wallet open".to_string()),
-                    });
-                if let Some(snap) = s.snapshot() {
-                    sync_ui(&w, &snap, &mut s);
+            let mut s = st.borrow_mut();
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => mock
+                    .vote_agenda_by_id(agenda_id.as_str(), choice)
+                    .map(|msg| (msg, None, None)),
+                ActiveBackend::Live(sess) => {
+                    let wk = sess.entry().storage_key();
+                    sess.set_agenda_vote_by_id_async(agenda_id.as_str(), choice)
+                        .map(|(msg, job)| (msg, job, Some(wk)))
                 }
-                match res {
-                    Ok((msg, bg_job, wallet_key)) => {
-                        show_toast(&w, &msg, false);
-                        if let (Some(job), Some(wk)) = (bg_job, wallet_key) {
-                            s.vsp_vote_choice_seq = s.vsp_vote_choice_seq.wrapping_add(1);
-                            Some((
-                                wk,
-                                s.vsp_vote_choice_seq,
-                                job,
-                                Arc::clone(&s.politeia_events),
-                            ))
-                        } else {
-                            None
-                        }
-                    }
-                    Err(err) => {
-                        show_toast(&w, &err, true);
-                        None
-                    }
-                }
+                ActiveBackend::None => Err("No wallet open".to_string()),
             };
-            if let Some((wallet_key, seq, job, events)) = bg_task {
-                spawn_vsp_vote_choice_sync(&ui_weak, wallet_key, seq, job, events);
+            if res.is_ok()
+                && let Some(snap) = s.snapshot()
+            {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok((msg, bg_job, wallet_key)) => {
+                    show_toast(&w, &msg, false);
+                    if let (Some(job), Some(wk)) = (bg_job, wallet_key) {
+                        s.vsp_vote_choice_seq = s.vsp_vote_choice_seq.wrapping_add(1);
+                        let seq = s.vsp_vote_choice_seq;
+                        spawn_vsp_vote_choice_sync(&ui_weak, &w, &mut s, wk, seq, job);
+                    }
+                }
+                Err(err) => show_toast(&w, &err, true),
             }
         });
     }
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
-        ui.on_vote_tspend(move |idx, choice_code| {
+        ui.on_vote_tspend(move |full_hash, choice_code| {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
             let choice = decode_vote_choice(choice_code);
-            let bg_task = {
-                let mut s = st.borrow_mut();
-                let res = usize::try_from(idx)
-                    .map_err(|_| "Invalid treasury spend index".to_string())
-                    .and_then(|i| match &mut s.backend {
-                        ActiveBackend::Demo(mock) => {
-                            mock.vote_tspend(i, choice).map(|msg| (msg, None, None))
-                        }
-                        ActiveBackend::Live(sess) => {
-                            let wk = sess.entry().storage_key();
-                            sess.set_tspend_vote_async(i, choice)
-                                .map(|(msg, job)| (msg, job, Some(wk)))
-                        }
-                        ActiveBackend::None => Err("No wallet open".to_string()),
-                    });
-                if let Some(snap) = s.snapshot() {
-                    sync_ui(&w, &snap, &mut s);
+            let mut s = st.borrow_mut();
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => mock
+                    .vote_tspend_by_hash(full_hash.as_str(), choice)
+                    .map(|msg| (msg, None, None)),
+                ActiveBackend::Live(sess) => {
+                    let wk = sess.entry().storage_key();
+                    sess.set_tspend_vote_by_hash_async(full_hash.as_str(), choice)
+                        .map(|(msg, job)| (msg, job, Some(wk)))
                 }
-                match res {
-                    Ok((msg, bg_job, wallet_key)) => {
-                        show_toast(&w, &msg, false);
-                        if let (Some(job), Some(wk)) = (bg_job, wallet_key) {
-                            s.vsp_vote_choice_seq = s.vsp_vote_choice_seq.wrapping_add(1);
-                            Some((
-                                wk,
-                                s.vsp_vote_choice_seq,
-                                job,
-                                Arc::clone(&s.politeia_events),
-                            ))
-                        } else {
-                            None
-                        }
-                    }
-                    Err(err) => {
-                        show_toast(&w, &err, true);
-                        None
-                    }
-                }
+                ActiveBackend::None => Err("No wallet open".to_string()),
             };
-            if let Some((wallet_key, seq, job, events)) = bg_task {
-                spawn_vsp_vote_choice_sync(&ui_weak, wallet_key, seq, job, events);
+            if res.is_ok()
+                && let Some(snap) = s.snapshot()
+            {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok((msg, bg_job, wallet_key)) => {
+                    show_toast(&w, &msg, false);
+                    if let (Some(job), Some(wk)) = (bg_job, wallet_key) {
+                        s.vsp_vote_choice_seq = s.vsp_vote_choice_seq.wrapping_add(1);
+                        let seq = s.vsp_vote_choice_seq;
+                        spawn_vsp_vote_choice_sync(&ui_weak, &w, &mut s, wk, seq, job);
+                    }
+                }
+                Err(err) => show_toast(&w, &err, true),
             }
         });
     }
@@ -4233,76 +4906,127 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     // dcrtime File Timestamping & Cryptographic Verification callbacks
     {
         let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
         ui.on_pick_timestamp_file(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let seq_atomic = Arc::clone(&st.borrow().timestamp_preview_seq);
             let ui_cb = ui_weak.clone();
-            thread::spawn(move || {
-                let res = pick_file_dialog("Choose file to timestamp on Decred (dcrtime)");
-                match res {
-                    Ok(Some(path)) => {
-                        let path_str = path.display().to_string();
-                        let hashed = resolve_target_digest(&path_str);
-                        let _ = slint::invoke_from_event_loop(move || {
-                            let Some(w) = ui_cb.upgrade() else {
-                                return;
+            if let Err(err) = thread::Builder::new()
+                .name("koban-pick-ts".to_string())
+                .spawn(move || {
+                    let res = pick_file_dialog("Choose file to timestamp on Decred (dcrtime)");
+                    match res {
+                        Ok(Some(path)) => {
+                            let seq = seq_atomic.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                            let path_str = path.display().to_string();
+                            let meta_len = fs::metadata(&path)
+                                .ok()
+                                .filter(|m| m.is_file())
+                                .map(|m| m.len());
+                            let preview_res = if let Some(len) = meta_len
+                                && len > 64 * 1024 * 1024
+                            {
+                                let name = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("Selected file")
+                                    .to_string();
+                                Ok((
+                                    name,
+                                    format!("{} · hashed on submit", format_byte_size(len)),
+                                    String::new(),
+                                ))
+                            } else {
+                                resolve_target_digest(&path_str).map(|t| {
+                                    (
+                                        t.label,
+                                        t.file_size.map(format_byte_size).unwrap_or_default(),
+                                        t.digest,
+                                    )
+                                })
                             };
-                            w.set_timestamp_input(path_str.into());
-                            match hashed {
-                                Ok(t) => {
-                                    w.set_timestamp_preview_label(t.label.into());
-                                    w.set_timestamp_preview_size(
-                                        t.file_size
-                                            .map(format_byte_size)
-                                            .unwrap_or_default()
-                                            .into(),
-                                    );
-                                    w.set_timestamp_preview_digest(t.digest.into());
+                            let seq_check = Arc::clone(&seq_atomic);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if seq_check.load(Ordering::Acquire) != seq {
+                                    return;
                                 }
-                                Err(err) => {
-                                    w.set_timestamp_preview_label(SharedString::default());
-                                    w.set_timestamp_preview_size(SharedString::default());
-                                    w.set_timestamp_preview_digest(SharedString::default());
+                                let Some(w) = ui_cb.upgrade() else {
+                                    return;
+                                };
+                                w.set_timestamp_input(path_str.into());
+                                match preview_res {
+                                    Ok((label, size_label, digest)) => {
+                                        w.set_timestamp_preview_label(label.into());
+                                        w.set_timestamp_preview_size(size_label.into());
+                                        w.set_timestamp_preview_digest(digest.into());
+                                    }
+                                    Err(err) => {
+                                        w.set_timestamp_preview_label(SharedString::default());
+                                        w.set_timestamp_preview_size(SharedString::default());
+                                        w.set_timestamp_preview_digest(SharedString::default());
+                                        show_toast(&w, &err, true);
+                                    }
+                                }
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = ui_cb.upgrade() {
                                     show_toast(&w, &err, true);
                                 }
-                            }
-                        });
+                            });
+                        }
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = ui_cb.upgrade() {
-                                show_toast(&w, &err, true);
-                            }
-                        });
-                    }
-                }
-            });
+                })
+            {
+                show_toast(
+                    &w,
+                    &format!("Failed to open file picker worker: {err}"),
+                    true,
+                );
+            }
         });
     }
     {
         let ui_weak = ui.as_weak();
         ui.on_pick_verify_file(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
             let ui_cb = ui_weak.clone();
-            thread::spawn(move || {
-                let res = pick_file_dialog("Choose file to verify on Decred (dcrtime)");
-                match res {
-                    Ok(Some(path)) => {
-                        let path_str = path.display().to_string();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = ui_cb.upgrade() {
-                                w.set_verify_input(path_str.into());
-                            }
-                        });
+            if let Err(err) = thread::Builder::new()
+                .name("koban-pick-verify".to_string())
+                .spawn(move || {
+                    let res = pick_file_dialog("Choose file to verify on Decred (dcrtime)");
+                    match res {
+                        Ok(Some(path)) => {
+                            let path_str = path.display().to_string();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = ui_cb.upgrade() {
+                                    w.set_verify_input(path_str.into());
+                                }
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = ui_cb.upgrade() {
+                                    show_toast(&w, &err, true);
+                                }
+                            });
+                        }
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = ui_cb.upgrade() {
-                                show_toast(&w, &err, true);
-                            }
-                        });
-                    }
-                }
-            });
+                })
+            {
+                show_toast(
+                    &w,
+                    &format!("Failed to open file picker worker: {err}"),
+                    true,
+                );
+            }
         });
     }
     {
@@ -4312,9 +5036,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let mut s = st.borrow_mut();
-            s.timestamp_preview_seq = s.timestamp_preview_seq.wrapping_add(1);
-            let seq = s.timestamp_preview_seq;
+            let s = st.borrow();
+            let seq = s
+                .timestamp_preview_seq
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
             let trimmed = raw.trim().trim_matches('"');
             if trimmed.is_empty() {
                 w.set_timestamp_preview_label(SharedString::default());
@@ -4330,11 +5056,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 w.set_timestamp_preview_digest(hex_digest.into());
                 return;
             }
-            let cleaned = trimmed
-                .strip_prefix("file://localhost")
-                .or_else(|| trimmed.strip_prefix("file://"))
-                .unwrap_or(trimmed);
-            let p = Path::new(cleaned);
+            let cleaned = unescape_file_uri(trimmed);
+            let p = Path::new(cleaned.as_str());
             if let Ok(meta) = fs::metadata(p)
                 && meta.is_file()
             {
@@ -4344,17 +5067,23 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     .unwrap_or("Selected file")
                     .to_string();
                 let size_str = format_byte_size(meta.len());
-                if meta.len() <= 64 * 1024 * 1024 {
+                if meta.len() <= 64 * 1024 * 1024
+                    && s.timestamp_preview_busy
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
                     w.set_timestamp_preview_label(name.into());
                     w.set_timestamp_preview_size(format!("{size_str} · hashing…").into());
                     w.set_timestamp_preview_digest(SharedString::default());
-                    let path_owned = cleaned.to_string();
+                    let path_owned = cleaned;
                     let events = Arc::clone(&s.politeia_events);
+                    let busy_flag = Arc::clone(&s.timestamp_preview_busy);
                     let ui_bg = ui_weak.clone();
-                    let _ = thread::Builder::new()
+                    if thread::Builder::new()
                         .name("koban-dcrtime-hash".to_string())
                         .spawn(move || {
                             let result = resolve_target_digest(&path_owned);
+                            busy_flag.store(false, Ordering::Release);
                             if let Ok(mut g) = events.lock() {
                                 g.push(PoliteiaBgEvent::TimestampPreviewHashed {
                                     seq,
@@ -4367,7 +5096,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     win.invoke_drain_politeia_events();
                                 }
                             });
-                        });
+                        })
+                        .is_err()
+                    {
+                        s.timestamp_preview_busy.store(false, Ordering::Release);
+                        w.set_timestamp_preview_size("Hashed on submit".into());
+                    }
                 } else {
                     w.set_timestamp_preview_label(name.into());
                     w.set_timestamp_preview_size(format!("{size_str} · hashed on submit").into());
@@ -4391,7 +5125,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             match &mut s.backend {
                 ActiveBackend::Demo(mock) => {
                     let res = mock.timestamp_target(input.as_str());
-                    if let Some(snap) = s.snapshot() {
+                    if res.is_ok()
+                        && let Some(snap) = s.snapshot()
+                    {
                         sync_ui(&w, &snap, &mut s);
                     }
                     match res {
@@ -4411,63 +5147,21 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     let input_owned = input.to_string();
                     let events = Arc::clone(&s.politeia_events);
                     let ui_bg = ui_weak.clone();
+                    s.inc_worker(&wallet_key);
+                    let wk_spawn = wallet_key.clone();
                     show_toast(&w, "Hashing and submitting digest to dcrtime…", false);
-                    let _ = thread::Builder::new()
+                    if let Err(err) = thread::Builder::new()
                         .name("koban-dcrtime-submit".to_string())
                         .spawn(move || {
-                            let result = (|| {
-                                let target = resolve_target_digest(&input_owned)?;
-                                let results = timestamp_digests(
-                                    &server_url,
-                                    std::slice::from_ref(&target.digest),
-                                    dial.as_ref(),
-                                )?;
-                                let (_, server_ts, _) =
-                                    results.into_iter().next().ok_or_else(|| {
-                                        "dcrtime returned an empty timestamp reply".to_string()
-                                    })?;
-                                if let Ok(reports) = verify_digests(
-                                    &server_url,
-                                    std::slice::from_ref(&target.digest),
-                                    dial.as_ref(),
-                                ) && let Some(first) = reports.first()
-                                    && first.state != DcrtimeAnchorState::NotFound
-                                {
-                                    let mut merged = first.clone();
-                                    if merged.server_timestamp <= 0 && server_ts > 0 {
-                                        merged.server_timestamp = server_ts;
-                                    }
-                                    Ok(TimestampRecord::from_report(
-                                        target.label,
-                                        target.file_size,
-                                        server_host,
-                                        &merged,
-                                    ))
-                                } else {
-                                    let synthetic = DcrtimeDigestReport {
-                                        digest: target.digest,
-                                        state: DcrtimeAnchorState::PendingServerFlush,
-                                        server_timestamp: server_ts,
-                                        flush_timestamp: 0,
-                                        chain_timestamp: 0,
-                                        transaction: String::new(),
-                                        merkle_root: String::new(),
-                                        merkle_verified: false,
-                                        anchor_verified: false,
-                                        num_leaves: 0,
-                                        proof_json: String::new(),
-                                    };
-                                    Ok(TimestampRecord::from_report(
-                                        target.label,
-                                        target.file_size,
-                                        server_host,
-                                        &synthetic,
-                                    ))
-                                }
-                            })();
+                            let result = execute_dcrtime_submit(
+                                &server_url,
+                                server_host,
+                                dial.as_ref(),
+                                &input_owned,
+                            );
                             if let Ok(mut g) = events.lock() {
                                 g.push(PoliteiaBgEvent::TimestampSubmitFinished {
-                                    wallet_key,
+                                    wallet_key: wk_spawn,
                                     result,
                                 });
                             }
@@ -4476,7 +5170,15 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     win.invoke_drain_politeia_events();
                                 }
                             });
-                        });
+                        })
+                    {
+                        s.dec_worker(&wallet_key);
+                        show_toast(
+                            &w,
+                            &format!("Failed to start timestamp worker: {err}"),
+                            true,
+                        );
+                    }
                 }
                 ActiveBackend::None => {}
             }
@@ -4493,7 +5195,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             match &mut s.backend {
                 ActiveBackend::Demo(mock) => {
                     let res = mock.verify_target(input.as_str());
-                    if let Some(snap) = s.snapshot() {
+                    if res.is_ok()
+                        && let Some(snap) = s.snapshot()
+                    {
                         sync_ui(&w, &snap, &mut s);
                     }
                     match res {
@@ -4507,11 +5211,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     let live_ctx = live.prepare_dcrtime_context();
                     let events = Arc::clone(&s.politeia_events);
                     let ui_bg = ui_weak.clone();
+                    s.inc_worker(&wallet_key);
+                    let wk_spawn = wallet_key.clone();
                     show_toast(&w, "Verifying digest / proof…", false);
-                    let _ = thread::Builder::new()
+                    if let Err(err) = thread::Builder::new()
                         .name("koban-dcrtime-verify".to_string())
                         .spawn(move || {
-                            let (key_opt, result) = if let Some(proof_res) =
+                            let (offline_proof, result) = if let Some(proof_res) =
                                 try_read_proof_json_input(&trimmed)
                             {
                                 let res = proof_res.map(|report| {
@@ -4524,31 +5230,22 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                         &report,
                                     )
                                 });
-                                (None, res)
+                                (true, res)
                             } else {
-                                let res = (|| {
-                                    let (server_url, server_host, dial) = live_ctx?;
-                                    let target = resolve_target_digest(&trimmed)?;
-                                    let reports = verify_digests(
+                                let res = live_ctx.and_then(|(server_url, server_host, dial)| {
+                                    execute_dcrtime_verify(
                                         &server_url,
-                                        std::slice::from_ref(&target.digest),
-                                        dial.as_ref(),
-                                    )?;
-                                    let report = reports.first().ok_or_else(|| {
-                                        "dcrtime server returned no verification record".to_string()
-                                    })?;
-                                    Ok(TimestampRecord::from_report(
-                                        target.label,
-                                        target.file_size,
                                         server_host,
-                                        report,
-                                    ))
-                                })();
-                                (Some(wallet_key), res)
+                                        dial.as_ref(),
+                                        &trimmed,
+                                    )
+                                });
+                                (false, res)
                             };
                             if let Ok(mut g) = events.lock() {
                                 g.push(PoliteiaBgEvent::TimestampVerifyFinished {
-                                    wallet_key: key_opt,
+                                    wallet_key: wk_spawn,
+                                    offline_proof,
                                     result,
                                 });
                             }
@@ -4557,7 +5254,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     win.invoke_drain_politeia_events();
                                 }
                             });
-                        });
+                        })
+                    {
+                        s.dec_worker(&wallet_key);
+                        show_toast(&w, &format!("Failed to start verify worker: {err}"), true);
+                    }
                 }
                 ActiveBackend::None => {}
             }
@@ -4567,15 +5268,18 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_refresh_timestamps(move || {
-            let mut s = st.borrow_mut();
+            let mut s_guard = st.borrow_mut();
+            let s = &mut *s_guard;
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
             match &mut s.backend {
                 ActiveBackend::Demo(mock) => {
                     let res = mock.refresh_timestamps();
-                    if let Some(snap) = s.snapshot() {
-                        sync_ui(&w, &snap, &mut s);
+                    if res.is_ok()
+                        && let Some(snap) = s.snapshot()
+                    {
+                        sync_ui(&w, &snap, s);
                     }
                     match res {
                         Ok(msg) => show_toast(&w, &msg, false),
@@ -4583,6 +5287,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     }
                 }
                 ActiveBackend::Live(live) => {
+                    let wallet_key = live.entry().storage_key();
+                    if s.timestamp_refresh_wallet.as_deref() == Some(wallet_key.as_str()) {
+                        show_toast(&w, "Timestamp refresh is already in progress…", false);
+                        return;
+                    }
                     let (server_url, server_host, dial) = match live.prepare_dcrtime_context() {
                         Ok(ctx) => ctx,
                         Err(err) => {
@@ -4595,29 +5304,24 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         show_toast(&w, "No tracked timestamps to refresh", false);
                         return;
                     }
-                    let wallet_key = live.entry().storage_key();
                     let events = Arc::clone(&s.politeia_events);
                     let ui_bg = ui_weak.clone();
+                    s.timestamp_refresh_seq = s.timestamp_refresh_seq.wrapping_add(1);
+                    let seq = s.timestamp_refresh_seq;
                     s.timestamp_refresh_wallet = Some(wallet_key.clone());
                     s.last_timestamp_auto_refresh = Some((wallet_key.clone(), Instant::now()));
+                    s.inc_worker(&wallet_key);
+                    let wk_spawn = wallet_key.clone();
                     show_toast(&w, "Refreshing tracked timestamps from dcrtime…", false);
                     let spawn_res = thread::Builder::new()
                         .name("koban-dcrtime-refresh".to_string())
                         .spawn(move || {
-                            let result = (|| {
-                                let mut all_reports = Vec::with_capacity(digests.len());
-                                for chunk in digests.chunks(64) {
-                                    all_reports.extend(verify_digests(
-                                        &server_url,
-                                        chunk,
-                                        dial.as_ref(),
-                                    )?);
-                                }
-                                Ok(all_reports)
-                            })();
+                            let result =
+                                verify_digests_chunked(&server_url, &digests, dial.as_ref());
                             if let Ok(mut g) = events.lock() {
                                 g.push(PoliteiaBgEvent::TimestampRefreshFinished {
-                                    wallet_key,
+                                    wallet_key: wk_spawn,
+                                    seq,
                                     server_host,
                                     silent: false,
                                     result,
@@ -4631,6 +5335,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         });
                     if let Err(err) = spawn_res {
                         s.timestamp_refresh_wallet = None;
+                        s.dec_worker(&wallet_key);
                         show_toast(&w, &format!("Failed to start refresh worker: {err}"), true);
                     }
                 }
@@ -4674,24 +5379,61 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_export_timestamps_csv(move || {
-            let s = st.borrow();
+            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &s.backend {
-                ActiveBackend::Demo(mock) => {
-                    mock.export_timestamps_csv(&s.registry.root_dir().join("exports"))
-                }
-                ActiveBackend::Live(live) => live.export_timestamps_csv(),
+            let (wallet_key, dir, records) = match &s.backend {
+                ActiveBackend::Demo(mock) => (
+                    None,
+                    s.registry.root_dir().join("exports"),
+                    mock.snapshot().timestamps.clone(),
+                ),
+                ActiveBackend::Live(live) => (
+                    Some(live.entry().storage_key()),
+                    live.wallet_exports_dir(),
+                    live.timestamps_snapshot(),
+                ),
                 ActiveBackend::None => return,
             };
-            match res {
-                Ok(path) => show_toast(
-                    &w,
-                    &format!("Exported timestamps CSV to {}", path.display()),
-                    false,
-                ),
-                Err(err) => show_toast(&w, &err, true),
+            if records.is_empty() {
+                show_toast(&w, "No tracked timestamps to export", true);
+                return;
+            }
+            if let Some(ref wk) = wallet_key {
+                s.inc_worker(wk);
+            }
+            let events = Arc::clone(&s.politeia_events);
+            let ui_cb = ui_weak.clone();
+            let wk_spawn = wallet_key.clone();
+            if let Err(err) = thread::Builder::new()
+                .name("koban-export-ts-csv".to_string())
+                .spawn(move || {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let path = dir.join(format!("koban-dcrtime-timestamps-{ts}.csv"));
+                    let csv = format_timestamps_csv(&records);
+                    let result = write_private_file(&path, csv.as_bytes()).map(|()| path);
+                    if let Ok(mut g) = events.lock() {
+                        g.push(PoliteiaBgEvent::ExportFinished {
+                            wallet_key: wk_spawn,
+                            label: "timestamps CSV",
+                            result,
+                        });
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = ui_cb.upgrade() {
+                            win.invoke_drain_politeia_events();
+                        }
+                    });
+                })
+            {
+                if let Some(ref wk) = wallet_key {
+                    s.dec_worker(wk);
+                }
+                show_toast(&w, &format!("Failed to start export worker: {err}"), true);
             }
         });
     }
@@ -4699,24 +5441,61 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_export_timestamps_json(move || {
-            let s = st.borrow();
+            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &s.backend {
-                ActiveBackend::Demo(mock) => {
-                    mock.export_timestamps_json(&s.registry.root_dir().join("exports"))
-                }
-                ActiveBackend::Live(live) => live.export_timestamps_json(),
+            let (wallet_key, dir, records) = match &s.backend {
+                ActiveBackend::Demo(mock) => (
+                    None,
+                    s.registry.root_dir().join("exports"),
+                    mock.snapshot().timestamps.clone(),
+                ),
+                ActiveBackend::Live(live) => (
+                    Some(live.entry().storage_key()),
+                    live.wallet_exports_dir(),
+                    live.timestamps_snapshot(),
+                ),
                 ActiveBackend::None => return,
             };
-            match res {
-                Ok(path) => show_toast(
-                    &w,
-                    &format!("Exported timestamps JSON to {}", path.display()),
-                    false,
-                ),
-                Err(err) => show_toast(&w, &err, true),
+            if records.is_empty() {
+                show_toast(&w, "No tracked timestamps to export", true);
+                return;
+            }
+            if let Some(ref wk) = wallet_key {
+                s.inc_worker(wk);
+            }
+            let events = Arc::clone(&s.politeia_events);
+            let ui_cb = ui_weak.clone();
+            let wk_spawn = wallet_key.clone();
+            if let Err(err) = thread::Builder::new()
+                .name("koban-export-ts-json".to_string())
+                .spawn(move || {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let path = dir.join(format!("koban-dcrtime-timestamps-{ts}.json"));
+                    let result = format_timestamps_json(&records, ts as i64)
+                        .and_then(|json| write_private_file(&path, json.as_bytes()).map(|()| path));
+                    if let Ok(mut g) = events.lock() {
+                        g.push(PoliteiaBgEvent::ExportFinished {
+                            wallet_key: wk_spawn,
+                            label: "timestamps JSON",
+                            result,
+                        });
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = ui_cb.upgrade() {
+                            win.invoke_drain_politeia_events();
+                        }
+                    });
+                })
+            {
+                if let Some(ref wk) = wallet_key {
+                    s.dec_worker(wk);
+                }
+                show_toast(&w, &format!("Failed to start export worker: {err}"), true);
             }
         });
     }
@@ -4767,21 +5546,57 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_run_verified_backup(move || {
-            let mut s = st.borrow_mut();
+            let mut s_guard = st.borrow_mut();
+            let s = &mut *s_guard;
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => Ok(mock.run_verified_backup()),
-                ActiveBackend::Live(live) => live.run_verified_backup(),
-                ActiveBackend::None => return,
-            };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => show_toast(&w, &err, true),
+            match &mut s.backend {
+                ActiveBackend::Demo(mock) => {
+                    let msg = mock.run_verified_backup();
+                    if let Some(snap) = s.snapshot() {
+                        sync_ui(&w, &snap, s);
+                    }
+                    show_toast(&w, &msg, false);
+                }
+                ActiveBackend::Live(live) => {
+                    if s.backup_in_flight {
+                        show_toast(&w, "A verified backup is already in progress…", false);
+                        return;
+                    }
+                    let wallet_key = live.entry().storage_key();
+                    let job = live.prepare_verified_backup();
+                    s.backup_in_flight = true;
+                    s.inc_worker(&wallet_key);
+                    let seq = s.session_epoch;
+                    let events = Arc::clone(&s.politeia_events);
+                    let ui_cb = ui_weak.clone();
+                    let wk_spawn = wallet_key.clone();
+                    show_toast(&w, "Creating and verifying compacted wallet backup…", false);
+                    if let Err(err) = thread::Builder::new()
+                        .name("koban-backup".to_string())
+                        .spawn(move || {
+                            let result = job.execute();
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::BackupFinished {
+                                    wallet_key: wk_spawn,
+                                    seq,
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_cb.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        })
+                    {
+                        s.backup_in_flight = false;
+                        s.dec_worker(&wallet_key);
+                        show_toast(&w, &format!("Failed to start backup worker: {err}"), true);
+                    }
+                }
+                ActiveBackend::None => {}
             }
         });
     }
@@ -4815,32 +5630,94 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_sign_message(move |addr, msg| {
-            let s = st.borrow();
+            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let res = match &s.backend {
+            match &s.backend {
                 ActiveBackend::Live(live) if live.is_hardware_wallet() => {
-                    connect_matching_hardware(live.hardware_vendor()).and_then(|dev| {
-                        live.sign_message_hardware(addr.as_str(), msg.as_str(), dev.as_ref())
-                    })
-                }
-                ActiveBackend::Live(live) => live.sign_message(addr.as_str(), msg.as_str()),
-                ActiveBackend::Demo(_) => {
-                    if addr.trim().is_empty() || msg.trim().is_empty() {
-                        Err("Enter both a wallet address and a message to sign".to_string())
-                    } else {
-                        Ok("H8DemoSignatureBase64PreviewForDecredKoban==".to_string())
+                    if s.hw_op_in_flight {
+                        show_toast(
+                            &w,
+                            "A hardware wallet operation is already in progress",
+                            false,
+                        );
+                        return;
+                    }
+                    let wallet_key = live.entry().storage_key();
+                    let vendor = live.hardware_vendor().map(str::to_string);
+                    let job = match live.prepare_sign_message_hardware(addr.as_str(), msg.as_str())
+                    {
+                        Ok(j) => j,
+                        Err(err) => {
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    };
+                    s.hw_op_in_flight = true;
+                    s.inc_worker(&wallet_key);
+                    let seq = s.session_epoch;
+                    let events = Arc::clone(&s.politeia_events);
+                    let ui_cb = ui_weak.clone();
+                    let wk_spawn = wallet_key.clone();
+                    show_toast(
+                        &w,
+                        "Confirm and sign message on your hardware wallet…",
+                        false,
+                    );
+                    if let Err(err) = thread::Builder::new()
+                        .name("koban-hw-sign-msg".to_string())
+                        .spawn(move || {
+                            let result = connect_matching_hardware(vendor.as_deref())
+                                .and_then(|dev| job.execute(dev.as_ref()));
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::HardwareSignMsgFinished {
+                                    wallet_key: wk_spawn,
+                                    seq,
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_cb.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        })
+                    {
+                        s.hw_op_in_flight = false;
+                        s.dec_worker(&wallet_key);
+                        show_toast(
+                            &w,
+                            &format!("Failed to start hardware sign worker: {err}"),
+                            true,
+                        );
                     }
                 }
-                ActiveBackend::None => return,
-            };
-            match res {
-                Ok(sig) => {
-                    w.set_last_signature(sig.into());
-                    show_toast(&w, "Message signed — click Copy Signature to share", false);
+                ActiveBackend::Live(live) => match live.sign_message(addr.as_str(), msg.as_str()) {
+                    Ok(sig) => {
+                        w.set_last_signature(sig.into());
+                        show_toast(&w, "Message signed — click Copy Signature to share", false);
+                    }
+                    Err(err) => {
+                        if err.contains("Unlock wallet") {
+                            w.set_show_unlock_modal(true);
+                        }
+                        show_toast(&w, &err, true);
+                    }
+                },
+                ActiveBackend::Demo(_) => {
+                    if addr.trim().is_empty() || msg.trim().is_empty() {
+                        show_toast(
+                            &w,
+                            "Enter both a wallet address and a message to sign",
+                            true,
+                        );
+                    } else {
+                        w.set_last_signature("H8DemoSignatureBase64PreviewForDecredKoban==".into());
+                        show_toast(&w, "Message signed — click Copy Signature to share", false);
+                    }
                 }
-                Err(err) => show_toast(&w, &err, true),
+                ActiveBackend::None => {}
             }
         });
     }
@@ -4920,30 +5797,72 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             }
             let mode = UtxoConsolidationMode::from_code(mode_code);
-            let res = match &s.backend {
-                ActiveBackend::Live(live) => live.consolidate_utxos_with_mode(mode, 50),
-                ActiveBackend::Demo(_) => Ok(match mode {
-                    UtxoConsolidationMode::SameAddress => {
-                        "Demo: no reused-address UTXOs need consolidation (mixed StakeShuffle outputs protected)"
-                            .to_string()
+            match &s.backend {
+                ActiveBackend::Live(live) => {
+                    if s.consolidate_in_flight {
+                        show_toast(&w, "UTXO optimization is already in progress…", false);
+                        return;
                     }
-                    UtxoConsolidationMode::UnmixableDust => {
-                        "Demo: no unmixable dust (< 0.00265 DCR) in unmixed account (mixed outputs protected)"
-                            .to_string()
+                    let wallet_key = live.entry().storage_key();
+                    let job = match live.prepare_consolidate_utxos(mode, 50) {
+                        Ok(j) => j,
+                        Err(err) => {
+                            if err.contains("Unlock wallet") {
+                                w.set_show_unlock_modal(true);
+                            }
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    };
+                    s.consolidate_in_flight = true;
+                    s.inc_worker(&wallet_key);
+                    let seq = s.session_epoch;
+                    let events = Arc::clone(&s.politeia_events);
+                    let ui_cb = ui_weak.clone();
+                    let wk_spawn = wallet_key.clone();
+                    show_toast(&w, "Consolidating qualifying non-mixed UTXOs…", false);
+                    if let Err(err) = thread::Builder::new()
+                        .name("koban-consolidate".to_string())
+                        .spawn(move || {
+                            let result = job.execute();
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::ConsolidationFinished {
+                                    wallet_key: wk_spawn,
+                                    seq,
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_cb.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        })
+                    {
+                        s.consolidate_in_flight = false;
+                        s.dec_worker(&wallet_key);
+                        show_toast(
+                            &w,
+                            &format!("Failed to start UTXO consolidation worker: {err}"),
+                            true,
+                        );
                     }
-                    UtxoConsolidationMode::FullNonMixed => {
-                        "Demo: non-mixed UTXO set is already compact (mixed StakeShuffle outputs excluded)"
-                            .to_string()
-                    }
-                }),
-                ActiveBackend::None => return,
-            };
-            if let Some(snap) = s.snapshot() {
-                sync_ui(&w, &snap, &mut s);
-            }
-            match res {
-                Ok(msg) => show_toast(&w, &msg, false),
-                Err(err) => show_toast(&w, &err, true),
+                }
+                ActiveBackend::Demo(_) => {
+                    let msg = match mode {
+                        UtxoConsolidationMode::SameAddress => {
+                            "Demo: no reused-address UTXOs need consolidation (mixed StakeShuffle outputs protected)"
+                        }
+                        UtxoConsolidationMode::UnmixableDust => {
+                            "Demo: no unmixable dust (< 0.00265 DCR) in unmixed account (mixed outputs protected)"
+                        }
+                        UtxoConsolidationMode::FullNonMixed => {
+                            "Demo: non-mixed UTXO set is already compact (mixed StakeShuffle outputs excluded)"
+                        }
+                    };
+                    show_toast(&w, msg, false);
+                }
+                ActiveBackend::None => {}
             }
         });
     }
@@ -4967,12 +5886,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => live.set_sync_mode(mode),
                 ActiveBackend::None => {
                     s.settings.sync_mode = mode;
+                    w.set_sync_backend_label(sync_backend_display_label(mode).into());
                     s.save_settings_or_toast(&w);
                     return;
                 }
             };
             if res.is_ok() {
                 s.settings.sync_mode = mode;
+                w.set_sync_backend_label(sync_backend_display_label(mode).into());
                 s.save_settings_or_toast(&w);
             }
             if let Some(snap) = s.snapshot() {
@@ -5180,20 +6101,34 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     let events = Arc::clone(&s.politeia_events);
                     let ui_bg = ui_weak.clone();
                     s.rate_refresh_in_flight = true;
+                    s.inc_worker(&wallet_key);
+                    let wk_spawn = wallet_key.clone();
                     show_toast(&w, "Refreshing DCR/USD spot rate…", false);
-                    let _ = thread::Builder::new()
+                    if let Err(err) = thread::Builder::new()
                         .name("koban-rate-refresh".to_string())
                         .spawn(move || {
                             let result = fetch_dcr_usd_cents(dial.as_ref());
                             if let Ok(mut g) = events.lock() {
-                                g.push(PoliteiaBgEvent::RateFinished { wallet_key, result });
+                                g.push(PoliteiaBgEvent::RateFinished {
+                                    wallet_key: wk_spawn,
+                                    result,
+                                });
                             }
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(win) = ui_bg.upgrade() {
                                     win.invoke_drain_politeia_events();
                                 }
                             });
-                        });
+                        })
+                    {
+                        s.rate_refresh_in_flight = false;
+                        s.dec_worker(&wallet_key);
+                        show_toast(
+                            &w,
+                            &format!("Failed to start rate refresh worker: {err}"),
+                            true,
+                        );
+                    }
                 }
             }
         });
@@ -5262,80 +6197,88 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 show_toast(&w, "No Receive address available to export yet", true);
                 return;
             }
-            let (png_bytes, svg_text) = match render_branded_qr_png(&uri, theme) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    show_toast(&w, &err, true);
-                    return;
-                }
-            };
             let default_name = suggested_qr_filename(&addr, &uri);
             let initial_dir = default_qr_export_dir(&fallback_root);
             let fallback_dir = fallback_root.join("qr-codes");
             let ui_cb = ui_weak.clone();
 
-            thread::spawn(move || {
-                let chosen = save_file_dialog(
-                    "Save Decred Receive QR Code (.png or .svg)",
-                    &initial_dir,
-                    &fallback_dir,
-                    &default_name,
-                );
-                let outcome: Result<Option<PathBuf>, String> = match chosen {
-                    Ok(Some(mut target)) => {
-                        if target.extension().is_none() {
-                            target.set_extension("png");
+            if let Err(err) = thread::Builder::new()
+                .name("koban-save-qr".to_string())
+                .spawn(move || {
+                    let chosen = save_file_dialog(
+                        "Save Decred Receive QR Code (.png or .svg)",
+                        &initial_dir,
+                        &fallback_dir,
+                        &default_name,
+                    );
+                    let outcome: Result<Option<PathBuf>, String> = match chosen {
+                        Ok(Some(mut target)) => {
+                            if target.extension().is_none() {
+                                target.set_extension("png");
+                            }
+                            if let Some(parent) = target.parent()
+                                && !parent.as_os_str().is_empty()
+                                && let Err(err) = fs::create_dir_all(parent)
+                            {
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(win) = ui_cb.upgrade() {
+                                        show_toast(
+                                            &win,
+                                            &format!("Failed to create QR output directory: {err}"),
+                                            true,
+                                        );
+                                    }
+                                });
+                                return;
+                            }
+                            let is_svg = target
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+                            let render_res = if is_svg {
+                                build_branded_qr_svg(&uri, theme).map(String::into_bytes)
+                            } else {
+                                render_branded_qr_png(&uri, theme).map(|(png, _)| png)
+                            };
+                            render_res.and_then(|payload| {
+                                fs::write(&target, &payload)
+                                    .map(|()| Some(target))
+                                    .map_err(|err| format!("Failed to save QR image: {err}"))
+                            })
                         }
-                        if let Some(parent) = target.parent()
-                            && !parent.as_os_str().is_empty()
-                            && let Err(err) = fs::create_dir_all(parent)
-                        {
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(win) = ui_cb.upgrade() {
-                                    show_toast(
-                                        &win,
-                                        &format!("Failed to create QR output directory: {err}"),
-                                        true,
-                                    );
-                                }
-                            });
-                            return;
-                        }
-                        let is_svg = target
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-                        let payload: &[u8] = if is_svg {
-                            svg_text.as_bytes()
-                        } else {
-                            &png_bytes
-                        };
-                        fs::write(&target, payload)
-                            .map(|()| Some(target))
-                            .map_err(|err| format!("Failed to save QR image: {err}"))
-                    }
-                    Ok(None) => Ok(None),
-                    Err(err) => Err(err),
-                };
-
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(win) = ui_cb.upgrade() else {
-                        return;
+                        Ok(None) => Ok(None),
+                        Err(err) => Err(err),
                     };
-                    match outcome {
-                        Ok(Some(saved_path)) => {
-                            let display_name = saved_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| saved_path.display().to_string());
-                            show_toast(&win, &format!("Saved Receive QR to {display_name}"), false);
+
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(win) = ui_cb.upgrade() else {
+                            return;
+                        };
+                        match outcome {
+                            Ok(Some(saved_path)) => {
+                                let display_name = saved_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| saved_path.display().to_string());
+                                show_toast(
+                                    &win,
+                                    &format!("Saved Receive QR to {display_name}"),
+                                    false,
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => show_toast(&win, &err, true),
                         }
-                        Ok(None) => {}
-                        Err(err) => show_toast(&win, &err, true),
-                    }
-                });
-            });
+                    });
+                })
+            {
+                show_toast(
+                    &w,
+                    &format!("Failed to start QR export worker: {err}"),
+                    true,
+                );
+            }
         });
     }
 
@@ -5455,7 +6398,11 @@ fn step_ticket_count_str(raw: &str, delta: i32, max_cap: u32) -> u32 {
     next.clamp(1, max_cap.max(1))
 }
 
-fn apply_ticket_preview_to_ui(w: &MainWindow, preview: &TicketPurchasePreview) {
+fn apply_ticket_preview_to_ui(
+    w: &MainWindow,
+    preview: &TicketPurchasePreview,
+    hide_balances: bool,
+) {
     w.set_confirm_ticket_count(preview.count as i32);
     w.set_confirm_ticket_price(format!("{} DCR each", preview.ticket_price.format_short()).into());
     w.set_confirm_ticket_total(format!("{} DCR", preview.total_ticket_cost.format_short()).into());
@@ -5467,10 +6414,29 @@ fn apply_ticket_preview_to_ui(w: &MainWindow, preview: &TicketPurchasePreview) {
     w.set_confirm_ticket_max(preview.max_affordable as i32);
     w.set_confirm_ticket_mixing(preview.mixing_enabled);
     if let Some(ref err_msg) = preview.validation_error {
-        w.set_confirm_ticket_error(err_msg.clone().into());
+        let displayed = if hide_balances
+            && (err_msg.contains("DCR")
+                || err_msg.contains("UTXO")
+                || err_msg.contains("affordable")
+                || err_msg.contains("spendable")
+                || err_msg.contains("unmixed"))
+        {
+            format!(
+                "Insufficient spendable funds in \"{}\" for {} ticket(s) (unhide balances to view exact figures)",
+                preview.source_account_name, preview.count
+            )
+        } else {
+            err_msg.clone()
+        };
+        w.set_confirm_ticket_error(displayed.into());
         w.set_confirm_ticket_valid(false);
     } else if preview.total_ticket_cost.0 > preview.available_balance.0 {
-        let err_msg = if preview.max_affordable == 0 {
+        let err_msg = if hide_balances {
+            format!(
+                "Insufficient spendable balance in \"{}\" for {} ticket(s) (unhide balances to view exact figures)",
+                preview.source_account_name, preview.count
+            )
+        } else if preview.max_affordable == 0 {
             format!(
                 "Insufficient spendable balance in \"{}\" ({} DCR available, {} DCR needed per ticket)",
                 preview.source_account_name,
@@ -5514,7 +6480,7 @@ fn refresh_ticket_confirm_modal(w: &MainWindow, s: &mut AppState, raw: &str) {
     match preview_res {
         Ok(preview) => {
             w.set_buy_ticket_count(preview.count.to_string().into());
-            apply_ticket_preview_to_ui(w, &preview);
+            apply_ticket_preview_to_ui(w, &preview, w.get_hide_balances());
             s.pending_ticket_purchase = Some(preview);
         }
         Err(err) => {
@@ -5528,10 +6494,7 @@ fn refresh_ticket_confirm_modal(w: &MainWindow, s: &mut AppState, raw: &str) {
 }
 
 fn sync_staking_status(ui: &MainWindow, state: &AppState) {
-    let active_key = match &state.backend {
-        ActiveBackend::Live(live) => Some(live.entry().storage_key()),
-        _ => None,
-    };
+    let active_key = state.active_live_wallet_key();
     let busy = active_key.is_some()
         && (state.staking_op_wallet == active_key || state.vsp_sync_wallet == active_key);
     let can_cancel = active_key.is_some()
@@ -5556,24 +6519,23 @@ fn sync_staking_status(ui: &MainWindow, state: &AppState) {
 
 fn spawn_vsp_vote_choice_sync(
     ui_weak: &slint::Weak<MainWindow>,
+    w: &MainWindow,
+    s: &mut AppState,
     wallet_key: String,
     seq: u64,
     job: PreparedVspVoteChoiceSync,
-    events: Arc<Mutex<Vec<PoliteiaBgEvent>>>,
 ) {
+    s.inc_worker(&wallet_key);
+    let events = Arc::clone(&s.politeia_events);
     let ui_cb = ui_weak.clone();
-    let _ = thread::Builder::new()
+    let wk_spawn = wallet_key.clone();
+    if let Err(err) = thread::Builder::new()
         .name("koban-vsp-vote-choice".to_string())
         .spawn(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.execute()))
-                .unwrap_or(VspVoteChoiceSyncOutcome {
-                    label: "vote choice".to_string(),
-                    synced: 0,
-                    failed: 1,
-                });
+            let outcome = job.execute();
             if let Ok(mut g) = events.lock() {
                 g.push(PoliteiaBgEvent::VspVoteChoiceSyncFinished {
-                    wallet_key,
+                    wallet_key: wk_spawn,
                     seq,
                     outcome,
                 });
@@ -5583,7 +6545,15 @@ fn spawn_vsp_vote_choice_sync(
                     win.invoke_drain_politeia_events();
                 }
             });
-        });
+        })
+    {
+        s.dec_worker(&wallet_key);
+        show_toast(
+            w,
+            &format!("Saved locally, but failed to start VSP vote sync worker: {err}"),
+            true,
+        );
+    }
 }
 
 fn collect_new_ticket_votes(
@@ -5605,7 +6575,9 @@ fn collect_new_ticket_votes(
 
     if !*armed {
         for tx in txs.iter().filter(|t| t.kind == TxKind::TicketVote) {
-            seen_vote_txids.insert(tx.txid.clone());
+            if !seen_vote_txids.contains(&tx.txid) {
+                seen_vote_txids.insert(tx.txid.clone());
+            }
         }
         if is_synced {
             *armed = true;
@@ -5615,7 +6587,8 @@ fn collect_new_ticket_votes(
 
     let mut newly_voted = Vec::new();
     for tx in txs.iter().filter(|t| t.kind == TxKind::TicketVote) {
-        if seen_vote_txids.insert(tx.txid.clone()) {
+        if !seen_vote_txids.contains(&tx.txid) {
+            seen_vote_txids.insert(tx.txid.clone());
             newly_voted.push(tx.clone());
         }
     }
@@ -5668,7 +6641,7 @@ fn send_desktop_notification(title: &str, body: &str) {
             #[cfg(all(unix, not(target_os = "macos")))]
             {
                 let _ = Command::new("notify-send")
-                    .args(["--app-name=Decred Koban", &title, &body])
+                    .args(["--app-name=Decred Koban", "--", &title, &body])
                     .status();
             }
             #[cfg(target_os = "macos")]
@@ -5696,18 +6669,22 @@ fn send_desktop_notification(title: &str, body: &str) {
 
 fn spawn_vsp_ticket_sync(
     ui_weak: &slint::Weak<MainWindow>,
+    w: &MainWindow,
+    s: &mut AppState,
     wallet_key: String,
     job: PreparedVspTicketSync,
-    events: Arc<Mutex<Vec<PoliteiaBgEvent>>>,
 ) {
+    s.inc_worker(&wallet_key);
+    let events = Arc::clone(&s.politeia_events);
     let ui_cb = ui_weak.clone();
-    let _ = thread::Builder::new()
+    let wk_spawn = wallet_key.clone();
+    if let Err(err) = thread::Builder::new()
         .name("koban-vsp-tickets".to_string())
         .spawn(move || {
             let synced_count = job.execute();
             if let Ok(mut g) = events.lock() {
                 g.push(PoliteiaBgEvent::VspTicketSyncFinished {
-                    wallet_key,
+                    wallet_key: wk_spawn,
                     synced_count,
                 });
             }
@@ -5716,7 +6693,15 @@ fn spawn_vsp_ticket_sync(
                     win.invoke_drain_politeia_events();
                 }
             });
-        });
+        })
+    {
+        s.dec_worker(&wallet_key);
+        show_toast(
+            w,
+            &format!("Failed to start VSP ticket sync worker: {err}"),
+            true,
+        );
+    }
 }
 
 fn spawn_bg_vsp_sync(
@@ -5758,7 +6743,10 @@ fn spawn_bg_vsp_sync(
             "Connecting VSP before enabling Auto-Staking...".to_string()
         }
     };
+    s.vsp_sync_seq = s.vsp_sync_seq.wrapping_add(1);
+    let seq = s.vsp_sync_seq;
     s.vsp_sync_wallet = Some(wallet_key.clone());
+    s.inc_worker(&wallet_key);
     if s.staking_op_wallet.is_none() {
         s.staking_status_text = status_msg.clone();
     }
@@ -5777,6 +6765,7 @@ fn spawn_bg_vsp_sync(
             if let Ok(mut g) = events.lock() {
                 g.push(PoliteiaBgEvent::VspSyncFinished {
                     wallet_key: wk_spawn,
+                    seq,
                     purpose,
                     result,
                 });
@@ -5789,6 +6778,7 @@ fn spawn_bg_vsp_sync(
         })
     {
         s.vsp_sync_wallet = None;
+        s.dec_worker(&wallet_key);
         if s.staking_op_wallet.is_none() {
             s.staking_status_text.clear();
         }
@@ -5801,6 +6791,12 @@ fn spawn_bg_vsp_sync(
 
 const AUTO_TIMESTAMP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const TIMESTAMP_TAB_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
+
+fn storage_key_matches(key: &str, network_dir: &str, slug: &str) -> bool {
+    key.strip_prefix(network_dir)
+        .and_then(|rest| rest.strip_prefix('/'))
+        == Some(slug)
+}
 
 /// Quietly polls `dcrtime` in the background for any tracked timestamps still
 /// awaiting hourly anchoring or confirmations, respecting Tor readiness and
@@ -5817,8 +6813,13 @@ fn maybe_auto_refresh_timestamps(
         if !live.has_pending_timestamps() || !live.is_tor_ready() {
             return;
         }
-        let wallet_key = live.entry().storage_key();
-        if s.timestamp_refresh_wallet.as_deref() == Some(wallet_key.as_str()) {
+        let entry = live.entry();
+        let net_dir = entry.network.dir_name();
+        let slug = entry.slug.as_str();
+        if s.timestamp_refresh_wallet
+            .as_deref()
+            .is_some_and(|wk| storage_key_matches(wk, net_dir, slug))
+        {
             return;
         }
         let min_interval = if force_tab_check {
@@ -5827,7 +6828,7 @@ fn maybe_auto_refresh_timestamps(
             AUTO_TIMESTAMP_REFRESH_INTERVAL
         };
         if let Some((ref last_wk, last_at)) = s.last_timestamp_auto_refresh
-            && last_wk == &wallet_key
+            && storage_key_matches(last_wk, net_dir, slug)
             && last_at.elapsed() < min_interval
         {
             return;
@@ -5839,26 +6840,25 @@ fn maybe_auto_refresh_timestamps(
         if digests.is_empty() {
             return;
         }
-        (wallet_key, server_url, server_host, dial, digests)
+        (entry.storage_key(), server_url, server_host, dial, digests)
     };
 
     let events = Arc::clone(&s.politeia_events);
     let ui_bg = ui_weak.clone();
+    s.timestamp_refresh_seq = s.timestamp_refresh_seq.wrapping_add(1);
+    let seq = s.timestamp_refresh_seq;
     s.timestamp_refresh_wallet = Some(wallet_key.clone());
     s.last_timestamp_auto_refresh = Some((wallet_key.clone(), Instant::now()));
+    s.inc_worker(&wallet_key);
+    let wk_spawn = wallet_key.clone();
     if thread::Builder::new()
         .name("koban-dcrtime-auto-refresh".to_string())
         .spawn(move || {
-            let result = (|| {
-                let mut all_reports = Vec::with_capacity(digests.len());
-                for chunk in digests.chunks(64) {
-                    all_reports.extend(verify_digests(&server_url, chunk, dial.as_ref())?);
-                }
-                Ok(all_reports)
-            })();
+            let result = verify_digests_chunked(&server_url, &digests, dial.as_ref());
             if let Ok(mut g) = events.lock() {
                 g.push(PoliteiaBgEvent::TimestampRefreshFinished {
-                    wallet_key,
+                    wallet_key: wk_spawn,
+                    seq,
                     server_host,
                     silent: true,
                     result,
@@ -5873,6 +6873,7 @@ fn maybe_auto_refresh_timestamps(
         .is_err()
     {
         s.timestamp_refresh_wallet = None;
+        s.dec_worker(&wallet_key);
     }
 }
 
@@ -5899,24 +6900,9 @@ fn maybe_auto_restore_vsp(ui_weak: &slint::Weak<MainWindow>, w: &MainWindow, s: 
     }
 }
 
-fn sync_launcher(ui: &MainWindow, state: &AppState) {
-    let items: Vec<WalletListItem> = state
-        .wallets
-        .iter()
-        .map(|w| WalletListItem {
-            slug: w.slug.clone().into(),
-            name: w.name.clone().into(),
-            network_label: w.network.display_name().into(),
-            network_code: w.network.ui_code(),
-            watch_only: w.watch_only,
-            hardware_label: w.hardware_model.clone().unwrap_or_default().into(),
-        })
-        .collect();
-    ui.set_available_wallets(ModelRc::new(VecModel::from(items)));
-    sync_hardware_list(ui, state);
+fn sync_seed_columns(ui: &MainWindow, state: &AppState) {
     ui.set_seed_format(state.seed_format.ui_code());
     if let Some(ref seed) = state.pending_seed {
-        ui.set_generated_mnemonic(seed.mnemonic.clone().into());
         ui.set_verify_idx_1(seed.verify_indices.0 as i32);
         ui.set_verify_idx_2(seed.verify_indices.1 as i32);
         let per_col = seed.words.len().div_ceil(3);
@@ -5934,12 +6920,30 @@ fn sync_launcher(ui: &MainWindow, state: &AppState) {
         ui.set_seed_col_3(ModelRc::new(VecModel::from(c3)));
         ui.set_seed_birthday(seed.birthday_date.clone().into());
     } else {
-        ui.set_generated_mnemonic(SharedString::new());
         ui.set_seed_col_1(ModelRc::new(VecModel::<SeedWordItem>::default()));
         ui.set_seed_col_2(ModelRc::new(VecModel::<SeedWordItem>::default()));
         ui.set_seed_col_3(ModelRc::new(VecModel::<SeedWordItem>::default()));
         ui.set_seed_birthday(SharedString::new());
     }
+}
+
+fn sync_launcher(ui: &MainWindow, state: &AppState) {
+    let items: Vec<WalletListItem> = state
+        .wallets
+        .iter()
+        .map(|w| WalletListItem {
+            slug: w.slug.clone().into(),
+            name: w.name.clone().into(),
+            network_label: w.network.display_name().into(),
+            network_code: w.network.ui_code(),
+            watch_only: w.watch_only,
+            hardware_label: w.hardware_model.clone().unwrap_or_default().into(),
+        })
+        .collect();
+    ui.set_available_wallets(ModelRc::new(VecModel::from(items)));
+    ui.set_sync_backend_label(sync_backend_display_label(state.settings.sync_mode).into());
+    sync_hardware_list(ui, state);
+    sync_seed_columns(ui, state);
 }
 
 fn sync_hardware_list(ui: &MainWindow, state: &AppState) {
@@ -6035,13 +7039,148 @@ fn decode_vote_choice(code: i32) -> VoteChoice {
     }
 }
 
+fn tx_record_to_row(t: &TxRecord) -> TxRow {
+    let (kind_label, kind_code, address_label) = match t.kind {
+        TxKind::Received => ("Received", 0, "Received On Address"),
+        TxKind::Sent => ("Sent", 1, "Sent To (Recipient Address)"),
+        TxKind::TicketPurchase => ("Ticket Purchased", 2, "Ticket Voting Address"),
+        TxKind::TicketVote => ("Ticket Vote", 3, "Vote Reward Address"),
+        TxKind::CoinJoinMix => ("StakeShuffle Mix", 4, "Mixed Output Address"),
+        TxKind::SelfTransfer => ("Internal Transfer", 5, "Destination Address"),
+    };
+    let amount_label = match t.kind {
+        TxKind::CoinJoinMix => format!("CoinJoin · {} DCR", t.amount.format_short()),
+        _ if t.amount.0 > 0 => format!("+{} DCR", t.amount.format_ledger()),
+        _ => format!("{} DCR", t.amount.format_ledger()),
+    };
+    let status_label = if t.confirmations == 0 {
+        "Pending (mempool)".to_string()
+    } else {
+        format!(
+            "Confirmed · {} confs",
+            format_with_commas(u64::from(t.confirmations))
+        )
+    };
+    let short_address = if t.address.is_empty() {
+        String::new()
+    } else {
+        let chars: Vec<char> = t.address.chars().collect();
+        if chars.len() > 12 {
+            let head: String = chars[..5].iter().collect();
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            format!("{head}...{tail}")
+        } else {
+            t.address.clone()
+        }
+    };
+    let address_display = if !t.address.is_empty() && t.counterparty.starts_with(&t.address) {
+        t.counterparty.clone()
+    } else {
+        t.address.clone()
+    };
+    TxRow {
+        txid: t.txid.clone().into(),
+        short_txid: t.short_txid.clone().into(),
+        kind_label: kind_label.into(),
+        kind_code,
+        amount_label: amount_label.into(),
+        fee_label: format!("{} DCR", t.fee.format_precise()).into(),
+        timestamp: t.timestamp.clone().into(),
+        account: t.account.clone().into(),
+        status_label: status_label.into(),
+        confirmed: t.confirmations > 0,
+        block_label: t
+            .block_height
+            .map_or_else(
+                || "Unmined".to_string(),
+                |h| format!("Block #{}", format_with_commas(u64::from(h))),
+            )
+            .into(),
+        address: t.address.clone().into(),
+        short_address: short_address.into(),
+        address_label: address_label.into(),
+        address_display: address_display.into(),
+        counterparty: t.counterparty.clone().into(),
+    }
+}
+
+fn sync_transactions_model(ui: &MainWindow, snap: &WalletSnapshot, state: &AppState) {
+    let q = state.tx_search_query.trim().to_ascii_lowercase();
+    let filter = state.tx_active_filter;
+    let tx_rows: Vec<TxRow> = snap
+        .transactions
+        .iter()
+        .filter(|t| {
+            let matches_filter = match filter {
+                1 => t.kind == TxKind::Sent,
+                2 => t.kind == TxKind::Received,
+                3 => matches!(t.kind, TxKind::TicketPurchase | TxKind::TicketVote),
+                4 => t.kind == TxKind::CoinJoinMix,
+                _ => true,
+            };
+            matches_filter
+                && (q.is_empty()
+                    || t.txid.to_ascii_lowercase().contains(&q)
+                    || t.account.to_ascii_lowercase().contains(&q)
+                    || t.address.to_ascii_lowercase().contains(&q)
+                    || t.counterparty.to_ascii_lowercase().contains(&q))
+        })
+        .map(tx_record_to_row)
+        .collect();
+    let sel_txid = ui.get_selected_txid();
+    let sel_idx = if sel_txid.is_empty() {
+        -1
+    } else {
+        tx_rows
+            .iter()
+            .position(|r| r.txid == sel_txid)
+            .and_then(|i| i32::try_from(i).ok())
+            .unwrap_or(-1)
+    };
+    ui.set_transactions(ModelRc::new(VecModel::from(tx_rows)));
+    ui.set_selected_tx_index(sel_idx);
+}
+
+fn sync_selected_send_account(ui: &MainWindow, snap: &WalletSnapshot) {
+    let cur_send_acct = ui.get_send_source_account();
+    let valid_cur = cur_send_acct >= 0
+        && snap.accounts.iter().any(|a| {
+            !a.hidden && !a.name.eq_ignore_ascii_case("voting") && a.index == cur_send_acct as u32
+        });
+    let active_send_idx = if valid_cur {
+        cur_send_acct as u32
+    } else {
+        let fallback = snap.default_send_account;
+        ui.set_send_source_account(fallback as i32);
+        fallback
+    };
+    if let Some(active_acct) = snap.accounts.iter().find(|a| a.index == active_send_idx) {
+        ui.set_send_account_name(active_acct.name.clone().into());
+        ui.set_send_account_spendable(active_acct.spendable.format_precise().into());
+        ui.set_send_account_is_mixed(active_acct.name.eq_ignore_ascii_case("mixed"));
+    } else {
+        ui.set_send_account_name("default".into());
+        ui.set_send_account_spendable(snap.balances.spendable.format_precise().into());
+        ui.set_send_account_is_mixed(false);
+    }
+}
+
 fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
-    state.last_snapshot = Some(snap.clone());
     let vote_wallet_key = match &state.backend {
         ActiveBackend::Live(sess) => Some(sess.entry().storage_key()),
         ActiveBackend::Demo(_) => Some("demo".to_string()),
         ActiveBackend::None => None,
     };
+    let wallet_changed = state.last_synced_wallet_key != vote_wallet_key;
+    state.last_synced_wallet_key = vote_wallet_key.clone();
+    let prev_snap = if wallet_changed {
+        state.last_snapshot = Some(snap.clone());
+        None
+    } else {
+        state.last_snapshot.replace(snap.clone())
+    };
+    let prev = prev_snap.as_ref();
+
     let vote_synced =
         snap.network.sync_pct >= 100 || matches!(state.backend, ActiveBackend::Demo(_));
     let newly_voted = collect_new_ticket_votes(
@@ -6066,9 +7205,25 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
             .unwrap_or_default()
             .into(),
     );
+    let (watch_only_no_hw, receive_acct_label) = match &state.backend {
+        ActiveBackend::Live(live) => (
+            live.is_watch_only_without_hardware(),
+            live.receive_account_display(),
+        ),
+        ActiveBackend::Demo(_) => (
+            false,
+            if snap.mix.enabled {
+                "Unmixed (StakeShuffle)".to_string()
+            } else {
+                "Default Account".to_string()
+            },
+        ),
+        ActiveBackend::None => (false, "Default Account".to_string()),
+    };
+    ui.set_watch_only_no_hw(watch_only_no_hw);
+    ui.set_receive_account_label(receive_acct_label.into());
 
     let total = snap.balances.total();
-    ui.set_total_balance(format!("{} DCR", total.format_short()).into());
     let (tot_w, tot_f) = total.format_split_precise();
     ui.set_total_whole(tot_w.into());
     ui.set_total_frac(tot_f.into());
@@ -6077,16 +7232,12 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     } else {
         ui.set_fiat_balance(total.format_usd_approx(snap.usd_cents_per_dcr).into());
     }
-    ui.set_spendable_balance(format!("{} DCR", snap.balances.spendable.format_short()).into());
     let (sp_w, sp_f) = snap.balances.spendable.format_split_short();
     ui.set_spendable_whole(sp_w.into());
     ui.set_spendable_frac(sp_f.into());
-    ui.set_spendable_short(snap.balances.spendable.format_short().into());
-    ui.set_staked_balance(format!("{} DCR", snap.balances.staked.format_short()).into());
     let (st_w, st_f) = snap.balances.staked.format_split_short();
     ui.set_staked_whole(st_w.into());
     ui.set_staked_frac(st_f.into());
-    ui.set_mixing_balance(format!("{} DCR", snap.balances.mixing_immature.format_short()).into());
     let (mx_w, mx_f) = snap.balances.mixing_immature.format_split_short();
     ui.set_mixing_whole(mx_w.into());
     ui.set_mixing_frac(mx_f.into());
@@ -6107,12 +7258,13 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     // Sync & Tor rail pill
     ui.set_sync_pct(i32::from(snap.network.sync_pct));
     ui.set_peer_count(snap.network.peer_count as i32);
-    ui.set_mix_tx_count(
-        snap.transactions
-            .iter()
-            .filter(|t| t.kind == TxKind::CoinJoinMix)
-            .count() as i32,
-    );
+    ui.set_sync_backend_label(sync_backend_display_label(snap.network.sync_mode).into());
+    let mix_tx_count = snap
+        .transactions
+        .iter()
+        .filter(|t| t.kind == TxKind::CoinJoinMix)
+        .count();
+    ui.set_mix_tx_count(mix_tx_count as i32);
     let sync_prefix = match snap.network.sync_mode {
         SyncBackendMode::Spv => "SPV",
         SyncBackendMode::ManagedDcroxide => "dcroxide",
@@ -6149,11 +7301,9 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         ui.set_privacy_gauge_image(render_ring_gauge_image(privacy_pct, snap.theme, 11.5));
         ui.set_mini_privacy_gauge_image(render_ring_gauge_image(privacy_pct, snap.theme, 15.5));
     }
-    ui.set_mixed_balance(format!("{} DCR", snap.balances.mixed.format_short()).into());
     let (pm_w, pm_f) = snap.balances.mixed.format_split_short();
     ui.set_mixed_whole(pm_w.into());
     ui.set_mixed_frac(pm_f.into());
-    ui.set_unmixed_balance(format!("{} DCR", snap.balances.unmixed.format_short()).into());
     let (pu_w, pu_f) = snap.balances.unmixed.format_split_short();
     ui.set_unmixed_whole(pu_w.into());
     ui.set_unmixed_frac(pu_f.into());
@@ -6175,7 +7325,10 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     let fee_paid_count = snap.staking.active_fee_paid_count;
     let unregistered_count = snap.staking.active_unregistered_count;
     ui.set_auto_staking_enabled(snap.staking.auto_staking_enabled);
-    ui.set_liquid_reserve_input(snap.staking.liquid_reserve.format_short().into());
+    if state.last_liquid_reserve_synced != Some(snap.staking.liquid_reserve) {
+        state.last_liquid_reserve_synced = Some(snap.staking.liquid_reserve);
+        ui.set_liquid_reserve_input(snap.staking.liquid_reserve.format_short().into());
+    }
     ui.set_liquid_reserve_label(
         format!("{} DCR", snap.staking.liquid_reserve.format_short()).into(),
     );
@@ -6193,24 +7346,29 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         )
         .into(),
     );
-    let vsp_rows: Vec<VspRow> = snap
-        .staking
-        .available_vsps
-        .iter()
-        .map(|v| VspRow {
-            url: v.url.clone().into(),
-            host: v.host.clone().into(),
-            fee_label: v.fee_label.clone().into(),
-            uptime_label: v.uptime_label.clone().into(),
-            stats_label: v.stats_label.clone().into(),
-            accepting: v.accepting_tickets,
-            active: v.active,
-            recommended: v.recommended,
-        })
-        .collect();
-    ui.set_vsps(ModelRc::new(VecModel::from(vsp_rows)));
+    if prev.is_none_or(|p| p.staking.available_vsps != snap.staking.available_vsps) {
+        let vsp_rows: Vec<VspRow> = snap
+            .staking
+            .available_vsps
+            .iter()
+            .map(|v| VspRow {
+                url: v.url.clone().into(),
+                host: v.host.clone().into(),
+                fee_label: v.fee_label.clone().into(),
+                uptime_label: v.uptime_label.clone().into(),
+                stats_label: v.stats_label.clone().into(),
+                accepting: v.accepting_tickets,
+                active: v.active,
+                recommended: v.recommended,
+            })
+            .collect();
+        ui.set_vsps(ModelRc::new(VecModel::from(vsp_rows)));
+    }
     let active_count_label = format_with_commas(u64::from(active_ticket_count));
     ui.set_live_tickets_label(active_count_label.clone().into());
+    ui.set_eligible_votes_label(
+        format_with_commas(u64::from(snap.staking.live_ticket_count)).into(),
+    );
     ui.set_staked_locked_label(
         format!("{} DCR locked", snap.balances.staked.format_short()).into(),
     );
@@ -6221,39 +7379,42 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_total_rewards_label(
         format!("+{} DCR", snap.staking.total_rewards.format_short()).into(),
     );
-    let r = &snap.staking.reward_series.ranges;
-    let to_hover_model = |pts: &[koban_core::StakingHoverSample; 13]| -> ModelRc<ChartHoverPoint> {
-        let rows: Vec<ChartHoverPoint> = pts
-            .iter()
-            .map(|pt| ChartHoverPoint {
-                date_label: pt.date_label.clone().into(),
-                value_label: format!("+{} DCR", pt.earned.format_short()).into(),
-                y_norm: f32::from(pt.y_tenths) / 1200.0,
-            })
-            .collect();
-        ModelRc::new(VecModel::from(rows))
-    };
-    ui.set_reward_chart(RewardChartSeries {
-        label_30d: format!("+{} DCR", r[0].earned.format_short()).into(),
-        label_90d: format!("+{} DCR", r[1].earned.format_short()).into(),
-        label_1y: format!("+{} DCR", r[2].earned.format_short()).into(),
-        line_30d: r[0].line_svg.clone().into(),
-        line_90d: r[1].line_svg.clone().into(),
-        line_1y: r[2].line_svg.clone().into(),
-        line_all: r[3].line_svg.clone().into(),
-        area_30d: r[0].area_svg.clone().into(),
-        area_90d: r[1].area_svg.clone().into(),
-        area_1y: r[2].area_svg.clone().into(),
-        area_all: r[3].area_svg.clone().into(),
-        end_y_30d: f32::from(r[0].end_y_tenths) / 1200.0,
-        end_y_90d: f32::from(r[1].end_y_tenths) / 1200.0,
-        end_y_1y: f32::from(r[2].end_y_tenths) / 1200.0,
-        end_y_all: f32::from(r[3].end_y_tenths) / 1200.0,
-        points_30d: to_hover_model(&r[0].hover_points),
-        points_90d: to_hover_model(&r[1].hover_points),
-        points_1y: to_hover_model(&r[2].hover_points),
-        points_all: to_hover_model(&r[3].hover_points),
-    });
+    if prev.is_none_or(|p| p.staking.reward_series != snap.staking.reward_series) {
+        let r = &snap.staking.reward_series.ranges;
+        let to_hover_model =
+            |pts: &[koban_core::StakingHoverSample; 13]| -> ModelRc<ChartHoverPoint> {
+                let rows: Vec<ChartHoverPoint> = pts
+                    .iter()
+                    .map(|pt| ChartHoverPoint {
+                        date_label: pt.date_label.clone().into(),
+                        value_label: format!("+{} DCR", pt.earned.format_short()).into(),
+                        y_norm: f32::from(pt.y_tenths) / 1200.0,
+                    })
+                    .collect();
+                ModelRc::new(VecModel::from(rows))
+            };
+        ui.set_reward_chart(RewardChartSeries {
+            label_30d: format!("+{} DCR", r[0].earned.format_short()).into(),
+            label_90d: format!("+{} DCR", r[1].earned.format_short()).into(),
+            label_1y: format!("+{} DCR", r[2].earned.format_short()).into(),
+            line_30d: r[0].line_svg.clone().into(),
+            line_90d: r[1].line_svg.clone().into(),
+            line_1y: r[2].line_svg.clone().into(),
+            line_all: r[3].line_svg.clone().into(),
+            area_30d: r[0].area_svg.clone().into(),
+            area_90d: r[1].area_svg.clone().into(),
+            area_1y: r[2].area_svg.clone().into(),
+            area_all: r[3].area_svg.clone().into(),
+            end_y_30d: f32::from(r[0].end_y_tenths) / 1200.0,
+            end_y_90d: f32::from(r[1].end_y_tenths) / 1200.0,
+            end_y_1y: f32::from(r[2].end_y_tenths) / 1200.0,
+            end_y_all: f32::from(r[3].end_y_tenths) / 1200.0,
+            points_30d: to_hover_model(&r[0].hover_points),
+            points_90d: to_hover_model(&r[1].hover_points),
+            points_1y: to_hover_model(&r[2].hover_points),
+            points_all: to_hover_model(&r[3].hover_points),
+        });
+    }
     ui.set_est_apy_label(format!("Est. {} APY", snap.staking.est_apy).into());
     ui.set_vsp_fee_summary(
         format!(
@@ -6301,10 +7462,8 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
 
     // Governance & Settings
     ui.set_open_proposals(snap.proposals_needing_vote() as i32);
-    let active_wallet_key = match &state.backend {
-        ActiveBackend::Live(sess) => Some(sess.entry().storage_key()),
-        _ => None,
-    };
+    ui.set_total_proposals(snap.proposals.len() as i32);
+    let active_wallet_key = state.active_live_wallet_key();
     ui.set_politeia_syncing(
         active_wallet_key.is_some() && state.politeia_sync_wallet == active_wallet_key,
     );
@@ -6329,282 +7488,222 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_strict_privacy(snap.network.strict_privacy);
     ui.set_last_backup_label(snap.last_backup_label.clone().into());
 
-    // Transactions model with live search filter
-    let q = state.tx_search_query.trim().to_ascii_lowercase();
-    let tx_rows: Vec<TxRow> = snap
-        .transactions
-        .iter()
-        .filter(|t| {
-            q.is_empty()
-                || t.txid.to_ascii_lowercase().contains(&q)
-                || t.account.to_ascii_lowercase().contains(&q)
-                || t.address.to_ascii_lowercase().contains(&q)
-                || t.counterparty.to_ascii_lowercase().contains(&q)
-        })
-        .map(|t| {
-            let (kind_label, kind_code, address_label) = match t.kind {
-                TxKind::Received => ("Received", 0, "Received On Address"),
-                TxKind::Sent => ("Sent", 1, "Sent To (Recipient Address)"),
-                TxKind::TicketPurchase => ("Ticket Purchased", 2, "Ticket Voting Address"),
-                TxKind::TicketVote => ("Ticket Vote", 3, "Vote Reward Address"),
-                TxKind::CoinJoinMix => ("StakeShuffle Mix", 4, "Mixed Output Address"),
-                TxKind::SelfTransfer => ("Internal Transfer", 5, "Destination Address"),
-            };
-            let amount_label = match t.kind {
-                TxKind::CoinJoinMix => format!("CoinJoin · {} DCR", t.amount.format_short()),
-                _ if t.amount.0 > 0 => format!("+{} DCR", t.amount.format_ledger()),
-                _ => format!("{} DCR", t.amount.format_ledger()),
-            };
-            let status_label = if t.confirmations == 0 {
-                "Pending (mempool)".to_string()
-            } else {
-                format!(
-                    "Confirmed · {} confs",
-                    format_with_commas(u64::from(t.confirmations))
-                )
-            };
-            let short_address = if t.address.is_empty() {
-                String::new()
-            } else {
-                let chars: Vec<char> = t.address.chars().collect();
-                if chars.len() > 12 {
-                    let head: String = chars[..5].iter().collect();
-                    let tail: String = chars[chars.len() - 4..].iter().collect();
-                    format!("{head}...{tail}")
-                } else {
-                    t.address.clone()
-                }
-            };
-            let address_display = if !t.address.is_empty() && t.counterparty.starts_with(&t.address)
-            {
-                t.counterparty.clone()
-            } else {
-                t.address.clone()
-            };
-            TxRow {
-                txid: t.txid.clone().into(),
-                short_txid: t.short_txid.clone().into(),
-                kind_label: kind_label.into(),
-                kind_code,
-                amount_label: amount_label.into(),
-                fee_label: format!("{} DCR", t.fee.format_precise()).into(),
-                timestamp: t.timestamp.clone().into(),
-                account: t.account.clone().into(),
-                status_label: status_label.into(),
-                confirmed: t.confirmations > 0,
-                block_label: t
-                    .block_height
-                    .map_or_else(
-                        || "Unmined".to_string(),
-                        |h| format!("Block #{}", format_with_commas(u64::from(h))),
-                    )
-                    .into(),
-                address: t.address.clone().into(),
-                short_address: short_address.into(),
-                address_label: address_label.into(),
-                address_display: address_display.into(),
-                counterparty: t.counterparty.clone().into(),
-            }
-        })
-        .collect();
-    ui.set_transactions(ModelRc::new(VecModel::from(tx_rows)));
+    // Transactions models: unfiltered recent (Overview), unfiltered mixes (Privacy),
+    // and Rust-filtered Activity ledger (Transactions)
+    if prev.is_none_or(|p| p.transactions != snap.transactions) {
+        let recent_rows: Vec<TxRow> = snap
+            .transactions
+            .iter()
+            .take(4)
+            .map(tx_record_to_row)
+            .collect();
+        ui.set_recent_txs(ModelRc::new(VecModel::from(recent_rows)));
+
+        let mix_rows: Vec<TxRow> = snap
+            .transactions
+            .iter()
+            .filter(|t| t.kind == TxKind::CoinJoinMix)
+            .map(tx_record_to_row)
+            .collect();
+        ui.set_mix_transactions(ModelRc::new(VecModel::from(mix_rows)));
+
+        sync_transactions_model(ui, snap, state);
+    }
 
     // Tickets model
-    let ticket_rows: Vec<TicketRow> = snap
-        .tickets
-        .iter()
-        .map(|tk| {
-            let (status_label, status_code) = match tk.status {
-                TicketStatus::Live => ("Live", 0),
-                TicketStatus::Immature => ("Immature", 1),
-                TicketStatus::Voted => ("Voted", 2),
-                TicketStatus::Revoked => ("Revoked", 3),
-            };
-            let is_active = matches!(tk.status, TicketStatus::Live | TicketStatus::Immature);
-            let fee_action_label = if is_active && !tk.vsp_registered {
-                "Register"
-            } else if is_active && !tk.fee_paid {
-                "Retry"
-            } else {
-                ""
-            };
-            let fee_status_label = if tk.fee_paid {
-                "Paid ✓"
-            } else if !tk.vsp_registered {
-                "No VSP"
-            } else {
-                "Unpaid"
-            };
-            TicketRow {
-                short_hash: tk.short_hash.clone().into(),
-                full_hash: tk.full_hash.clone().into(),
-                status_label: status_label.into(),
-                status_code,
-                price_label: format!("{} DCR", tk.purchase_price.format_short()).into(),
-                vsp_host: tk.vsp_host.clone().into(),
-                vsp_warning: !tk.vsp_registered,
-                fee_paid: tk.fee_paid,
-                fee_status_label: fee_status_label.into(),
-                fee_action_label: fee_action_label.into(),
-                age: tk.age.clone().into(),
-            }
-        })
-        .collect();
-    ui.set_tickets(ModelRc::new(VecModel::from(ticket_rows)));
+    if prev.is_none_or(|p| p.tickets != snap.tickets) {
+        let ticket_rows: Vec<TicketRow> = snap
+            .tickets
+            .iter()
+            .map(|tk| {
+                let (status_label, status_code) = match tk.status {
+                    TicketStatus::Live => ("Live", 0),
+                    TicketStatus::Immature => ("Immature", 1),
+                    TicketStatus::Voted => ("Voted", 2),
+                    TicketStatus::Revoked => ("Revoked", 3),
+                };
+                let is_active = matches!(tk.status, TicketStatus::Live | TicketStatus::Immature);
+                let fee_action_label = if is_active && !tk.vsp_registered {
+                    "Register"
+                } else if is_active && !tk.fee_paid {
+                    "Retry"
+                } else {
+                    ""
+                };
+                let fee_status_label = if tk.fee_paid {
+                    "Paid ✓"
+                } else if !tk.vsp_registered {
+                    "No VSP"
+                } else {
+                    "Unpaid"
+                };
+                TicketRow {
+                    short_hash: tk.short_hash.clone().into(),
+                    full_hash: tk.full_hash.clone().into(),
+                    status_label: status_label.into(),
+                    status_code,
+                    price_label: format!("{} DCR", tk.purchase_price.format_short()).into(),
+                    vsp_host: tk.vsp_host.clone().into(),
+                    vsp_warning: !tk.vsp_registered,
+                    fee_paid: tk.fee_paid,
+                    fee_status_label: fee_status_label.into(),
+                    fee_action_label: fee_action_label.into(),
+                    age: tk.age.clone().into(),
+                }
+            })
+            .collect();
+        ui.set_tickets(ModelRc::new(VecModel::from(ticket_rows)));
+    }
 
     // Governance Proposals model
-    let prop_rows: Vec<ProposalRow> = snap
-        .proposals
-        .iter()
-        .map(|p| {
-            let (status_label, status_code) = match p.status {
-                ProposalStatus::VotingActive => ("Voting Active", 0),
-                ProposalStatus::Approved => ("Approved", 1),
-                ProposalStatus::Rejected => ("Rejected", 2),
-                ProposalStatus::PreVote => ("Pre-Vote", 3),
-            };
-            let yes_pct = (f32::from(p.yes_tenths) / 1000.0).clamp(0.0, 1.0);
-            let no_tenths = if p.quorum_tenths == 0 && p.yes_tenths == 0 {
-                0
-            } else {
-                1000u16.saturating_sub(p.yes_tenths)
-            };
-            let quorum_pct = (f32::from(p.quorum_tenths) / 1000.0).clamp(0.0, 1.0);
-            let quorum_met = p.quorum_tenths >= p.quorum_required_tenths;
-            ProposalRow {
-                token: p.token.clone().into(),
-                title: p.title.clone().into(),
-                author: p.author.clone().into(),
-                budget: p.budget.clone().into(),
-                status_label: status_label.into(),
-                status_code,
-                time_label: p.time_label.clone().into(),
-                summary: p.summary.clone().into(),
-                yes_pct,
-                yes_label: format!("{:.1}% Yes", f32::from(p.yes_tenths) / 10.0).into(),
-                no_label: format!("{:.1}% No", f32::from(no_tenths) / 10.0).into(),
-                quorum_pct,
-                quorum_label: format!(
-                    "{} · {:.1}% of {:.0}% required",
-                    if quorum_met {
-                        "Quorum Met"
-                    } else {
-                        "Pending Quorum"
+    if prev.is_none_or(|p| p.proposals != snap.proposals) {
+        let prop_rows: Vec<ProposalRow> = snap
+            .proposals
+            .iter()
+            .map(|p| {
+                let (status_label, status_code) = match p.status {
+                    ProposalStatus::VotingActive => ("Voting Active", 0),
+                    ProposalStatus::Approved => ("Approved", 1),
+                    ProposalStatus::Rejected => ("Rejected", 2),
+                    ProposalStatus::PreVote => ("Pre-Vote", 3),
+                    ProposalStatus::Finished => ("Finished", 4),
+                    ProposalStatus::Unknown => ("Unknown", 5),
+                };
+                let yes_pct = (f32::from(p.yes_tenths) / 1000.0).clamp(0.0, 1.0);
+                let no_tenths = if p.quorum_tenths == 0 && p.yes_tenths == 0 {
+                    0
+                } else {
+                    1000u16.saturating_sub(p.yes_tenths)
+                };
+                let quorum_pct = (f32::from(p.quorum_tenths) / 1000.0).clamp(0.0, 1.0);
+                let quorum_met = p.quorum_tenths >= p.quorum_required_tenths;
+                ProposalRow {
+                    token: p.token.clone().into(),
+                    title: p.title.clone().into(),
+                    author: p.author.clone().into(),
+                    budget: p.budget.clone().into(),
+                    status_label: status_label.into(),
+                    status_code,
+                    time_label: p.time_label.clone().into(),
+                    summary: p.summary.clone().into(),
+                    yes_pct,
+                    yes_label: format!("{:.1}% Yes", f32::from(p.yes_tenths) / 10.0).into(),
+                    no_label: format!("{:.1}% No", f32::from(no_tenths) / 10.0).into(),
+                    quorum_pct,
+                    quorum_label: format!(
+                        "{} · {:.1}% of {:.0}% required",
+                        if quorum_met {
+                            "Quorum Met"
+                        } else {
+                            "Pending Quorum"
+                        },
+                        f32::from(p.quorum_tenths) / 10.0,
+                        f32::from(p.quorum_required_tenths) / 10.0
+                    )
+                    .into(),
+                    eligible_tickets: p.eligible_tickets as i32,
+                    eligible_tickets_label: format_with_commas(u64::from(p.eligible_tickets))
+                        .into(),
+                    user_vote: match p.user_vote {
+                        VoteChoice::Abstain => 0,
+                        VoteChoice::Yes => 1,
+                        VoteChoice::No => 2,
                     },
-                    f32::from(p.quorum_tenths) / 10.0,
-                    f32::from(p.quorum_required_tenths) / 10.0
-                )
-                .into(),
-                eligible_tickets: p.eligible_tickets as i32,
-                eligible_tickets_label: format_with_commas(u64::from(p.eligible_tickets)).into(),
-                user_vote: match p.user_vote {
+                }
+            })
+            .collect();
+        ui.set_proposals(ModelRc::new(VecModel::from(prop_rows)));
+    }
+
+    // Agendas model
+    if prev.is_none_or(|p| p.agendas != snap.agendas) {
+        let agenda_rows: Vec<AgendaRow> = snap
+            .agendas
+            .iter()
+            .map(|a| AgendaRow {
+                id: a.id.clone().into(),
+                title: a.title.clone().into(),
+                description: a.description.clone().into(),
+                status: a.status.clone().into(),
+                choice: match a.choice {
                     VoteChoice::Abstain => 0,
                     VoteChoice::Yes => 1,
                     VoteChoice::No => 2,
                 },
-            }
-        })
-        .collect();
-    ui.set_proposals(ModelRc::new(VecModel::from(prop_rows)));
-
-    // Agendas model
-    let agenda_rows: Vec<AgendaRow> = snap
-        .agendas
-        .iter()
-        .map(|a| AgendaRow {
-            id: a.id.clone().into(),
-            title: a.title.clone().into(),
-            description: a.description.clone().into(),
-            status: a.status.clone().into(),
-            choice: match a.choice {
-                VoteChoice::Abstain => 0,
-                VoteChoice::Yes => 1,
-                VoteChoice::No => 2,
-            },
-        })
-        .collect();
-    ui.set_agendas(ModelRc::new(VecModel::from(agenda_rows)));
+            })
+            .collect();
+        ui.set_agendas(ModelRc::new(VecModel::from(agenda_rows)));
+    }
 
     // TSpends model
-    let tspend_rows: Vec<TSpendRow> = snap
-        .tspends
-        .iter()
-        .map(|ts| TSpendRow {
-            hash: ts.hash.clone().into(),
-            label: ts.label.clone().into(),
-            amount_label: format!("{} DCR", ts.amount.format_short()).into(),
-            expires_in: ts.expires_in.clone().into(),
-            choice: match ts.choice {
-                VoteChoice::Abstain => 0,
-                VoteChoice::Yes => 1,
-                VoteChoice::No => 2,
-            },
-        })
-        .collect();
-    ui.set_tspends(ModelRc::new(VecModel::from(tspend_rows)));
+    if prev.is_none_or(|p| p.tspends != snap.tspends) {
+        let tspend_rows: Vec<TSpendRow> = snap
+            .tspends
+            .iter()
+            .map(|ts| TSpendRow {
+                hash: ts.hash.clone().into(),
+                full_hash: ts.full_hash.clone().into(),
+                label: ts.label.clone().into(),
+                amount_label: format!("{} DCR", ts.amount.format_short()).into(),
+                expires_in: ts.expires_in.clone().into(),
+                choice: match ts.choice {
+                    VoteChoice::Abstain => 0,
+                    VoteChoice::Yes => 1,
+                    VoteChoice::No => 2,
+                },
+            })
+            .collect();
+        ui.set_tspends(ModelRc::new(VecModel::from(tspend_rows)));
+    }
 
     // Accounts model
-    let acct_rows: Vec<AccountRow> = snap
-        .accounts
-        .iter()
-        .map(|a| {
-            let (role_label, role_code) = match a.role {
-                AccountRole::Mixed => ("Mixed · Private", 0),
-                AccountRole::Unmixed => ("Unmixed · Queue", 1),
-                AccountRole::Standard => ("Standard", 2),
-            };
-            AccountRow {
-                index: a.index as i32,
-                name: a.name.clone().into(),
-                role_label: role_label.into(),
-                role_code,
-                total_label: format!("{} DCR", a.total.format_precise()).into(),
-                spendable_label: format!("{} DCR", a.spendable.format_precise()).into(),
-                xpub_preview: a.xpub_preview.clone().into(),
-                xpub_full: a.xpub_full.clone().into(),
-                hidden: a.hidden,
-            }
-        })
-        .collect();
-    let send_acct_rows: Vec<AccountRow> = acct_rows
-        .iter()
-        .filter(|a| !a.hidden && !a.name.as_str().eq_ignore_ascii_case("voting"))
-        .cloned()
-        .collect();
-    ui.set_accounts(ModelRc::new(VecModel::from(acct_rows)));
-    ui.set_send_accounts(ModelRc::new(VecModel::from(send_acct_rows)));
-
-    // Resolve active Send source account (defaulting to snap.default_send_account)
-    let cur_send_acct = ui.get_send_source_account();
-    let valid_cur = cur_send_acct >= 0
-        && snap.accounts.iter().any(|a| {
-            !a.hidden && !a.name.eq_ignore_ascii_case("voting") && a.index == cur_send_acct as u32
-        });
-    let active_send_idx = if valid_cur {
-        cur_send_acct as u32
-    } else {
-        let fallback = snap.default_send_account;
-        ui.set_send_source_account(fallback as i32);
-        fallback
-    };
-    if let Some(active_acct) = snap.accounts.iter().find(|a| a.index == active_send_idx) {
-        ui.set_send_account_name(active_acct.name.clone().into());
-        ui.set_send_account_spendable(active_acct.spendable.format_precise().into());
-        ui.set_send_account_is_mixed(active_acct.name.eq_ignore_ascii_case("mixed"));
-    } else {
-        ui.set_send_account_name("default".into());
-        ui.set_send_account_spendable(snap.balances.spendable.format_precise().into());
-        ui.set_send_account_is_mixed(false);
+    if prev.is_none_or(|p| {
+        p.accounts != snap.accounts
+            || p.default_send_account != snap.default_send_account
+            || (snap.accounts.is_empty() && p.balances.spendable != snap.balances.spendable)
+    }) {
+        let acct_rows: Vec<AccountRow> = snap
+            .accounts
+            .iter()
+            .map(|a| {
+                let (role_label, role_code) = match a.role {
+                    AccountRole::Mixed => ("Mixed · Private", 0),
+                    AccountRole::Unmixed => ("Unmixed · Queue", 1),
+                    AccountRole::Standard => ("Standard", 2),
+                };
+                AccountRow {
+                    index: a.index as i32,
+                    name: a.name.clone().into(),
+                    role_label: role_label.into(),
+                    role_code,
+                    total_label: format!("{} DCR", a.total.format_precise()).into(),
+                    spendable_label: format!("{} DCR", a.spendable.format_precise()).into(),
+                    xpub_preview: a.xpub_preview.clone().into(),
+                    xpub_full: a.xpub_full.clone().into(),
+                    hidden: a.hidden,
+                }
+            })
+            .collect();
+        let send_acct_rows: Vec<AccountRow> = acct_rows
+            .iter()
+            .filter(|a| !a.hidden && !a.name.as_str().eq_ignore_ascii_case("voting"))
+            .cloned()
+            .collect();
+        ui.set_accounts(ModelRc::new(VecModel::from(acct_rows)));
+        ui.set_send_accounts(ModelRc::new(VecModel::from(send_acct_rows)));
+        sync_selected_send_account(ui, snap);
     }
 
     // dcrtime Timestamps model
     ui.set_dcrtime_server(snap.dcrtime_server.clone().into());
-    let ts_rows: Vec<TimestampRow> = snap
-        .timestamps
-        .iter()
-        .map(timestamp_record_to_row)
-        .collect();
-    ui.set_timestamps(ModelRc::new(VecModel::from(ts_rows)));
+    if prev.is_none_or(|p| p.timestamps != snap.timestamps) {
+        let ts_rows: Vec<TimestampRow> = snap
+            .timestamps
+            .iter()
+            .map(timestamp_record_to_row)
+            .collect();
+        ui.set_timestamps(ModelRc::new(VecModel::from(ts_rows)));
+    }
 }
 
 fn present_timestamp_submit_result(w: &MainWindow, rec: &TimestampRecord) {
@@ -6655,10 +7754,10 @@ fn present_timestamp_verify_result(w: &MainWindow, rec: &TimestampRecord) {
 fn timestamp_record_to_row(rec: &TimestampRecord) -> TimestampRow {
     let (status_label, status_code) = match rec.status {
         TimestampStatus::Anchored => ("Anchored", 0),
-        TimestampStatus::UnverifiedAnchor => ("Unverified Anchor", 1),
         TimestampStatus::PendingAnchor => ("Pending", 1),
         TimestampStatus::NotFound => ("Not Found", 2),
         TimestampStatus::InvalidProof => ("Invalid Proof", 3),
+        TimestampStatus::UnverifiedAnchor => ("Unverified Anchor", 4),
     };
     let leaves_label = if rec.num_leaves == 0 {
         "—".to_string()
@@ -6687,53 +7786,65 @@ fn timestamp_record_to_row(rec: &TimestampRecord) -> TimestampRow {
 }
 
 #[cfg(target_os = "linux")]
-fn pick_file_dialog(title: &str) -> Result<Option<PathBuf>, String> {
-    let prefer_kde = std::env::var("KDE_FULL_SESSION").is_ok()
+fn prefer_kde_dialogs() -> bool {
+    std::env::var("KDE_FULL_SESSION").is_ok()
         || std::env::var("XDG_CURRENT_DESKTOP")
             .map(|d| d.to_ascii_uppercase().contains("KDE"))
-            .unwrap_or(false);
+            .unwrap_or(false)
+}
 
-    let candidates: &[(&str, &[&str])] = if prefer_kde {
-        &[
-            ("kdialog", &["--title", title, "--getopenfilename", "."]),
-            ("zenity", &["--file-selection", "--title", title]),
-            ("qarma", &["--file-selection", "--title", title]),
-            ("yad", &["--file", "--title", title]),
-        ]
-    } else {
-        &[
-            ("zenity", &["--file-selection", "--title", title]),
-            ("kdialog", &["--title", title, "--getopenfilename", "."]),
-            ("qarma", &["--file-selection", "--title", title]),
-            ("yad", &["--file", "--title", title]),
-        ]
-    };
-
+#[cfg(target_os = "linux")]
+fn run_linux_dialog_candidates(
+    candidates: &[(&str, &[&str])],
+) -> Result<Option<Option<PathBuf>>, String> {
     for (bin, args) in candidates {
         match Command::new(bin).args(*args).output() {
             Ok(output) => {
                 if output.status.success() {
                     let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
                     if chosen.is_empty() {
-                        return Ok(None);
+                        return Ok(Some(None));
                     }
-                    return Ok(Some(PathBuf::from(chosen)));
+                    return Ok(Some(Some(PathBuf::from(chosen))));
                 }
-                return Ok(None);
+                return Ok(Some(None));
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(format!("Failed to launch {bin}: {err}")),
         }
     }
-    Err("No desktop file picker found — paste a file path or SHA-256 digest directly".to_string())
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn pick_file_dialog(title: &str) -> Result<Option<PathBuf>, String> {
+    let kdialog = ("kdialog", &["--title", title, "--getopenfilename", "."][..]);
+    let zenity = ("zenity", &["--file-selection", "--title", title][..]);
+    let qarma = ("qarma", &["--file-selection", "--title", title][..]);
+    let yad = ("yad", &["--file", "--title", title][..]);
+    let candidates = if prefer_kde_dialogs() {
+        [kdialog, zenity, qarma, yad]
+    } else {
+        [zenity, kdialog, qarma, yad]
+    };
+    run_linux_dialog_candidates(&candidates)?.ok_or_else(|| {
+        "No desktop file picker found — paste a file path or SHA-256 digest directly".to_string()
+    })
 }
 
 #[cfg(target_os = "macos")]
 fn pick_file_dialog(title: &str) -> Result<Option<PathBuf>, String> {
-    let escaped = title.replace('"', "\\\"");
-    let script = format!("POSIX path of (choose file with prompt \"{escaped}\")");
     let output = Command::new("osascript")
-        .args(["-e", &script])
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "POSIX path of (choose file with prompt (item 1 of argv))",
+            "-e",
+            "end run",
+            "--",
+            title,
+        ])
         .output()
         .map_err(|err| format!("Failed to open macOS file chooser: {err}"))?;
     if output.status.success() {
@@ -6750,17 +7861,17 @@ fn pick_file_dialog(title: &str) -> Result<Option<PathBuf>, String> {
 
 #[cfg(target_os = "windows")]
 fn pick_file_dialog(title: &str) -> Result<Option<PathBuf>, String> {
-    let escaped = title.replace('\'', "''");
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; \
-         $d = New-Object System.Windows.Forms.OpenFileDialog; \
-         $d.Title = '{escaped}'; \
-         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-             [Console]::Out.Write($d.FileName) \
-         }}"
-    );
+    const SCRIPT: &str = "\
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.OpenFileDialog; \
+        $d.Title = $env:KOBAN_DLG_TITLE; \
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
+            [Console]::Out.Write($d.FileName) \
+        }";
     let output = Command::new("powershell")
-        .args(["-NoProfile", "-Sta", "-Command", &script])
+        .env("KOBAN_DLG_TITLE", title)
+        .args(["-NoProfile", "-Sta", "-Command", SCRIPT])
         .output()
         .map_err(|err| format!("Failed to open Windows file chooser: {err}"))?;
     if output.status.success() {
@@ -6791,123 +7902,64 @@ fn save_file_dialog(
     default_filename: &str,
 ) -> Result<Option<PathBuf>, String> {
     let default_path = initial_dir.join(default_filename).display().to_string();
-    let file_arg = format!("--filename={default_path}");
-    let prefer_kde = std::env::var("KDE_FULL_SESSION").is_ok()
-        || std::env::var("XDG_CURRENT_DESKTOP")
-            .map(|d| d.to_ascii_uppercase().contains("KDE"))
-            .unwrap_or(false);
-
-    let candidates: &[(&str, &[&str])] = if prefer_kde {
-        &[
-            (
-                "kdialog",
-                &[
-                    "--title",
-                    title,
-                    "--getsavefilename",
-                    &default_path,
-                    "image/png image/svg+xml",
-                ],
-            ),
-            (
-                "zenity",
-                &[
-                    "--file-selection",
-                    "--save",
-                    "--confirm-overwrite",
-                    "--title",
-                    title,
-                    &file_arg,
-                ],
-            ),
-            (
-                "qarma",
-                &[
-                    "--file-selection",
-                    "--save",
-                    "--confirm-overwrite",
-                    "--title",
-                    title,
-                    &file_arg,
-                ],
-            ),
-            (
-                "yad",
-                &[
-                    "--file",
-                    "--save",
-                    "--confirm-overwrite",
-                    "--title",
-                    title,
-                    &file_arg,
-                ],
-            ),
-        ]
+    let kdialog_path = if default_path.starts_with('-') {
+        format!("./{default_path}")
     } else {
-        &[
-            (
-                "zenity",
-                &[
-                    "--file-selection",
-                    "--save",
-                    "--confirm-overwrite",
-                    "--title",
-                    title,
-                    &file_arg,
-                ],
-            ),
-            (
-                "kdialog",
-                &[
-                    "--title",
-                    title,
-                    "--getsavefilename",
-                    &default_path,
-                    "image/png image/svg+xml",
-                ],
-            ),
-            (
-                "qarma",
-                &[
-                    "--file-selection",
-                    "--save",
-                    "--confirm-overwrite",
-                    "--title",
-                    title,
-                    &file_arg,
-                ],
-            ),
-            (
-                "yad",
-                &[
-                    "--file",
-                    "--save",
-                    "--confirm-overwrite",
-                    "--title",
-                    title,
-                    &file_arg,
-                ],
-            ),
-        ]
+        default_path.clone()
     };
-
-    for (bin, args) in candidates {
-        match Command::new(bin).args(*args).output() {
-            Ok(output) => {
-                if output.status.success() {
-                    let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if chosen.is_empty() {
-                        return Ok(None);
-                    }
-                    return Ok(Some(PathBuf::from(chosen)));
-                }
-                return Ok(None);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(format!("Failed to launch {bin}: {err}")),
-        }
+    let file_arg = format!("--filename={default_path}");
+    let kdialog = (
+        "kdialog",
+        &[
+            "--title",
+            title,
+            "--getsavefilename",
+            &kdialog_path,
+            "image/png image/svg+xml",
+        ][..],
+    );
+    let zenity = (
+        "zenity",
+        &[
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            "--title",
+            title,
+            &file_arg,
+        ][..],
+    );
+    let qarma = (
+        "qarma",
+        &[
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            "--title",
+            title,
+            &file_arg,
+        ][..],
+    );
+    let yad = (
+        "yad",
+        &[
+            "--file",
+            "--save",
+            "--confirm-overwrite",
+            "--title",
+            title,
+            &file_arg,
+        ][..],
+    );
+    let candidates = if prefer_kde_dialogs() {
+        [kdialog, zenity, qarma, yad]
+    } else {
+        [zenity, kdialog, qarma, yad]
+    };
+    match run_linux_dialog_candidates(&candidates)? {
+        Some(chosen) => Ok(chosen),
+        None => Ok(Some(fallback_dir.join(default_filename))),
     }
-    Ok(Some(fallback_dir.join(default_filename)))
 }
 
 #[cfg(target_os = "macos")]
@@ -6917,13 +7969,18 @@ fn save_file_dialog(
     _fallback_dir: &Path,
     default_filename: &str,
 ) -> Result<Option<PathBuf>, String> {
-    let escaped_title = title.replace('"', "\\\"");
-    let escaped_name = default_filename.replace('"', "\\\"");
-    let script = format!(
-        "POSIX path of (choose file name with prompt \"{escaped_title}\" default name \"{escaped_name}\")"
-    );
     let output = Command::new("osascript")
-        .args(["-e", &script])
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "POSIX path of (choose file name with prompt (item 1 of argv) default name (item 2 of argv))",
+            "-e",
+            "end run",
+            "--",
+            title,
+            default_filename,
+        ])
         .output()
         .map_err(|err| format!("Failed to open macOS save dialog: {err}"))?;
     if output.status.success() {
@@ -6945,23 +8002,23 @@ fn save_file_dialog(
     _fallback_dir: &Path,
     default_filename: &str,
 ) -> Result<Option<PathBuf>, String> {
-    let escaped_title = title.replace('\'', "''");
-    let escaped_dir = initial_dir.display().to_string().replace('\'', "''");
-    let escaped_name = default_filename.replace('\'', "''");
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; \
-         $d = New-Object System.Windows.Forms.SaveFileDialog; \
-         $d.Title = '{escaped_title}'; \
-         $d.InitialDirectory = '{escaped_dir}'; \
-         $d.FileName = '{escaped_name}'; \
-         $d.DefaultExt = 'png'; \
-         $d.Filter = 'PNG Image (*.png)|*.png|SVG Vector (*.svg)|*.svg'; \
-         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-             [Console]::Out.Write($d.FileName) \
-         }}"
-    );
+    const SCRIPT: &str = "\
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.SaveFileDialog; \
+        $d.Title = $env:KOBAN_DLG_TITLE; \
+        $d.InitialDirectory = $env:KOBAN_DLG_DIR; \
+        $d.FileName = $env:KOBAN_DLG_NAME; \
+        $d.DefaultExt = 'png'; \
+        $d.Filter = 'PNG Image (*.png)|*.png|SVG Vector (*.svg)|*.svg'; \
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
+            [Console]::Out.Write($d.FileName) \
+        }";
     let output = Command::new("powershell")
-        .args(["-NoProfile", "-Sta", "-Command", &script])
+        .env("KOBAN_DLG_TITLE", title)
+        .env("KOBAN_DLG_DIR", initial_dir.as_os_str())
+        .env("KOBAN_DLG_NAME", default_filename)
+        .args(["-NoProfile", "-Sta", "-Command", SCRIPT])
         .output()
         .map_err(|err| format!("Failed to open Windows save dialog: {err}"))?;
     if output.status.success() {
@@ -7035,14 +8092,16 @@ mod tests {
         let src = include_str!("main.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
         let start = code.find("ui.on_preview_send(").expect("on_preview_send");
-        let snippet = &code[start..code.len().min(start + 900)];
+        let snippet = &code[start..code.len().min(start + 2600)];
         assert!(
-            !snippet.contains("p.amount.format_ledger()"),
-            "on_preview_send must not truncate send amount via format_ledger(): {snippet}"
+            snippet.contains("p.amount.format_precise()")
+                && snippet.contains("p.estimated_fee.format_precise()"),
+            "on_preview_send must format send amount and fee with full 8-decimal precision: {snippet}"
         );
         assert!(
-            !snippet.contains("p.estimated_fee.format_ledger()"),
-            "on_preview_send must not truncate send fee via format_ledger(): {snippet}"
+            !snippet.contains("p.amount.format_ledger()")
+                && !snippet.contains("p.estimated_fee.format_ledger()"),
+            "on_preview_send must not truncate send amount or fee via format_ledger(): {snippet}"
         );
     }
 
@@ -7311,7 +8370,8 @@ mod tests {
         );
 
         let dcrtime_view = include_str!("../../koban-ui/ui/views/dcrtime.slint");
-        let main_rs = include_str!("main.rs");
+        let main_src = include_str!("main.rs");
+        let main_rs = main_src.split("#[cfg(test)]").next().unwrap_or(main_src);
         assert!(
             dcrtime_view.contains("callback submit-timestamp(string)")
                 && dcrtime_view.contains("callback submit-verify(string)")
@@ -7339,31 +8399,33 @@ mod tests {
 
     #[test]
     fn op_return_and_payment_uri_deep_link_are_wired() {
-        let uri = super::startup_payment_uri_from_args(
+        let uri = super::startup_payment_uri_from_os_args(
             [
                 "dcr-koban",
                 "--demo",
                 "decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=1.5&op_return=00cafe",
             ]
             .into_iter()
-            .map(str::to_string),
+            .map(std::ffi::OsString::from),
         );
         assert_eq!(
             uri.as_deref(),
             Some("decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=1.5&op_return=00cafe")
         );
         assert_eq!(
-            super::startup_payment_uri_from_args(
+            super::startup_payment_uri_from_os_args(
                 ["dcr-koban", "Decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x"]
                     .into_iter()
-                    .map(str::to_string)
+                    .map(std::ffi::OsString::from)
             )
             .as_deref(),
             Some("Decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x")
         );
         assert_eq!(
-            super::startup_payment_uri_from_args(
-                ["dcr-koban", "--demo"].into_iter().map(str::to_string)
+            super::startup_payment_uri_from_os_args(
+                ["dcr-koban", "--demo"]
+                    .into_iter()
+                    .map(std::ffi::OsString::from)
             ),
             None
         );
@@ -7493,27 +8555,36 @@ mod tests {
         use std::net::{SocketAddr, TcpStream};
         use std::sync::{Arc, Mutex};
 
-        let dir = std::env::temp_dir().join(format!(
+        struct TempDir(super::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = super::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tmp = TempDir(std::env::temp_dir().join(format!(
             "koban-uri-ipc-test-{}-{}",
             std::process::id(),
             super::SystemTime::now()
                 .duration_since(super::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos()
-        ));
-        let _ = super::fs::remove_dir_all(&dir);
-        super::fs::create_dir_all(&dir).unwrap();
+        )));
+        let dir = &tmp.0;
+        let _ = super::fs::remove_dir_all(dir);
+        super::fs::create_dir_all(dir).unwrap();
 
         let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let received_bg = Arc::clone(&received);
-        let guard = super::PaymentUriIpcGuard::start(&dir, move |uri| {
+        let guard = super::PaymentUriIpcGuard::start(dir, move |uri| {
             received_bg.lock().unwrap().push(uri);
+            true
         })
         .expect("start URI IPC guard");
 
         // 1. Valid authenticated forwarding round-trip succeeds.
         let valid_uri = "decred:Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x?amount=2.25";
-        assert!(super::try_forward_payment_uri(&dir, valid_uri));
+        assert!(super::try_forward_payment_uri(dir, valid_uri));
         assert_eq!(
             received.lock().unwrap().as_slice(),
             &[valid_uri.to_string()]
@@ -7561,12 +8632,10 @@ mod tests {
             format!("1 {}\n", "a".repeat(64)),
         )
         .unwrap();
-        assert!(!super::try_forward_payment_uri(&dir, valid_uri));
+        assert!(!super::try_forward_payment_uri(dir, valid_uri));
 
         // 6. Unknown hardware vendor discovery returns empty without touching buses.
         assert!(super::discover_devices_for_expected_vendor(Some("unknown")).is_empty());
-
-        let _ = super::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7850,7 +8919,7 @@ mod tests {
         assert!(
             gov.contains("in property <bool> politeia-syncing: false;")
                 && gov.contains("root.politeia-syncing ? \"Syncing...\" : \"Sync Politeia\"")
-                && gov.contains("enabled: !root.politeia-syncing;")
+                && gov.contains("enabled: !root.politeia-syncing && !root.strict-privacy;")
                 && gov.contains("clamp(root.selected-proposal, 0, proposals.length - 1)")
                 && gov.contains("(p.user-vote == 2 ? \"Voted No\" : p.status-label)"),
             "GovernanceView must wire politeia-syncing loading state, clamped master selection, and p.status-label fallback"
@@ -7915,45 +8984,13 @@ mod tests {
             ..Default::default()
         };
 
-        let state = super::Rc::new(super::RefCell::new(super::AppState {
-            registry: super::WalletRegistry::new(tmp_reg),
-            settings,
-            wallets: Vec::new(),
-            hardware_devices: Vec::new(),
-            seed_format: super::SeedFormat::Bip39Words24,
-            pending_seed: None,
-            pending_send: None,
-            pending_ticket_purchase: None,
-            pending_delete_wallet: None,
-            pending_payment_uri: None,
-            tx_search_query: String::new(),
-            receive_request_amount: "25.00".to_string(),
-            last_qr_key: None,
-            last_gauge_key: None,
-            last_snapshot: None,
-            command_actions: Vec::new(),
-            politeia_sync_wallet: None,
-            politeia_vote_in_flight: false,
-            rate_refresh_in_flight: false,
-            vsp_sync_wallet: None,
-            vsp_auto_restore_tried: None,
-            vsp_vote_choice_seq: 0,
-            staking_op_wallet: None,
-            staking_status_text: String::new(),
-            staking_cancel: None,
-            vote_notify_wallet: None,
-            seen_vote_txids: super::HashSet::new(),
-            vote_notify_armed: false,
-            pending_vote_notifications: Vec::new(),
-            timestamp_preview_seq: 0,
-            timestamp_refresh_wallet: None,
-            last_timestamp_auto_refresh: None,
-            last_active_route: 0,
-            politeia_events: super::Arc::new(super::Mutex::new(Vec::new())),
-            clipboard: None,
-            backend: super::ActiveBackend::Demo(Box::new(mock)),
-            spv_notify_tx: spv_tx,
-        }));
+        let mut app_state = super::AppState::new(spv_tx, None);
+        app_state.registry = super::WalletRegistry::new(tmp_reg);
+        app_state.settings = settings;
+        app_state.wallets = Vec::new();
+        app_state.receive_request_amount = "25.00".to_string();
+        app_state.backend = super::ActiveBackend::Demo(Box::new(mock));
+        let state = super::Rc::new(super::RefCell::new(app_state));
 
         {
             let mut s = state.borrow_mut();
@@ -8126,7 +9163,8 @@ mod tests {
         let settings = include_str!("../../koban-ui/ui/views/settings.slint");
         let app = include_str!("../../koban-ui/ui/app.slint");
         let icons = include_str!("../../koban-ui/ui/icons.slint");
-        let main_rs = include_str!("main.rs");
+        let main_src = include_str!("main.rs");
+        let main_rs = main_src.split("#[cfg(test)]").next().unwrap_or(main_src);
 
         assert!(
             icons.contains("export component IconTrash")
@@ -8149,7 +9187,9 @@ mod tests {
         assert!(
             app.contains("show-delete-wallet-modal")
                 && app.contains("delete-wallet-input := KobanInput")
-                && app.contains("enabled: root.delete-wallet-confirm-valid;")
+                && app.contains(
+                    "enabled: root.show-delete-wallet-modal && root.delete-wallet-confirm-valid;"
+                )
                 && app.contains("Delete Permanently")
                 && main_rs.contains("ui.on_request_delete_wallet")
                 && main_rs.contains("ui.on_request_delete_active_wallet")
@@ -8265,7 +9305,13 @@ mod tests {
         let settings = include_str!("../../koban-ui/ui/views/settings.slint");
         let staking = include_str!("../../koban-ui/ui/views/staking.slint");
         let app = include_str!("../../koban-ui/ui/app.slint");
-        let main_rs = include_str!("main.rs");
+        let main_src = include_str!("main.rs");
+        let main_code = main_src.split("#[cfg(test)]").next().unwrap_or(main_src);
+        let session_src = include_str!("../../koban-core/src/session.rs");
+        let session_code = session_src
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(session_src);
 
         assert!(
             !super::BUILD_GIT_HASH.is_empty()
@@ -8279,13 +9325,12 @@ mod tests {
             settings.contains("in property <string> build-git-hash")
                 && settings.contains("\"Version 0.1.0 (\" + root.build-git-hash")
                 && app.contains("build-git-hash: root.build-git-hash;")
-                && main_rs.contains("ui.set_build_git_hash(BUILD_GIT_HASH.into())"),
+                && main_code.contains("ui.set_build_git_hash(BUILD_GIT_HASH.into())"),
             "Settings -> About Decred Koban must display the embedded short build git hash"
         );
-        let main_code = main_rs.split("#[cfg(test)]").next().unwrap_or(main_rs);
         assert!(
-            main_code.contains("sess.set_agenda_vote_async")
-                && main_code.contains("sess.set_tspend_vote_async")
+            main_code.contains("sess.set_agenda_vote_by_id_async")
+                && main_code.contains("sess.set_tspend_vote_by_hash_async")
                 && main_code.contains("spawn_vsp_vote_choice_sync")
                 && main_code.contains("PoliteiaBgEvent::VspVoteChoiceSyncFinished")
                 && !main_code.contains("sess.set_agenda_vote(")
@@ -8304,7 +9349,7 @@ mod tests {
                 && app.contains("auto-mix-enabled: root.auto-mix-enabled;")
                 && app.contains("Standard (unmixed · Auto-Mix Off)")
                 && app.contains("centered: true;")
-                && main_code.contains("WalletRegistry::reload_entry"),
+                && session_code.contains("WalletRegistry::reload_entry"),
             "StakingView, OverviewView, and Confirm Ticket Purchase modal must reflect mixed vs unmixed routing clearly"
         );
     }

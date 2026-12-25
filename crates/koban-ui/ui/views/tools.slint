@@ -7,6 +7,7 @@ import { Theme } from "../tokens.slint";
 import { KobanCard, KobanButton, KobanPill, KobanInput, KobanToggle, KobanSegmentedBar } from "../components.slint";
 
 export component ToolsView inherits ScrollView {
+    in property <bool> active: false;
     in property <string> last-backup-label: "Verified today · BLAKE-256 OK";
     in property <string> last-signature: "";
     in property <string> diagnostic-logs: "Click Refresh Logs to inspect SPV, Arti Tor, or Managed dcroxide diagnostics.";
@@ -36,6 +37,24 @@ export component ToolsView inherits ScrollView {
     in-out property <string> new-pass-input: "";
     in-out property <string> confirm-pass-input: "";
 
+    function clear-passphrase-inputs() {
+        root.old-pass-input = "";
+        root.new-pass-input = "";
+        root.confirm-pass-input = "";
+    }
+
+    changed active => {
+        if !self.active {
+            root.clear-passphrase-inputs();
+        }
+    }
+
+    changed sub-tab => {
+        if self.sub-tab != 0 {
+            root.clear-passphrase-inputs();
+        }
+    }
+
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
 
@@ -47,7 +66,7 @@ export component ToolsView inherits ScrollView {
         spacing: 18px;
         alignment: start;
 
-        // Sub-Tab Switcher Bar (#4 & #7)
+        // Sub-Tab Switcher Bar
         HorizontalLayout {
             alignment: start;
 
@@ -143,7 +162,7 @@ export component ToolsView inherits ScrollView {
                         spacing: 8px;
                         Text { text: "Change Private Passphrase"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
                         Text {
-                            text: "Re-encrypts private keys in wallet.redb with scrypt; passphrases are zeroized immediately.";
+                            text: "Re-encrypts private keys in wallet.redb with scrypt; passphrase inputs clear on submit or tab change and wallet memory buffers are zeroized after re-encryption.";
                             color: Theme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -154,14 +173,21 @@ export component ToolsView inherits ScrollView {
                             KobanInput { horizontal-stretch: 1; text <=> root.new-pass-input; placeholder: "New passphrase"; password: true; }
                             KobanInput { horizontal-stretch: 1; text <=> root.confirm-pass-input; placeholder: "Confirm new"; password: true; }
                         }
-                        KobanButton {
-                            label: "Update Passphrase";
-                            variant: 1;
-                            clicked => {
-                                root.change-passphrase(root.old-pass-input, root.new-pass-input, root.confirm-pass-input);
-                                root.old-pass-input = "";
-                                root.new-pass-input = "";
-                                root.confirm-pass-input = "";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            KobanButton {
+                                horizontal-stretch: 1;
+                                label: "Update Passphrase";
+                                variant: 1;
+                                clicked => {
+                                    root.change-passphrase(root.old-pass-input, root.new-pass-input, root.confirm-pass-input);
+                                    root.clear-passphrase-inputs();
+                                }
+                            }
+                            if root.old-pass-input != "" || root.new-pass-input != "" || root.confirm-pass-input != "" : KobanButton {
+                                label: "Clear";
+                                variant: 2;
+                                clicked => { root.clear-passphrase-inputs(); }
                             }
                         }
                     }
@@ -209,14 +235,14 @@ export component ToolsView inherits ScrollView {
                             text: root.consolidation-mode == 0
                                 ? "Merges only confirmed UTXOs sharing the exact same receive address in non-mixed accounts — zero new on-chain address linkage. Mixed StakeShuffle denominations are never touched."
                                 : (root.consolidation-mode == 1
-                                    ? "Sweeps only sub-denomination dust (< 0.00265 DCR) in unmixed/default accounts so stranded dust can enter StakeShuffle CoinJoin. Mixed outputs are never touched."
+                                    ? "Warning: Sweeps sub-denomination dust (< 0.00265 DCR) across distinct non-mixed deposit addresses into one output so it can enter StakeShuffle, publicly linking those addresses via Common-Input-Ownership. Mixed outputs are never touched."
                                     : "Warning: Sweeps up to 50 UTXOs across distinct addresses in an unmixed/default account, publicly linking those deposit addresses via Common-Input-Ownership. Mixed coins remain excluded.");
-                            color: root.consolidation-mode == 2 ? Theme.accent-gold : Theme.text-secondary;
+                            color: root.consolidation-mode >= 1 ? Theme.accent-gold : Theme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;
                         }
 
-                        if root.consolidation-mode == 2 : HorizontalLayout {
+                        if root.consolidation-mode >= 1 : HorizontalLayout {
                             spacing: 10px;
                             alignment: start;
                             KobanToggle {
@@ -239,9 +265,9 @@ export component ToolsView inherits ScrollView {
                             : (root.consolidation-mode == 1
                                 ? "Sweep Unmixable Dust"
                                 : "Consolidate All Non-Mixed");
-                        variant: root.consolidation-mode == 2 && root.confirm-link-addresses ? 3 : 1;
+                        variant: root.consolidation-mode >= 1 && root.confirm-link-addresses ? 3 : 1;
                         clicked => {
-                            if (root.consolidation-mode == 2 && !root.confirm-link-addresses) {
+                            if (root.consolidation-mode >= 1 && !root.confirm-link-addresses) {
                                 root.optimize-utxos(-1);
                             } else {
                                 root.optimize-utxos(root.consolidation-mode);

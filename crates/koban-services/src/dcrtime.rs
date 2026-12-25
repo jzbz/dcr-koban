@@ -10,7 +10,7 @@
 //! checks and explicit leaf-membership verification so untrusted server
 //! responses or tampered `.dcrtime.json` proofs can never forge inclusion.
 
-use std::fmt::Write as _;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -20,7 +20,7 @@ use purse_wsrpc::DialFn;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::http::http_post_json;
+use crate::http::{HttpKeepAliveClient, parse_url};
 
 /// Default public `dcrtime` v2 server URL for Decred Mainnet.
 pub const DCRTIME_MAINNET_URL: &str = "https://time.decred.org:49152";
@@ -50,6 +50,12 @@ pub const RESULT_DISABLED: i32 = 4;
 
 /// Maximum leaf count accepted when verifying an untrusted Merkle branch.
 const MAX_MERKLE_LEAVES: u32 = 1_048_576;
+
+/// Maximum offline `.dcrtime.json` or inline JSON proof size accepted (4 MiB).
+const MAX_PROOF_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of digests permitted in a single `dcrtime` batch request.
+const MAX_DCRTIME_BATCH_SIZE: usize = 64;
 
 /// Returns the default `dcrtime` HTTPS base URL for the active Decred network.
 #[must_use]
@@ -273,12 +279,14 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
     }
 }
 
-/// Encodes arbitrary bytes as lowercase hexadecimal.
+/// Encodes arbitrary bytes as lowercase hexadecimal using a fixed nibble table.
 #[must_use]
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
 }
@@ -298,22 +306,37 @@ pub fn short_hex_id(hex_str: &str) -> String {
 
 /// Computes the SHA-256 digest of a local file by streaming it in 64 KiB chunks.
 ///
+/// Rejects symlinks, directories, FIFOs, and device nodes via both pre-open
+/// `symlink_metadata` and post-open descriptor `metadata` checks.
+///
 /// # Errors
 /// Returns an error if the path is not a readable regular file.
 pub fn sha256_file(path: &Path) -> Result<(String, u64), String> {
-    let meta = std::fs::metadata(path)
+    let lmeta = std::fs::symlink_metadata(path)
         .map_err(|err| format!("Failed to inspect file {}: {err}", path.display()))?;
-    if meta.is_dir() {
+    if lmeta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to hash symbolic link directly: {}",
+            path.display()
+        ));
+    }
+    if lmeta.is_dir() {
         return Err(
             "Selected path is a directory — choose a file or enter a 64-character SHA-256 digest"
                 .to_string(),
         );
     }
-    if !meta.is_file() {
+    if !lmeta.is_file() {
         return Err(format!("Path is not a regular file: {}", path.display()));
     }
     let mut file =
         File::open(path).map_err(|err| format!("Failed to open file {}: {err}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("Failed to inspect open file {}: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("Path is not a regular file: {}", path.display()));
+    }
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -331,7 +354,10 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64), String> {
     Ok((digest, total))
 }
 
-fn unescape_file_uri(raw: &str) -> String {
+/// Normalizes a pasted file path or `file://` URI, percent-decoding UTF-8 escape
+/// sequences and normalizing Windows `/C:/...` URI prefixes.
+#[must_use]
+pub fn unescape_file_uri(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('"');
     let Some(stripped) = trimmed
         .strip_prefix("file://localhost")
@@ -451,7 +477,8 @@ fn sha256_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 
 struct BranchVerifier<'a> {
     num_leaves: u32,
-    bits: Vec<u8>,
+    flag_bytes: &'a [u8],
+    total_bits: usize,
     in_hashes: &'a [[u8; 32]],
     bits_used: usize,
     hash_used: usize,
@@ -459,11 +486,17 @@ struct BranchVerifier<'a> {
 }
 
 impl BranchVerifier<'_> {
-    fn extract(&mut self, height: u32, pos: u32) -> Result<[u8; 32], String> {
-        let Some(&parent_of_match) = self.bits.get(self.bits_used) else {
+    fn next_flag_bit(&mut self) -> Result<u8, String> {
+        if self.bits_used >= self.total_bits {
             return Err("merkle branch truncated: ran out of flag bits".to_string());
-        };
+        }
+        let bit = (self.flag_bytes[self.bits_used >> 3] >> (self.bits_used & 7)) & 0x01;
         self.bits_used += 1;
+        Ok(bit)
+    }
+
+    fn extract(&mut self, height: u32, pos: u32) -> Result<[u8; 32], String> {
+        let parent_of_match = self.next_flag_bit()?;
 
         if height == 0 || parent_of_match == 0 {
             let Some(&hash) = self.in_hashes.get(self.hash_used) else {
@@ -528,41 +561,52 @@ pub fn verify_merkle_branch(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "empty merkle branch (missing flag bitmap)".to_string())?;
 
+    let height = tree_height(branch.num_leaves);
+    let max_nodes: usize = (0..=height)
+        .map(|h| calc_tree_width(branch.num_leaves, h) as usize)
+        .sum();
+    if hashes.len() > max_nodes {
+        return Err("merkle branch hash count exceeds tree node bound".to_string());
+    }
+    let max_flag_bytes = max_nodes.div_ceil(8);
+    let max_b64_len = max_flag_bytes.div_ceil(3).saturating_mul(4);
+    if flags_b64.len() > max_b64_len {
+        return Err("merkle branch flag bitmap exceeds tree node bound".to_string());
+    }
+
     let flag_bytes = base64::engine::general_purpose::STANDARD
         .decode(flags_b64)
         .map_err(|err| format!("invalid base64 merkle flags: {err}"))?;
     if flag_bytes.is_empty() {
         return Err("empty merkle flag bitmap".to_string());
     }
-
-    let mut bits = Vec::with_capacity(flag_bytes.len().saturating_mul(8));
-    for &byte in &flag_bytes {
-        for bit in 0..8u8 {
-            bits.push((byte >> bit) & 0x01);
-        }
+    if flag_bytes.len() > max_flag_bytes {
+        return Err("merkle branch flag bitmap exceeds tree node bound".to_string());
     }
 
+    let total_bits = flag_bytes.len().saturating_mul(8);
     let mut verifier = BranchVerifier {
         num_leaves: branch.num_leaves,
-        bits,
+        flag_bytes: &flag_bytes,
+        total_bits,
         in_hashes: hashes,
         bits_used: 0,
         hash_used: 0,
         matched_leaves: Vec::new(),
     };
 
-    let height = tree_height(branch.num_leaves);
     let computed_root = verifier.extract(height, 0)?;
 
     let expected_flag_bytes = verifier.bits_used.div_ceil(8);
     if flag_bytes.len() != expected_flag_bytes {
         return Err("did not consume all merkle flag bytes".to_string());
     }
-    if verifier.bits[verifier.bits_used..]
-        .iter()
-        .any(|&bit| bit != 0)
-    {
-        return Err("unconsumed non-zero trailing merkle flag bits".to_string());
+    let used_in_last = verifier.bits_used & 7;
+    if used_in_last != 0 {
+        let last_byte = flag_bytes[expected_flag_bytes - 1];
+        if (last_byte >> used_in_last) != 0 {
+            return Err("unconsumed non-zero trailing merkle flag bits".to_string());
+        }
     }
     if verifier.hash_used != hashes.len() {
         return Err("did not consume all merkle branch hashes".to_string());
@@ -667,20 +711,34 @@ fn evaluate_verify_digest_with_trust(
         });
     }
 
+    if vd.result != RESULT_OK && vd.result != RESULT_EXISTS {
+        return Ok(DcrtimeDigestReport {
+            digest,
+            state: DcrtimeAnchorState::InvalidProof(format!(
+                "dcrtime server returned invalid or unknown result code ({})",
+                vd.result
+            )),
+            server_timestamp: vd.server_timestamp,
+            flush_timestamp: vd.flush_timestamp,
+            chain_timestamp: ci.chain_timestamp,
+            transaction: txid,
+            merkle_root,
+            merkle_verified: false,
+            anchor_verified: false,
+            num_leaves,
+            proof_json: String::new(),
+        });
+    }
+
     let has_chain_claim = ci.chain_timestamp > 0
         || !txid.is_empty()
         || !merkle_root.is_empty()
         || vd.flush_timestamp > 0;
 
     if !has_chain_claim {
-        let state = if vd.result == RESULT_OK || vd.result == RESULT_EXISTS {
-            DcrtimeAnchorState::PendingServerFlush
-        } else {
-            DcrtimeAnchorState::NotFound
-        };
         return Ok(DcrtimeDigestReport {
             digest,
-            state,
+            state: DcrtimeAnchorState::PendingServerFlush,
             server_timestamp: vd.server_timestamp,
             flush_timestamp: vd.flush_timestamp,
             chain_timestamp: 0,
@@ -778,19 +836,43 @@ fn evaluate_verify_digest_with_trust(
     }
 }
 
-fn value_is_verify_digest_obj(val: &serde_json::Value) -> bool {
-    let Some(obj) = val.as_object() else {
-        return false;
-    };
-    let has_valid_digest = obj
-        .get("digest")
-        .and_then(serde_json::Value::as_str)
-        .and_then(normalize_sha256_hex)
-        .is_some();
-    has_valid_digest
-        && obj
-            .get("chaininformation")
-            .is_some_and(serde_json::Value::is_object)
+/// Strict single-digest proof schema requiring `digest` and `chaininformation`
+/// to avoid mistaking unrelated user `.json` documents for `dcrtime` proofs.
+#[derive(Debug, Deserialize)]
+struct StrictVerifyDigest {
+    digest: String,
+    #[serde(rename = "servertimestamp", default)]
+    server_timestamp: i64,
+    #[serde(rename = "flushtimestamp", default)]
+    flush_timestamp: i64,
+    #[serde(default)]
+    result: i32,
+    #[serde(rename = "chaininformation")]
+    chain_information: DcrtimeChainInfo,
+}
+
+impl From<StrictVerifyDigest> for DcrtimeVerifyDigest {
+    fn from(s: StrictVerifyDigest) -> Self {
+        Self {
+            digest: s.digest,
+            server_timestamp: s.server_timestamp,
+            flush_timestamp: s.flush_timestamp,
+            result: s.result,
+            chain_information: s.chain_information,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StrictVerifyBatch {
+    digests: Vec<StrictVerifyDigest>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StrictProofDocument {
+    Batch(StrictVerifyBatch),
+    Single(StrictVerifyDigest),
 }
 
 /// Parses and cryptographically verifies a standalone `dcrtime` JSON proof
@@ -798,44 +880,58 @@ fn value_is_verify_digest_obj(val: &serde_json::Value) -> bool {
 /// Decred Koban, or a single `VerifyDigest` object) completely offline.
 ///
 /// # Errors
-/// Returns an error if the JSON cannot be parsed as a `dcrtime` proof document.
+/// Returns an error if the JSON exceeds the 4 MiB safety cap or cannot be parsed
+/// as a `dcrtime` proof document.
 pub fn parse_and_verify_proof_json(raw_json: &str) -> Result<DcrtimeDigestReport, String> {
     let trimmed = raw_json.trim();
-    let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| {
+    if trimmed.len() > MAX_PROOF_JSON_BYTES {
+        return Err("dcrtime proof JSON exceeds the 4 MiB safety limit".to_string());
+    }
+    let doc: StrictProofDocument = serde_json::from_str(trimmed).map_err(|_| {
         "Invalid dcrtime proof JSON — expected a VerifyDigest or VerifyBatchReply object"
             .to_string()
     })?;
 
-    if value_is_verify_digest_obj(&val)
-        && let Ok(vd) = serde_json::from_value::<DcrtimeVerifyDigest>(val.clone())
-    {
-        return evaluate_verify_digest(&vd);
-    }
-
-    if let Some(arr) = val.get("digests").and_then(serde_json::Value::as_array)
-        && !arr.is_empty()
-        && arr.iter().all(value_is_verify_digest_obj)
-        && let Ok(batch) = serde_json::from_value::<VerifyBatchReply>(val)
-    {
-        let mut first_report: Option<DcrtimeDigestReport> = None;
-        for item in &batch.digests {
-            let report = evaluate_verify_digest(item)?;
-            if matches!(report.state, DcrtimeAnchorState::InvalidProof(_)) {
-                return Ok(report);
+    match doc {
+        StrictProofDocument::Single(single) => {
+            if normalize_sha256_hex(&single.digest).is_none() {
+                return Err(
+                    "Invalid dcrtime proof JSON — expected a VerifyDigest or VerifyBatchReply object"
+                        .to_string(),
+                );
             }
-            if first_report.is_none() {
-                first_report = Some(report);
-            }
+            let vd: DcrtimeVerifyDigest = single.into();
+            evaluate_verify_digest(&vd)
         }
-        if let Some(report) = first_report {
-            return Ok(report);
+        StrictProofDocument::Batch(batch) => {
+            if batch.digests.is_empty()
+                || batch
+                    .digests
+                    .iter()
+                    .any(|item| normalize_sha256_hex(&item.digest).is_none())
+            {
+                return Err(
+                    "Invalid dcrtime proof JSON — expected a VerifyDigest or VerifyBatchReply object"
+                        .to_string(),
+                );
+            }
+            let mut first_report: Option<DcrtimeDigestReport> = None;
+            for item in batch.digests {
+                let vd: DcrtimeVerifyDigest = item.into();
+                let report = evaluate_verify_digest(&vd)?;
+                if matches!(report.state, DcrtimeAnchorState::InvalidProof(_)) {
+                    return Ok(report);
+                }
+                if first_report.is_none() {
+                    first_report = Some(report);
+                }
+            }
+            first_report.ok_or_else(|| {
+                "Invalid dcrtime proof JSON — expected a VerifyDigest or VerifyBatchReply object"
+                    .to_string()
+            })
         }
     }
-
-    Err(
-        "Invalid dcrtime proof JSON — expected a VerifyDigest or VerifyBatchReply object"
-            .to_string(),
-    )
 }
 
 /// Checks whether user verification input is either an inline JSON proof (`{...}`)
@@ -858,10 +954,50 @@ pub fn try_read_proof_json_input(input: &str) -> Option<Result<DcrtimeDigestRepo
     }
     let is_explicit_dcrtime_ext = lower.ends_with(".dcrtime.json");
     let path = Path::new(&candidate);
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(lmeta) = std::fs::symlink_metadata(path) else {
         return None;
     };
-    if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return if is_explicit_dcrtime_ext {
+            Some(Err(format!(
+                "dcrtime proof path is not a regular file: {}",
+                path.display()
+            )))
+        } else {
+            None
+        };
+    }
+    let Ok(file) = File::open(path) else {
+        return if is_explicit_dcrtime_ext {
+            Some(Err(format!(
+                "Failed to open dcrtime proof file: {}",
+                path.display()
+            )))
+        } else {
+            None
+        };
+    };
+    let Ok(meta) = file.metadata() else {
+        return if is_explicit_dcrtime_ext {
+            Some(Err(format!(
+                "Failed to inspect dcrtime proof file: {}",
+                path.display()
+            )))
+        } else {
+            None
+        };
+    };
+    if !meta.is_file() {
+        return if is_explicit_dcrtime_ext {
+            Some(Err(format!(
+                "dcrtime proof path is not a regular file: {}",
+                path.display()
+            )))
+        } else {
+            None
+        };
+    }
+    if meta.len() > MAX_PROOF_JSON_BYTES as u64 {
         return if is_explicit_dcrtime_ext {
             Some(Err(
                 "dcrtime proof JSON file exceeds the 4 MiB safety limit".to_string(),
@@ -870,12 +1006,33 @@ pub fn try_read_proof_json_input(input: &str) -> Option<Result<DcrtimeDigestRepo
             None
         };
     }
-    let Ok(contents) = std::fs::read_to_string(path) else {
+    let mut raw = Vec::new();
+    if file
+        .take((MAX_PROOF_JSON_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
         return if is_explicit_dcrtime_ext {
             Some(Err(format!(
                 "Failed to read dcrtime proof file: {}",
                 path.display()
             )))
+        } else {
+            None
+        };
+    }
+    if raw.len() > MAX_PROOF_JSON_BYTES {
+        return if is_explicit_dcrtime_ext {
+            Some(Err(
+                "dcrtime proof JSON file exceeds the 4 MiB safety limit".to_string(),
+            ))
+        } else {
+            None
+        };
+    }
+    let Ok(contents) = String::from_utf8(raw) else {
+        return if is_explicit_dcrtime_ext {
+            Some(Err("dcrtime proof file is not valid UTF-8".to_string()))
         } else {
             None
         };
@@ -888,102 +1045,211 @@ pub fn try_read_proof_json_input(input: &str) -> Option<Result<DcrtimeDigestRepo
     }
 }
 
+fn normalize_https_dcrtime_base(server_url: &str) -> Result<String, String> {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    if trimmed.len() < 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return Err("dcrtime server URL must use https://".to_string());
+    }
+    let normalized = format!("https://{}", &trimmed[8..]);
+    if normalized.contains(['?', '#', '@', '\\']) {
+        return Err(format!("invalid dcrtime server URL: {server_url}"));
+    }
+    let (is_https, _, _, _) = parse_url(&normalized)?;
+    if !is_https {
+        return Err("dcrtime server URL must use https://".to_string());
+    }
+    Ok(normalized)
+}
+
+/// Reusable HTTP/1.1 Keep-Alive `dcrtime` v2 client so back-to-back submit +
+/// verify calls and multi-chunk status refreshes share one TLS/Tor connection.
+pub struct DcrtimeClient {
+    http: HttpKeepAliveClient,
+}
+
+impl Default for DcrtimeClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DcrtimeClient {
+    /// Creates an empty Keep-Alive `dcrtime` client.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            http: HttpKeepAliveClient::new(),
+        }
+    }
+
+    /// Submits up to 64 SHA-256 digests to `POST {server_url}/v2/timestamp/batch`.
+    ///
+    /// # Errors
+    /// Returns an error if the server URL is not `https://`, the batch is empty
+    /// or exceeds 64 digests, any digest is invalid, the HTTPS request fails, or
+    /// the server echoes unexpected or rejected digests.
+    pub fn timestamp_digests(
+        &mut self,
+        server_url: &str,
+        digests: &[String],
+        dial: Option<&DialFn>,
+    ) -> Result<Vec<(String, i64, bool)>, String> {
+        if digests.is_empty() {
+            return Err("No digests supplied for dcrtime submission".to_string());
+        }
+        if digests.len() > MAX_DCRTIME_BATCH_SIZE {
+            return Err(format!(
+                "dcrtime batch exceeds maximum of {MAX_DCRTIME_BATCH_SIZE} digests"
+            ));
+        }
+        let base = normalize_https_dcrtime_base(server_url)?;
+        let mut normalized = Vec::with_capacity(digests.len());
+        let mut requested = BTreeSet::new();
+        for d in digests {
+            let norm = normalize_sha256_hex(d)
+                .ok_or_else(|| format!("Invalid SHA-256 digest for timestamping: {d}"))?;
+            requested.insert(norm.clone());
+            normalized.push(norm);
+        }
+
+        let url = format!("{base}/v2/timestamp/batch");
+        let req_body = serde_json::to_vec(&TimestampBatchRequest {
+            id: DCRTIME_CLIENT_ID,
+            digests: &normalized,
+        })
+        .map_err(|err| format!("Failed to encode dcrtime timestamp request: {err}"))?;
+
+        let raw = self.http.post_json_non_idempotent(&url, &req_body, dial)?;
+        let reply: TimestampBatchReply = serde_json::from_slice(&raw)
+            .map_err(|err| format!("Failed to decode dcrtime timestamp reply: {err}"))?;
+
+        if reply.digests.len() != reply.results.len() || reply.digests.is_empty() {
+            return Err("dcrtime server returned a malformed timestamp batch response".to_string());
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(reply.digests.len());
+        for (digest, result_code) in reply.digests.into_iter().zip(reply.results) {
+            let norm = normalize_sha256_hex(&digest)
+                .ok_or_else(|| "dcrtime server echoed an invalid digest".to_string())?;
+            if !requested.contains(&norm) {
+                return Err(format!(
+                    "dcrtime server echoed an unrequested digest ({norm})"
+                ));
+            }
+            if !seen.insert(norm.clone()) {
+                return Err(format!("dcrtime server echoed duplicate digest ({norm})"));
+            }
+            match result_code {
+                RESULT_OK => out.push((norm, reply.server_timestamp, false)),
+                RESULT_EXISTS => out.push((norm, reply.server_timestamp, true)),
+                RESULT_DISABLED => {
+                    return Err("dcrtime server rejected timestamping (disabled)".to_string());
+                }
+                other => {
+                    return Err(format!(
+                        "dcrtime server rejected digest {norm} (code {other})"
+                    ));
+                }
+            }
+        }
+        if seen.len() != requested.len() {
+            return Err("dcrtime server omitted one or more submitted digests".to_string());
+        }
+        Ok(out)
+    }
+
+    /// Queries `POST {server_url}/v2/verify/batch` for up to 64 SHA-256 digests and
+    /// runs local cryptographic Merkle inclusion verification on every returned record.
+    ///
+    /// # Errors
+    /// Returns an error if the server URL is not `https://`, the batch is empty
+    /// or exceeds 64 digests, any digest is invalid, the HTTPS request / JSON decode
+    /// fails, or the server echoes unexpected or duplicate digests.
+    pub fn verify_digests(
+        &mut self,
+        server_url: &str,
+        digests: &[String],
+        dial: Option<&DialFn>,
+    ) -> Result<Vec<DcrtimeDigestReport>, String> {
+        if digests.is_empty() {
+            return Err("No digests supplied for dcrtime verification".to_string());
+        }
+        if digests.len() > MAX_DCRTIME_BATCH_SIZE {
+            return Err(format!(
+                "dcrtime batch exceeds maximum of {MAX_DCRTIME_BATCH_SIZE} digests"
+            ));
+        }
+        let base = normalize_https_dcrtime_base(server_url)?;
+        let mut normalized = Vec::with_capacity(digests.len());
+        let mut requested = BTreeSet::new();
+        for d in digests {
+            let norm = normalize_sha256_hex(d)
+                .ok_or_else(|| format!("Invalid SHA-256 digest for verification: {d}"))?;
+            requested.insert(norm.clone());
+            normalized.push(norm);
+        }
+
+        let url = format!("{base}/v2/verify/batch");
+        let req_body = serde_json::to_vec(&VerifyBatchRequest {
+            id: DCRTIME_CLIENT_ID,
+            digests: &normalized,
+            timestamps: &[],
+        })
+        .map_err(|err| format!("Failed to encode dcrtime verify request: {err}"))?;
+
+        let raw = self.http.post_json(&url, &req_body, dial)?;
+        let reply: VerifyBatchReply = serde_json::from_slice(&raw)
+            .map_err(|err| format!("Failed to decode dcrtime verify reply: {err}"))?;
+
+        let mut seen = BTreeSet::new();
+        let mut reports = Vec::with_capacity(reply.digests.len());
+        for item in &reply.digests {
+            let norm = normalize_sha256_hex(&item.digest)
+                .ok_or_else(|| "dcrtime reply contained an invalid SHA-256 digest".to_string())?;
+            if !requested.contains(&norm) {
+                return Err(format!(
+                    "dcrtime server returned verification data for an unrequested digest ({norm})"
+                ));
+            }
+            if !seen.insert(norm) {
+                return Err("dcrtime server returned duplicate verification records".to_string());
+            }
+            reports.push(evaluate_verify_digest_with_trust(item, true)?);
+        }
+        Ok(reports)
+    }
+}
+
 /// Submits one or more SHA-256 digests to `POST {server_url}/v2/timestamp/batch`.
 ///
 /// Returns `(digest, server_timestamp, already_existed)` for each submitted digest.
 ///
 /// # Errors
-/// Returns an error if any digest is invalid, the HTTPS request fails, or the
-/// server returns a rejected result code.
+/// Returns an error if any digest is invalid, the server URL is not `https://`,
+/// the HTTPS request fails, or the server returns a rejected result code.
 pub fn timestamp_digests(
     server_url: &str,
     digests: &[String],
     dial: Option<&DialFn>,
 ) -> Result<Vec<(String, i64, bool)>, String> {
-    if digests.is_empty() {
-        return Err("No digests supplied for dcrtime submission".to_string());
-    }
-    let mut normalized = Vec::with_capacity(digests.len());
-    for d in digests {
-        let norm = normalize_sha256_hex(d)
-            .ok_or_else(|| format!("Invalid SHA-256 digest for timestamping: {d}"))?;
-        normalized.push(norm);
-    }
-
-    let base = server_url.trim().trim_end_matches('/');
-    let url = format!("{base}/v2/timestamp/batch");
-    let req_body = serde_json::to_vec(&TimestampBatchRequest {
-        id: DCRTIME_CLIENT_ID,
-        digests: &normalized,
-    })
-    .map_err(|err| format!("Failed to encode dcrtime timestamp request: {err}"))?;
-
-    let raw = http_post_json(&url, &req_body, dial)?;
-    let reply: TimestampBatchReply = serde_json::from_slice(&raw)
-        .map_err(|err| format!("Failed to decode dcrtime timestamp reply: {err}"))?;
-
-    if reply.digests.len() != reply.results.len() || reply.digests.is_empty() {
-        return Err("dcrtime server returned a malformed timestamp batch response".to_string());
-    }
-
-    let mut out = Vec::with_capacity(reply.digests.len());
-    for (digest, result_code) in reply.digests.into_iter().zip(reply.results) {
-        let norm = normalize_sha256_hex(&digest)
-            .ok_or_else(|| "dcrtime server echoed an invalid digest".to_string())?;
-        match result_code {
-            RESULT_OK => out.push((norm, reply.server_timestamp, false)),
-            RESULT_EXISTS => out.push((norm, reply.server_timestamp, true)),
-            RESULT_DISABLED => {
-                return Err("dcrtime server rejected timestamping (disabled)".to_string());
-            }
-            other => {
-                return Err(format!(
-                    "dcrtime server rejected digest {norm} (code {other})"
-                ));
-            }
-        }
-    }
-    Ok(out)
+    let mut client = DcrtimeClient::new();
+    client.timestamp_digests(server_url, digests, dial)
 }
 
 /// Queries `POST {server_url}/v2/verify/batch` for one or more SHA-256 digests and
 /// runs local cryptographic Merkle inclusion verification on every returned record.
 ///
 /// # Errors
-/// Returns an error if any digest is invalid or the HTTPS request / JSON decode fails.
+/// Returns an error if any digest is invalid, the server URL is not `https://`,
+/// or the HTTPS request / JSON decode fails.
 pub fn verify_digests(
     server_url: &str,
     digests: &[String],
     dial: Option<&DialFn>,
 ) -> Result<Vec<DcrtimeDigestReport>, String> {
-    if digests.is_empty() {
-        return Err("No digests supplied for dcrtime verification".to_string());
-    }
-    let mut normalized = Vec::with_capacity(digests.len());
-    for d in digests {
-        let norm = normalize_sha256_hex(d)
-            .ok_or_else(|| format!("Invalid SHA-256 digest for verification: {d}"))?;
-        normalized.push(norm);
-    }
-
-    let base = server_url.trim().trim_end_matches('/');
-    let url = format!("{base}/v2/verify/batch");
-    let req_body = serde_json::to_vec(&VerifyBatchRequest {
-        id: DCRTIME_CLIENT_ID,
-        digests: &normalized,
-        timestamps: &[],
-    })
-    .map_err(|err| format!("Failed to encode dcrtime verify request: {err}"))?;
-
-    let raw = http_post_json(&url, &req_body, dial)?;
-    let reply: VerifyBatchReply = serde_json::from_slice(&raw)
-        .map_err(|err| format!("Failed to decode dcrtime verify reply: {err}"))?;
-
-    let mut reports = Vec::with_capacity(reply.digests.len());
-    for item in &reply.digests {
-        reports.push(evaluate_verify_digest_with_trust(item, true)?);
-    }
-    Ok(reports)
+    let mut client = DcrtimeClient::new();
+    client.verify_digests(server_url, digests, dial)
 }
 
 #[cfg(test)]
@@ -1288,19 +1554,56 @@ mod tests {
         assert_eq!(two_leaf.num_leaves, 2);
     }
 
+    struct TempTestFile {
+        path: std::path::PathBuf,
+    }
+
+    impl TempTestFile {
+        fn new(prefix: &str, ext: &str, contents: &[u8]) -> Self {
+            use std::io::Write as _;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir();
+            for _ in 0..32 {
+                let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let path = dir.join(format!(
+                    "{prefix}-{}-{seq}-{nanos}.{ext}",
+                    std::process::id()
+                ));
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    f.write_all(contents).expect("write temp test file");
+                    return Self { path };
+                }
+            }
+            panic!("failed to create unique temp test file for {prefix}");
+        }
+    }
+
+    impl Drop for TempTestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
     #[test]
     fn streaming_sha256_file_and_target_resolution_work_across_chunks() {
-        let tmp =
-            std::env::temp_dir().join(format!("koban-dcrtime-hash-{}.bin", std::process::id()));
         let payload = vec![0x42u8; 150_000];
-        std::fs::write(&tmp, &payload).expect("write fixture");
+        let tmp = TempTestFile::new("koban-dcrtime-hash", "bin", &payload);
 
         let expected = encode_hex_lower(&Sha256::digest(&payload));
-        let (actual, size) = sha256_file(&tmp).expect("hash fixture");
+        let (actual, size) = sha256_file(&tmp.path).expect("hash fixture");
         assert_eq!(actual, expected);
         assert_eq!(size, 150_000);
 
-        let via_uri = format!("file://{}", tmp.display());
+        let via_uri = format!("file://{}", tmp.path.display());
         let target = resolve_target_digest(&via_uri).expect("resolve file:// target");
         assert_eq!(target.digest, expected);
         assert_eq!(target.file_size, Some(150_000));
@@ -1314,8 +1617,6 @@ mod tests {
             unescape_file_uri("file:///C:/Users/Alice/My%20Doc.pdf"),
             "C:/Users/Alice/My Doc.pdf"
         );
-
-        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
@@ -1354,22 +1655,69 @@ mod tests {
         assert!(!re_verified.anchor_verified);
 
         let proof_file =
-            std::env::temp_dir().join(format!("koban-proof-{}.dcrtime.json", std::process::id()));
-        std::fs::write(&proof_file, &report.proof_json).expect("write proof file");
-        let file_verdict = try_read_proof_json_input(&proof_file.display().to_string())
+            TempTestFile::new("koban-proof", "dcrtime.json", report.proof_json.as_bytes());
+        let file_verdict = try_read_proof_json_input(&proof_file.path.display().to_string())
             .expect("recognize .dcrtime.json proof path")
             .expect("verify .dcrtime.json offline");
         assert_eq!(file_verdict.state, DcrtimeAnchorState::Anchored);
         assert!(!file_verdict.anchor_verified);
-        let _ = std::fs::remove_file(&proof_file);
 
         // Regular non-proof .json user files must return None so they hash via SHA-256.
-        let doc_file =
-            std::env::temp_dir().join(format!("koban-regular-doc-{}.json", std::process::id()));
-        std::fs::write(&doc_file, r#"{"name":"example","version":"1.0.0"}"#)
-            .expect("write regular json");
-        assert!(try_read_proof_json_input(&doc_file.display().to_string()).is_none());
-        let _ = std::fs::remove_file(&doc_file);
+        let doc_file = TempTestFile::new(
+            "koban-regular-doc",
+            "json",
+            br#"{"name":"example","version":"1.0.0"}"#,
+        );
+        assert!(try_read_proof_json_input(&doc_file.path.display().to_string()).is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_result_codes_oversized_flags_http_server_and_oversized_batches() {
+        let digest_hex = "d".repeat(64);
+        let digest_bytes = decode_sha256_hex(&digest_hex).unwrap();
+        let invalid_res = DcrtimeVerifyDigest {
+            digest: digest_hex.clone(),
+            server_timestamp: 1_797_138_000,
+            flush_timestamp: 1_797_141_610,
+            result: RESULT_INVALID,
+            chain_information: DcrtimeChainInfo {
+                chain_timestamp: 1_797_141_783,
+                confirmations: None,
+                min_confirmations: 0,
+                transaction: "1".repeat(64),
+                merkle_root: digest_hex.clone(),
+                merkle_path: build_single_leaf_branch(digest_bytes),
+            },
+        };
+        let report = evaluate_verify_digest(&invalid_res).expect("eval invalid result");
+        assert!(matches!(report.state, DcrtimeAnchorState::InvalidProof(_)));
+        assert!(!report.merkle_verified);
+
+        let bloated_flags = DcrtimeMerkleBranch {
+            num_leaves: 1,
+            hashes: Some(vec![digest_bytes]),
+            flags: Some("A".repeat(1024)),
+        };
+        assert!(verify_merkle_branch(&digest_bytes, &digest_hex, &bloated_flags).is_err());
+
+        assert!(
+            timestamp_digests(
+                "http://time.decred.org:49152",
+                std::slice::from_ref(&digest_hex),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            verify_digests(
+                "http://time.decred.org:49152",
+                std::slice::from_ref(&digest_hex),
+                None
+            )
+            .is_err()
+        );
+        let too_many = vec![digest_hex; MAX_DCRTIME_BATCH_SIZE + 1];
+        assert!(verify_digests(DCRTIME_MAINNET_URL, &too_many, None).is_err());
     }
 
     #[test]

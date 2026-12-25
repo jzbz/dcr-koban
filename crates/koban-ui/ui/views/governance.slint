@@ -13,15 +13,17 @@ export component GovernanceView inherits ScrollView {
     in property <[AgendaRow]> agendas;
     in property <[TSpendRow]> tspends;
     in property <bool> hide-balances: false;
+    in property <bool> strict-privacy: false;
     in property <bool> politeia-syncing: false;
 
-    callback vote-proposal(int, int); // (index, 1=Yes | 2=No)
-    callback vote-agenda(int, int);   // (index, 0=Abstain | 1=Yes | 2=No)
-    callback vote-tspend(int, int);   // (index, 0=Abstain | 1=Yes | 2=No)
+    callback vote-proposal(string, int); // (proposal token, 1=Yes | 2=No)
+    callback vote-agenda(string, int);   // (agenda id, 0=Abstain | 1=Yes | 2=No)
+    callback vote-tspend(string, int);   // (full tspend hash, 0=Abstain | 1=Yes | 2=No)
     callback refresh-governance();
 
     property <int> sub-tab: 0; // 0=Politeia, 1=Consensus Agendas, 2=Treasury Spends
     in-out property <int> selected-proposal: 0;
+    property <int> sel-idx: proposals.length > 0 ? clamp(root.selected-proposal, 0, proposals.length - 1) : 0;
 
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
@@ -55,7 +57,7 @@ export component GovernanceView inherits ScrollView {
                     label: root.politeia-syncing ? "Syncing..." : "Sync Politeia";
                     variant: 1;
                     compact: true;
-                    enabled: !root.politeia-syncing;
+                    enabled: !root.politeia-syncing && !root.strict-privacy;
                     clicked => { root.refresh-governance(); }
                 }
             }
@@ -68,13 +70,17 @@ export component GovernanceView inherits ScrollView {
                 spacing: 10px;
                 alignment: center;
                 Text {
-                    text: "No Politeia proposals loaded yet";
+                    text: root.strict-privacy
+                        ? "Politeia sync is paused in Strict Privacy Mode"
+                        : "No Politeia proposals loaded yet";
                     color: Theme.text-primary;
                     font-size: 16px;
                     font-weight: 600;
                 }
                 Text {
-                    text: "Click Sync Politeia above to fetch active proposals, vote summaries, and quorum progress from proposals.decred.org.";
+                    text: root.strict-privacy
+                        ? "Disable Strict Privacy Mode in Settings to fetch proposals and submit signed ticket ballots via proposals.decred.org."
+                        : "Click Sync Politeia above to fetch active proposals, vote summaries, and quorum progress from proposals.decred.org.";
                     color: Theme.text-secondary;
                     font-size: 13px;
                     wrap: word-wrap;
@@ -94,7 +100,7 @@ export component GovernanceView inherits ScrollView {
                 alignment: start;
 
                 for p[idx] in proposals : KobanCard {
-                    selected: idx == clamp(root.selected-proposal, 0, proposals.length - 1);
+                    selected: idx == root.sel-idx;
                     interactive: true;
                     hovered: prop-ta.has-hover;
 
@@ -179,8 +185,8 @@ export component GovernanceView inherits ScrollView {
             VerticalLayout {
                 horizontal-stretch: 60;
                 alignment: start;
-                property <int> sel-idx: clamp(root.selected-proposal, 0, proposals.length - 1);
-                property <ProposalRow> p: proposals[self.sel-idx];
+                property <ProposalRow> p: proposals[root.sel-idx];
+                property <string> tickets-text: hide-balances ? "••" : p.eligible-tickets-label;
 
                 KobanCard {
                     vertical-stretch: 0;
@@ -269,7 +275,7 @@ export component GovernanceView inherits ScrollView {
 
                         Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                        // Sticky Cast Vote Footer
+                        // Cast Vote Footer
                         HorizontalLayout {
                             alignment: space-between;
                             spacing: 12px;
@@ -278,10 +284,10 @@ export component GovernanceView inherits ScrollView {
                                 text: p.status-code != 0
                                     ? ("Status: " + p.status-label)
                                     : (p.user-vote == 1
-                                        ? ("✓ Voted Yes with " + (hide-balances ? "••" : p.eligible-tickets-label) + " tickets")
+                                        ? ("✓ Voted Yes with " + tickets-text + " tickets")
                                         : (p.user-vote == 2
-                                            ? ("✓ Voted No with " + (hide-balances ? "••" : p.eligible-tickets-label) + " tickets")
-                                            : ((hide-balances ? "••" : p.eligible-tickets-label) + " eligible tickets ready to vote (0 voted)")));
+                                            ? ("✓ Voted No with " + tickets-text + " tickets")
+                                            : (tickets-text + " eligible tickets ready to vote (0 voted)")));
                                 color: p.user-vote > 0 ? Theme.accent-mint : Theme.text-secondary;
                                 font-size: 13px;
                                 font-weight: 500;
@@ -294,12 +300,14 @@ export component GovernanceView inherits ScrollView {
                                 KobanButton {
                                     label: "Vote No";
                                     variant: 3;
-                                    clicked => { root.vote-proposal(sel-idx, 2); }
+                                    enabled: !root.strict-privacy;
+                                    clicked => { root.vote-proposal(p.token, 2); }
                                 }
                                 KobanButton {
-                                    label: "Vote Yes (" + (hide-balances ? "••" : p.eligible-tickets-label) + " Tickets)";
+                                    label: "Vote Yes (" + tickets-text + " Tickets)";
                                     variant: 0;
-                                    clicked => { root.vote-proposal(sel-idx, 1); }
+                                    enabled: !root.strict-privacy;
+                                    clicked => { root.vote-proposal(p.token, 1); }
                                 }
                             }
                         }
@@ -321,7 +329,7 @@ export component GovernanceView inherits ScrollView {
                 }
             }
 
-            for a[idx] in agendas : KobanCard {
+            for a in agendas : KobanCard {
                 HorizontalLayout {
                     padding: 20px;
                     spacing: 16px;
@@ -346,7 +354,7 @@ export component GovernanceView inherits ScrollView {
                             active-index: a.choice;
                             item-width: 78px;
                             compact: true;
-                            selected(c) => { root.vote-agenda(idx, c); }
+                            selected(c) => { root.vote-agenda(a.id, c); }
                         }
                     }
                 }
@@ -366,7 +374,7 @@ export component GovernanceView inherits ScrollView {
                 }
             }
 
-            for ts[idx] in tspends : KobanCard {
+            for ts in tspends : KobanCard {
                 HorizontalLayout {
                     padding: 20px;
                     spacing: 16px;
@@ -391,7 +399,7 @@ export component GovernanceView inherits ScrollView {
                             active-index: ts.choice;
                             item-width: 82px;
                             compact: true;
-                            selected(c) => { root.vote-tspend(idx, c); }
+                            selected(c) => { root.vote-tspend(ts.full-hash, c); }
                         }
                     }
                 }

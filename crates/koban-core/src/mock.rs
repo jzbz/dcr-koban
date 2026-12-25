@@ -403,6 +403,8 @@ impl MockWalletEngine {
                 },
             ],
             tspends: vec![TreasurySpend {
+                full_hash: "4b81e2c9a1034f567890abcdef1234567890abcdef1234567890abcdef1290f4"
+                    .to_string(),
                 hash: "4b81e2...90f4".to_string(),
                 label: "Q4 Core Engineering & Operations Treasury Spend".to_string(),
                 amount: Atoms::from_dcr_cents(14_250, 0),
@@ -1169,9 +1171,26 @@ impl MockWalletEngine {
         ))
     }
 
-    /// Casts a vote across all eligible tickets for the selected Politeia proposal.
+    /// Casts a vote across all eligible tickets for the selected Politeia proposal by index.
     pub fn vote_proposal(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
-        let Some(prop) = self.snapshot.proposals.get_mut(index) else {
+        let Some(token) = self.snapshot.proposals.get(index).map(|p| p.token.clone()) else {
+            return Err("Proposal not found".to_string());
+        };
+        self.vote_proposal_by_token(&token, choice)
+    }
+
+    /// Casts a vote across all eligible tickets for the Politeia proposal identified by `token`.
+    pub fn vote_proposal_by_token(
+        &mut self,
+        token: &str,
+        choice: VoteChoice,
+    ) -> Result<String, String> {
+        let Some(prop) = self
+            .snapshot
+            .proposals
+            .iter_mut()
+            .find(|p| p.token == token.trim())
+        else {
             return Err("Proposal not found".to_string());
         };
         if prop.status != ProposalStatus::VotingActive {
@@ -1189,9 +1208,26 @@ impl MockWalletEngine {
         ))
     }
 
-    /// Sets the wallet's consensus agenda vote choice.
+    /// Sets the wallet's consensus agenda vote choice by index.
     pub fn vote_agenda(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
-        let Some(agenda) = self.snapshot.agendas.get_mut(index) else {
+        let Some(id) = self.snapshot.agendas.get(index).map(|a| a.id.clone()) else {
+            return Err("Consensus agenda not found".to_string());
+        };
+        self.vote_agenda_by_id(&id, choice)
+    }
+
+    /// Sets the wallet's consensus agenda vote choice by stable agenda ID.
+    pub fn vote_agenda_by_id(
+        &mut self,
+        agenda_id: &str,
+        choice: VoteChoice,
+    ) -> Result<String, String> {
+        let Some(agenda) = self
+            .snapshot
+            .agendas
+            .iter_mut()
+            .find(|a| a.id == agenda_id.trim())
+        else {
             return Err("Consensus agenda not found".to_string());
         };
         agenda.choice = choice;
@@ -1206,9 +1242,32 @@ impl MockWalletEngine {
         ))
     }
 
-    /// Sets the wallet's treasury spend (`tspend`) vote choice.
+    /// Sets the wallet's treasury spend (`tspend`) vote choice by index.
     pub fn vote_tspend(&mut self, index: usize, choice: VoteChoice) -> Result<String, String> {
-        let Some(ts) = self.snapshot.tspends.get_mut(index) else {
+        let Some(hash) = self
+            .snapshot
+            .tspends
+            .get(index)
+            .map(|t| t.full_hash.clone())
+        else {
+            return Err("Treasury spend not found".to_string());
+        };
+        self.vote_tspend_by_hash(&hash, choice)
+    }
+
+    /// Sets the wallet's treasury spend (`tspend`) vote choice by immutable transaction hash.
+    pub fn vote_tspend_by_hash(
+        &mut self,
+        tx_hash: &str,
+        choice: VoteChoice,
+    ) -> Result<String, String> {
+        let needle = tx_hash.trim();
+        let Some(ts) = self
+            .snapshot
+            .tspends
+            .iter_mut()
+            .find(|t| t.full_hash.eq_ignore_ascii_case(needle) || t.hash == needle)
+        else {
             return Err("Treasury spend not found".to_string());
         };
         ts.choice = choice;
@@ -1661,8 +1720,9 @@ impl MockWalletEngine {
         ))
     }
 
-    /// Promotes pending Demo Mode timestamps to `Anchored` with valid single-leaf
-    /// SHA-256 Merkle proofs so users can preview the full post-anchor workflow.
+    /// Promotes pending Demo Mode timestamps to `UnverifiedAnchor` with simulated
+    /// single-leaf SHA-256 Merkle proofs so users can preview the post-anchor
+    /// workflow without ever impersonating a live Mainnet blockchain confirmation.
     ///
     /// # Errors
     /// Returns an error in Strict Privacy Mode.
@@ -1683,21 +1743,21 @@ impl MockWalletEngine {
                         chain_timestamp: 1_797_145_490,
                         confirmations: None,
                         min_confirmations: 0,
-                        transaction:
-                            "2a8cc24e74e865532be0a2a1e7398b297cfb4ea9c895d8faf0dd5d4c9fdda790"
-                                .to_string(),
+                        // Clearly simulated placeholder (never a real Mainnet TxID).
+                        transaction: "d".repeat(64),
                         merkle_root: rec.digest.clone(),
                         merkle_path: build_single_leaf_branch(bytes),
                     },
                 };
-                if let Ok(mut report) = evaluate_verify_digest(&vd) {
-                    report.anchor_verified = true;
+                if let Ok(report) = evaluate_verify_digest(&vd) {
+                    // Never mark simulated Demo Mode proofs as live on-chain verified anchors.
+                    debug_assert!(!report.anchor_verified);
                     let label = rec.label.clone();
                     let size_label = rec.file_size_label.clone();
                     let mut updated = TimestampRecord::from_report(
                         label,
                         None,
-                        DCRTIME_MAINNET_HOST.to_string(),
+                        "Demo Mode (Simulated)".to_string(),
                         &report,
                     );
                     updated.file_size_label = size_label;
@@ -1708,11 +1768,11 @@ impl MockWalletEngine {
         }
         if promoted > 0 {
             Ok(format!(
-                "Verified Demo timestamps · {promoted} pending item(s) anchored with verified Merkle proofs"
+                "Simulated Demo timestamps · {promoted} pending item(s) previewed with unverified local Merkle proofs (not anchored on Mainnet)"
             ))
         } else {
             Ok(format!(
-                "All {} Demo timestamp(s) are anchored and Merkle-verified",
+                "All {} Demo timestamp(s) are up to date",
                 self.snapshot.timestamps.len()
             ))
         }
@@ -1981,9 +2041,9 @@ mod tests {
         assert_eq!(engine.snapshot().timestamps.len(), 4);
 
         let refresh = engine.refresh_timestamps().expect("refresh demo");
-        assert!(refresh.contains("anchored"));
-        let verified = engine.verify_target(&digest).expect("verify anchored");
-        assert_eq!(verified.status, TimestampStatus::Anchored);
+        assert!(refresh.contains("Simulated"));
+        let verified = engine.verify_target(&digest).expect("verify simulated");
+        assert_eq!(verified.status, TimestampStatus::UnverifiedAnchor);
         assert!(verified.merkle_verified);
         assert!(!verified.proof_json.is_empty());
 

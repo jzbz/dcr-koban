@@ -26,19 +26,22 @@ pub use koban_hw::{
 pub use koban_services::dcrtime::{
     DcrtimeAnchorState, DcrtimeDigestReport, HashedTarget, normalize_sha256_hex,
     resolve_target_digest, short_hex_id, timestamp_digests, try_read_proof_json_input,
-    verify_digests,
+    unescape_file_uri, verify_digests,
 };
 pub use koban_services::politeia::PoliteiaProposal;
 pub use koban_services::rates::fetch_dcr_usd_cents;
 pub use mock::MockWalletEngine;
 pub use session::{
-    CompletedPoliteiaVote, PreparedPoliteiaSync, PreparedPoliteiaVote, PreparedTicketFeeRetry,
-    PreparedTicketPurchase, PreparedVspSync, PreparedVspTicketSync, PreparedVspVoteChoiceSync,
-    PurseSession, StakingTaskCancel, TicketPurchaseOutcome, TimestampRefreshSummary,
-    VspSyncOutcome, VspVoteChoiceSyncOutcome, estimate_staking_apy, init_persistent_logging,
-    log_file_path,
+    CompletedPoliteiaVote, PreparedHardwareSendTx, PreparedHardwareSignMessage,
+    PreparedHardwareVerifyAddress, PreparedHistoryCsvExport, PreparedPoliteiaSync,
+    PreparedPoliteiaVote, PreparedSendTx, PreparedTicketFeeRetry, PreparedTicketPurchase,
+    PreparedUtxoConsolidation, PreparedVerifiedBackup, PreparedVspSync, PreparedVspTicketSync,
+    PreparedVspVoteChoiceSync, PurseSession, StakingTaskCancel, TicketPurchaseOutcome,
+    TimestampRefreshSummary, VspSyncOutcome, VspVoteChoiceSyncOutcome, estimate_staking_apy,
+    execute_dcrtime_submit, execute_dcrtime_verify, init_persistent_logging, log_file_path,
+    verify_digests_chunked,
 };
-pub use settings::AppSettings;
+pub use settings::{AppSettings, random_token_hex_64, write_private_file};
 pub use types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
     GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage,
