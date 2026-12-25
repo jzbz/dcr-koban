@@ -5,6 +5,8 @@
 //! Recovery seed generation, validation, derivation (24-word BIP-39, 33-word
 //! Decred PGP wordlist, raw hex), and flexible birthday parsing.
 
+use std::fmt;
+
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use pbkdf2::pbkdf2_hmac;
 use purse_seed::SecretBytes;
@@ -13,7 +15,7 @@ use purse_seed::walletseed::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::bip39_english::BIP39_ENGLISH_WORDS;
 
@@ -38,7 +40,10 @@ pub enum SeedFormat {
 }
 
 /// Generated recovery seed payload returned to the UI during onboarding.
-#[derive(Debug, Clone, Serialize)]
+///
+/// Secrets (`words`, `phrase`, `entropy_hex`) are redacted in [`fmt::Debug`]
+/// and wiped on [`Drop`].
+#[derive(Serialize)]
 pub struct GeneratedSeedPayload {
     /// Selected seed format.
     pub format: SeedFormat,
@@ -48,6 +53,28 @@ pub struct GeneratedSeedPayload {
     pub phrase: String,
     /// Lowercase 64-char hex representation of the raw 32-byte entropy.
     pub entropy_hex: String,
+}
+
+impl fmt::Debug for GeneratedSeedPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeneratedSeedPayload")
+            .field("format", &self.format)
+            .field("word_count", &self.words.len())
+            .field("phrase", &"[REDACTED]")
+            .field("entropy_hex", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for GeneratedSeedPayload {
+    fn drop(&mut self) {
+        self.phrase.zeroize();
+        self.entropy_hex.zeroize();
+        for w in &mut self.words {
+            w.zeroize();
+        }
+        self.words.clear();
+    }
 }
 
 /// Parsed wallet rescan birthday (already adjusted backward by safety margin).
@@ -125,15 +152,11 @@ pub fn entropy_to_bip39_words(entropy: &[u8]) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
-/// Validates a BIP-39 English mnemonic (`12`/`15`/`18`/`21`/`24` words) and derives the
-/// 64-byte master seed via 2,048 rounds of PBKDF2-HMAC-SHA512 over NFKD-normalized inputs.
+/// Validates a BIP-39 English mnemonic (`12`/`15`/`18`/`21`/`24` words) against the
+/// canonical wordlist and SHA-256 checksum without executing PBKDF2-HMAC-SHA512.
 ///
-/// # Errors
-/// Returns a redacted error message without quoting seed words.
-pub fn validate_and_derive_bip39_seed(
-    mnemonic: &str,
-    passphrase: &str,
-) -> Result<SecretBytes, String> {
+/// Returns the NFKD-normalized lowercase canonical mnemonic wrapped in [`Zeroizing`].
+fn validate_bip39_mnemonic(mnemonic: &str) -> Result<Zeroizing<String>, String> {
     let nfkd = DecomposingNormalizerBorrowed::new_nfkd();
     let normalized = Zeroizing::new(nfkd.normalize(mnemonic).into_owned());
     let lowered = Zeroizing::new(normalized.to_lowercase());
@@ -194,16 +217,28 @@ pub fn validate_and_derive_bip39_seed(
         );
     }
 
+    Ok(canonical)
+}
+
+/// Validates a BIP-39 English mnemonic (`12`/`15`/`18`/`21`/`24` words) and derives the
+/// 64-byte master seed via 2,048 rounds of PBKDF2-HMAC-SHA512 over NFKD-normalized inputs.
+///
+/// # Errors
+/// Returns a redacted error message without quoting seed words.
+pub fn validate_and_derive_bip39_seed(
+    mnemonic: &str,
+    passphrase: &str,
+) -> Result<SecretBytes, String> {
+    let canonical = validate_bip39_mnemonic(mnemonic)?;
+    let nfkd = DecomposingNormalizerBorrowed::new_nfkd();
     let norm_pass = Zeroizing::new(nfkd.normalize(passphrase).into_owned());
     let mut salt = Zeroizing::new(String::with_capacity(8 + norm_pass.len()));
     salt.push_str("mnemonic");
     salt.push_str(&norm_pass);
 
-    let mut seed = [0u8; 64];
-    pbkdf2_hmac::<Sha512>(canonical.as_bytes(), salt.as_bytes(), 2048, &mut seed);
-    let secret = SecretBytes::from_slice(&seed);
-    zeroize::Zeroize::zeroize(&mut seed);
-    Ok(secret)
+    let mut seed = Zeroizing::new([0u8; 64]);
+    pbkdf2_hmac::<Sha512>(canonical.as_bytes(), salt.as_bytes(), 2048, &mut *seed);
+    Ok(SecretBytes::from_slice(&*seed))
 }
 
 /// Formats a recovery seed and its UTC wallet birthday into a clean 3-column
@@ -268,6 +303,16 @@ pub fn format_seed_clipboard_backup(
 /// when numbered words form a complete `1..=N` set (`N ∈ {12, 15, 18, 21, 24, 33}`).
 #[must_use]
 pub fn parse_formatted_seed_backup(input: &str) -> Option<(String, Option<String>)> {
+    parse_formatted_seed_backup_inner(input)
+}
+
+fn parse_formatted_seed_backup_zeroizing(
+    input: &str,
+) -> Option<(Zeroizing<String>, Option<String>)> {
+    parse_formatted_seed_backup_inner(input).map(|(phrase, bday)| (Zeroizing::new(phrase), bday))
+}
+
+fn parse_formatted_seed_backup_inner(input: &str) -> Option<(String, Option<String>)> {
     let bytes = input.as_bytes();
     let (birthday, bday_range) = extract_backup_birthday_with_range(input);
 
@@ -347,12 +392,15 @@ pub fn parse_formatted_seed_backup(input: &str) -> Option<(String, Option<String
 }
 
 fn extract_backup_birthday_with_range(input: &str) -> (Option<String>, Option<(usize, usize)>) {
-    let lower = input.to_ascii_lowercase();
-    let Some(label_idx) = lower.find("birthday:") else {
+    const LABEL: &[u8] = b"birthday:";
+    let bytes = input.as_bytes();
+    let Some(label_idx) = bytes
+        .windows(LABEL.len())
+        .position(|w| w.eq_ignore_ascii_case(LABEL))
+    else {
         return (None, None);
     };
-    let bytes = input.as_bytes();
-    let mut pos = label_idx + "birthday:".len();
+    let mut pos = label_idx + LABEL.len();
     while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
         pos += 1;
     }
@@ -388,9 +436,116 @@ fn extract_backup_birthday_with_range(input: &str) -> (Option<String>, Option<(u
     (None, None)
 }
 
+fn pgp_or_hex_kind(word_count: usize) -> &'static str {
+    if word_count == 33 {
+        "pgp33"
+    } else if word_count > 1 {
+        "pgp"
+    } else {
+        "hex"
+    }
+}
+
+/// Validates a recovery seed input and extracts any embedded formatted-backup
+/// birthday WITHOUT executing 2,048 rounds of PBKDF2-HMAC-SHA512.
+///
+/// # Errors
+/// Returns a clear user-facing error if the format or checksum is invalid.
+pub fn validate_seed_syntax(
+    raw_input: &str,
+    bip39_passphrase: &str,
+) -> Result<(&'static str, Option<String>), String> {
+    let parsed_backup = parse_formatted_seed_backup_zeroizing(raw_input);
+    let birthday = parsed_backup.as_ref().and_then(|(_, b)| b.clone());
+    let trimmed = parsed_backup
+        .as_ref()
+        .map_or_else(|| raw_input.trim(), |(p, _)| p.trim());
+    if trimmed.is_empty() {
+        return Err(
+            "Enter a 24-word BIP-39 phrase, 33-word Decred PGP phrase, or hex seed".to_string(),
+        );
+    }
+    let word_count = trimmed.split_whitespace().count();
+    if matches!(word_count, 12 | 15 | 18 | 21 | 24) {
+        match validate_bip39_mnemonic(trimmed) {
+            Ok(_) => return Ok(("bip39", birthday)),
+            Err(bip39_err) => {
+                if bip39_passphrase.is_empty() && decode_user_input(trimmed).is_ok() {
+                    return Ok((pgp_or_hex_kind(word_count), birthday));
+                }
+                return Err(bip39_err);
+            }
+        }
+    }
+    if !bip39_passphrase.is_empty() {
+        return Err("BIP-39 passphrases only apply to 12–24 word BIP-39 seeds (not 33-word PGP or hex seeds)".to_string());
+    }
+    let _decoded = decode_user_input(trimmed).map_err(|_| {
+        if word_count == 33 {
+            "Invalid 33-word Decred PGP seed — check spelling, word order, and final checksum word"
+                .to_string()
+        } else {
+            format!(
+                "Unrecognized recovery seed ({word_count} words) — expected 12–24 BIP-39 words, 33 Decred PGP words, or 64-char hex"
+            )
+        }
+    })?;
+    Ok((pgp_or_hex_kind(word_count), birthday))
+}
+
+/// Auto-detects and decodes a recovery seed input, also returning any birthday
+/// embedded in a formatted numbered backup (parsing the input once and wiping
+/// intermediate buffers on drop).
+///
+/// # Errors
+/// Returns a clear user-facing error if the format or checksum is invalid.
+pub fn decode_restore_seed_with_birthday(
+    raw_input: &str,
+    bip39_passphrase: &str,
+) -> Result<(SecretBytes, &'static str, Option<String>), String> {
+    let parsed_backup = parse_formatted_seed_backup_zeroizing(raw_input);
+    let birthday = parsed_backup.as_ref().and_then(|(_, b)| b.clone());
+    let trimmed = parsed_backup
+        .as_ref()
+        .map_or_else(|| raw_input.trim(), |(p, _)| p.trim());
+    if trimmed.is_empty() {
+        return Err(
+            "Enter a 24-word BIP-39 phrase, 33-word Decred PGP phrase, or hex seed".to_string(),
+        );
+    }
+    let word_count = trimmed.split_whitespace().count();
+    if matches!(word_count, 12 | 15 | 18 | 21 | 24) {
+        match validate_and_derive_bip39_seed(trimmed, bip39_passphrase) {
+            Ok(seed) => return Ok((seed, "bip39", birthday)),
+            Err(bip39_err) => {
+                if bip39_passphrase.is_empty()
+                    && let Ok(pgp_seed) = decode_user_input(trimmed)
+                {
+                    return Ok((pgp_seed, pgp_or_hex_kind(word_count), birthday));
+                }
+                return Err(bip39_err);
+            }
+        }
+    }
+    if !bip39_passphrase.is_empty() {
+        return Err("BIP-39 passphrases only apply to 12–24 word BIP-39 seeds (not 33-word PGP or hex seeds)".to_string());
+    }
+    let decoded = decode_user_input(trimmed).map_err(|_| {
+        if word_count == 33 {
+            "Invalid 33-word Decred PGP seed — check spelling, word order, and final checksum word"
+                .to_string()
+        } else {
+            format!(
+                "Unrecognized recovery seed ({word_count} words) — expected 12–24 BIP-39 words, 33 Decred PGP words, or 64-char hex"
+            )
+        }
+    })?;
+    Ok((decoded, pgp_or_hex_kind(word_count), birthday))
+}
+
 /// Auto-detects and decodes a recovery seed input:
 /// - 12 / 15 / 18 / 21 / 24-word BIP-39 English phrase (with optional BIP-39 passphrase)
-/// - 33-word Decred PGP wordlist phrase
+/// - 12–24 or 33-word Decred PGP wordlist phrase
 /// - Formatted 3-column numbered backup (with optional `Wallet Birthday:` header)
 /// - Raw 32..=128-character hex seed
 ///
@@ -400,44 +555,16 @@ pub fn decode_restore_seed(
     raw_input: &str,
     bip39_passphrase: &str,
 ) -> Result<(SecretBytes, &'static str), String> {
-    let parsed_backup =
-        parse_formatted_seed_backup(raw_input).map(|(phrase, _)| Zeroizing::new(phrase));
-    let trimmed = parsed_backup
-        .as_deref()
-        .map_or_else(|| raw_input.trim(), |s| s.trim());
-    if trimmed.is_empty() {
-        return Err(
-            "Enter a 24-word BIP-39 phrase, 33-word Decred PGP phrase, or hex seed".to_string(),
-        );
-    }
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    if matches!(words.len(), 12 | 15 | 18 | 21 | 24) {
-        let seed = validate_and_derive_bip39_seed(trimmed, bip39_passphrase)?;
-        return Ok((seed, "bip39"));
-    }
-    if !bip39_passphrase.is_empty() {
-        return Err("BIP-39 passphrases only apply to 12–24 word BIP-39 seeds (not 33-word PGP or hex seeds)".to_string());
-    }
-    let decoded = decode_user_input(trimmed).map_err(|_| {
-        if words.len() == 33 {
-            "Invalid 33-word Decred PGP seed — check spelling, word order, and final checksum word"
-                .to_string()
-        } else {
-            format!(
-                "Unrecognized recovery seed ({} words) — expected 12–24 BIP-39 words, 33 Decred PGP words, or 64-char hex",
-                words.len()
-            )
-        }
-    })?;
-    let kind = if words.len() > 1 { "pgp33" } else { "hex" };
-    Ok((decoded, kind))
+    let (seed, kind, _) = decode_restore_seed_with_birthday(raw_input, bip39_passphrase)?;
+    Ok((seed, kind))
 }
 
-/// Parses an optional restore birthday (`""`, block height like `"1120000"`, or UTC date
-/// `"YYYY-MM-DD"`), applying Koban's safety lookback margins.
+/// Parses an optional restore birthday (`""`, block height like `"1120000"`,
+/// `"1,120,000"`, `"#1120000"`, or UTC date `"YYYY-MM-DD"` / `"YYYY/MM/DD"`),
+/// applying Koban's safety lookback margins.
 ///
 /// # Errors
-/// Returns an error if the input is non-empty and neither a valid height nor `YYYY-MM-DD`.
+/// Returns an error if the input is non-empty and neither a valid height nor a valid date.
 pub fn parse_birthday_input(
     raw: &str,
     now_unix_secs: i64,
@@ -446,11 +573,18 @@ pub fn parse_birthday_input(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed
-        .bytes()
-        .all(|b| b.is_ascii_digit() || b == b',' || b == b'_')
+
+    // 1. Block height (digits with optional leading '#' and ',' / '_' separators).
+    let height_body = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !height_body.is_empty()
+        && height_body
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b',' || b == b'_')
     {
-        let clean: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+        let clean: String = height_body.chars().filter(char::is_ascii_digit).collect();
+        if clean.is_empty() {
+            return Err("Birthday block height must contain digits".to_string());
+        }
         let height: u32 = clean
             .parse()
             .map_err(|_| "Birthday block height is out of range".to_string())?;
@@ -459,8 +593,20 @@ pub fn parse_birthday_input(
         )));
     }
 
-    let parts: Vec<&str> = trimmed.split('-').collect();
-    if parts.len() == 3 {
+    // 2. Calendar date (`YYYY-MM-DD` or `YYYY/MM/DD`).
+    let sep = if trimmed.contains('-') && !trimmed.contains('/') {
+        '-'
+    } else if trimmed.contains('/') && !trimmed.contains('-') {
+        '/'
+    } else {
+        return Err(
+            "Birthday must be blank, a block height (e.g. 1100000 or #1100000), or a YYYY-MM-DD date"
+                .to_string(),
+        );
+    };
+
+    let parts: Vec<&str> = trimmed.split(sep).collect();
+    if parts.len() == 3 && parts[0].len() == 4 {
         let year: i64 = parts[0]
             .parse()
             .map_err(|_| "Birthday date must use YYYY-MM-DD format".to_string())?;
@@ -471,16 +617,19 @@ pub fn parse_birthday_input(
             .parse()
             .map_err(|_| "Birthday date must use YYYY-MM-DD format".to_string())?;
         let unix = ymd_to_unix_utc(year, month, day)?;
-        let safe = unix.saturating_sub(BIRTHDAY_DATE_SAFETY_SECS);
         if unix > now_unix_secs.saturating_add(86_400) {
             return Err("Birthday date cannot be in the future".to_string());
         }
+        let safe = unix.saturating_sub(BIRTHDAY_DATE_SAFETY_SECS);
         return Ok(Some(WalletBirthday::Time(
             safe.max(EARLIEST_DECRED_BIRTHDAY_UNIX),
         )));
     }
 
-    Err("Birthday must be blank, a block height (e.g. 1100000), or a YYYY-MM-DD date".to_string())
+    Err(
+        "Birthday must be blank, a block height (e.g. 1100000 or #1100000), or a YYYY-MM-DD date"
+            .to_string(),
+    )
 }
 
 fn ymd_to_unix_utc(year: i64, month: u32, day: u32) -> Result<i64, String> {

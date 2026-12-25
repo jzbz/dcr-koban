@@ -14,12 +14,12 @@ use dcroxide_chaincfg::{Params, mainnet_params, simnet_params, testnet3_params};
 use dcroxide_chainhash::{Hash, hash_b};
 use dcroxide_dcrec::secp256k1::ecdsa::{recover_compact, sign_compact};
 use dcroxide_dcrec::secp256k1::{PrivateKey, PublicKey};
-use dcroxide_stake::TxType as StakeTxType;
+use dcroxide_stake::{TxType as StakeTxType, addr_from_sstx_pk_scr_commitment};
 use dcroxide_txscript::sign::SignatureType;
 use dcroxide_txscript::stdaddr::{
     Address, decode_address, hash160, new_address_pub_key_hash_ecdsa_secp256k1_v0,
 };
-use dcroxide_txscript::stdscript::extract_addrs;
+use dcroxide_txscript::stdscript::{extract_addrs, is_null_data_script_v0};
 use dcroxide_txscript::{OP_RETURN, ScriptBuilder};
 use dcroxide_wire::{
     CurrencyNet, MsgTx, OutPoint, TX_TREE_REGULAR, TX_TREE_STAKE, TxOut, TxSerializeType,
@@ -27,6 +27,7 @@ use dcroxide_wire::{
 };
 use purse_dcrutil::Amount;
 use purse_errors::{AnyError, Kind, e};
+use purse_mixclient::limits::estimate_p2pkh_v0_serialize_size;
 use purse_snacl::{Limits, RandomSource, RandomSourceError};
 use purse_store::{BackupInfo, BirthState, OpenOptions, StorageBackend, Store};
 use purse_txauthor::{
@@ -38,16 +39,25 @@ use purse_udb::addrmgr::{
     coin_types,
 };
 use purse_udb::txstore::{
-    TxRecord, TxStore, birth_state, set_birth_state, verify_backup_on_backend,
+    Balances, TxRecord, TxStore, birth_state, set_birth_state, verify_backup_on_backend,
 };
 use qrcode::{EcLevel, QrCode};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::dcrtime::encode_hex_lower;
+use crate::dcrtime::{encode_hex_lower, normalize_sha256_hex};
 use crate::governance::{SignedPoliteiaVote, encode_ballot_signature_hex};
 use crate::seeds::WalletBirthday;
-use crate::storage::MemoryStorageBackend;
+use crate::storage::{MAX_MEMORY_STORAGE_BYTES, MemoryStorageBackend};
+
+/// Maximum raw transaction hex length accepted by [`decode_raw_transaction`] (2 MiB hex = 1 MiB tx).
+const MAX_RAW_TX_HEX_LEN: usize = 2 * 1_048_576;
+
+/// Maximum Base64 signature string length accepted by [`verify_decred_message`] (65 raw bytes = 88 Base64 chars).
+const MAX_SIGNATURE_B64_LEN: usize = 128;
+
+/// Maximum standard transaction serialized size in bytes (100 KB).
+const MAX_STANDARD_TX_SIZE: usize = 100_000;
 
 /// Default public passphrase matching `dcrwallet` / `dcr-purse` (`"public"`).
 pub const INSECURE_PUB_PASSPHRASE: &[u8] = b"public";
@@ -100,14 +110,28 @@ pub enum NetworkKind {
 }
 
 impl NetworkKind {
-    /// Parses a network identifier string (`"mainnet"`, `"testnet3"`, `"simnet"`).
+    /// Strictly parses a network identifier string (`"mainnet"`, `"testnet3"`, `"simnet"`),
+    /// returning an error for unrecognized network strings instead of failing open to Mainnet.
+    ///
+    /// # Errors
+    /// Returns an error if `raw` does not identify a supported Decred network.
+    pub fn try_parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "main" | "mainnet" => Ok(Self::Mainnet),
+            "test" | "testnet" | "testnet3" => Ok(Self::Testnet3),
+            "sim" | "simnet" => Ok(Self::Simnet),
+            other => Err(format!(
+                "Unsupported Decred network \"{other}\" (expected mainnet, testnet3, or simnet)"
+            )),
+        }
+    }
+
+    /// Parses a network identifier string (`"mainnet"`, `"testnet3"`, `"simnet"`),
+    /// defaulting unknown values to [`Self::Mainnet`]. Prefer [`Self::try_parse`]
+    /// for all untrusted inputs.
     #[must_use]
     pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "test" | "testnet" | "testnet3" => Self::Testnet3,
-            "sim" | "simnet" => Self::Simnet,
-            _ => Self::Mainnet,
-        }
+        Self::try_parse(raw).unwrap_or(Self::Mainnet)
     }
 
     /// Short canonical string identifier.
@@ -325,6 +349,25 @@ pub struct DecodedTxOut {
     pub op_return: Option<String>,
 }
 
+/// Combined wallet snapshot read inside a single `redb` read transaction.
+#[derive(Debug, Clone)]
+pub struct WalletSnapshotData {
+    /// Current verified main-chain tip height.
+    pub tip_height: u32,
+    /// Current main-chain tip block hash hex.
+    pub tip_hash: String,
+    /// Resolved birthday block height, if set.
+    pub birthday_height: Option<u32>,
+    /// Unresolved birthday Unix timestamp, if set.
+    pub birthday_time: Option<i64>,
+    /// Aggregate wallet balances.
+    pub balances: BalanceSummary,
+    /// Per-account summaries.
+    pub accounts: Vec<AccountSummary>,
+    /// Recent wallet transactions (unmined first, then mined newest first).
+    pub transactions: Vec<TxRecordView>,
+}
+
 /// Live `purse-udb` + `purse-store` wallet session.
 pub struct WasmWallet {
     network: NetworkKind,
@@ -537,6 +580,12 @@ impl WasmWallet {
             .map(MemoryStorageBackend::snapshot_bytes)
     }
 
+    /// Borrows the raw `.redb` byte image under lock when running on [`MemoryStorageBackend`],
+    /// avoiding an intermediate `Vec<u8>` clone across the JS<->WASM boundary.
+    pub fn with_memory_snapshot<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.mem_backend.as_ref().map(|m| m.with_bytes(f))
+    }
+
     /// Returns `true` if the wallet's private keys are currently locked.
     #[must_use]
     pub fn is_locked(&self) -> bool {
@@ -572,7 +621,8 @@ impl WasmWallet {
     }
 
     /// Exports a live, atomically consistent `.redb` backup and verifies every row's
-    /// BLAKE-256 digest and decoded schema before returning the `.redb` bytes.
+    /// BLAKE-256 digest and decoded schema in-place before returning the `.redb` bytes
+    /// (avoiding redundant full-image clones in WASM linear memory).
     ///
     /// # Errors
     /// Returns an error if backup creation or post-backup verification fails.
@@ -588,35 +638,170 @@ impl WasmWallet {
             .backup_to_backend(mem.clone(), &info)
             .map_err(|err| format!("live backup export failed: {err}"))?;
 
-        let bytes = mem.snapshot_bytes();
-        let verify_mem = MemoryStorageBackend::from_bytes(bytes.clone());
-        verify_backup_on_backend(verify_mem, Some(net_name))
+        verify_backup_on_backend(mem.clone(), Some(net_name))
             .map_err(|err| format!("backup verification failed: {err}"))?;
-        Ok(bytes)
+        Ok(mem.into_bytes())
     }
 
     /// Validates an uploaded `.redb` backup file byte buffer for `network` before
     /// importing it into browser storage.
     ///
+    /// Rejects tampered backup digests, bad row counts, and network mismatches without
+    /// falling back on verification errors.
+    ///
     /// # Errors
-    /// Returns an error if the bytes are not a valid `purse-store` `.redb` image.
+    /// Returns an error if the bytes are empty, oversized, corrupt, tampered, or
+    /// incompatible with `network`.
     pub fn verify_import_backup_bytes(bytes: &[u8], network: NetworkKind) -> Result<(), String> {
         if bytes.is_empty() {
             return Err("Uploaded .redb file is empty".to_string());
         }
-        let verify_mem = MemoryStorageBackend::from_bytes(bytes.to_vec());
-        if verify_backup_on_backend(verify_mem, Some(network.store_network_name())).is_ok() {
-            return Ok(());
+        if bytes.len() > MAX_MEMORY_STORAGE_BYTES {
+            return Err(format!(
+                "Uploaded .redb file exceeds {} MiB safety limit",
+                MAX_MEMORY_STORAGE_BYTES / (1024 * 1024)
+            ));
         }
-        let open_mem = MemoryStorageBackend::from_bytes(bytes.to_vec());
-        let w = Self::open_on_backend(open_mem, None, network)?;
-        let r = w
+        Self::verify_import_backup_vec(bytes.to_vec(), network)
+    }
+
+    /// Owning variant of [`Self::verify_import_backup_bytes`] that verifies a single
+    /// `Vec<u8>` without cloning the `.redb` image.
+    ///
+    /// # Errors
+    /// Returns an error if verification fails.
+    pub fn verify_import_backup_vec(bytes: Vec<u8>, network: NetworkKind) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Err("Uploaded .redb file is empty".to_string());
+        }
+        let mem = MemoryStorageBackend::from_bytes_checked(bytes)?;
+        let verified = verify_backup_on_backend(mem.clone(), Some(network.store_network_name()))
+            .map_err(|err| format!("uploaded .redb backup verification failed: {err}"))?;
+
+        // When no backup metadata record exists (raw wallet.redb image), additionally
+        // verify that the wallet opens cleanly on `network` and matches its genesis block.
+        if verified.record.is_none() {
+            let w = Self::open_on_backend(mem, None, network)?;
+            let mut r = w
+                .store
+                .read()
+                .map_err(|err| format!("failed reading uploaded wallet: {err}"))?;
+            let genesis_at_0 = w
+                .txstore
+                .get_main_chain_block_hash_for_height(&mut r, 0)
+                .map_err(|err| format!("uploaded .redb missing genesis header: {err}"))?;
+            if genesis_at_0 != *w.txstore.genesis_hash() {
+                return Err(format!(
+                    "uploaded .redb genesis block does not match {}",
+                    network.as_str()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads tip state, aggregate balances, account list, and recent transactions in a
+    /// single `redb` read transaction so UI snapshots avoid redundant table scans.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read.
+    pub fn snapshot_data(&self, tx_limit: usize) -> Result<WalletSnapshotData, String> {
+        let mut r = self
             .store
             .read()
-            .map_err(|err| format!("failed reading uploaded wallet: {err}"))?;
-        r.check_chain()
-            .map_err(|err| format!("uploaded .redb chain integrity check failed: {err}"))?;
-        Ok(())
+            .map_err(|err| format!("read tx failed: {err}"))?;
+        let (tip_hash32, tip_height_i32) = self
+            .txstore
+            .main_chain_tip(&mut r)
+            .map_err(|err| format!("tip read failed: {err}"))?;
+        let birth = birth_state(&mut r).map_err(|err| format!("birth read failed: {err}"))?;
+        let tip_hash = Hash(tip_hash32.0).to_string();
+        let (birthday_height, birthday_time) = match birth {
+            Some(b) => (
+                b.set_from_height.then_some(b.height),
+                b.set_from_time.then_some(b.time),
+            ),
+            None => (None, None),
+        };
+
+        let bal_map: BTreeMap<u32, Balances> = self
+            .txstore
+            .account_balances(&mut r, 1)
+            .map_err(|err| format!("balance query failed: {err}"))?
+            .into_iter()
+            .map(|b| (b.account, b))
+            .collect();
+        let acct_nums = self
+            .manager
+            .for_each_account(&mut r)
+            .map_err(|err| format!("account iteration failed: {err}"))?;
+
+        let mut summary = BalanceSummary::default();
+        let mut accounts = Vec::with_capacity(acct_nums.len());
+        let mut acct_names: BTreeMap<u32, String> = BTreeMap::new();
+
+        for acct in acct_nums {
+            let bal = bal_map.get(&acct).copied().unwrap_or_default();
+            if acct == IMPORTED_ADDR_ACCOUNT {
+                let name = String::from_utf8_lossy(
+                    &self.manager.account_name(&mut r, acct).unwrap_or_default(),
+                )
+                .to_string();
+                acct_names.insert(acct, name.clone());
+                accumulate_balance(&mut summary, &name, &bal);
+                continue;
+            }
+            let props = self
+                .manager
+                .account_properties(&mut r, acct)
+                .map_err(|err| format!("account properties failed: {err}"))?;
+            let name = String::from_utf8_lossy(&props.account_name).to_string();
+            acct_names.insert(acct, name.clone());
+            accumulate_balance(&mut summary, &name, &bal);
+
+            let role = if acct == 0 {
+                "default"
+            } else if name.eq_ignore_ascii_case("mixed") {
+                "mixed"
+            } else if name.eq_ignore_ascii_case("unmixed") {
+                "unmixed"
+            } else {
+                "custom"
+            };
+            let xpub = self
+                .manager
+                .account_extended_pub_key(&mut r, acct)
+                .map(|k| (*k.string()).clone())
+                .unwrap_or_default();
+
+            let ext_count = props.last_returned_external_index.wrapping_add(1);
+            let int_count = props.last_returned_internal_index.wrapping_add(1);
+
+            accounts.push(AccountSummary {
+                number: acct,
+                name,
+                role: role.to_string(),
+                total_atoms: bal.total,
+                spendable_atoms: bal.spendable,
+                unconfirmed_atoms: bal.unconfirmed,
+                external_count: ext_count,
+                internal_count: int_count,
+                xpub,
+            });
+        }
+
+        let transactions =
+            self.list_transactions_in_tx(&mut r, tip_height_i32, &acct_names, tx_limit)?;
+
+        Ok(WalletSnapshotData {
+            tip_height: tip_height_i32.max(0) as u32,
+            tip_hash,
+            birthday_height,
+            birthday_time,
+            balances: summary,
+            accounts,
+            transactions,
+        })
     }
 
     /// Returns `(tip_height, tip_hash_hex, birthday_height, birthday_time)`.
@@ -857,7 +1042,7 @@ impl WasmWallet {
                 .next_branch_address(account, EXTERNAL_BRANCH)?
                 .to_string());
         }
-        let current_idx = {
+        let existing_addr = {
             let mut r = self
                 .store
                 .read()
@@ -869,29 +1054,26 @@ impl WasmWallet {
             if props.last_returned_external_index == u32::MAX {
                 None
             } else {
-                Some(props.last_returned_external_index)
+                let idx = props.last_returned_external_index;
+                let branch_key = self
+                    .manager
+                    .account_branch_extended_pub_key(&mut r, account, EXTERNAL_BRANCH)
+                    .map_err(|err| format!("xpub failed: {err}"))?;
+                let child = branch_key
+                    .child(idx)
+                    .map_err(|err| format!("child derivation failed: {err}"))?;
+                let h160 = hash160(child.serialized_pub_key());
+                let addr = new_address_pub_key_hash_ecdsa_secp256k1_v0(&h160, &self.params)
+                    .map_err(|err| format!("address encode failed: {err}"))?;
+                Some(addr.to_string())
             }
         };
-        let Some(idx) = current_idx else {
-            return Ok(self
+        match existing_addr {
+            Some(addr) => Ok(addr),
+            None => Ok(self
                 .next_branch_address(account, EXTERNAL_BRANCH)?
-                .to_string());
-        };
-        let mut r = self
-            .store
-            .read()
-            .map_err(|err| format!("read tx failed: {err}"))?;
-        let branch_key = self
-            .manager
-            .account_branch_extended_pub_key(&mut r, account, EXTERNAL_BRANCH)
-            .map_err(|err| format!("xpub failed: {err}"))?;
-        let child = branch_key
-            .child(idx)
-            .map_err(|err| format!("child derivation failed: {err}"))?;
-        let h160 = hash160(child.serialized_pub_key());
-        let addr = new_address_pub_key_hash_ecdsa_secp256k1_v0(&h160, &self.params)
-            .map_err(|err| format!("address encode failed: {err}"))?;
-        Ok(addr.to_string())
+                .to_string()),
+        }
     }
 
     /// Collects all watch scripts (`P2PKH` pkScripts across every derived address in every
@@ -956,14 +1138,10 @@ impl WasmWallet {
             if utxos.is_empty() {
                 return Err("No confirmed spendable UTXOs in selected account".to_string());
             }
-            let total_in: i64 = utxos.iter().map(|u| u.amount.0).sum();
-            let est_size = 12
-                + utxos.len() * 166
-                + outputs
-                    .iter()
-                    .map(|o| 11 + o.pk_script.len())
-                    .sum::<usize>();
-            let fee = fee_for_size(est_size);
+            let total_in: i64 = utxos
+                .iter()
+                .fold(0i64, |acc, u| acc.saturating_add(u.amount.0));
+            let (est_size, fee) = sweep_size_and_fee(utxos.len(), &outputs)?;
             let send_amt = total_in.saturating_sub(fee);
             if send_amt <= 6030 {
                 return Err("Spendable balance is too small to cover network fee".to_string());
@@ -1037,97 +1215,89 @@ impl WasmWallet {
         let (_dest_addr, mut outputs, _) =
             self.build_send_outputs(recipient, amount_atoms, sweep_all, op_return_input)?;
 
-        let mut authored: AuthoredTx = if sweep_all {
-            let mut r = self
-                .store
-                .read()
-                .map_err(|err| format!("read tx failed: {err}"))?;
-            let (_, sync_height) = self
-                .txstore
-                .main_chain_tip(&mut r)
-                .map_err(|err| format!("tip failed: {err}"))?;
-            let utxos = self.spendable_account_utxos(&mut r, account, sync_height)?;
-            if utxos.is_empty() {
-                return Err("No confirmed spendable UTXOs in selected account".to_string());
-            }
-            let total_in: i64 = utxos.iter().map(|u| u.amount.0).sum();
-            let est_size = 12
-                + utxos.len() * 166
-                + outputs
-                    .iter()
-                    .map(|o| 11 + o.pk_script.len())
-                    .sum::<usize>();
-            let fee = fee_for_size(est_size);
-            let send_amt = total_in.saturating_sub(fee);
-            if send_amt <= 6030 {
-                return Err("Spendable balance is too small to cover network fee".to_string());
-            }
-            outputs[0].value = send_amt;
-            let mut tx = MsgTx {
-                ser_type: TxSerializeType::Full,
-                version: GENERATED_TX_VERSION,
-                tx_in: Vec::with_capacity(utxos.len()),
-                tx_out: outputs.clone(),
-                lock_time: 0,
-                expiry: 0,
-            };
-            let mut prev_scripts = Vec::with_capacity(utxos.len());
-            for u in &utxos {
-                tx.tx_in.push(dcroxide_wire::TxIn {
-                    previous_out_point: u.outpoint,
-                    sequence: 0xffff_ffff,
-                    value_in: u.amount.0,
-                    block_height: u.block_height as u32,
-                    block_index: u.block_index,
-                    signature_script: Vec::new(),
-                });
-                prev_scripts.push(u.pk_script.clone());
-            }
-            AuthoredTx {
-                tx,
-                prev_scripts,
-                total_input: Amount(total_in),
-                change_index: -1,
-                estimated_signed_serialize_size: est_size as i64,
-            }
-        } else {
-            let change_addr = self.next_branch_address(account, INTERNAL_BRANCH)?;
-            let (change_ver, change_script) = change_addr.payment_script();
-            let mut r = self
-                .store
-                .read()
-                .map_err(|err| format!("read tx failed: {err}"))?;
-            let (_, sync_height) = self
-                .txstore
-                .main_chain_tip(&mut r)
-                .map_err(|err| format!("tip failed: {err}"))?;
-            let mut rng = PlatformRng;
-            let mut input_src = self
-                .txstore
-                .make_input_source(&mut r, &mut rng, account, 1, sync_height, None)
-                .map_err(|err| format!("input source failed: {err}"))?;
-            let mut change_src = StaticChangeSource {
-                script: change_script,
-                version: change_ver,
-            };
-            let mut fetch_inputs = |target: Amount| input_src.select_inputs(target).cloned();
-            let mut tx = new_unsigned_transaction(
-                outputs,
-                DEFAULT_RELAY_FEE_PER_KB,
-                &mut fetch_inputs,
-                &mut change_src,
-                100_000,
-            )
-            .map_err(|err| format!("Failed authoring transaction: {err}"))?;
-            let _ = tx.randomize_change_position();
-            tx
-        };
+        let mut pending_internal_derivation: Option<(u32, [u8; 33])> = None;
 
-        {
+        let authored: AuthoredTx = {
             let mut r = self
                 .store
                 .read()
                 .map_err(|err| format!("read tx failed: {err}"))?;
+            let (_, sync_height) = self
+                .txstore
+                .main_chain_tip(&mut r)
+                .map_err(|err| format!("tip failed: {err}"))?;
+
+            let mut authored = if sweep_all {
+                let utxos = self.spendable_account_utxos(&mut r, account, sync_height)?;
+                if utxos.is_empty() {
+                    return Err("No confirmed spendable UTXOs in selected account".to_string());
+                }
+                let total_in: i64 = utxos
+                    .iter()
+                    .fold(0i64, |acc, u| acc.saturating_add(u.amount.0));
+                let (est_size, fee) = sweep_size_and_fee(utxos.len(), &outputs)?;
+                let send_amt = total_in.saturating_sub(fee);
+                if send_amt <= 6030 {
+                    return Err("Spendable balance is too small to cover network fee".to_string());
+                }
+                outputs[0].value = send_amt;
+                let mut tx = MsgTx {
+                    ser_type: TxSerializeType::Full,
+                    version: GENERATED_TX_VERSION,
+                    tx_in: Vec::with_capacity(utxos.len()),
+                    tx_out: outputs.clone(),
+                    lock_time: 0,
+                    expiry: 0,
+                };
+                let mut prev_scripts = Vec::with_capacity(utxos.len());
+                for u in &utxos {
+                    tx.tx_in.push(dcroxide_wire::TxIn {
+                        previous_out_point: u.outpoint,
+                        sequence: 0xffff_ffff,
+                        value_in: u.amount.0,
+                        block_height: u.block_height as u32,
+                        block_index: u.block_index,
+                        signature_script: Vec::new(),
+                    });
+                    prev_scripts.push(u.pk_script.clone());
+                }
+                AuthoredTx {
+                    tx,
+                    prev_scripts,
+                    total_input: Amount(total_in),
+                    change_index: -1,
+                    estimated_signed_serialize_size: est_size as i64,
+                }
+            } else {
+                // Peek the next internal change address without burning the branch cursor
+                // until transaction authoring & signing succeed AND change is actually emitted.
+                let (next_idx, change_pub, change_ver, change_script) =
+                    self.peek_next_branch_address(&mut r, account, INTERNAL_BRANCH)?;
+                let mut rng = PlatformRng;
+                let mut input_src = self
+                    .txstore
+                    .make_input_source(&mut r, &mut rng, account, 1, sync_height, None)
+                    .map_err(|err| format!("input source failed: {err}"))?;
+                let mut change_src = StaticChangeSource {
+                    script: change_script,
+                    version: change_ver,
+                };
+                let mut fetch_inputs = |target: Amount| input_src.select_inputs(target).cloned();
+                let mut tx = new_unsigned_transaction(
+                    outputs,
+                    DEFAULT_RELAY_FEE_PER_KB,
+                    &mut fetch_inputs,
+                    &mut change_src,
+                    MAX_STANDARD_TX_SIZE as i64,
+                )
+                .map_err(|err| format!("Failed authoring transaction: {err}"))?;
+                let _ = tx.randomize_change_position();
+                if tx.change_index >= 0 {
+                    pending_internal_derivation = Some((next_idx, change_pub));
+                }
+                tx
+            };
+
             let mut secrets = WalletSecretsSource {
                 manager: &self.manager,
                 reader: &mut r,
@@ -1136,17 +1306,25 @@ impl WasmWallet {
             authored
                 .add_all_input_scripts(&mut secrets)
                 .map_err(|err| format!("Failed signing transaction inputs: {err}"))?;
-        }
+            authored
+        };
 
         let raw_bytes = authored.tx.serialize();
         let txid = authored.tx.tx_hash().to_string();
-        let total_out: i64 = authored.tx.tx_out.iter().map(|o| o.value).sum();
+        let total_out: i64 = authored
+            .tx
+            .tx_out
+            .iter()
+            .fold(0i64, |acc, o| acc.saturating_add(o.value));
         let fee_atoms = authored.total_input.0.saturating_sub(total_out);
         let size_bytes = raw_bytes.len();
 
         let rec = TxRecord::from_msg_tx(authored.tx, now_unix_secs)
             .map_err(|err| format!("failed building TxRecord: {err}"))?;
-        self.record_unmined_tx(&rec)?;
+        self.record_unmined_tx_with_internal_commit(
+            &rec,
+            pending_internal_derivation.map(|(idx, pub_key)| (account, idx, pub_key)),
+        )?;
 
         Ok(SignedTxResult {
             txid,
@@ -1170,9 +1348,8 @@ impl WasmWallet {
         if self.is_locked() {
             return Err("Unlock the wallet before consolidating UTXOs".to_string());
         }
-        let dest = self.next_branch_address(account, INTERNAL_BRANCH)?;
         let cap = max_inputs.clamp(2, 200);
-        let utxos = {
+        let (authored, fee, next_idx, dest_pub) = {
             let mut r = self
                 .store
                 .read()
@@ -1181,58 +1358,58 @@ impl WasmWallet {
                 .txstore
                 .main_chain_tip(&mut r)
                 .map_err(|err| format!("tip failed: {err}"))?;
-            let mut list = self.spendable_account_utxos(&mut r, account, sync_height)?;
-            list.truncate(cap);
-            list
-        };
-        if utxos.len() < 2 {
-            return Err("Need at least 2 confirmed UTXOs to consolidate".to_string());
-        }
-        let total_in: i64 = utxos.iter().map(|u| u.amount.0).sum();
-        let (ver, pk_script) = dest.payment_script();
-        let est_size = 12 + utxos.len() * 166 + 11 + pk_script.len();
-        let fee = fee_for_size(est_size);
-        let out_val = total_in.saturating_sub(fee);
-        if out_val <= 6030 {
-            return Err("Combined UTXO value does not cover consolidation fee".to_string());
-        }
-
-        let mut tx = MsgTx {
-            ser_type: TxSerializeType::Full,
-            version: GENERATED_TX_VERSION,
-            tx_in: Vec::with_capacity(utxos.len()),
-            tx_out: vec![TxOut {
-                value: out_val,
+            let mut utxos = self.spendable_account_utxos(&mut r, account, sync_height)?;
+            utxos.truncate(cap);
+            if utxos.len() < 2 {
+                return Err("Need at least 2 confirmed UTXOs to consolidate".to_string());
+            }
+            let (next_idx, dest_pub, ver, pk_script) =
+                self.peek_next_branch_address(&mut r, account, INTERNAL_BRANCH)?;
+            let total_in: i64 = utxos
+                .iter()
+                .fold(0i64, |acc, u| acc.saturating_add(u.amount.0));
+            let dummy_out = [TxOut {
+                value: 0,
                 version: ver,
-                pk_script,
-            }],
-            lock_time: 0,
-            expiry: 0,
-        };
-        let mut prev_scripts = Vec::with_capacity(utxos.len());
-        for u in &utxos {
-            tx.tx_in.push(dcroxide_wire::TxIn {
-                previous_out_point: u.outpoint,
-                sequence: 0xffff_ffff,
-                value_in: u.amount.0,
-                block_height: u.block_height as u32,
-                block_index: u.block_index,
-                signature_script: Vec::new(),
-            });
-            prev_scripts.push(u.pk_script.clone());
-        }
-        let mut authored = AuthoredTx {
-            tx,
-            prev_scripts,
-            total_input: Amount(total_in),
-            change_index: -1,
-            estimated_signed_serialize_size: est_size as i64,
-        };
-        {
-            let mut r = self
-                .store
-                .read()
-                .map_err(|err| format!("read tx failed: {err}"))?;
+                pk_script: pk_script.clone(),
+            }];
+            let (est_size, fee) = sweep_size_and_fee(utxos.len(), &dummy_out)?;
+            let out_val = total_in.saturating_sub(fee);
+            if out_val <= 6030 {
+                return Err("Combined UTXO value does not cover consolidation fee".to_string());
+            }
+
+            let mut tx = MsgTx {
+                ser_type: TxSerializeType::Full,
+                version: GENERATED_TX_VERSION,
+                tx_in: Vec::with_capacity(utxos.len()),
+                tx_out: vec![TxOut {
+                    value: out_val,
+                    version: ver,
+                    pk_script,
+                }],
+                lock_time: 0,
+                expiry: 0,
+            };
+            let mut prev_scripts = Vec::with_capacity(utxos.len());
+            for u in &utxos {
+                tx.tx_in.push(dcroxide_wire::TxIn {
+                    previous_out_point: u.outpoint,
+                    sequence: 0xffff_ffff,
+                    value_in: u.amount.0,
+                    block_height: u.block_height as u32,
+                    block_index: u.block_index,
+                    signature_script: Vec::new(),
+                });
+                prev_scripts.push(u.pk_script.clone());
+            }
+            let mut authored = AuthoredTx {
+                tx,
+                prev_scripts,
+                total_input: Amount(total_in),
+                change_index: -1,
+                estimated_signed_serialize_size: est_size as i64,
+            };
             let mut secrets = WalletSecretsSource {
                 manager: &self.manager,
                 reader: &mut r,
@@ -1241,12 +1418,14 @@ impl WasmWallet {
             authored
                 .add_all_input_scripts(&mut secrets)
                 .map_err(|err| format!("Failed signing consolidation tx: {err}"))?;
-        }
+            (authored, fee, next_idx, dest_pub)
+        };
+
         let raw_bytes = authored.tx.serialize();
         let txid = authored.tx.tx_hash().to_string();
         let rec = TxRecord::from_msg_tx(authored.tx, now_unix_secs)
             .map_err(|err| format!("failed building TxRecord: {err}"))?;
-        self.record_unmined_tx(&rec)?;
+        self.record_unmined_tx_with_internal_commit(&rec, Some((account, next_idx, dest_pub)))?;
 
         Ok(SignedTxResult {
             txid,
@@ -1256,23 +1435,72 @@ impl WasmWallet {
         })
     }
 
-    /// Inserts an unmined transaction into `TxStore` and credits any wallet-owned outputs.
-    ///
-    /// # Errors
-    /// Returns an error if the store write fails.
-    pub fn record_unmined_tx(&self, rec: &TxRecord) -> Result<(), String> {
+    fn peek_next_branch_address(
+        &self,
+        r: &mut purse_store::ReadTx,
+        account: u32,
+        branch: u32,
+    ) -> Result<(u32, [u8; 33], u16, Vec<u8>), String> {
+        let props = self
+            .manager
+            .account_properties(r, account)
+            .map_err(|err| format!("account lookup failed: {err}"))?;
+        let next_idx = if branch == INTERNAL_BRANCH {
+            props.last_returned_internal_index.wrapping_add(1)
+        } else {
+            props.last_returned_external_index.wrapping_add(1)
+        };
+        let branch_key = self
+            .manager
+            .account_branch_extended_pub_key(r, account, branch)
+            .map_err(|err| format!("xpub derivation failed: {err}"))?;
+        let child_key = branch_key
+            .child(next_idx)
+            .map_err(|err| format!("child derivation failed: {err}"))?;
+        let pub_slice = child_key.serialized_pub_key();
+        let mut pub_arr = [0u8; 33];
+        if pub_slice.len() != 33 {
+            return Err("unexpected serialized public key length".to_string());
+        }
+        pub_arr.copy_from_slice(pub_slice);
+        let h160 = hash160(&pub_arr);
+        let addr = new_address_pub_key_hash_ecdsa_secp256k1_v0(&h160, &self.params)
+            .map_err(|err| format!("address encode failed: {err}"))?;
+        let (ver, script) = addr.payment_script();
+        Ok((next_idx, pub_arr, ver, script))
+    }
+
+    fn record_unmined_tx_with_internal_commit(
+        &self,
+        rec: &TxRecord,
+        internal_commit: Option<(u32, u32, [u8; 33])>,
+    ) -> Result<(), String> {
         self.store
             .update(|tx| -> Result<(), StoreErr> {
+                if let Some((acct, next_idx, pub_key)) = internal_commit {
+                    self.manager.record_derived_address(
+                        tx,
+                        acct,
+                        INTERNAL_BRANCH,
+                        next_idx,
+                        &pub_key,
+                    )?;
+                    self.manager
+                        .mark_returned_child_index(tx, acct, INTERNAL_BRANCH, next_idx)?;
+                    self.manager.sync_account_to_addr_index(
+                        tx,
+                        acct,
+                        next_idx.saturating_add(DEFAULT_ADDR_GAP_LIMIT),
+                        INTERNAL_BRANCH,
+                    )?;
+                }
                 self.txstore.insert_mem_pool_tx(tx, rec)?;
                 for (vout, out) in rec.msg_tx().tx_out.iter().enumerate() {
                     let (_, addrs) = extract_addrs(out.version, &out.pk_script, &self.params);
                     for addr in addrs {
-                        if let Ok(acct) = self.manager.addr_account(tx, &addr) {
-                            let is_change = self
-                                .manager
-                                .address(tx, &addr)
-                                .map(|m| m.internal())
-                                .unwrap_or(false);
+                        if let Ok(managed) = self.manager.address(tx, &addr) {
+                            let acct = managed.account();
+                            let is_change = managed.internal();
                             self.txstore
                                 .add_credit(tx, rec, None, vout as u32, is_change, acct)?;
                             let _ = self.manager.mark_used(tx, &addr);
@@ -1285,7 +1513,15 @@ impl WasmWallet {
             .map_err(|err| format!("Failed recording unmined tx: {}", err.0))
     }
 
-    /// Lists wallet transactions (mined + unmined) newest first.
+    /// Inserts an unmined transaction into `TxStore` and credits any wallet-owned outputs.
+    ///
+    /// # Errors
+    /// Returns an error if the store write fails.
+    pub fn record_unmined_tx(&self, rec: &TxRecord) -> Result<(), String> {
+        self.record_unmined_tx_with_internal_commit(rec, None)
+    }
+
+    /// Lists wallet transactions (unmined mempool first, then mined newest first).
     ///
     /// # Errors
     /// Returns an error if the store cannot be read.
@@ -1307,20 +1543,32 @@ impl WasmWallet {
                 }
             }
         }
+        self.list_transactions_in_tx(&mut r, tip_height, &acct_names, limit)
+    }
 
+    fn list_transactions_in_tx(
+        &self,
+        r: &mut purse_store::ReadTx,
+        tip_height: i32,
+        acct_names: &BTreeMap<u32, String>,
+        limit: usize,
+    ) -> Result<Vec<TxRecordView>, String> {
         let mut rows = Vec::new();
         let cap = limit.clamp(1, 500);
-        let _ = self
-            .txstore
-            .range_transactions_with(&mut r, tip_height, -1, |r_tx, details| {
+        // Pass `(begin = -1, end = 0)` so `range_transactions_with` visits ALL unmined
+        // mempool transactions FIRST and then walks mined blocks downwards from tip to 0,
+        // never dropping unmined transactions when mined history exceeds `cap`.
+        self.txstore
+            .range_transactions_with(r, -1, 0, |r_tx, details| {
                 for detail in details {
-                    rows.push(self.format_tx_detail(r_tx, detail, tip_height, &acct_names));
+                    rows.push(self.format_tx_detail(r_tx, detail, tip_height, acct_names));
                     if rows.len() >= cap {
                         return Ok(true);
                     }
                 }
                 Ok(false)
-            });
+            })
+            .map_err(|err| format!("transaction query failed: {err}"))?;
 
         rows.sort_by(|a, b| {
             let a_unconf = a.height < 0;
@@ -1334,7 +1582,8 @@ impl WasmWallet {
         Ok(rows)
     }
 
-    /// Exports wallet transaction history as RFC 4180 CSV.
+    /// Exports wallet transaction history as RFC 4180 CSV with spreadsheet formula-injection
+    /// neutralization on all text columns.
     ///
     /// # Errors
     /// Returns an error if transactions cannot be read.
@@ -1348,17 +1597,17 @@ impl WasmWallet {
             let fee = format_dcr_signed(t.fee_atoms);
             let _ = writeln!(
                 &mut csv,
-                "{},{},{},{},{},{},{},{},{},\"{}\"",
-                t.txid,
-                t.kind,
+                "{},{},{},{},{},{},{},{},{},{}",
+                escape_csv_cell(&t.txid),
+                escape_csv_cell(&t.kind),
                 amt,
                 fee,
                 t.confirmations,
                 t.height,
                 t.timestamp,
-                t.account.replace(',', " "),
-                t.address,
-                t.op_return.replace('"', "\"\""),
+                escape_csv_cell(&t.account),
+                escape_csv_cell(&t.address),
+                escape_csv_cell(&t.op_return),
             );
         }
         Ok(csv)
@@ -1392,20 +1641,41 @@ impl WasmWallet {
     }
 
     /// Signs Politeia `ticketvote/v1/castballot` votes for wallet-owned tickets present in
-    /// `eligible_tickets` using each ticket's commitment private key.
+    /// `eligible_tickets` using each ticket's `SStx` output 1 commitment private key.
     ///
     /// # Errors
-    /// Returns an error if the store cannot be read or signing fails.
+    /// Returns an error if the wallet is locked, any parameter is malformed, or the store
+    /// cannot be read.
     pub fn sign_eligible_politeia_tickets(
         &self,
         token: &str,
         eligible_tickets: &[String],
         votebit_hex: &str,
     ) -> Result<Vec<SignedPoliteiaVote>, String> {
-        let eligible_set: HashSet<String> = eligible_tickets
-            .iter()
-            .map(|t| t.trim().to_ascii_lowercase())
-            .collect();
+        if self.is_locked() {
+            return Err("Unlock the wallet before signing Politeia ticket votes".to_string());
+        }
+        let clean_token = token.trim();
+        if clean_token.is_empty()
+            || clean_token.len() > 64
+            || !clean_token.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err("Invalid Politeia proposal token".to_string());
+        }
+        let clean_votebit = votebit_hex.trim().to_ascii_lowercase();
+        let parsed_votebit = u64::from_str_radix(&clean_votebit, 16)
+            .map_err(|_| "Invalid Politeia vote bit hex".to_string())?;
+        if clean_votebit.is_empty() || clean_votebit.len() > 16 || parsed_votebit == 0 {
+            return Err("Invalid Politeia vote bit hex".to_string());
+        }
+
+        let mut eligible_set: HashSet<String> = HashSet::with_capacity(eligible_tickets.len());
+        for raw in eligible_tickets {
+            let norm = normalize_sha256_hex(raw)
+                .ok_or_else(|| "Invalid ticket hash in eligible_tickets list".to_string())?;
+            eligible_set.insert(norm);
+        }
+
         let mut r = self
             .store
             .read()
@@ -1417,32 +1687,38 @@ impl WasmWallet {
 
         let mut signed = Vec::new();
         for t in tickets {
+            if t.record.tx_type() != StakeTxType::SStx {
+                continue;
+            }
             let ticket_hex = Hash(t.record.hash().0).to_string();
             if !eligible_set.contains(&ticket_hex) {
                 continue;
             }
             let msg_tx = t.record.msg_tx();
-            let Some(vote_out) = msg_tx.tx_out.first() else {
+            // Decred SStx layout: output 0 is voting rights (VSP/voter), output 1 is the
+            // stake commitment (`OP_RETURN` encoding commitment pubkey/script hash).
+            let Some(commit_out) = msg_tx.tx_out.get(1) else {
                 continue;
             };
-            let (_, addrs) = extract_addrs(vote_out.version, &vote_out.pk_script, &self.params);
-            let Some(vote_addr) = addrs.first() else {
+            let Ok(commit_addr) =
+                addr_from_sstx_pk_scr_commitment(&commit_out.pk_script, &self.params)
+            else {
                 continue;
             };
-            let Ok(priv_key) = self.manager.private_key(&mut r, vote_addr) else {
+            let Ok(priv_key) = self.manager.private_key(&mut r, &commit_addr) else {
                 continue;
             };
             let key_bytes = priv_key.serialize();
             let Some(sk) = PrivateKey::from_bytes(&key_bytes) else {
                 continue;
             };
-            let payload = format!("{token}{ticket_hex}{votebit_hex}");
+            let payload = format!("{clean_token}{ticket_hex}{clean_votebit}");
             let digest = decred_message_digest(&payload);
             let compact = sign_compact(&sk, &digest, true);
             signed.push(SignedPoliteiaVote {
-                token: token.to_string(),
+                token: clean_token.to_string(),
                 ticket: ticket_hex,
-                votebit: votebit_hex.to_string(),
+                votebit: clean_votebit.clone(),
                 signature: encode_ballot_signature_hex(&compact),
             });
         }
@@ -1506,7 +1782,11 @@ impl WasmWallet {
         op_return_input: &str,
     ) -> Result<(Address, Vec<TxOut>, usize), String> {
         let trimmed = recipient.trim();
-        let parsed = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("decred:") {
+        let parsed = if trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"decred:"))
+        {
             Some(parse_decred_uri(trimmed))
         } else {
             None
@@ -1594,17 +1874,29 @@ impl WasmWallet {
         let confirmations = if height < 0 {
             0
         } else {
-            (tip_height - height + 1).max(0)
+            tip_height.saturating_sub(height).saturating_add(1).max(0)
         };
-        let total_credit: i64 = d.credits.iter().map(|c| c.amount).sum();
-        let total_debit: i64 = d.debits.iter().map(|db| db.amount).sum();
+        let total_credit: i64 = d
+            .credits
+            .iter()
+            .fold(0i64, |acc, c| acc.saturating_add(c.amount));
+        let total_debit: i64 = d
+            .debits
+            .iter()
+            .fold(0i64, |acc, db| acc.saturating_add(db.amount));
         let net_atoms = total_credit.saturating_sub(total_debit);
 
         let fee_atoms = if total_debit > 0 {
-            let tx_out_sum: i64 = tx.tx_out.iter().map(|o| o.value).sum();
-            let tx_in_sum: i64 = tx.tx_in.iter().map(|i| i.value_in).sum();
+            let tx_out_sum: i64 = tx
+                .tx_out
+                .iter()
+                .fold(0i64, |acc, o| acc.saturating_add(o.value));
+            let tx_in_sum: i64 = tx
+                .tx_in
+                .iter()
+                .fold(0i64, |acc, i| acc.saturating_add(i.value_in));
             if tx_in_sum >= tx_out_sum && tx_in_sum > 0 {
-                tx_in_sum - tx_out_sum
+                tx_in_sum.saturating_sub(tx_out_sum)
             } else {
                 total_debit.saturating_sub(total_credit).max(0)
             }
@@ -1621,7 +1913,7 @@ impl WasmWallet {
                     "mix"
                 } else if total_debit == 0 {
                     "received"
-                } else if net_atoms.abs() <= fee_atoms {
+                } else if net_atoms.saturating_abs() <= fee_atoms {
                     "self"
                 } else {
                     "sent"
@@ -1649,7 +1941,7 @@ impl WasmWallet {
         let mut address = String::new();
         let mut op_return = String::new();
         for out in &tx.tx_out {
-            if let Some(payload) = extract_op_return_payload(&out.pk_script) {
+            if let Some(payload) = extract_op_return_payload_v0(out.version, &out.pk_script) {
                 op_return = payload;
                 continue;
             }
@@ -1746,6 +2038,36 @@ impl SecretsSource for WalletSecretsSource<'_> {
     }
 }
 
+fn accumulate_balance(summary: &mut BalanceSummary, name: &str, bal: &Balances) {
+    let spend = bal.spendable;
+    summary.total_atoms = summary.total_atoms.saturating_add(bal.total);
+    summary.spendable_atoms = summary.spendable_atoms.saturating_add(spend);
+    summary.unconfirmed_atoms = summary.unconfirmed_atoms.saturating_add(bal.unconfirmed);
+    summary.immature_atoms = summary
+        .immature_atoms
+        .saturating_add(bal.immature_coinbase_rewards)
+        .saturating_add(bal.immature_stake_generation);
+    summary.locked_tickets_atoms = summary
+        .locked_tickets_atoms
+        .saturating_add(bal.locked_by_tickets);
+    if name.eq_ignore_ascii_case("mixed") {
+        summary.mixed_atoms = summary.mixed_atoms.saturating_add(spend);
+    } else {
+        summary.unmixed_atoms = summary.unmixed_atoms.saturating_add(spend);
+    }
+}
+
+fn sweep_size_and_fee(input_count: usize, outputs: &[TxOut]) -> Result<(usize, i64), String> {
+    let out_script_sizes: Vec<usize> = outputs.iter().map(|o| o.pk_script.len()).collect();
+    let est_size = estimate_p2pkh_v0_serialize_size(input_count, &out_script_sizes);
+    if est_size > MAX_STANDARD_TX_SIZE {
+        return Err(format!(
+            "Transaction size ({est_size} bytes for {input_count} inputs) exceeds {MAX_STANDARD_TX_SIZE}-byte Decred standard limit — consolidate UTXOs first"
+        ));
+    }
+    Ok((est_size, fee_for_size(est_size)))
+}
+
 fn fee_for_size(size_bytes: usize) -> i64 {
     let kb = (size_bytes as i64).saturating_add(999) / 1000;
     kb.max(1).saturating_mul(DEFAULT_RELAY_FEE_PER_KB.0)
@@ -1789,8 +2111,12 @@ pub fn verify_decred_message(
     let params = network.params();
     let expected_addr = decode_address(address_str.trim(), &params)
         .map_err(|_| "Invalid Decred address".to_string())?;
+    let trimmed_sig = signature_b64.trim();
+    if trimmed_sig.is_empty() || trimmed_sig.len() > MAX_SIGNATURE_B64_LEN {
+        return Err("Signature length is invalid for a 65-byte compact signature".to_string());
+    }
     let sig_bytes = BASE64_STD
-        .decode(signature_b64.trim())
+        .decode(trimmed_sig)
         .map_err(|_| "Signature is not valid Base64".to_string())?;
     if sig_bytes.len() != 65 {
         return Err("Compact signature must be exactly 65 bytes".to_string());
@@ -1885,11 +2211,17 @@ pub fn decode_raw_transaction(
     if clean.is_empty() || !clean.len().is_multiple_of(2) {
         return Err("Enter a valid hexadecimal raw transaction".to_string());
     }
+    if clean.len() > MAX_RAW_TX_HEX_LEN {
+        return Err(format!(
+            "Raw transaction hex exceeds {} MiB safety limit",
+            MAX_RAW_TX_HEX_LEN / (2 * 1024 * 1024)
+        ));
+    }
     let mut bytes = Vec::with_capacity(clean.len() / 2);
     for pair in clean.as_bytes().as_chunks::<2>().0 {
-        let s = std::str::from_utf8(pair).map_err(|_| "Invalid hex".to_string())?;
-        let b = u8::from_str_radix(s, 16).map_err(|_| "Invalid hex".to_string())?;
-        bytes.push(b);
+        let hi = hex_nibble(pair[0]).ok_or_else(|| "Invalid hex".to_string())?;
+        let lo = hex_nibble(pair[1]).ok_or_else(|| "Invalid hex".to_string())?;
+        bytes.push((hi << 4) | lo);
     }
     let (tx, consumed) =
         MsgTx::from_bytes(&bytes).map_err(|err| format!("Invalid Decred MsgTx: {err}"))?;
@@ -1918,7 +2250,7 @@ pub fn decode_raw_transaction(
                 value_atoms: o.value,
                 script_type: st.to_string(),
                 addresses: addrs.into_iter().map(|a| a.to_string()).collect(),
-                op_return: extract_op_return_payload(&o.pk_script),
+                op_return: extract_op_return_payload_v0(o.version, &o.pk_script),
             }
         })
         .collect();
@@ -1942,13 +2274,16 @@ pub fn parse_decred_uri(raw: &str) -> ParsedPaymentUri {
         Some((before, _)) => before,
         None => trimmed,
     };
-    let body =
-        if without_fragment.len() >= 7 && without_fragment[..7].eq_ignore_ascii_case("decred:") {
-            let rest = &without_fragment[7..];
-            rest.strip_prefix("//").unwrap_or(rest)
-        } else {
-            without_fragment
-        };
+    let body = if without_fragment
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"decred:"))
+    {
+        let rest = &without_fragment[7..];
+        rest.strip_prefix("//").unwrap_or(rest)
+    } else {
+        without_fragment
+    };
     let (addr, query) = match body.split_once('?') {
         Some((a, q)) => (a.trim(), Some(q)),
         None => (body.trim(), None),
@@ -2014,11 +2349,17 @@ pub fn parse_op_return_input(raw: &str) -> Result<Vec<u8>, String> {
         if hex_str.len() % 2 != 0 {
             return Err("OP_RETURN hex must have an even number of characters".to_string());
         }
+        if hex_str.len() > MAX_OP_RETURN_BYTES * 2 {
+            return Err(format!(
+                "OP_RETURN payload exceeds {MAX_OP_RETURN_BYTES}-byte Decred standard limit ({} bytes)",
+                hex_str.len() / 2
+            ));
+        }
         let mut out = Vec::with_capacity(hex_str.len() / 2);
         for chunk in hex_str.as_bytes().as_chunks::<2>().0 {
-            let s = std::str::from_utf8(chunk).map_err(|_| "Invalid OP_RETURN hex".to_string())?;
-            let b = u8::from_str_radix(s, 16).map_err(|_| "Invalid OP_RETURN hex".to_string())?;
-            out.push(b);
+            let hi = hex_nibble(chunk[0]).ok_or_else(|| "Invalid OP_RETURN hex".to_string())?;
+            let lo = hex_nibble(chunk[1]).ok_or_else(|| "Invalid OP_RETURN hex".to_string())?;
+            out.push((hi << 4) | lo);
         }
         out
     } else {
@@ -2050,9 +2391,22 @@ pub fn build_op_return_script(payload: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|err| format!("failed building OP_RETURN script: {err}"))
 }
 
+/// Extracts a human-readable UTF-8 or `0x`-hex string from a version-0 standard
+/// `OP_RETURN` pkScript, returning `None` for non-v0 scripts or non-null-data scripts.
+#[must_use]
+pub fn extract_op_return_payload_v0(script_version: u16, script: &[u8]) -> Option<String> {
+    if script_version != 0 {
+        return None;
+    }
+    extract_op_return_payload(script)
+}
+
 /// Extracts a human-readable UTF-8 or `0x`-hex string from an `OP_RETURN` pkScript.
 #[must_use]
 pub fn extract_op_return_payload(script: &[u8]) -> Option<String> {
+    if !is_null_data_script_v0(script) {
+        return None;
+    }
     let payload: Vec<u8> = match script {
         [OP_RETURN] | [OP_RETURN, 0x00] => Vec::new(),
         [OP_RETURN, 0x4f] => vec![0x81],
@@ -2110,6 +2464,43 @@ pub fn render_qr_svg(content: &str) -> Result<String, String> {
     Ok(format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {total} {total}\" shape-rendering=\"crispEdges\"><rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/><path d=\"{path}\" fill=\"#0b101b\"/></svg>"
     ))
+}
+
+/// Escapes a CSV text cell per RFC 4180 and neutralizes spreadsheet formula injection
+/// (CWE-1236) by prefixing `'` when the cell starts with `=`, `+`, `-`, `@`, `\t`, or `\r`
+/// (ignoring leading ASCII spaces) and flattening CR/LF inside quoted cells.
+#[must_use]
+pub fn escape_csv_cell(field: &str) -> String {
+    let trimmed_start = field.trim_start_matches(' ');
+    let needs_prefix = matches!(field.as_bytes().first(), Some(b'\t' | b'\r'))
+        || matches!(
+            trimmed_start.as_bytes().first(),
+            Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')
+        );
+    let mut out = String::with_capacity(field.len() + 4);
+    out.push('"');
+    if needs_prefix {
+        out.push('\'');
+    }
+    for ch in field.chars() {
+        match ch {
+            '"' => out.push_str("\"\""),
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn format_dcr_signed(atoms: i64) -> String {

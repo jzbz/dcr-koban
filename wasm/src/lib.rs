@@ -39,16 +39,19 @@ use crate::dcrtime::{
 use crate::demo::DemoWallet;
 use crate::governance::sign_politeia_ballot;
 use crate::seeds::{
-    SeedFormat, decode_restore_seed, generate_seed, parse_birthday_input,
-    parse_formatted_seed_backup,
+    SeedFormat, decode_restore_seed_with_birthday, generate_seed, parse_birthday_input,
+    validate_seed_syntax,
 };
 use crate::spv::SpvCoordinator;
 use crate::stakeshuffle::WasmMixDriver;
 use crate::storage::MemoryStorageBackend;
 use crate::wallet::{
-    NetworkKind, WasmWallet, build_receive_payment_uri, decode_raw_transaction, parse_decred_uri,
-    render_qr_svg, validate_address_info, verify_decred_message,
+    NetworkKind, WasmWallet, build_receive_payment_uri, decode_raw_transaction, escape_csv_cell,
+    parse_decred_uri, render_qr_svg, validate_address_info, verify_decred_message,
 };
+
+/// Maximum number of concurrent incremental SHA-256 stream hashers allowed per engine.
+pub const MAX_CONCURRENT_HASHERS: usize = 64;
 
 enum ActiveMode {
     None,
@@ -63,6 +66,7 @@ pub struct KobanEngine {
     mixer: WasmMixDriver,
     hashers: std::collections::BTreeMap<u32, Sha256StreamHasher>,
     next_hasher_id: u32,
+    last_now_secs: Option<i64>,
 }
 
 impl Default for KobanEngine {
@@ -81,12 +85,20 @@ impl KobanEngine {
             mixer: WasmMixDriver::new(NetworkKind::Mainnet),
             hashers: std::collections::BTreeMap::new(),
             next_hasher_id: 1,
+            last_now_secs: None,
         }
     }
 
-    /// Launches the built-in interactive Demo Wallet.
+    fn note_wall_clock_secs(&mut self, secs: i64) {
+        if secs > 0 {
+            self.last_now_secs = Some(self.last_now_secs.map_or(secs, |cur| cur.max(secs)));
+        }
+    }
+
+    /// Launches the built-in interactive Demo Wallet, disabling any active StakeShuffle session.
     pub fn open_demo(&mut self) -> Value {
         self.spv.reset();
+        self.mixer.set_enabled(false);
         self.mode = ActiveMode::Demo(Box::default());
         self.snapshot(0)
     }
@@ -95,6 +107,7 @@ impl KobanEngine {
     pub fn close_wallet(&mut self) {
         self.spv.reset();
         self.mixer.set_enabled(false);
+        self.hashers.clear();
         self.mode = ActiveMode::None;
     }
 
@@ -102,7 +115,7 @@ impl KobanEngine {
     /// (for IndexedDB fallback or native tests) from a mnemonic/hex seed.
     ///
     /// # Errors
-    /// Returns an error if the seed, passphrase, or birthday is invalid.
+    /// Returns an error if the network, seed, passphrase, or birthday is invalid.
     pub fn create_memory_wallet(
         &mut self,
         network_str: &str,
@@ -112,14 +125,14 @@ impl KobanEngine {
         birthday_input: &str,
         now_unix_secs: i64,
     ) -> Result<Value, String> {
-        let network = NetworkKind::parse(network_str);
-        let (seed, _) = decode_restore_seed(seed_input, bip39_passphrase)?;
-        let inferred_bday = if birthday_input.trim().is_empty() {
-            parse_formatted_seed_backup(seed_input).and_then(|(_, b)| b)
+        let network = NetworkKind::try_parse(network_str)?;
+        let (seed, _, inferred_bday) =
+            decode_restore_seed_with_birthday(seed_input, bip39_passphrase)?;
+        let effective_bday = if birthday_input.trim().is_empty() {
+            inferred_bday.as_deref().unwrap_or("")
         } else {
-            None
+            birthday_input
         };
-        let effective_bday = inferred_bday.as_deref().unwrap_or(birthday_input);
         let birthday = parse_birthday_input(effective_bday, now_unix_secs)?;
         let mem = MemoryStorageBackend::new();
         let w = WasmWallet::create_on_backend(
@@ -131,23 +144,24 @@ impl KobanEngine {
             birthday,
             now_unix_secs,
         )?;
+        self.note_wall_clock_secs(now_unix_secs);
         self.spv.reset();
         self.mixer = WasmMixDriver::new(network);
         self.mode = ActiveMode::Live(Box::new(w));
-        Ok(self.snapshot(now_unix_secs as u64 * 1000))
+        Ok(self.snapshot(now_secs_to_ms(now_unix_secs)))
     }
 
     /// Opens an existing `.redb` byte image in memory (IndexedDB fallback or imported backup).
     ///
     /// # Errors
-    /// Returns an error if the `.redb` image is corrupt or mismatched for `network_str`.
+    /// Returns an error if the network is unknown or the `.redb` image is corrupt/oversized.
     pub fn open_memory_wallet(
         &mut self,
         network_str: &str,
         bytes: Vec<u8>,
     ) -> Result<Value, String> {
-        let network = NetworkKind::parse(network_str);
-        let mem = MemoryStorageBackend::from_bytes(bytes);
+        let network = NetworkKind::try_parse(network_str)?;
+        let mem = MemoryStorageBackend::from_bytes_checked(bytes)?;
         let w = WasmWallet::open_on_backend(mem.clone(), Some(mem), network)?;
         self.spv.reset();
         self.mixer = WasmMixDriver::new(network);
@@ -156,6 +170,9 @@ impl KobanEngine {
     }
 
     /// Creates a new encrypted `.redb` wallet directly on an OPFS `FileSystemSyncAccessHandle`.
+    ///
+    /// Claims ownership of `handle_id` immediately so any validation error cleanly closes
+    /// and releases the exclusive OPFS handle on drop.
     #[cfg(target_arch = "wasm32")]
     #[allow(clippy::too_many_arguments)]
     pub fn create_opfs_wallet(
@@ -168,16 +185,16 @@ impl KobanEngine {
         birthday_input: &str,
         now_unix_secs: i64,
     ) -> Result<Value, String> {
-        let network = NetworkKind::parse(network_str);
-        let (seed, _) = decode_restore_seed(seed_input, bip39_passphrase)?;
-        let inferred_bday = if birthday_input.trim().is_empty() {
-            parse_formatted_seed_backup(seed_input).and_then(|(_, b)| b)
+        let backend = crate::storage::OpfsSyncBackend::try_new(handle_id)?;
+        let network = NetworkKind::try_parse(network_str)?;
+        let (seed, _, inferred_bday) =
+            decode_restore_seed_with_birthday(seed_input, bip39_passphrase)?;
+        let effective_bday = if birthday_input.trim().is_empty() {
+            inferred_bday.as_deref().unwrap_or("")
         } else {
-            None
+            birthday_input
         };
-        let effective_bday = inferred_bday.as_deref().unwrap_or(birthday_input);
         let birthday = parse_birthday_input(effective_bday, now_unix_secs)?;
-        let backend = crate::storage::OpfsSyncBackend::new(handle_id);
         let w = WasmWallet::create_on_backend(
             backend,
             None,
@@ -187,17 +204,20 @@ impl KobanEngine {
             birthday,
             now_unix_secs,
         )?;
+        self.note_wall_clock_secs(now_unix_secs);
         self.spv.reset();
         self.mixer = WasmMixDriver::new(network);
         self.mode = ActiveMode::Live(Box::new(w));
-        Ok(self.snapshot(now_unix_secs as u64 * 1000))
+        Ok(self.snapshot(now_secs_to_ms(now_unix_secs)))
     }
 
     /// Opens an existing encrypted `.redb` wallet directly on an OPFS `FileSystemSyncAccessHandle`.
+    ///
+    /// Claims ownership of `handle_id` immediately so any error closes the handle cleanly.
     #[cfg(target_arch = "wasm32")]
     pub fn open_opfs_wallet(&mut self, handle_id: u32, network_str: &str) -> Result<Value, String> {
-        let network = NetworkKind::parse(network_str);
-        let backend = crate::storage::OpfsSyncBackend::new(handle_id);
+        let backend = crate::storage::OpfsSyncBackend::try_new(handle_id)?;
+        let network = NetworkKind::try_parse(network_str)?;
         let w = WasmWallet::open_on_backend(backend, None, network)?;
         self.spv.reset();
         self.mixer = WasmMixDriver::new(network);
@@ -214,12 +234,21 @@ impl KobanEngine {
         }
     }
 
+    /// Borrows the raw `.redb` bytes under lock when running on the IndexedDB memory fallback.
+    pub fn with_memory_db_snapshot<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        match &self.mode {
+            ActiveMode::Live(w) => w.with_memory_snapshot(f),
+            _ => None,
+        }
+    }
+
     /// Exports a verified live `.redb` backup file byte image (desktop Koban compatible).
     ///
     /// # Errors
-    /// Returns an error if no live wallet is open or backup verification fails.
+    /// Returns an error if flushing deferred OPFS writes fails, no live wallet is open,
+    /// or backup verification fails.
     pub fn export_verified_backup(&self, now_unix_secs: i64) -> Result<Vec<u8>, String> {
-        let _ = crate::storage::set_bulk_sync_mode(false);
+        crate::storage::set_bulk_sync_mode(false)?;
         match &self.mode {
             ActiveMode::Live(w) => w.export_verified_backup(now_unix_secs),
             ActiveMode::Demo(_) => Err(
@@ -247,9 +276,19 @@ impl KobanEngine {
     /// Verifies uploaded `.redb` backup bytes for `network_str`.
     ///
     /// # Errors
-    /// Returns an error if the uploaded bytes fail schema or chain verification.
+    /// Returns an error if `network_str` is unknown or the uploaded bytes fail verification.
     pub fn verify_backup_bytes(bytes: &[u8], network_str: &str) -> Result<(), String> {
-        WasmWallet::verify_import_backup_bytes(bytes, NetworkKind::parse(network_str))
+        let network = NetworkKind::try_parse(network_str)?;
+        WasmWallet::verify_import_backup_bytes(bytes, network)
+    }
+
+    /// Owning variant of [`Self::verify_backup_bytes`] that avoids cloning the `.redb` image.
+    ///
+    /// # Errors
+    /// Returns an error if `network_str` is unknown or the uploaded bytes fail verification.
+    pub fn verify_backup_vec(bytes: Vec<u8>, network_str: &str) -> Result<(), String> {
+        let network = NetworkKind::try_parse(network_str)?;
+        WasmWallet::verify_import_backup_vec(bytes, network)
     }
 
     /// Returns a full JSON snapshot of the active wallet state for the UI.
@@ -272,27 +311,37 @@ impl KobanEngine {
                 "demo_timestamps": d.timestamps,
                 "mix": Self::demo_mix_view(d, now_ms),
             }),
-            ActiveMode::Live(w) => {
-                let (tip_height, tip_hash, birthday_height, birthday_time) =
-                    w.chain_state().unwrap_or((0, String::new(), None, None));
-                let balances = w.balances().unwrap_or_default();
-                let accounts = w.list_accounts().unwrap_or_default();
-                let transactions = w.list_transactions(200).unwrap_or_default();
-                json!({
+            ActiveMode::Live(w) => match w.snapshot_data(200) {
+                Ok(data) => json!({
                     "mode": "live",
                     "network": w.network().as_str(),
                     "locked": w.is_locked(),
-                    "tip_height": tip_height,
-                    "tip_hash": tip_hash,
-                    "birthday_height": birthday_height,
-                    "birthday_time": birthday_time,
+                    "tip_height": data.tip_height,
+                    "tip_hash": data.tip_hash,
+                    "birthday_height": data.birthday_height,
+                    "birthday_time": data.birthday_time,
                     "pending_cfilters": self.spv.pending_cfilter_count(),
-                    "balances": balances,
-                    "accounts": accounts,
-                    "transactions": transactions,
+                    "balances": data.balances,
+                    "accounts": data.accounts,
+                    "transactions": data.transactions,
                     "mix": self.mixer.status(now_ms),
-                })
-            }
+                }),
+                Err(storage_err) => json!({
+                    "mode": "live",
+                    "network": w.network().as_str(),
+                    "locked": w.is_locked(),
+                    "storage_error": storage_err,
+                    "tip_height": 0,
+                    "tip_hash": "",
+                    "birthday_height": Value::Null,
+                    "birthday_time": Value::Null,
+                    "pending_cfilters": self.spv.pending_cfilter_count(),
+                    "balances": crate::wallet::BalanceSummary::default(),
+                    "accounts": [],
+                    "transactions": [],
+                    "mix": self.mixer.status(now_ms),
+                }),
+            },
         }
     }
 
@@ -336,8 +385,10 @@ impl KobanEngine {
         } else {
             serde_json::from_str(params_json).map_err(|e| format!("invalid JSON params: {e}"))?
         };
-        let now_ms = p.get("now_ms").and_then(Value::as_u64).unwrap_or(0);
-        let now_secs = (now_ms / 1000) as i64;
+        let now_ms = opt_u64(&p, "now_ms", 0)?;
+        let now_secs = i64::try_from(now_ms / 1000)
+            .map_err(|_| "now_ms timestamp out of range".to_string())?;
+        self.note_wall_clock_secs(now_secs);
 
         match method {
             "generate_seed" => {
@@ -354,8 +405,7 @@ impl KobanEngine {
                     .get("bip39_passphrase")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let (_, kind) = decode_restore_seed(phrase, bip39_pass)?;
-                let birthday = parse_formatted_seed_backup(phrase).and_then(|(_, b)| b);
+                let (kind, birthday) = validate_seed_syntax(phrase, bip39_pass)?;
                 Ok(json!({ "valid": true, "format": kind, "birthday": birthday }))
             }
             "snapshot" => Ok(self.snapshot(now_ms)),
@@ -367,13 +417,17 @@ impl KobanEngine {
             "unlock" => {
                 let pass = p.get("passphrase").and_then(Value::as_str).unwrap_or("");
                 match &mut self.mode {
-                    ActiveMode::Live(w) => w.unlock(pass)?,
+                    ActiveMode::Live(w) => {
+                        w.unlock(pass)?;
+                        self.mixer.notify_wallet_changed();
+                    }
                     ActiveMode::Demo(d) => d.locked = false,
                     ActiveMode::None => return Err("No wallet open".to_string()),
                 }
                 Ok(self.snapshot(now_ms))
             }
             "lock" => {
+                self.mixer.set_enabled(false);
                 match &mut self.mode {
                     ActiveMode::Live(w) => w.lock(),
                     ActiveMode::Demo(d) => d.locked = true,
@@ -404,6 +458,7 @@ impl KobanEngine {
                 match &mut self.mode {
                     ActiveMode::Live(w) => {
                         let num = w.create_account(name)?;
+                        self.spv.invalidate_watch_scripts();
                         Ok(json!({ "account": num, "snapshot": self.snapshot(now_ms) }))
                     }
                     ActiveMode::Demo(d) => {
@@ -431,7 +486,7 @@ impl KobanEngine {
                 }
             }
             "rename_account" => {
-                let acct = p.get("account").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let acct = req_u32(&p, "account")?;
                 let name = p.get("name").and_then(Value::as_str).unwrap_or("");
                 match &mut self.mode {
                     ActiveMode::Live(w) => w.rename_account(acct, name)?,
@@ -445,13 +500,16 @@ impl KobanEngine {
                 Ok(self.snapshot(now_ms))
             }
             "receive_address" => {
-                let acct = p.get("account").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let acct = opt_u32(&p, "account", 0)?;
                 let advance = p.get("advance").and_then(Value::as_bool).unwrap_or(false);
                 let amount = p.get("amount").and_then(Value::as_str).unwrap_or("");
                 let op_return = p.get("op_return").and_then(Value::as_str).unwrap_or("");
                 match &mut self.mode {
                     ActiveMode::Live(w) => {
                         let addr = w.receive_address(acct, advance)?;
+                        if advance {
+                            self.spv.invalidate_watch_scripts();
+                        }
                         let uri = build_receive_payment_uri(&addr, amount, op_return);
                         let qr_svg = render_qr_svg(&uri)?;
                         Ok(json!({ "address": addr, "uri": uri, "qr_svg": qr_svg }))
@@ -468,9 +526,9 @@ impl KobanEngine {
                 serde_json::to_value(parse_decred_uri(uri)).map_err(|e| e.to_string())
             }
             "preview_send" => {
-                let acct = p.get("account").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let acct = opt_u32(&p, "account", 0)?;
                 let recipient = p.get("recipient").and_then(Value::as_str).unwrap_or("");
-                let amount_atoms = p.get("amount_atoms").and_then(Value::as_i64).unwrap_or(0);
+                let amount_atoms = opt_i64(&p, "amount_atoms", 0)?;
                 let sweep_all = p.get("sweep_all").and_then(Value::as_bool).unwrap_or(false);
                 let op_return = p.get("op_return").and_then(Value::as_str).unwrap_or("");
                 let prev = match &self.mode {
@@ -485,20 +543,25 @@ impl KobanEngine {
                 serde_json::to_value(prev).map_err(|e| e.to_string())
             }
             "sign_send" => {
-                let acct = p.get("account").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let acct = opt_u32(&p, "account", 0)?;
                 let recipient = p.get("recipient").and_then(Value::as_str).unwrap_or("");
-                let amount_atoms = p.get("amount_atoms").and_then(Value::as_i64).unwrap_or(0);
+                let amount_atoms = opt_i64(&p, "amount_atoms", 0)?;
                 let sweep_all = p.get("sweep_all").and_then(Value::as_bool).unwrap_or(false);
                 let op_return = p.get("op_return").and_then(Value::as_str).unwrap_or("");
                 let signed = match &mut self.mode {
-                    ActiveMode::Live(w) => w.author_and_sign_send(
-                        acct,
-                        recipient,
-                        amount_atoms,
-                        sweep_all,
-                        op_return,
-                        now_secs,
-                    )?,
+                    ActiveMode::Live(w) => {
+                        let res = w.author_and_sign_send(
+                            acct,
+                            recipient,
+                            amount_atoms,
+                            sweep_all,
+                            op_return,
+                            now_secs,
+                        )?;
+                        self.spv.invalidate_watch_scripts();
+                        self.mixer.notify_wallet_changed();
+                        res
+                    }
                     ActiveMode::Demo(d) => d.send_demo(
                         acct,
                         recipient,
@@ -512,11 +575,13 @@ impl KobanEngine {
                 Ok(json!({ "signed": signed, "snapshot": self.snapshot(now_ms) }))
             }
             "consolidate_utxos" => {
-                let acct = p.get("account").and_then(Value::as_u64).unwrap_or(0) as u32;
-                let max_inputs = p.get("max_inputs").and_then(Value::as_u64).unwrap_or(50) as usize;
+                let acct = opt_u32(&p, "account", 0)?;
+                let max_inputs = opt_usize(&p, "max_inputs", 50)?;
                 match &self.mode {
                     ActiveMode::Live(w) => {
                         let res = w.consolidate_utxos(acct, max_inputs, now_secs)?;
+                        self.spv.invalidate_watch_scripts();
+                        self.mixer.notify_wallet_changed();
                         Ok(json!({ "signed": res, "snapshot": self.snapshot(now_ms) }))
                     }
                     ActiveMode::Demo(_) => {
@@ -535,17 +600,17 @@ impl KobanEngine {
                         use std::fmt::Write as _;
                         let _ = writeln!(
                             &mut csv,
-                            "{},{},{},{},{},{},{},{},{},\"{}\"",
-                            t.txid,
-                            t.kind,
+                            "{},{},{},{},{},{},{},{},{},{}",
+                            escape_csv_cell(&t.txid),
+                            escape_csv_cell(&t.kind),
                             t.net_atoms,
                             t.fee_atoms,
                             t.confirmations,
                             t.height,
                             t.timestamp,
-                            t.account,
-                            t.address,
-                            t.op_return.replace('"', "\"\""),
+                            escape_csv_cell(&t.account),
+                            escape_csv_cell(&t.address),
+                            escape_csv_cell(&t.op_return),
                         );
                     }
                     Ok(json!({ "csv": csv }))
@@ -573,7 +638,7 @@ impl KobanEngine {
                     ActiveMode::Demo(d) => {
                         let mut info = validate_address_info(None, NetworkKind::Mainnet, address);
                         if info["valid"].as_bool() == Some(true)
-                            && let Ok((demo_addr, _, _)) = d.receive_info(false, "", "")
+                            && let Ok(demo_addr) = d.demo_address()
                             && address.trim() == demo_addr
                         {
                             info["is_mine"] = json!(true);
@@ -589,11 +654,11 @@ impl KobanEngine {
             "verify_message" => {
                 let net = match &self.mode {
                     ActiveMode::Live(w) => w.network(),
-                    _ => NetworkKind::parse(
+                    _ => NetworkKind::try_parse(
                         p.get("network")
                             .and_then(Value::as_str)
                             .unwrap_or("mainnet"),
-                    ),
+                    )?,
                 };
                 let address = p.get("address").and_then(Value::as_str).unwrap_or("");
                 let message = p.get("message").and_then(Value::as_str).unwrap_or("");
@@ -604,11 +669,11 @@ impl KobanEngine {
             "decode_tx" => {
                 let net = match &self.mode {
                     ActiveMode::Live(w) => w.network(),
-                    _ => NetworkKind::parse(
+                    _ => NetworkKind::try_parse(
                         p.get("network")
                             .and_then(Value::as_str)
                             .unwrap_or("mainnet"),
-                    ),
+                    )?,
                 };
                 let hex = p.get("hex").and_then(Value::as_str).unwrap_or("");
                 let decoded = decode_raw_transaction(net, hex)?;
@@ -617,7 +682,10 @@ impl KobanEngine {
             "set_mixing" => {
                 let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(false);
                 match &mut self.mode {
-                    ActiveMode::Live(_) => {
+                    ActiveMode::Live(w) => {
+                        if enabled && w.is_locked() {
+                            return Err("Unlock wallet before enabling mixing".to_string());
+                        }
                         self.mixer.set_enabled(enabled);
                         Ok(json!({ "mix": self.mixer.status(now_ms) }))
                     }
@@ -636,16 +704,7 @@ impl KobanEngine {
                 _ => Err("Not in Demo Mode".to_string()),
             },
             "dcrtime_build_batch" => {
-                let digests: Vec<String> = p
-                    .get("digests")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let digests = parse_string_array(&p, "digests")?;
                 let body = build_batch_request(&digests)?;
                 Ok(json!({ "body": body }))
             }
@@ -667,17 +726,8 @@ impl KobanEngine {
             }
             "sign_politeia_ballot" => {
                 let token = p.get("token").and_then(Value::as_str).unwrap_or("");
-                let vote_bit = p.get("vote_bit").and_then(Value::as_u64).unwrap_or(2);
-                let eligible: Vec<String> = p
-                    .get("eligible_tickets")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let vote_bit = opt_u64(&p, "vote_bit", 2)?;
+                let eligible = parse_string_array(&p, "eligible_tickets")?;
                 match &self.mode {
                     ActiveMode::Live(w) => {
                         let ballot = sign_politeia_ballot(w, token, &eligible, vote_bit)?;
@@ -698,7 +748,7 @@ impl KobanEngine {
                 }
             }
             "spv_rollback" => {
-                let keep = p.get("keep_height").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let keep = req_u32(&p, "keep_height")?;
                 match &self.mode {
                     ActiveMode::Live(w) => {
                         self.spv.rollback_to(w, keep)?;
@@ -711,12 +761,25 @@ impl KobanEngine {
         }
     }
 
-    /// Starts a new incremental SHA-256 stream hasher and returns its numeric handle ID.
-    pub fn hasher_start(&mut self) -> u32 {
-        let id = self.next_hasher_id;
-        self.next_hasher_id = self.next_hasher_id.wrapping_add(1).max(1);
+    /// Starts a new incremental SHA-256 stream hasher and returns its unique numeric handle ID.
+    ///
+    /// # Errors
+    /// Returns an error if [`MAX_CONCURRENT_HASHERS`] hashers are already active.
+    pub fn hasher_start(&mut self) -> Result<u32, String> {
+        if self.hashers.len() >= MAX_CONCURRENT_HASHERS {
+            return Err(format!(
+                "maximum concurrent stream hashers ({MAX_CONCURRENT_HASHERS}) reached"
+            ));
+        }
+        let id = loop {
+            let candidate = self.next_hasher_id;
+            self.next_hasher_id = self.next_hasher_id.wrapping_add(1).max(1);
+            if candidate != 0 && !self.hashers.contains_key(&candidate) {
+                break candidate;
+            }
+        };
         self.hashers.insert(id, Sha256StreamHasher::new());
-        id
+        Ok(id)
     }
 
     /// Feeds a byte slice chunk into incremental SHA-256 hasher `id`.
@@ -752,7 +815,12 @@ impl KobanEngine {
         let ActiveMode::Live(ref w) = self.mode else {
             return Err("No live wallet open".to_string());
         };
-        let res = self.spv.ingest_raw_headers(w, raw_bytes)?;
+        let wall_now = (w.network() != NetworkKind::Simnet)
+            .then_some(self.last_now_secs)
+            .flatten();
+        let res = self
+            .spv
+            .ingest_raw_headers_with_now(w, raw_bytes, wall_now)?;
         serde_json::to_value(res).map_err(|e| e.to_string())
     }
 
@@ -802,11 +870,14 @@ impl KobanEngine {
     ///
     /// # Errors
     /// Returns an error if no live wallet is open or Merkle/scan verification fails.
-    pub fn spv_ingest_matched_block(&self, raw_block: &[u8]) -> Result<Value, String> {
+    pub fn spv_ingest_matched_block(&mut self, raw_block: &[u8]) -> Result<Value, String> {
         let ActiveMode::Live(ref w) = self.mode else {
             return Err("No live wallet open".to_string());
         };
-        let res = SpvCoordinator::ingest_matched_block_bytes(w, raw_block)?;
+        let res = self.spv.ingest_matched_block_bytes_tracked(w, raw_block)?;
+        if res.relevant_txs > 0 {
+            self.mixer.notify_wallet_changed();
+        }
         serde_json::to_value(res).map_err(|e| e.to_string())
     }
 
@@ -828,7 +899,12 @@ impl KobanEngine {
 
         match msg {
             dcroxide_wire::Message::Headers(h) => {
-                let res = self.spv.ingest_headers_slice(w, &h.headers)?;
+                let wall_now = (w.network() != NetworkKind::Simnet)
+                    .then_some(self.last_now_secs)
+                    .flatten();
+                let res = self
+                    .spv
+                    .ingest_headers_slice_with_now(w, &h.headers, wall_now)?;
                 Ok(json!({ "kind": "headers", "result": res, "outbound_b64": [] }))
             }
             dcroxide_wire::Message::CFiltersV2(cf) => {
@@ -840,7 +916,10 @@ impl KobanEngine {
                 Ok(json!({ "kind": "cfilters", "result": res, "outbound_b64": [] }))
             }
             dcroxide_wire::Message::Block(blk) => {
-                let res = SpvCoordinator::ingest_matched_block(w, &blk)?;
+                let res = self.spv.ingest_matched_block_tracked(w, &blk)?;
+                if res.relevant_txs > 0 {
+                    self.mixer.notify_wallet_changed();
+                }
                 Ok(json!({ "kind": "block", "result": res, "outbound_b64": [] }))
             }
             other => {
@@ -873,12 +952,96 @@ impl KobanEngine {
             .map(|f| base64::engine::general_purpose::STANDARD.encode(f))
             .collect();
         let completed_txid = tick_out.completed_tx.map(|(txid, _)| txid);
+        if completed_txid.is_some() {
+            self.spv.invalidate_watch_scripts();
+        }
         Ok(json!({
             "outbound_b64": outbound_b64,
             "completed_txid": completed_txid,
             "status": self.mixer.status(now_ms),
         }))
     }
+}
+
+fn now_secs_to_ms(now_unix_secs: i64) -> u64 {
+    u64::try_from(now_unix_secs)
+        .unwrap_or(0)
+        .saturating_mul(1_000)
+}
+
+fn req_u32(p: &Value, key: &str) -> Result<u32, String> {
+    let val = p
+        .get(key)
+        .ok_or_else(|| format!("missing required integer parameter \"{key}\""))?;
+    let raw = val
+        .as_u64()
+        .ok_or_else(|| format!("parameter \"{key}\" must be a non-negative integer"))?;
+    u32::try_from(raw).map_err(|_| format!("parameter \"{key}\" exceeds u32::MAX"))
+}
+
+fn opt_u32(p: &Value, key: &str, default: u32) -> Result<u32, String> {
+    let Some(val) = p.get(key) else {
+        return Ok(default);
+    };
+    if val.is_null() {
+        return Ok(default);
+    }
+    let raw = val
+        .as_u64()
+        .ok_or_else(|| format!("parameter \"{key}\" must be a non-negative integer"))?;
+    u32::try_from(raw).map_err(|_| format!("parameter \"{key}\" exceeds u32::MAX"))
+}
+
+fn opt_usize(p: &Value, key: &str, default: usize) -> Result<usize, String> {
+    let Some(val) = p.get(key) else {
+        return Ok(default);
+    };
+    if val.is_null() {
+        return Ok(default);
+    }
+    let raw = val
+        .as_u64()
+        .ok_or_else(|| format!("parameter \"{key}\" must be a non-negative integer"))?;
+    usize::try_from(raw).map_err(|_| format!("parameter \"{key}\" exceeds usize::MAX"))
+}
+
+fn opt_u64(p: &Value, key: &str, default: u64) -> Result<u64, String> {
+    let Some(val) = p.get(key) else {
+        return Ok(default);
+    };
+    if val.is_null() {
+        return Ok(default);
+    }
+    val.as_u64()
+        .ok_or_else(|| format!("parameter \"{key}\" must be a non-negative integer"))
+}
+
+fn opt_i64(p: &Value, key: &str, default: i64) -> Result<i64, String> {
+    let Some(val) = p.get(key) else {
+        return Ok(default);
+    };
+    if val.is_null() {
+        return Ok(default);
+    }
+    val.as_i64()
+        .ok_or_else(|| format!("parameter \"{key}\" must be an integer"))
+}
+
+fn parse_string_array(p: &Value, key: &str) -> Result<Vec<String>, String> {
+    let Some(val) = p.get(key) else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("parameter \"{key}\" must be an array of strings"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| format!("parameter \"{key}\" must contain only strings"))?;
+        out.push(s.to_string());
+    }
+    Ok(out)
 }
 
 /// Thin `wasm_bindgen` FFI surface exposed to `worker.js` on `wasm32-unknown-unknown`.
@@ -889,7 +1052,25 @@ mod wasm_api {
     use wasm_bindgen::prelude::*;
 
     use crate::KobanEngine;
-    use crate::storage::register_opfs_handle;
+    use crate::storage::{close_opfs_handle, register_opfs_handle};
+
+    fn checked_js_i64(val: f64, label: &str) -> Result<i64, JsValue> {
+        if !val.is_finite() || val < 0.0 || val > 9_007_199_254_740_991.0 {
+            return Err(JsValue::from_str(&format!(
+                "invalid {label} timestamp value"
+            )));
+        }
+        Ok(val as i64)
+    }
+
+    fn checked_js_u64(val: f64, label: &str) -> Result<u64, JsValue> {
+        if !val.is_finite() || val < 0.0 || val > 9_007_199_254_740_991.0 {
+            return Err(JsValue::from_str(&format!(
+                "invalid {label} timestamp value"
+            )));
+        }
+        Ok(val as u64)
+    }
 
     /// Browser Web Worker entrypoint wrapping [`KobanEngine`].
     #[wasm_bindgen]
@@ -912,6 +1093,11 @@ mod wasm_api {
             register_opfs_handle(handle)
         }
 
+        /// Flushes (if dirty), closes, and unregisters an OPFS handle ID.
+        pub fn close_opfs_handle(&self, handle_id: u32) -> Result<(), JsValue> {
+            close_opfs_handle(handle_id).map_err(|e| JsValue::from_str(&e))
+        }
+
         /// Creates a new OPFS-backed `.redb` wallet and returns its initial JSON snapshot.
         #[allow(clippy::too_many_arguments)]
         pub fn create_opfs_wallet(
@@ -924,6 +1110,7 @@ mod wasm_api {
             birthday_input: &str,
             now_unix_secs: f64,
         ) -> Result<String, JsValue> {
+            let now_secs = checked_js_i64(now_unix_secs, "now_unix_secs")?;
             let val = self
                 .inner
                 .create_opfs_wallet(
@@ -933,7 +1120,7 @@ mod wasm_api {
                     bip39_passphrase,
                     priv_passphrase,
                     birthday_input,
-                    now_unix_secs as i64,
+                    now_secs,
                 )
                 .map_err(|e| JsValue::from_str(&e))?;
             Ok(val.to_string())
@@ -962,6 +1149,7 @@ mod wasm_api {
             birthday_input: &str,
             now_unix_secs: f64,
         ) -> Result<String, JsValue> {
+            let now_secs = checked_js_i64(now_unix_secs, "now_unix_secs")?;
             let val = self
                 .inner
                 .create_memory_wallet(
@@ -970,7 +1158,7 @@ mod wasm_api {
                     bip39_passphrase,
                     priv_passphrase,
                     birthday_input,
-                    now_unix_secs as i64,
+                    now_secs,
                 )
                 .map_err(|e| JsValue::from_str(&e))?;
             Ok(val.to_string())
@@ -980,11 +1168,11 @@ mod wasm_api {
         pub fn open_memory_wallet(
             &mut self,
             network: &str,
-            bytes: &[u8],
+            bytes: Vec<u8>,
         ) -> Result<String, JsValue> {
             let val = self
                 .inner
-                .open_memory_wallet(network, bytes.to_vec())
+                .open_memory_wallet(network, bytes)
                 .map_err(|e| JsValue::from_str(&e))?;
             Ok(val.to_string())
         }
@@ -992,22 +1180,22 @@ mod wasm_api {
         /// Returns current memory `.redb` bytes for IndexedDB persistence (`undefined` if OPFS).
         pub fn memory_db_snapshot(&self) -> Option<Uint8Array> {
             self.inner
-                .memory_db_snapshot()
-                .map(|b| Uint8Array::from(b.as_slice()))
+                .with_memory_db_snapshot(|slice| Uint8Array::from(slice))
         }
 
         /// Exports a verified live `.redb` backup file byte buffer.
         pub fn export_verified_backup(&self, now_unix_secs: f64) -> Result<Uint8Array, JsValue> {
+            let now_secs = checked_js_i64(now_unix_secs, "now_unix_secs")?;
             let bytes = self
                 .inner
-                .export_verified_backup(now_unix_secs as i64)
+                .export_verified_backup(now_secs)
                 .map_err(|e| JsValue::from_str(&e))?;
             Ok(Uint8Array::from(bytes.as_slice()))
         }
 
         /// Verifies an uploaded `.redb` backup byte buffer for `network`.
-        pub fn verify_backup_bytes(&self, bytes: &[u8], network: &str) -> Result<(), JsValue> {
-            KobanEngine::verify_backup_bytes(bytes, network).map_err(|e| JsValue::from_str(&e))
+        pub fn verify_backup_bytes(&self, bytes: Vec<u8>, network: &str) -> Result<(), JsValue> {
+            KobanEngine::verify_backup_vec(bytes, network).map_err(|e| JsValue::from_str(&e))
         }
 
         /// Dispatches a JSON command (`method`, `params_json`) and returns a JSON response.
@@ -1020,8 +1208,8 @@ mod wasm_api {
         }
 
         /// Starts a streaming chunked SHA-256 hasher for local `dcrtime` file hashing.
-        pub fn hasher_start(&mut self) -> u32 {
-            self.inner.hasher_start()
+        pub fn hasher_start(&mut self) -> Result<u32, JsValue> {
+            self.inner.hasher_start().map_err(|e| JsValue::from_str(&e))
         }
 
         /// Feeds a byte chunk into streaming SHA-256 hasher `id`.
@@ -1084,7 +1272,7 @@ mod wasm_api {
         }
 
         /// Ingests a matched full raw consensus `MsgBlock` byte buffer.
-        pub fn spv_ingest_matched_block(&self, raw_block: &[u8]) -> Result<String, JsValue> {
+        pub fn spv_ingest_matched_block(&mut self, raw_block: &[u8]) -> Result<String, JsValue> {
             let val = self
                 .inner
                 .spv_ingest_matched_block(raw_block)
@@ -1103,9 +1291,10 @@ mod wasm_api {
 
         /// Advances the StakeShuffle mixing driver by one timer tick.
         pub fn mix_tick(&mut self, now_ms: f64, pver: u32) -> Result<String, JsValue> {
+            let now = checked_js_u64(now_ms, "now_ms")?;
             let val = self
                 .inner
-                .mix_tick(now_ms as u64, pver)
+                .mix_tick(now, pver)
                 .map_err(|e| JsValue::from_str(&e))?;
             Ok(val.to_string())
         }
@@ -1130,10 +1319,10 @@ mod tests {
         decode_address, hash160, new_address_pub_key_hash_ecdsa_secp256k1_v0,
     };
     use dcroxide_wire::{
-        BlockHeader, MsgBlock, MsgCFilterV2, MsgTx, NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX, OutPoint,
-        PROTOCOL_VERSION, TX_TREE_REGULAR, TxIn, TxOut, TxSerializeType,
+        BlockHeader, MsgBlock, MsgCFilterV2, MsgTx, OutPoint, PROTOCOL_VERSION, TX_TREE_REGULAR,
+        TxIn, TxOut, TxSerializeType,
     };
-    use purse_chain::{calc_want_height, dcp0005_merkle_root};
+    use purse_chain::dcp0005_merkle_root;
     use purse_udb::addrmgr::EXTERNAL_BRANCH;
     use sha2::{Digest, Sha256};
 
@@ -1286,7 +1475,6 @@ mod tests {
         // Build a synthetic Simnet block 1 paying 5 DCR to our wallet's first address,
         // compute its genuine DCP-0005 header commitment + GCS v2 filter, verify & match
         // locally in SpvCoordinator, rescan the block, and author+sign a real OP_RETURN spend!
-        let _ = calc_want_height;
         let generated = generate_seed(SeedFormat::Bip39Words24).unwrap();
         let (seed, _) = decode_restore_seed(&generated.phrase, "").unwrap();
         let mem = MemoryStorageBackend::new();
@@ -1670,7 +1858,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(good_addr["valid"], true);
-        let _ = (NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX);
     }
 
     #[test]
@@ -1756,5 +1943,1277 @@ mod tests {
         assert_eq!((req.start_hash, req.end_hash), (hashes[0], hashes[99]));
 
         eng.set_bulk_sync(false).unwrap();
+    }
+
+    #[test]
+    fn dcrtime_hardening_empty_txid_batch_validation_result_codes_and_oversized_flags() {
+        use crate::dcrtime::{
+            DcrtimeMerkleBranch, RESULT_DISABLED, build_single_leaf_branch, verify_merkle_branch,
+        };
+
+        let digest_bytes: [u8; 32] = Sha256::digest(b"koban-dcrtime-security").into();
+        let digest_hex = encode_hex_lower(&digest_bytes);
+        let branch = build_single_leaf_branch(digest_bytes);
+
+        // 1. Empty / all-zero txid with chain_timestamp > 0 MUST NOT be marked Anchored (RV-129).
+        for bad_txid in ["", &"0".repeat(64)] {
+            let vd = DcrtimeVerifyDigest {
+                digest: digest_hex.clone(),
+                server_timestamp: 1_765_000_000,
+                flush_timestamp: 1_765_003_600,
+                result: 1,
+                chain_information: DcrtimeChainInfo {
+                    chain_timestamp: 1_765_004_000,
+                    confirmations: Some(10),
+                    min_confirmations: 6,
+                    transaction: bad_txid.to_string(),
+                    merkle_root: digest_hex.clone(),
+                    merkle_path: branch.clone(),
+                },
+            };
+            let report = evaluate_verify_digest(&vd).unwrap();
+            assert!(!report.merkle_verified);
+            assert!(!report.anchor_verified);
+            assert!(report.proof_json.is_empty());
+            assert!(matches!(
+                report.state,
+                DcrtimeAnchorState::InvalidProof { .. }
+            ));
+        }
+
+        // 2. Empty txid with chain_timestamp == 0 must be PendingServerFlush (not Confirming).
+        let pending_vd = DcrtimeVerifyDigest {
+            digest: digest_hex.clone(),
+            server_timestamp: 1_765_000_000,
+            flush_timestamp: 0,
+            result: 1,
+            chain_information: DcrtimeChainInfo {
+                chain_timestamp: 0,
+                confirmations: None,
+                min_confirmations: 6,
+                transaction: String::new(),
+                merkle_root: digest_hex.clone(),
+                merkle_path: branch.clone(),
+            },
+        };
+        let pending_report = evaluate_verify_digest(&pending_vd).unwrap();
+        assert_eq!(pending_report.state, DcrtimeAnchorState::PendingServerFlush);
+
+        // 3. RESULT_DISABLED and unknown result codes return InvalidProof without proof_json (RV-133).
+        for bad_code in [RESULT_DISABLED, 99, -1] {
+            let vd = DcrtimeVerifyDigest {
+                digest: digest_hex.clone(),
+                server_timestamp: 1_765_000_000,
+                flush_timestamp: 0,
+                result: bad_code,
+                chain_information: DcrtimeChainInfo::default(),
+            };
+            let rep = evaluate_verify_digest(&vd).unwrap();
+            assert!(matches!(rep.state, DcrtimeAnchorState::InvalidProof { .. }));
+            assert!(rep.proof_json.is_empty());
+        }
+
+        // 4. Batch proof JSON must verify ALL digests, not just digests[0] (RV-130).
+        let good_vd = DcrtimeVerifyDigest {
+            digest: digest_hex.clone(),
+            server_timestamp: 1_765_000_000,
+            flush_timestamp: 1_765_003_600,
+            result: 1,
+            chain_information: DcrtimeChainInfo {
+                chain_timestamp: 1_765_004_000,
+                confirmations: Some(12),
+                min_confirmations: 6,
+                transaction: "11".repeat(32),
+                merkle_root: digest_hex.clone(),
+                merkle_path: branch,
+            },
+        };
+        let mut tampered_second = good_vd.clone();
+        tampered_second.chain_information.merkle_root = "ee".repeat(32);
+        let batch_json = serde_json::json!({
+            "id": "dcr-koban-web",
+            "digests": [good_vd, tampered_second],
+        })
+        .to_string();
+        let batch_report = parse_and_verify_proof_json(&batch_json).unwrap();
+        assert!(!batch_report.merkle_verified);
+        assert!(!batch_report.anchor_verified);
+        assert!(matches!(
+            batch_report.state,
+            DcrtimeAnchorState::InvalidProof { .. }
+        ));
+
+        // 5. Oversized Flags bitmap for num_leaves=1 rejected BEFORE decoding (RV-131).
+        let huge_flags_branch = DcrtimeMerkleBranch {
+            num_leaves: 1,
+            hashes: Some(vec![digest_bytes]),
+            flags: Some("A".repeat(1024)),
+        };
+        assert!(verify_merkle_branch(&digest_bytes, &digest_hex, &huge_flags_branch).is_err());
+    }
+
+    #[test]
+    fn storage_cap_and_seeds_birthday_and_redacted_debug() {
+        use redb::StorageBackend as _;
+
+        // MemoryStorageBackend rejects >256 MiB resize/write (RV-136).
+        let mem = MemoryStorageBackend::new();
+        assert!(
+            mem.set_len((crate::storage::MAX_MEMORY_STORAGE_BYTES as u64) + 1)
+                .is_err()
+        );
+        assert!(
+            mem.write(crate::storage::MAX_MEMORY_STORAGE_BYTES as u64, &[1u8])
+                .is_err()
+        );
+
+        // parse_birthday_input accepts #height and YYYY/MM/DD matching backup extractor (RV-139).
+        assert_eq!(
+            parse_birthday_input("#1,100,000", 1_770_000_000).unwrap(),
+            parse_birthday_input("1100000", 1_770_000_000).unwrap()
+        );
+        assert_eq!(
+            parse_birthday_input("2026/01/15", 1_770_000_000).unwrap(),
+            parse_birthday_input("2026-01-15", 1_770_000_000).unwrap()
+        );
+        assert!(parse_birthday_input("2026-01/15", 1_770_000_000).is_err());
+
+        // GeneratedSeedPayload Debug output redacts phrase and entropy_hex (RV-140).
+        let generated = generate_seed(SeedFormat::Bip39Words24).unwrap();
+        let dbg = format!("{generated:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&generated.phrase));
+        assert!(!dbg.contains(&generated.entropy_hex));
+    }
+
+    #[test]
+    fn wallet_backup_network_csv_utf8_caps_and_demo_overflow_hardening() {
+        use crate::wallet::escape_csv_cell;
+
+        // NetworkKind::try_parse rejects unknown/typo strings (RV-159).
+        assert!(NetworkKind::try_parse("mainet").is_err());
+        assert!(NetworkKind::try_parse("").is_err());
+        assert_eq!(
+            NetworkKind::try_parse("mainnet").unwrap(),
+            NetworkKind::Mainnet
+        );
+        assert_eq!(
+            NetworkKind::try_parse("testnet3").unwrap(),
+            NetworkKind::Testnet3
+        );
+        assert_eq!(
+            NetworkKind::try_parse("simnet").unwrap(),
+            NetworkKind::Simnet
+        );
+
+        // Tampered backup and wrong-network backup MUST fail verification (RV-154).
+        let bip39 = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon art";
+        let (seed, _) = decode_restore_seed(bip39, "").unwrap();
+        let mem = MemoryStorageBackend::new();
+        let wallet = WasmWallet::create_on_backend(
+            mem.clone(),
+            Some(mem),
+            NetworkKind::Mainnet,
+            seed.as_ref(),
+            b"pass123",
+            None,
+            1_765_000_000,
+        )
+        .unwrap();
+        let backup = wallet.export_verified_backup(1_765_000_010).unwrap();
+        assert!(WasmWallet::verify_import_backup_bytes(&backup, NetworkKind::Mainnet).is_ok());
+        assert!(WasmWallet::verify_import_backup_bytes(&backup, NetworkKind::Testnet3).is_err());
+
+        let mut tampered = backup.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0xff;
+        assert!(WasmWallet::verify_import_backup_bytes(&tampered, NetworkKind::Mainnet).is_err());
+
+        // CSV formula neutralization & RFC 4180 quoting (RV-150 & RV-362).
+        assert_eq!(escape_csv_cell("=1+1"), "\"'=1+1\"");
+        assert_eq!(escape_csv_cell("  +CMD()"), "\"'  +CMD()\"");
+        assert_eq!(escape_csv_cell("-2+3"), "\"'-2+3\"");
+        assert_eq!(escape_csv_cell("@SUM(A1)"), "\"'@SUM(A1)\"");
+        assert_eq!(escape_csv_cell("\t=1"), "\"'\t=1\"");
+        assert_eq!(escape_csv_cell("a\"b\r\nc"), "\"a\"\"b  c\"");
+
+        // Demo CSV also neutralizes formula injection & Demo send prevents i64 overflow (RV-362, RV-160).
+        let mut eng = KobanEngine::new();
+        let _ = eng.open_demo();
+        let demo_addr = eng.dispatch_json("receive_address", "{}").unwrap()["address"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let overflow_res = eng.dispatch_json(
+            "preview_send",
+            &serde_json::json!({
+                "account": 0,
+                "recipient": demo_addr,
+                "amount_atoms": i64::MAX,
+                "sweep_all": false,
+                "op_return": ""
+            })
+            .to_string(),
+        );
+        assert!(overflow_res.is_err());
+
+        let _ = eng
+            .dispatch_json(
+                "sign_send",
+                &serde_json::json!({
+                    "account": 0,
+                    "recipient": demo_addr,
+                    "amount_atoms": 100_000,
+                    "sweep_all": false,
+                    "op_return": "=HYPERLINK(\"http://evil\")"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let demo_csv = eng.dispatch_json("export_csv", "{}").unwrap()["csv"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(demo_csv.contains("\"'=HYPERLINK(\"\"http://evil\"\")\""));
+
+        // UTF-8 multi-byte character spanning byte offset 7 must not panic (RV-151).
+        let utf8_input = "🚀🔥decred:DsTest";
+        assert!(!utf8_input.is_char_boundary(7));
+        let parsed = parse_decred_uri(utf8_input);
+        assert_eq!(parsed.address, utf8_input);
+        assert!(
+            wallet
+                .preview_send(0, utf8_input, 100_000, false, "")
+                .is_err()
+        );
+
+        // Oversized raw tx hex and Base64 signature rejected before allocation (RV-152).
+        let huge_hex = "aa".repeat(1_048_577);
+        assert!(decode_raw_transaction(NetworkKind::Mainnet, &huge_hex).is_err());
+        let huge_sig = "A".repeat(256);
+        let addr = wallet.receive_address(0, false).unwrap();
+        assert!(verify_decred_message(NetworkKind::Mainnet, &addr, "hi", &huge_sig).is_err());
+    }
+
+    #[test]
+    fn engine_lock_demo_mix_gating_strict_params_hasher_cap_and_no_change_burn() {
+        let bip39 = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon art";
+        let mut eng = KobanEngine::new();
+        let _ = eng
+            .create_memory_wallet("simnet", bip39, "", "secretpass", "0", 1_770_000_000)
+            .unwrap();
+
+        // Unknown network rejected (RV-159).
+        assert!(
+            eng.create_memory_wallet("unknown-net", bip39, "", "secretpass", "0", 1_770_000_000)
+                .is_err()
+        );
+
+        // validate_seed works without PBKDF2 (RV-262).
+        let vres = eng
+            .dispatch_json(
+                "validate_seed",
+                &serde_json::json!({ "phrase": bip39 }).to_string(),
+            )
+            .unwrap();
+        assert_eq!(vres["valid"], true);
+        assert_eq!(vres["format"], "bip39");
+
+        // Enable mixing while unlocked -> ok; lock disables mixing -> set_mixing(true) fails (RV-132, RV-363).
+        let m1 = eng
+            .dispatch_json("set_mixing", r#"{"enabled":true}"#)
+            .unwrap();
+        assert_eq!(m1["mix"]["enabled"], true);
+        let locked_snap = eng.dispatch_json("lock", "{}").unwrap();
+        assert_eq!(locked_snap["locked"], true);
+        assert_eq!(locked_snap["mix"]["enabled"], false);
+        assert!(
+            eng.dispatch_json("set_mixing", r#"{"enabled":true}"#)
+                .is_err()
+        );
+        // Disabling while locked is allowed.
+        assert!(
+            eng.dispatch_json("set_mixing", r#"{"enabled":false}"#)
+                .is_ok()
+        );
+
+        // Unlock, enable mixing, switch to Demo -> live mixer must be disabled (RV-132).
+        let _ = eng
+            .dispatch_json("unlock", r#"{"passphrase":"secretpass"}"#)
+            .unwrap();
+        let _ = eng
+            .dispatch_json("set_mixing", r#"{"enabled":true}"#)
+            .unwrap();
+
+        // Failed send & failed consolidate must not burn internal change address index (RV-158, RV-272).
+        let before_int = eng.snapshot(0)["accounts"][0]["internal_count"]
+            .as_u64()
+            .unwrap();
+        let recv = eng.dispatch_json("receive_address", "{}").unwrap()["address"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            eng.dispatch_json(
+                "sign_send",
+                &serde_json::json!({
+                    "account": 0,
+                    "recipient": recv,
+                    "amount_atoms": 100_000_000,
+                    "sweep_all": false,
+                    "op_return": ""
+                })
+                .to_string(),
+            )
+            .is_err()
+        );
+        assert!(eng.dispatch_json("consolidate_utxos", "{}").is_err());
+        let after_int = eng.snapshot(0)["accounts"][0]["internal_count"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            before_int, after_int,
+            "failed send/consolidate must not burn INTERNAL_BRANCH indices"
+        );
+
+        // spv_rollback requires explicit keep_height and rejects overflow (RV-138).
+        assert!(eng.dispatch_json("spv_rollback", "{}").is_err());
+        assert!(
+            eng.dispatch_json(
+                "spv_rollback",
+                &serde_json::json!({ "keep_height": u64::from(u32::MAX) + 1 }).to_string()
+            )
+            .is_err()
+        );
+
+        // Hasher cap enforced at MAX_CONCURRENT_HASHERS (RV-137).
+        for _ in 0..crate::MAX_CONCURRENT_HASHERS {
+            assert!(eng.hasher_start().is_ok());
+        }
+        assert!(eng.hasher_start().is_err());
+
+        // Switching to demo disables live StakeShuffle mixer (RV-132).
+        let _ = eng.open_demo();
+        assert!(!eng.mixer.is_enabled());
+    }
+
+    #[test]
+    fn wallet_unmined_txs_listed_first_and_politeia_signs_sstx_commitment_output_1() {
+        use dcroxide_txscript::ScriptBuilder;
+
+        let bip39 = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon art";
+        let (seed, _) = decode_restore_seed(bip39, "").unwrap();
+        let mem = MemoryStorageBackend::new();
+        let wallet = WasmWallet::create_on_backend(
+            mem.clone(),
+            Some(mem),
+            NetworkKind::Simnet,
+            seed.as_ref(),
+            b"pol-pass",
+            Some(crate::seeds::WalletBirthday::Height(1)),
+            1_765_000_000,
+        )
+        .unwrap();
+
+        // Derive our wallet's commitment address (output 1) and a foreign VSP voting address (output 0).
+        let commit_addr_str = wallet.receive_address(0, false).unwrap();
+        let commit_addr = decode_address(&commit_addr_str, wallet.params()).unwrap();
+        let commit_h160 = *commit_addr.hash160().unwrap();
+
+        let foreign_h160 = [0x42u8; 20];
+        let mut vote_script = Vec::with_capacity(26);
+        vote_script.push(dcroxide_txscript::OP_SSTX);
+        vote_script.push(dcroxide_txscript::OP_DUP);
+        vote_script.push(dcroxide_txscript::OP_HASH160);
+        vote_script.push(dcroxide_txscript::OP_DATA_20);
+        vote_script.extend_from_slice(&foreign_h160);
+        vote_script.push(dcroxide_txscript::OP_EQUALVERIFY);
+        vote_script.push(dcroxide_txscript::OP_CHECKSIG);
+
+        // Decred SStx commitment script: OP_RETURN <20-byte hash160 || 8-byte LE amount || 2-byte fee limits>.
+        let mut commit_data = Vec::with_capacity(30);
+        commit_data.extend_from_slice(&commit_h160);
+        commit_data.extend_from_slice(&100_000_000u64.to_le_bytes());
+        commit_data.extend_from_slice(&[0x00, 0x00]);
+        let commit_script = ScriptBuilder::new()
+            .add_op(dcroxide_txscript::OP_RETURN)
+            .add_data(&commit_data)
+            .script()
+            .unwrap();
+
+        let mut sstx_change = Vec::with_capacity(26);
+        sstx_change.push(dcroxide_txscript::OP_SSTXCHANGE);
+        sstx_change.push(dcroxide_txscript::OP_DUP);
+        sstx_change.push(dcroxide_txscript::OP_HASH160);
+        sstx_change.push(dcroxide_txscript::OP_DATA_20);
+        sstx_change.extend_from_slice(&commit_h160);
+        sstx_change.push(dcroxide_txscript::OP_EQUALVERIFY);
+        sstx_change.push(dcroxide_txscript::OP_CHECKSIG);
+
+        let ticket_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash(hash_b(b"sstx-funding")),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: 0xffff_ffff,
+                value_in: 100_000_000,
+                block_height: 0,
+                block_index: 0,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 99_990_000,
+                    version: 0,
+                    pk_script: vote_script,
+                },
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: commit_script,
+                },
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: sstx_change,
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        assert_eq!(
+            dcroxide_stake::determine_tx_type(&ticket_tx),
+            dcroxide_stake::TxType::SStx
+        );
+        let ticket_hash_hex = ticket_tx.tx_hash().to_string();
+
+        // Mine the ticket in block 1 and also record an unmined mempool tx.
+        let genesis = wallet.params().genesis_block.clone();
+        let mut block1 = MsgBlock {
+            header: BlockHeader {
+                version: 7,
+                prev_block: genesis.header.block_hash(),
+                merkle_root: Hash::ZERO,
+                stake_root: Hash::ZERO,
+                vote_bits: 1,
+                final_state: [0u8; 6],
+                voters: 0,
+                fresh_stake: 1,
+                revocations: 0,
+                pool_size: 1,
+                bits: genesis.header.bits,
+                sbits: 0,
+                height: 1,
+                size: 0,
+                timestamp: genesis.header.timestamp + 60,
+                nonce: 0,
+                extra_data: [0u8; 32],
+                stake_version: 0,
+            },
+            transactions: Vec::new(),
+            stransactions: vec![ticket_tx.clone()],
+        };
+        block1.header.merkle_root = dcroxide_standalone::calc_combined_tx_tree_merkle_root(
+            &block1.transactions,
+            &block1.stransactions,
+        );
+        let (_, commit_pk) = commit_addr.payment_script();
+        let f1 = dcroxide_gcs::FilterV2::new(
+            blockcf2::B,
+            blockcf2::M,
+            blockcf2::key(&block1.header.merkle_root),
+            &[commit_pk.as_slice()],
+        )
+        .unwrap();
+        block1.header.stake_root = f1.hash();
+        let mut spv = SpvCoordinator::new();
+        spv.ingest_raw_headers(&wallet, &block1.header.serialize())
+            .unwrap();
+        spv.ingest_cfilters_slice(
+            &wallet,
+            &[MsgCFilterV2 {
+                block_hash: block1.header.block_hash(),
+                data: f1.bytes().to_vec(),
+                proof_index: 0,
+                proof_hashes: Vec::new(),
+            }],
+        )
+        .unwrap();
+        let block1_hash = purse_store::Hash32(block1.header.block_hash().0);
+        let ticket_rec =
+            purse_udb::txstore::TxRecord::from_msg_tx(ticket_tx, 1_765_000_060).unwrap();
+        wallet
+            .store()
+            .update(|tx| -> Result<(), crate::wallet::StoreErr> {
+                wallet
+                    .txstore()
+                    .insert_mined_tx(tx, &ticket_rec, &block1_hash)?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Add an unmined tx; with limit=1, list_transactions MUST return the unmined tx first (RV-273).
+        let unmined_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash(hash_b(b"unmined-src")),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: 0xffff_ffff,
+                value_in: 50_000_000,
+                block_height: 0,
+                block_index: 0,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 49_990_000,
+                version: 0,
+                pk_script: commit_pk,
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let unmined_id = unmined_tx.tx_hash().to_string();
+        let unmined_rec =
+            purse_udb::txstore::TxRecord::from_msg_tx(unmined_tx, 1_765_000_120).unwrap();
+        wallet.record_unmined_tx(&unmined_rec).unwrap();
+        let listed = wallet.list_transactions(1).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].txid, unmined_id);
+        assert_eq!(listed[0].height, -1);
+
+        // Politeia signing: locked wallet must error (RV-157).
+        wallet.lock();
+        assert!(
+            wallet
+                .sign_eligible_politeia_tickets(
+                    "6a8f2c9e1b4d70a3",
+                    std::slice::from_ref(&ticket_hash_hex),
+                    "2"
+                )
+                .is_err()
+        );
+
+        // Unlocked wallet signs with output 1 commitment key even though output 0 is foreign (RV-157)!
+        wallet.unlock("pol-pass").unwrap();
+        let votes = wallet
+            .sign_eligible_politeia_tickets(
+                "6a8f2c9e1b4d70a3",
+                std::slice::from_ref(&ticket_hash_hex),
+                "2",
+            )
+            .unwrap();
+        assert_eq!(votes.len(), 1);
+        assert_eq!(votes[0].ticket, ticket_hash_hex);
+        // Decode hex signature to base64 and verify against output 1 commitment address!
+        let sig_raw: Vec<u8> = votes[0]
+            .signature
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect();
+        let sig_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &sig_raw);
+        let payload = format!("6a8f2c9e1b4d70a3{ticket_hash_hex}2");
+        assert!(
+            verify_decred_message(NetworkKind::Simnet, &commit_addr_str, &payload, &sig_b64)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn spv_pow_timestamp_batch_caps_and_out_of_order_block_safety() {
+        let bip39 = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon art";
+        let (seed, _) = decode_restore_seed(bip39, "").unwrap();
+        let mem = MemoryStorageBackend::new();
+        let wallet = WasmWallet::create_on_backend(
+            mem.clone(),
+            Some(mem),
+            NetworkKind::Simnet,
+            seed.as_ref(),
+            b"spv-pass",
+            Some(crate::seeds::WalletBirthday::Height(1)),
+            1_765_000_000,
+        )
+        .unwrap();
+        let genesis = wallet.params().genesis_block.clone();
+        let mut spv = SpvCoordinator::new();
+
+        // 1. Reject exponent > 32 (> 2^256 PoW bits) (RV-148).
+        let mut bad_pow_hdr = BlockHeader {
+            version: 7,
+            prev_block: genesis.header.block_hash(),
+            merkle_root: Hash::ZERO,
+            stake_root: Hash::ZERO,
+            vote_bits: 1,
+            final_state: [0u8; 6],
+            voters: 0,
+            fresh_stake: 0,
+            revocations: 0,
+            pool_size: 0,
+            bits: 0x2100_ffff, // exponent 33 -> invalid!
+            sbits: 0,
+            height: 1,
+            size: 180,
+            timestamp: genesis.header.timestamp + 60,
+            nonce: 0,
+            extra_data: [0u8; 32],
+            stake_version: 0,
+        };
+        assert!(
+            spv.ingest_raw_headers(&wallet, &bad_pow_hdr.serialize())
+                .is_err()
+        );
+
+        // 2. Reject timestamp <= parent MTP (RV-148).
+        bad_pow_hdr.bits = genesis.header.bits;
+        bad_pow_hdr.timestamp = genesis.header.timestamp;
+        assert!(
+            spv.ingest_raw_headers(&wallet, &bad_pow_hdr.serialize())
+                .is_err()
+        );
+
+        // 3. Reject timestamp > now + 2 hours (RV-148).
+        bad_pow_hdr.timestamp = genesis.header.timestamp + 10_000;
+        assert!(
+            spv.ingest_raw_headers_with_now(
+                &wallet,
+                &bad_pow_hdr.serialize(),
+                Some(i64::from(genesis.header.timestamp) + 60),
+            )
+            .is_err()
+        );
+
+        // 4. Reject header batch exceeding MAX_HEADERS_PER_MSG (RV-149).
+        let oversized = vec![0u8; (crate::spv::MAX_HEADERS_PER_MSG + 1) * 180];
+        assert!(spv.ingest_raw_headers(&wallet, &oversized).is_err());
+
+        // 5. Reject rollback height overflow (RV-159).
+        assert!(spv.rollback_to(&wallet, u32::MAX).is_err());
+
+        // 6. Test partial cfilter connect removal (RV-155) + out-of-order matched block marker (RV-156).
+        let my_addr_str = wallet.receive_address(0, false).unwrap();
+        let my_addr = decode_address(&my_addr_str, wallet.params()).unwrap();
+        let (_, my_pk) = my_addr.payment_script();
+
+        let make_block = |height: u32, prev: Hash, ts: u32, tag: &[u8]| {
+            let tx = MsgTx {
+                ser_type: TxSerializeType::Full,
+                version: 1,
+                tx_in: vec![TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash(hash_b(tag)),
+                        index: 0,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: 0xffff_ffff,
+                    value_in: 100_000_000,
+                    block_height: 0,
+                    block_index: 0,
+                    signature_script: vec![0x51],
+                }],
+                tx_out: vec![TxOut {
+                    value: 100_000_000,
+                    version: 0,
+                    pk_script: my_pk.clone(),
+                }],
+                lock_time: 0,
+                expiry: 0,
+            };
+            let mut blk = MsgBlock {
+                header: BlockHeader {
+                    version: 7,
+                    prev_block: prev,
+                    merkle_root: Hash::ZERO,
+                    stake_root: Hash::ZERO,
+                    vote_bits: 1,
+                    final_state: [0u8; 6],
+                    voters: 0,
+                    fresh_stake: 0,
+                    revocations: 0,
+                    pool_size: 0,
+                    bits: genesis.header.bits,
+                    sbits: 0,
+                    height,
+                    size: 0,
+                    timestamp: ts,
+                    nonce: height,
+                    extra_data: [0u8; 32],
+                    stake_version: 0,
+                },
+                transactions: vec![tx],
+                stransactions: Vec::new(),
+            };
+            blk.header.merkle_root = dcroxide_standalone::calc_combined_tx_tree_merkle_root(
+                &blk.transactions,
+                &blk.stransactions,
+            );
+            let f = dcroxide_gcs::FilterV2::new(
+                blockcf2::B,
+                blockcf2::M,
+                blockcf2::key(&blk.header.merkle_root),
+                &[my_pk.as_slice()],
+            )
+            .unwrap();
+            blk.header.stake_root = f.hash();
+            (blk, f)
+        };
+
+        let (blk1, f1) = make_block(
+            1,
+            genesis.header.block_hash(),
+            genesis.header.timestamp + 60,
+            b"b1",
+        );
+        let (blk2, f2) = make_block(
+            2,
+            blk1.header.block_hash(),
+            genesis.header.timestamp + 120,
+            b"b2",
+        );
+
+        let mut two_hdrs = Vec::with_capacity(360);
+        two_hdrs.extend_from_slice(&blk1.header.serialize());
+        two_hdrs.extend_from_slice(&blk2.header.serialize());
+        spv.ingest_raw_headers(&wallet, &two_hdrs).unwrap();
+        assert_eq!(spv.pending_cfilter_count(), 2);
+
+        // Sending ONLY block 2's cfilter first must connect 0 and remove 0 staged headers (RV-155).
+        let cf2 = MsgCFilterV2 {
+            block_hash: blk2.header.block_hash(),
+            data: f2.bytes().to_vec(),
+            proof_index: 0,
+            proof_hashes: Vec::new(),
+        };
+        let res_skip = spv
+            .ingest_cfilters_slice(&wallet, std::slice::from_ref(&cf2))
+            .unwrap();
+        assert_eq!(res_skip.verified_filters, 0);
+        assert_eq!(spv.pending_cfilter_count(), 2);
+
+        // Sending an unverified block not yet in main chain must fail before scanning (RV-156).
+        assert!(spv.ingest_matched_block_tracked(&wallet, &blk2).is_err());
+
+        // Now connect both filters (both match our watch script).
+        let cf1 = MsgCFilterV2 {
+            block_hash: blk1.header.block_hash(),
+            data: f1.bytes().to_vec(),
+            proof_index: 0,
+            proof_hashes: Vec::new(),
+        };
+        let res_both = spv.ingest_cfilters_slice(&wallet, &[cf1, cf2]).unwrap();
+        assert_eq!(res_both.verified_filters, 2);
+        assert_eq!(res_both.matched_blocks.len(), 2);
+        assert_eq!(spv.pending_cfilter_count(), 0);
+
+        // Scan block 2 OUT OF ORDER before block 1: processed marker must NOT jump past block 1 (RV-156)!
+        spv.ingest_matched_block_tracked(&wallet, &blk2).unwrap();
+        let marker_after_b2 = {
+            let mut r = wallet.store().read().unwrap();
+            wallet.txstore().processed_txs_block_marker(&mut r).unwrap()
+        };
+        assert_eq!(
+            marker_after_b2,
+            *wallet.txstore().genesis_hash(),
+            "out-of-order block 2 must not jump processed marker past unscanned block 1"
+        );
+
+        // Now scan block 1 -> marker advances safely to block 2!
+        spv.ingest_matched_block_tracked(&wallet, &blk1).unwrap();
+        let marker_after_b1 = {
+            let mut r = wallet.store().read().unwrap();
+            wallet.txstore().processed_txs_block_marker(&mut r).unwrap()
+        };
+        assert_eq!(
+            marker_after_b1,
+            purse_store::Hash32(blk2.header.block_hash().0)
+        );
+    }
+
+    #[test]
+    fn stakeshuffle_hardening_pr_validation_early_timeout_malformed_matrix_and_account_fallback() {
+        use dcroxide_mixing::{
+            MAX_MCOUNT, SCRIPT_CLASS_P2PKH_V0, Secp256k1KeyPair, max_expiry, sign_message,
+        };
+        use dcroxide_wire::{Message as WireMessage, MixPairReqUTXO, MsgMixPairReq};
+        use purse_mixclient::PAIRING_VERSION_TESTNET;
+
+        let mix_amount: i64 = 1 << 24;
+        let input_val: i64 = mix_amount + 20_000;
+        let tip_height: u32 = 100;
+        let pver = PROTOCOL_VERSION;
+        let params = NetworkKind::Simnet.params();
+
+        // 1. Unvalidated PRs (message_count=0, message_count=u32::MAX, bad mix_amount, bad proof) rejected (RV-143).
+        let mut drv = WasmMixDriver::new(NetworkKind::Simnet);
+        drv.set_enabled(true);
+        let make_signed_pr = |id_byte: u8, mcount: u32, amt: i64, corrupt_utxo_sig: bool| {
+            let mut id_sk_b = [0u8; 32];
+            id_sk_b[31] = id_byte;
+            let id_sk = PrivateKey::from_bytes(&id_sk_b).unwrap();
+            let id_pub = id_sk.public_key().serialize_compressed();
+
+            let mut utxo_sk_b = [0u8; 32];
+            utxo_sk_b[31] = id_byte.wrapping_add(100);
+            let utxo_sk = PrivateKey::from_bytes(&utxo_sk_b).unwrap();
+            let utxo_pub = utxo_sk.public_key().serialize_compressed();
+            let expiry = max_expiry(tip_height, &params);
+            let mut proof = Secp256k1KeyPair {
+                pub_key: utxo_pub.to_vec(),
+                priv_key: utxo_sk,
+            }
+            .sign_utxo_proof(expiry)
+            .unwrap();
+            if corrupt_utxo_sig {
+                proof[0] ^= 0xff;
+            }
+            let mut pr = MsgMixPairReq {
+                signature: [0u8; 64],
+                identity: id_pub,
+                expiry,
+                mix_amount: amt,
+                script_class: SCRIPT_CLASS_P2PKH_V0.to_string(),
+                tx_version: 1,
+                lock_time: 0,
+                message_count: mcount,
+                input_value: input_val,
+                utxos: vec![MixPairReqUTXO {
+                    out_point: OutPoint {
+                        hash: Hash(hash_b(&[b'p', b'r', id_byte])),
+                        index: 0,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    script: Vec::new(),
+                    pub_key: utxo_pub.to_vec(),
+                    signature: proof,
+                    opcode: 0,
+                }],
+                change: None,
+                flags: 0,
+                pairing_flags: PAIRING_VERSION_TESTNET,
+            };
+            sign_message(&mut pr, &id_sk).unwrap();
+            pr
+        };
+
+        drv.on_wire_message(
+            WireMessage::MixPairReq(make_signed_pr(1, 0, mix_amount, false)),
+            pver,
+        )
+        .unwrap();
+        drv.on_wire_message(
+            WireMessage::MixPairReq(make_signed_pr(2, u32::MAX, mix_amount, false)),
+            pver,
+        )
+        .unwrap();
+        drv.on_wire_message(
+            WireMessage::MixPairReq(make_signed_pr(3, MAX_MCOUNT + 1, mix_amount, false)),
+            pver,
+        )
+        .unwrap();
+        drv.on_wire_message(
+            WireMessage::MixPairReq(make_signed_pr(4, 1, mix_amount + 1, false)),
+            pver,
+        )
+        .unwrap();
+        drv.on_wire_message(
+            WireMessage::MixPairReq(make_signed_pr(5, 1, mix_amount, true)),
+            pver,
+        )
+        .unwrap();
+        assert_eq!(
+            drv.observed_pr_count(),
+            0,
+            "all invalid MsgMixPairReqs must be rejected"
+        );
+
+        // Valid PR accepted.
+        drv.on_wire_message(
+            WireMessage::MixPairReq(make_signed_pr(6, 1, mix_amount, false)),
+            pver,
+        )
+        .unwrap();
+        assert_eq!(drv.observed_pr_count(), 1);
+
+        // 2. KeyExchange timeout must abort cleanly WITHOUT emitting MsgMixSecrets (RV-142).
+        let mut peers: Vec<WasmMixDriver> = Vec::new();
+        let mut pr_frames = Vec::new();
+        for i in 0..4u8 {
+            let mut d = WasmMixDriver::new(NetworkKind::Simnet);
+            d.set_timings(10_000, 15_000);
+            let mut sk_b = zeroize::Zeroizing::new([0u8; 32]);
+            sk_b[31] = i + 21;
+            let sk = PrivateKey::from_bytes(&sk_b).unwrap();
+            let pub_k = sk.public_key().serialize_compressed();
+            let addr =
+                new_address_pub_key_hash_ecdsa_secp256k1_v0(&hash160(&pub_k), &params).unwrap();
+            let (_, pk_script) = addr.payment_script();
+            let spec = MixInputSpec {
+                outpoint: OutPoint {
+                    hash: Hash(hash_b(&[b'k', b'e', i])),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                value: input_val,
+                block_height: 50,
+                block_index: u32::from(i),
+                pk_script,
+                pub_key: pub_k,
+                priv_key: sk_b,
+            };
+            let frame = d
+                .queue_manual_mix(spec, mix_amount, [i + 1; 20], None, tip_height, pver)
+                .unwrap();
+            pr_frames.push(frame);
+            peers.push(d);
+        }
+        for (s, frame) in pr_frames.iter().enumerate() {
+            for (r, d) in peers.iter_mut().enumerate() {
+                if s != r {
+                    d.on_wire_frame(frame, pver).unwrap();
+                }
+            }
+        }
+        // Start KE on peer 0 only; do NOT deliver peer 1..3 KEs; advance past timeout!
+        let ke_out = peers[0].tick(None, 20_000, pver).unwrap();
+        assert_eq!(ke_out.outbound_wire_frames.len(), 1);
+        let timeout_out = peers[0].tick(None, 40_000, pver).unwrap();
+        assert!(
+            timeout_out.outbound_wire_frames.is_empty(),
+            "KeyExchange timeout MUST NOT broadcast MsgMixSecrets"
+        );
+
+        // 3. Account fallback protection: renaming 'mixed' refuses fallback to account 0 (RV-147).
+        let bip39 = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon abandon \
+                     abandon abandon abandon abandon abandon abandon abandon art";
+        let (seed, _) = decode_restore_seed(bip39, "").unwrap();
+        let mem = MemoryStorageBackend::new();
+        let wallet = WasmWallet::create_on_backend(
+            mem.clone(),
+            Some(mem),
+            NetworkKind::Simnet,
+            seed.as_ref(),
+            b"mix-pass",
+            None,
+            1_765_000_000,
+        )
+        .unwrap();
+        let mixed_num = wallet.lookup_account("mixed").unwrap();
+        wallet.rename_account(mixed_num, "renamed-mixed").unwrap();
+        let mut auto_drv = WasmMixDriver::new(NetworkKind::Simnet);
+        auto_drv.set_enabled(true);
+        assert!(
+            auto_drv.tick(Some(&wallet), 10_000, pver).is_err(),
+            "missing 'mixed' account must return Err instead of falling back to default account 0"
+        );
+    }
+
+    #[test]
+    fn stakeshuffle_malformed_sr_matrix_does_not_panic_verifies_commitments_and_never_reuses_revealed_outputs()
+     {
+        use dcroxide_mixing::{
+            ChaCha20Prng, SCRIPT_CLASS_P2PKH_V0, Secp256k1KeyPair, max_expiry, sign_message,
+            sort_prs_for_session,
+        };
+        use dcroxide_wire::{
+            Message as WireMessage, MixPairReqUTXO, MsgMixCiphertexts, MsgMixKeyExchange,
+            MsgMixPairReq, MsgMixSlotReserve, read_message,
+        };
+        use purse_mixclient::PAIRING_VERSION_TESTNET;
+        use purse_mixclient::coinjoin::secrets_commitment;
+        use purse_mixclient::keyagreement::Kx;
+
+        let mix_amount: i64 = 1 << 24;
+        let input_val: i64 = mix_amount + 20_000;
+        let tip_height: u32 = 100;
+        let pver = PROTOCOL_VERSION;
+        let params = NetworkKind::Simnet.params();
+        let net = NetworkKind::Simnet.currency_net();
+
+        // Create 3 honest WasmMixDriver peers and 1 controlled malicious peer 3 whose id_sk we hold.
+        let mut drivers: Vec<WasmMixDriver> = Vec::new();
+        let mut pr_frames = Vec::new();
+        let mut all_prs = Vec::new();
+
+        for i in 0..3u8 {
+            let mut drv = WasmMixDriver::new(NetworkKind::Simnet);
+            drv.set_timings(10_000, 15_000);
+            let mut sk_b = zeroize::Zeroizing::new([0u8; 32]);
+            sk_b[31] = i + 41;
+            let sk = PrivateKey::from_bytes(&sk_b).unwrap();
+            let pub_k = sk.public_key().serialize_compressed();
+            let addr =
+                new_address_pub_key_hash_ecdsa_secp256k1_v0(&hash160(&pub_k), &params).unwrap();
+            let (_, pk_script) = addr.payment_script();
+            let spec = MixInputSpec {
+                outpoint: OutPoint {
+                    hash: Hash(hash_b(&[b'b', b'l', b'a', b'm', i])),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                value: input_val,
+                block_height: 50,
+                block_index: u32::from(i),
+                pk_script,
+                pub_key: pub_k,
+                priv_key: sk_b,
+            };
+            let pr_frame = drv
+                .queue_manual_mix(spec, mix_amount, [0xBB + i; 20], None, tip_height, pver)
+                .unwrap();
+            let (WireMessage::MixPairReq(pr), _) = read_message(&pr_frame, pver, net).unwrap()
+            else {
+                panic!("expected PR");
+            };
+            all_prs.push(pr);
+            pr_frames.push(pr_frame);
+            drivers.push(drv);
+        }
+
+        // Controlled malicious peer 3.
+        let mut bad_id_b = [0u8; 32];
+        bad_id_b[31] = 99;
+        let bad_id_sk = PrivateKey::from_bytes(&bad_id_b).unwrap();
+        let bad_id_pub = bad_id_sk.public_key().serialize_compressed();
+        let mut bad_utxo_b = [0u8; 32];
+        bad_utxo_b[31] = 199;
+        let bad_utxo_sk = PrivateKey::from_bytes(&bad_utxo_b).unwrap();
+        let bad_utxo_pub = bad_utxo_sk.public_key().serialize_compressed();
+        let expiry = max_expiry(tip_height, &params);
+        let bad_proof = Secp256k1KeyPair {
+            pub_key: bad_utxo_pub.to_vec(),
+            priv_key: bad_utxo_sk,
+        }
+        .sign_utxo_proof(expiry)
+        .unwrap();
+        let mut bad_pr = MsgMixPairReq {
+            signature: [0u8; 64],
+            identity: bad_id_pub,
+            expiry,
+            mix_amount,
+            script_class: SCRIPT_CLASS_P2PKH_V0.to_string(),
+            tx_version: 1,
+            lock_time: 0,
+            message_count: 1,
+            input_value: input_val,
+            utxos: vec![MixPairReqUTXO {
+                out_point: OutPoint {
+                    hash: Hash(hash_b(b"bad-peer-utxo")),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                script: Vec::new(),
+                pub_key: bad_utxo_pub.to_vec(),
+                signature: bad_proof,
+                opcode: 0,
+            }],
+            change: None,
+            flags: 0,
+            pairing_flags: PAIRING_VERSION_TESTNET,
+        };
+        sign_message(&mut bad_pr, &bad_id_sk).unwrap();
+        all_prs.push(bad_pr.clone());
+
+        // Deliver all PRs to the 3 honest drivers.
+        for (s, frame) in pr_frames.iter().enumerate() {
+            for (r, d) in drivers.iter_mut().enumerate() {
+                if s != r {
+                    d.on_wire_frame(frame, pver).unwrap();
+                }
+            }
+        }
+        for d in &mut drivers {
+            d.on_wire_message(WireMessage::MixPairReq(bad_pr.clone()), pver)
+                .unwrap();
+        }
+
+        // Compute session ID & positions matching the honest drivers at epoch 20s.
+        let epoch_secs = 20u64;
+        let sid = sort_prs_for_session(&mut all_prs, epoch_secs);
+        let bad_pos = all_prs
+            .iter()
+            .position(|p| p.identity == bad_id_pub)
+            .unwrap();
+        let seen_prs: Vec<Hash> = all_prs.iter().filter_map(|p| p.mix_hash().ok()).collect();
+
+        // Round 0: KeyExchange.
+        let mut ke_by_pos: std::collections::BTreeMap<usize, MsgMixKeyExchange> =
+            std::collections::BTreeMap::new();
+        for drv in &mut drivers {
+            let tick = drv.tick(None, 20_000, pver).unwrap();
+            assert_eq!(tick.outbound_wire_frames.len(), 1);
+            let (WireMessage::MixKeyExchange(ke), _) =
+                read_message(&tick.outbound_wire_frames[0], pver, net).unwrap()
+            else {
+                panic!("expected KE");
+            };
+            ke_by_pos.insert(ke.pos as usize, *ke);
+        }
+
+        // Construct valid KE for peer 3.
+        let bad_seed = [0x55u8; 32];
+        let mut bad_prng = ChaCha20Prng::new(&bad_seed, 0);
+        let mut bad_kx = Kx::from_prng(&mut bad_prng).unwrap();
+        let mut bad_ke = MsgMixKeyExchange {
+            signature: [0u8; 64],
+            identity: bad_id_pub,
+            session_id: sid,
+            epoch: epoch_secs,
+            run: 0,
+            pos: bad_pos as u32,
+            ecdh: bad_kx.ecdh_public_key.serialize_compressed(),
+            pqpk: *bad_kx.pq_public_key,
+            commitment: secrets_commitment(
+                bad_id_pub,
+                sid,
+                0,
+                bad_seed,
+                vec![vec![1u8]],
+                vec![[0xEE; 20]],
+            )
+            .0,
+            seen_prs,
+        };
+        sign_message(&mut bad_ke, &bad_id_sk).unwrap();
+        ke_by_pos.insert(bad_pos, bad_ke.clone());
+
+        // Deliver all KEs to honest drivers.
+        for ke in ke_by_pos.values() {
+            for d in &mut drivers {
+                d.on_wire_message(WireMessage::MixKeyExchange(Box::new(ke.clone())), pver)
+                    .unwrap();
+            }
+        }
+
+        // Round 1: Ciphertexts.
+        let seen_kes: Vec<Hash> = (0..4).map(|i| ke_by_pos[&i].mix_hash().unwrap()).collect();
+        let mut ct_by_pos: std::collections::BTreeMap<usize, MsgMixCiphertexts> =
+            std::collections::BTreeMap::new();
+        for drv in &mut drivers {
+            let tick = drv.tick(None, 20_100, pver).unwrap();
+            assert_eq!(tick.outbound_wire_frames.len(), 1);
+            let (WireMessage::MixCiphertexts(ct), _) =
+                read_message(&tick.outbound_wire_frames[0], pver, net).unwrap()
+            else {
+                panic!("expected CT");
+            };
+            let pos = all_prs
+                .iter()
+                .position(|p| p.identity == ct.identity)
+                .unwrap();
+            ct_by_pos.insert(pos, ct);
+        }
+        let pk_refs: Vec<_> = (0..4).map(|i| &ke_by_pos[&i].pqpk).collect();
+        let bad_cts = bad_kx.encapsulate_prng(&mut bad_prng, &pk_refs).unwrap();
+        let mut bad_ct = MsgMixCiphertexts {
+            signature: [0u8; 64],
+            identity: bad_id_pub,
+            session_id: sid,
+            run: 0,
+            ciphertexts: bad_cts,
+            seen_key_exchanges: seen_kes,
+        };
+        sign_message(&mut bad_ct, &bad_id_sk).unwrap();
+        ct_by_pos.insert(bad_pos, bad_ct);
+
+        for ct in ct_by_pos.values() {
+            for d in &mut drivers {
+                d.on_wire_message(WireMessage::MixCiphertexts(ct.clone()), pver)
+                    .unwrap();
+            }
+        }
+
+        // Round 2: SlotReserve — malicious peer 3 sends a MALFORMED 1x1 `dc_mix` matrix (RV-144)!
+        let seen_cts: Vec<Hash> = (0..4).map(|i| ct_by_pos[&i].mix_hash().unwrap()).collect();
+        let mut sr_msgs = Vec::new();
+        for drv in &mut drivers {
+            let tick = drv.tick(None, 20_200, pver).unwrap();
+            assert_eq!(tick.outbound_wire_frames.len(), 1);
+            let (WireMessage::MixSlotReserve(sr), _) =
+                read_message(&tick.outbound_wire_frames[0], pver, net).unwrap()
+            else {
+                panic!("expected SR");
+            };
+            sr_msgs.push(sr);
+        }
+        let mut bad_sr = MsgMixSlotReserve {
+            signature: [0u8; 64],
+            identity: bad_id_pub,
+            session_id: sid,
+            run: 0,
+            dc_mix: vec![vec![vec![1u8]]], // 1x1 instead of 1x4 -> previously panicked!
+            seen_ciphertexts: seen_cts,
+        };
+        sign_message(&mut bad_sr, &bad_id_sk).unwrap();
+        sr_msgs.push(bad_sr);
+
+        for sr in &sr_msgs {
+            for d in &mut drivers {
+                d.on_wire_message(WireMessage::MixSlotReserve(sr.clone()), pver)
+                    .unwrap();
+            }
+        }
+
+        // Honest peer 0 ticks: MUST NOT panic on malformed matrix (RV-144), enters BlameRecovery,
+        // and emits MsgMixSecrets whose commitment matches its KE commitment with non-empty secrets (RV-146)!
+        let blame_tick = drivers[0].tick(None, 20_300, pver).unwrap();
+        assert_eq!(
+            drivers[0].status(20_300).stage,
+            crate::stakeshuffle::MixStage::BlameRecovery
+        );
+        assert_eq!(blame_tick.outbound_wire_frames.len(), 1);
+        let (WireMessage::MixSecrets(rs0), _) =
+            read_message(&blame_tick.outbound_wire_frames[0], pver, net).unwrap()
+        else {
+            panic!("expected MsgMixSecrets during blame recovery");
+        };
+        assert!(!rs0.slot_reserve_msgs.is_empty());
+        assert!(!rs0.dc_net_msgs.is_empty());
+        let p0_pos = all_prs
+            .iter()
+            .position(|p| p.identity == rs0.identity)
+            .unwrap();
+        let recomputed_cm = secrets_commitment(
+            rs0.identity,
+            rs0.session_id,
+            rs0.run,
+            rs0.seed,
+            rs0.slot_reserve_msgs.clone(),
+            rs0.dc_net_msgs.clone(),
+        )
+        .0;
+        assert_eq!(
+            recomputed_cm, ke_by_pos[&p0_pos].commitment,
+            "MsgMixKeyExchange commitment MUST match revealed MsgMixSecrets (RV-146)"
+        );
+
+        // After BlameRecovery timeout, peer 0 MUST close the session instead of rerunning with
+        // the already-revealed `my_mixed_hashes` (RV-142)!
+        let after_blame = drivers[0].tick(None, 40_000, pver).unwrap();
+        assert!(
+            after_blame.outbound_wire_frames.is_empty(),
+            "must NOT emit a rerun KE reusing revealed mixed output hashes"
+        );
+        assert_eq!(
+            drivers[0].status(40_000).stage,
+            crate::stakeshuffle::MixStage::Queue
+        );
     }
 }

@@ -253,6 +253,23 @@ impl DemoWallet {
         b
     }
 
+    /// Returns the current deterministic demo receive address without rendering a QR SVG.
+    ///
+    /// # Errors
+    /// Returns an error if address encoding fails.
+    pub fn demo_address(&self) -> Result<String, String> {
+        let idx = self.receive_counter % 16;
+        let digest = Sha256::digest(format!("decred-koban-demo-addr-{idx}").as_bytes());
+        let mut h160 = [0u8; 20];
+        h160.copy_from_slice(&digest[..20]);
+        let params = NetworkKind::Mainnet.params();
+        let addr =
+            dcroxide_txscript::stdaddr::new_address_pub_key_hash_ecdsa_secp256k1_v0(&h160, &params)
+                .map_err(|err| format!("demo address encode failed: {err}"))?
+                .to_string();
+        Ok(addr)
+    }
+
     /// Returns a demo receive address, payment URI, and real SVG QR code.
     ///
     /// # Errors
@@ -266,15 +283,7 @@ impl DemoWallet {
         if advance {
             self.receive_counter = self.receive_counter.wrapping_add(1);
         }
-        let idx = self.receive_counter % 16;
-        let digest = Sha256::digest(format!("decred-koban-demo-addr-{idx}").as_bytes());
-        let mut h160 = [0u8; 20];
-        h160.copy_from_slice(&digest[..20]);
-        let params = NetworkKind::Mainnet.params();
-        let addr =
-            dcroxide_txscript::stdaddr::new_address_pub_key_hash_ecdsa_secp256k1_v0(&h160, &params)
-                .map_err(|err| format!("demo address encode failed: {err}"))?
-                .to_string();
+        let addr = self.demo_address()?;
         let uri = build_receive_payment_uri(&addr, amount, op_return);
         let qr_svg = render_qr_svg(&uri)?;
         Ok((addr, uri, qr_svg))
@@ -296,6 +305,12 @@ impl DemoWallet {
         if trimmed.len() < 26 {
             return Err("Enter a valid Decred address".to_string());
         }
+        let op_ret_trimmed = op_return.trim();
+        let op_return_bytes = if op_ret_trimmed.is_empty() {
+            0
+        } else {
+            crate::wallet::parse_op_return_input(op_ret_trimmed)?.len()
+        };
         let acct = self
             .accounts
             .iter()
@@ -307,18 +322,21 @@ impl DemoWallet {
         } else {
             amount_atoms
         };
-        if send_amt <= 6_030 || send_amt + fee > acct.spendable_atoms {
+        let total_needed = send_amt
+            .checked_add(fee)
+            .ok_or_else(|| "Send amount overflows maximum balance".to_string())?;
+        if send_amt <= 6_030 || total_needed > acct.spendable_atoms {
             return Err("Insufficient demo account balance".to_string());
         }
-        let change = acct.spendable_atoms - send_amt - fee;
+        let change = acct.spendable_atoms - total_needed;
         Ok(SendPreview {
             recipient: trimmed.to_string(),
             amount_atoms: send_amt,
             fee_atoms: fee,
             change_atoms: change,
-            estimated_size_bytes: 254 + op_return.len(),
+            estimated_size_bytes: 254 + op_return_bytes,
             input_count: 1,
-            op_return_bytes: op_return.len(),
+            op_return_bytes,
         })
     }
 
@@ -339,9 +357,13 @@ impl DemoWallet {
             return Err("Unlock Demo Wallet before sending".to_string());
         }
         let preview = self.preview_send(account, recipient, amount_atoms, sweep_all, op_return)?;
+        let total_debit = preview
+            .amount_atoms
+            .checked_add(preview.fee_atoms)
+            .ok_or_else(|| "Send amount overflows maximum balance".to_string())?;
         let acct_name = if let Some(a) = self.accounts.iter_mut().find(|a| a.number == account) {
-            a.total_atoms -= preview.amount_atoms + preview.fee_atoms;
-            a.spendable_atoms -= preview.amount_atoms + preview.fee_atoms;
+            a.total_atoms = a.total_atoms.saturating_sub(total_debit);
+            a.spendable_atoms = a.spendable_atoms.saturating_sub(total_debit);
             a.name.clone()
         } else {
             "default".to_string()
@@ -356,7 +378,7 @@ impl DemoWallet {
             TxRecordView {
                 txid: txid.clone(),
                 kind: "sent".to_string(),
-                net_atoms: -(preview.amount_atoms + preview.fee_atoms),
+                net_atoms: total_debit.saturating_neg(),
                 fee_atoms: preview.fee_atoms,
                 confirmations: 0,
                 height: -1,
@@ -400,17 +422,19 @@ impl DemoWallet {
         self.mix_stage_idx = (self.mix_stage_idx + 1) % STAGES.len();
         if self.mix_stage_idx == 0 {
             self.mix_rounds += 1;
-            // Shift a simulated 2.68435456 DCR (2^28 atoms) from unmixed -> mixed.
+            // Shift a simulated 2.68435456 DCR (2^28 atoms) from unmixed -> mixed
+            // only when both accounts exist and unmixed has enough spendable balance.
             let chunk = 1i64 << 28;
-            if let Some(unmixed) = self.accounts.iter_mut().find(|a| a.name == "unmixed")
-                && unmixed.spendable_atoms >= chunk
-            {
-                unmixed.spendable_atoms -= chunk;
-                unmixed.total_atoms -= chunk;
-                if let Some(mixed) = self.accounts.iter_mut().find(|a| a.name == "mixed") {
-                    mixed.spendable_atoms += chunk;
-                    mixed.total_atoms += chunk;
-                }
+            let unmixed_idx = self
+                .accounts
+                .iter()
+                .position(|a| a.name == "unmixed" && a.spendable_atoms >= chunk);
+            let mixed_idx = self.accounts.iter().position(|a| a.name == "mixed");
+            if let (Some(u_idx), Some(m_idx)) = (unmixed_idx, mixed_idx) {
+                self.accounts[u_idx].spendable_atoms -= chunk;
+                self.accounts[u_idx].total_atoms -= chunk;
+                self.accounts[m_idx].spendable_atoms += chunk;
+                self.accounts[m_idx].total_atoms += chunk;
             }
         }
         let stage = STAGES[self.mix_stage_idx];
