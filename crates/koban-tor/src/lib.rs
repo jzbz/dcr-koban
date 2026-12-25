@@ -13,19 +13,19 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use arti_client::config::TorClientConfigBuilder;
-use arti_client::{IsolationToken, StreamPrefs, TorClient};
+use arti_client::{ErrorKind as ArtiErrorKind, HasKind, IsolationToken, StreamPrefs, TorClient};
 use crossbeam_channel::Sender;
 use futures::StreamExt;
-use purse_config::socks::{SocksProxy, bypasses_proxy, socks5_connect};
+use purse_config::socks::{SocksProxy, socks5_connect};
 use purse_ctx::Ctx;
 use purse_wsrpc::DialFn;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader, copy_bidirectional};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 const SOCKS5_VERSION: u8 = 5;
@@ -71,7 +71,6 @@ pub struct ArtiBridge {
     stream_isolation: Arc<AtomicBool>,
     socks_addr: SocketAddr,
     auth_secret: Arc<String>,
-    iso_seq: Arc<AtomicU64>,
     shutdown_tx: Option<watch::Sender<bool>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -135,35 +134,18 @@ impl ArtiBridge {
                         return;
                     }
                 };
-                let status_panic = Arc::clone(&status_bg);
-                let ready_panic = Arc::clone(&ready_bg);
-                let update_panic = on_update.clone();
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    rt.block_on(run_arti_loop(
-                        ArtiLoopConfig {
-                            tor_dir,
-                            std_listener,
-                            auth_secret: secret_bg,
-                            status: status_bg,
-                            ready_flag: ready_bg,
-                            stream_isolation: iso_bg,
-                            on_update,
-                        },
-                        shutdown_rx,
-                    ));
-                })) {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("unknown panic");
-                    set_arti_error(
-                        &status_panic,
-                        &ready_panic,
-                        &update_panic,
-                        format!("Built-In Tor (Arti) worker panicked: {msg}"),
-                    );
-                }
+                rt.block_on(run_arti_loop(
+                    ArtiLoopConfig {
+                        tor_dir,
+                        std_listener,
+                        auth_secret: secret_bg,
+                        status: status_bg,
+                        ready_flag: ready_bg,
+                        stream_isolation: iso_bg,
+                        on_update,
+                    },
+                    shutdown_rx,
+                ));
             })
             .map_err(|err| format!("Failed to spawn Arti worker thread: {err}"))?;
 
@@ -173,7 +155,6 @@ impl ArtiBridge {
             stream_isolation,
             socks_addr,
             auth_secret,
-            iso_seq: Arc::new(AtomicU64::new(1)),
             shutdown_tx: Some(shutdown_tx),
             worker: Some(worker),
         })
@@ -182,7 +163,10 @@ impl ArtiBridge {
     /// Returns the current live bootstrap status snapshot.
     #[must_use]
     pub fn status(&self) -> ArtiStatus {
-        self.status.lock().map(|g| g.clone()).unwrap_or_default()
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns `true` once Arti has finished bootstrapping circuits.
@@ -215,11 +199,11 @@ impl ArtiBridge {
         self.auth_secret.as_str()
     }
 
-    /// Builds a **fail-closed** [`DialFn`] that routes all non-local TCP dials
-    /// through this authenticated Arti SOCKS5 bridge with a unique per-connection
-    /// isolation username.
+    /// Builds a **fail-closed** [`DialFn`] that routes all non-loopback TCP dials
+    /// through this authenticated Arti SOCKS5 bridge with per-connection Arti
+    /// stream isolation (`IsolationToken`).
     ///
-    /// If Arti is still bootstrapping or errored, non-local dials immediately
+    /// If Arti is still bootstrapping or errored, non-loopback dials immediately
     /// fail with `ErrorKind::NotConnected` — never falling back to clearnet.
     #[must_use]
     pub fn dial_fn(&self) -> DialFn {
@@ -227,7 +211,6 @@ impl ArtiBridge {
             self.socks_addr,
             Arc::clone(&self.auth_secret),
             Arc::clone(&self.ready_flag),
-            Arc::clone(&self.iso_seq),
         )
     }
 
@@ -249,15 +232,37 @@ impl Drop for ArtiBridge {
     }
 }
 
+fn is_strict_loopback_target(address: &str) -> bool {
+    let trimmed = address.trim();
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, suffix)) if suffix.is_empty() || suffix.starts_with(':') => h,
+            _ => return false,
+        }
+    } else if let Some((h, port)) = trimmed.rsplit_once(':') {
+        if h.contains(':') {
+            // Bare IPv6 literal without brackets
+            trimmed
+        } else if port.parse::<u16>().is_ok() {
+            h
+        } else {
+            return false;
+        }
+    } else {
+        trimmed
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 fn build_fail_closed_dial_fn(
     socks_addr: SocketAddr,
     auth_secret: Arc<String>,
     ready_flag: Arc<AtomicBool>,
-    iso_seq: Arc<AtomicU64>,
 ) -> DialFn {
     let proxy_addr = socks_addr.to_string();
     Arc::new(move |ctx: &Ctx, address: &str| {
-        if bypasses_proxy(address) {
+        if is_strict_loopback_target(address) {
             return purse_config::socks::direct_dial(ctx, address);
         }
         if !ready_flag.load(Ordering::Acquire) {
@@ -266,10 +271,9 @@ fn build_fail_closed_dial_fn(
                 "Built-in Tor (Arti) is still bootstrapping — clearnet blocked",
             ));
         }
-        let seq = iso_seq.fetch_add(1, Ordering::Relaxed);
         let proxy = SocksProxy {
             addr: proxy_addr.clone(),
-            username: format!("koban-iso-{seq}"),
+            username: "koban".to_string(),
             password: (*auth_secret).clone(),
             tor_isolation: false,
             circuit_limit: 0,
@@ -314,20 +318,18 @@ async fn run_arti_loop(cfg: ArtiLoopConfig, mut shutdown_rx: watch::Receiver<boo
 
     let state_dir = tor_dir.join("state");
     let cache_dir = tor_dir.join("cache");
-    if let Err(err) =
-        std::fs::create_dir_all(&state_dir).and_then(|()| std::fs::create_dir_all(&cache_dir))
+    if let Err(err) = ensure_private_dir(&tor_dir)
+        .and_then(|()| ensure_private_dir(&state_dir))
+        .and_then(|()| ensure_private_dir(&cache_dir))
     {
         set_arti_error(
             &status,
             &ready_flag,
             &on_update,
-            format!("Failed to create Arti state directories: {err}"),
+            format!("Failed to prepare Arti state directories: {err}"),
         );
         return;
     }
-    tighten_dir_permissions(&tor_dir);
-    tighten_dir_permissions(&state_dir);
-    tighten_dir_permissions(&cache_dir);
 
     let mut cfg_builder = TorClientConfigBuilder::from_directories(state_dir, cache_dir);
     cfg_builder.storage().permissions().ignore_prefix(&tor_dir);
@@ -361,52 +363,53 @@ async fn run_arti_loop(cfg: ArtiLoopConfig, mut shutdown_rx: watch::Receiver<boo
         }
     };
 
-    // Stream bootstrap progress updates to UI while bootstrapping.
+    // Drive bootstrap and its progress event stream inside a single select loop
+    // so there is no unawaited progress task race and ready_flag is only raised
+    // once bootstrap() itself returns Ok(()).
     let mut events = tor_client.bootstrap_events();
-    let status_ev = Arc::clone(&status);
-    let ready_ev = Arc::clone(&ready_flag);
-    let update_ev = on_update.clone();
-    let mut shutdown_ev = shutdown_rx.clone();
-    let progress_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown_ev.changed() => break,
-                maybe_st = events.next() => {
-                    let Some(bs) = maybe_st else { break };
-                    let pct = (bs.as_frac().clamp(0.0, 1.0) * 100.0).round() as u8;
-                    let ready = bs.ready_for_traffic();
-                    let stage = if ready {
-                        "Built-In Tor (Arti) · Ready".to_string()
-                    } else {
-                        format!("Bootstrapping Tor ({pct}%): {bs}")
-                    };
-                    if let Ok(mut g) = status_ev.lock() {
-                        g.bootstrap_pct = pct;
-                        g.ready = ready;
-                        g.stage = stage;
-                        g.error = None;
-                    }
-                    ready_ev.store(ready, Ordering::Release);
-                    if let Some(ref tx) = update_ev {
-                        let _ = tx.try_send(());
-                    }
-                    if ready {
-                        break;
-                    }
+    let bootstrap_fut = tor_client.bootstrap();
+    tokio::pin!(bootstrap_fut);
+    let mut last_pct: Option<u8> = None;
+    let mut last_stage = String::new();
+    let mut events_open = true;
+
+    let bootstrap_res = loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                return;
+            }
+            res = &mut bootstrap_fut => {
+                break res;
+            }
+            maybe_st = events.next(), if events_open => {
+                let Some(bs) = maybe_st else {
+                    events_open = false;
+                    continue;
+                };
+                let pct = (bs.as_frac().clamp(0.0, 1.0) * 100.0).round() as u8;
+                let stage = if bs.ready_for_traffic() {
+                    "Built-In Tor (Arti) · Finalizing...".to_string()
+                } else {
+                    format!("Bootstrapping Tor ({pct}%): {bs}")
+                };
+                if last_pct == Some(pct) && last_stage == stage {
+                    continue;
+                }
+                last_pct = Some(pct);
+                last_stage.clone_from(&stage);
+                {
+                    let mut g = status.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.bootstrap_pct = pct;
+                    g.ready = false;
+                    g.stage = stage;
+                    g.error = None;
+                }
+                if let Some(ref tx) = on_update {
+                    let _ = tx.try_send(());
                 }
             }
         }
-    });
-
-    // Bootstrap Arti (cancellable on shutdown).
-    let bootstrap_res = tokio::select! {
-        _ = shutdown_rx.changed() => {
-            progress_task.abort();
-            return;
-        }
-        res = tor_client.bootstrap() => res,
     };
-    progress_task.abort();
 
     if let Err(err) = bootstrap_res {
         set_arti_error(
@@ -418,7 +421,8 @@ async fn run_arti_loop(cfg: ArtiLoopConfig, mut shutdown_rx: watch::Receiver<boo
         return;
     }
 
-    if let Ok(mut g) = status.lock() {
+    {
+        let mut g = status.lock().unwrap_or_else(PoisonError::into_inner);
         g.bootstrap_pct = 100;
         g.ready = true;
         g.stage = "Built-In Tor (Arti) · Connected".to_string();
@@ -438,7 +442,10 @@ async fn run_arti_loop(cfg: ArtiLoopConfig, mut shutdown_rx: watch::Receiver<boo
         tokio::select! {
             _ = shutdown_rx.changed() => break,
             accepted = listener.accept() => {
-                let Ok((mut stream, _peer)) = accepted else { continue };
+                let Ok((stream, _peer)) = accepted else {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                };
                 let Ok(hs_permit) = Arc::clone(&handshake_limiter).try_acquire_owned() else {
                     drop(stream);
                     continue;
@@ -448,6 +455,7 @@ async fn run_arti_loop(cfg: ArtiLoopConfig, mut shutdown_rx: watch::Receiver<boo
                 let secret = Arc::clone(&auth_secret);
                 let iso_flag = Arc::clone(&stream_isolation);
                 tokio::spawn(async move {
+                    let mut stream = BufReader::with_capacity(512, stream);
                     let handshake_res =
                         handshake_socks5_client(&mut stream, &secret).await;
                     drop(hs_permit);
@@ -468,8 +476,9 @@ async fn run_arti_loop(cfg: ArtiLoopConfig, mut shutdown_rx: watch::Receiver<boo
                         .await
                     {
                         Ok(s) => s,
-                        Err(_) => {
-                            let _ = write_socks5_reply(&mut stream, 0x05).await;
+                        Err(err) => {
+                            let rep = arti_err_to_socks5_reply(err.kind());
+                            let _ = write_socks5_reply(&mut stream, rep).await;
                             return;
                         }
                     };
@@ -485,14 +494,30 @@ async fn run_arti_loop(cfg: ArtiLoopConfig, mut shutdown_rx: watch::Receiver<boo
 const MAX_SOCKS5_HANDSHAKES: usize = 32;
 const MAX_SOCKS5_CONCURRENT_CONNS: usize = 128;
 #[cfg(not(test))]
-const SOCKS5_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const SOCKS5_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 #[cfg(test)]
 const SOCKS5_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
-async fn handshake_socks5_client(
-    stream: &mut TcpStream,
+fn arti_err_to_socks5_reply(kind: ArtiErrorKind) -> u8 {
+    match kind {
+        ArtiErrorKind::RemoteConnectionRefused => 0x05,
+        ArtiErrorKind::RemoteHostNotFound
+        | ArtiErrorKind::RemoteNetworkFailed
+        | ArtiErrorKind::OnionServiceNotFound
+        | ArtiErrorKind::OnionServiceNotRunning => 0x04,
+        ArtiErrorKind::RemoteNetworkTimeout | ArtiErrorKind::TorAccessFailed => 0x06,
+        ArtiErrorKind::ForbiddenStreamTarget => 0x02,
+        _ => 0x01,
+    }
+}
+
+async fn handshake_socks5_client<S>(
+    stream: &mut S,
     expected_secret: &str,
-) -> io::Result<(String, u16)> {
+) -> io::Result<(String, u16)>
+where
+    S: AsyncBufRead + AsyncWriteExt + Unpin,
+{
     tokio::time::timeout(
         SOCKS5_HANDSHAKE_TIMEOUT,
         handshake_socks5_client_inner(stream, expected_secret),
@@ -501,10 +526,15 @@ async fn handshake_socks5_client(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out"))?
 }
 
-async fn handshake_socks5_client_inner(
-    stream: &mut TcpStream,
+async fn handshake_socks5_client_inner<S>(
+    stream: &mut S,
     expected_secret: &str,
-) -> io::Result<(String, u16)> {
+) -> io::Result<(String, u16)>
+where
+    S: AsyncBufRead + AsyncWriteExt + Unpin,
+{
+    let mut scratch = [0u8; 255];
+
     // 1. Greeting: VER, NMETHODS, METHODS...
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await?;
@@ -514,45 +544,54 @@ async fn handshake_socks5_client_inner(
             "invalid SOCKS5 version",
         ));
     }
-    let mut methods = vec![0u8; usize::from(head[1])];
-    stream.read_exact(&mut methods).await?;
-    if !methods.contains(&AUTH_USER_PASS) {
+    let nmethods = usize::from(head[1]);
+    stream.read_exact(&mut scratch[..nmethods]).await?;
+    if !scratch[..nmethods].contains(&AUTH_USER_PASS) {
         let _ = stream
             .write_all(&[SOCKS5_VERSION, AUTH_NO_ACCEPTABLE])
             .await;
+        let _ = stream.flush().await;
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "RFC 1929 authentication required",
         ));
     }
     stream.write_all(&[SOCKS5_VERSION, AUTH_USER_PASS]).await?;
+    stream.flush().await?;
 
     // 2. RFC 1929 Username/Password subnegotiation.
     let mut auth_ver = [0u8; 2];
     stream.read_exact(&mut auth_ver).await?;
     if auth_ver[0] != 1 {
         let _ = stream.write_all(&[1, 1]).await;
+        let _ = stream.flush().await;
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid RFC 1929 version",
         ));
     }
-    let mut user_bytes = vec![0u8; usize::from(auth_ver[1])];
-    stream.read_exact(&mut user_bytes).await?;
+    let ulen = usize::from(auth_ver[1]);
+    stream.read_exact(&mut scratch[..ulen]).await?;
 
     let mut pass_len = [0u8; 1];
     stream.read_exact(&mut pass_len).await?;
-    let mut pass_bytes = vec![0u8; usize::from(pass_len[0])];
-    stream.read_exact(&mut pass_bytes).await?;
+    let plen = usize::from(pass_len[0]);
+    stream.read_exact(&mut scratch[..plen]).await?;
 
-    if !ct_eq(&pass_bytes, expected_secret.as_bytes()) {
+    let authed = ct_eq(&scratch[..plen], expected_secret.as_bytes());
+    scratch[..plen].fill(0);
+    std::hint::black_box(&scratch[..plen]);
+
+    if !authed {
         let _ = stream.write_all(&[1, 1]).await;
+        let _ = stream.flush().await;
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "invalid SOCKS5 bridge secret",
         ));
     }
     stream.write_all(&[1, 0]).await?;
+    stream.flush().await?;
 
     // 3. CONNECT request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT
     let mut req_hdr = [0u8; 4];
@@ -568,7 +607,10 @@ async fn handshake_socks5_client_inner(
     read_socks5_target(stream, req_hdr[3]).await
 }
 
-async fn read_socks5_target(stream: &mut TcpStream, atyp: u8) -> io::Result<(String, u16)> {
+async fn read_socks5_target<S>(stream: &mut S, atyp: u8) -> io::Result<(String, u16)>
+where
+    S: AsyncBufRead + AsyncWriteExt + Unpin,
+{
     let host = match atyp {
         ATYP_IPV4 => {
             let mut buf = [0u8; 4];
@@ -601,19 +643,42 @@ async fn read_socks5_target(stream: &mut TcpStream, atyp: u8) -> io::Result<(Str
     Ok((host, u16::from_be_bytes(port_buf)))
 }
 
-async fn write_socks5_reply(stream: &mut TcpStream, rep: u8) -> io::Result<()> {
+async fn write_socks5_reply<S>(stream: &mut S, rep: u8) -> io::Result<()>
+where
+    S: AsyncWriteExt + Unpin,
+{
     // VER=5, REP, RSV=0, ATYP=IPv4, BND.ADDR=0.0.0.0, BND.PORT=0
     stream
         .write_all(&[SOCKS5_VERSION, rep, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
-        .await
+        .await?;
+    stream.flush().await
 }
 
-fn tighten_dir_permissions(_path: &std::path::Path) {
+fn ensure_private_dir(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to use symlinked Arti directory: {}",
+                path.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "Arti path exists and is not a directory: {}",
+                path.display()
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(path)
+            .map_err(|err| format!("failed creating {}: {err}", path.display()))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(_path, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("failed setting 0700 on {}: {err}", path.display()))?;
     }
+    Ok(())
 }
 
 fn set_arti_error(
@@ -623,7 +688,8 @@ fn set_arti_error(
     msg: String,
 ) {
     ready_flag.store(false, Ordering::Release);
-    if let Ok(mut g) = status.lock() {
+    {
+        let mut g = status.lock().unwrap_or_else(PoisonError::into_inner);
         g.ready = false;
         g.stage = msg.clone();
         g.error = Some(msg);
@@ -662,19 +728,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fail_closed_dialer_blocks_clearnet_before_bootstrap() {
+    fn fail_closed_dialer_blocks_clearnet_and_private_lan_before_bootstrap() {
         let addr: SocketAddr = "127.0.0.1:19999".parse().unwrap();
         let ready = Arc::new(AtomicBool::new(false));
-        let dial = build_fail_closed_dial_fn(
-            addr,
-            Arc::new("secret".to_string()),
-            ready,
-            Arc::new(AtomicU64::new(1)),
-        );
+        let dial = build_fail_closed_dial_fn(addr, Arc::new("secret".to_string()), ready);
         let ctx = Ctx::background();
-        let err = dial(&ctx, "api.decred.org:443").unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
-        assert!(err.to_string().contains("clearnet blocked"));
+        for target in [
+            "api.decred.org:443",
+            "10.0.0.1:9108",
+            "192.168.1.5:9108",
+            "[fd00::1]:9108",
+        ] {
+            let err = dial(&ctx, target).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::NotConnected, "target={target}");
+            assert!(err.to_string().contains("clearnet blocked"));
+        }
+        assert!(is_strict_loopback_target("127.0.0.1:9109"));
+        assert!(is_strict_loopback_target("[::1]:9109"));
+        assert!(is_strict_loopback_target("localhost:9109"));
+        assert!(!is_strict_loopback_target("10.0.0.1:9109"));
+        assert!(!is_strict_loopback_target("[::1]evil.com:9109"));
     }
 
     #[test]
@@ -697,12 +770,13 @@ mod tests {
         rt.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let _idle_client = TcpStream::connect(addr).await.unwrap();
-            let (mut server_stream, _) = listener.accept().await.unwrap();
+            let _idle_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server_stream, _) = listener.accept().await.unwrap();
+            let mut buffered = BufReader::with_capacity(512, server_stream);
 
             let res = tokio::time::timeout(
                 std::time::Duration::from_millis(400),
-                handshake_socks5_client(&mut server_stream, "secret"),
+                handshake_socks5_client(&mut buffered, "secret"),
             )
             .await;
             let inner =
@@ -726,10 +800,10 @@ mod tests {
             let addr = listener.local_addr().unwrap();
 
             // Exhaust both pre-auth handshake slots with stalled unauthenticated peers.
-            let _stall1 = TcpStream::connect(addr).await.unwrap();
-            let _stall2 = TcpStream::connect(addr).await.unwrap();
-            let (mut s1, _) = listener.accept().await.unwrap();
-            let (mut s2, _) = listener.accept().await.unwrap();
+            let _stall1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let _stall2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (s1, _) = listener.accept().await.unwrap();
+            let (s2, _) = listener.accept().await.unwrap();
             let hs1 = Arc::clone(&handshake_limiter).try_acquire_owned().unwrap();
             let hs2 = Arc::clone(&handshake_limiter).try_acquire_owned().unwrap();
             assert!(Arc::clone(&handshake_limiter).try_acquire_owned().is_err());
@@ -737,11 +811,13 @@ mod tests {
             assert_eq!(relay_limiter.available_permits(), 1);
 
             let j1 = tokio::spawn(async move {
-                let _ = handshake_socks5_client(&mut s1, "secret").await;
+                let mut b = BufReader::with_capacity(512, s1);
+                let _ = handshake_socks5_client(&mut b, "secret").await;
                 drop(hs1);
             });
             let j2 = tokio::spawn(async move {
-                let _ = handshake_socks5_client(&mut s2, "secret").await;
+                let mut b = BufReader::with_capacity(512, s2);
+                let _ = handshake_socks5_client(&mut b, "secret").await;
                 drop(hs2);
             });
             j1.await.unwrap();
@@ -754,14 +830,13 @@ mod tests {
     #[test]
     fn arti_client_initializes_with_dcroxide_tlscrypto_provider() {
         let _ = dcroxide_tlscrypto::default_provider().install_default();
-        let dir = std::env::temp_dir().join(format!("koban-arti-init-{}", std::process::id()));
+        let nonce = generate_session_secret().unwrap();
+        let dir = std::env::temp_dir().join(format!("koban-arti-init-{nonce}"));
         let state_dir = dir.join("state");
         let cache_dir = dir.join("cache");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::create_dir_all(&cache_dir).unwrap();
-        tighten_dir_permissions(&dir);
-        tighten_dir_permissions(&state_dir);
-        tighten_dir_permissions(&cache_dir);
+        ensure_private_dir(&dir).unwrap();
+        ensure_private_dir(&state_dir).unwrap();
+        ensure_private_dir(&cache_dir).unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

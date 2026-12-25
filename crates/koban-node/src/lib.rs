@@ -11,12 +11,13 @@
 //! `SIGTERM` with timeout fallback) on drop.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -59,7 +60,7 @@ pub struct ManagedNodeConfig {
 }
 
 /// Live telemetry snapshot of a supervised `dcroxide` full node.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ManagedNodeStatus {
     /// Whether the child process is running.
     pub running: bool,
@@ -85,6 +86,25 @@ pub struct ManagedNodeStatus {
     pub sync_summary: Option<String>,
     /// Most recent stdout/stderr log lines.
     pub recent_logs: Vec<String>,
+}
+
+impl fmt::Debug for ManagedNodeStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManagedNodeStatus")
+            .field("running", &self.running)
+            .field("binary_name", &self.binary_name)
+            .field("rpc_addr", &self.rpc_addr)
+            .field("rpc_user", &self.rpc_user)
+            .field("rpc_pass", &"[REDACTED]")
+            .field("cert_path", &self.cert_path)
+            .field("stage", &self.stage)
+            .field("peer_count", &self.peer_count)
+            .field("sync_height", &self.sync_height)
+            .field("sync_progress_tenths", &self.sync_progress_tenths)
+            .field("sync_summary", &self.sync_summary)
+            .field("recent_logs_len", &self.recent_logs.len())
+            .finish()
+    }
 }
 
 /// Supervised `dcroxide` full-node child process. Shuts down gracefully on drop.
@@ -157,23 +177,31 @@ impl ManagedNodeSupervisor {
             recent_logs: Vec::new(),
         }));
 
-        let stdout_thread = child.stdout.take().and_then(|out| {
+        let stdout_thread = if let Some(out) = child.stdout.take() {
             let logs_bg = Arc::clone(&logs);
             let status_bg = Arc::clone(&status);
             let upd = on_update.clone();
-            thread::Builder::new()
+            match thread::Builder::new()
                 .name("koban-node-stdout".to_string())
                 .spawn(move || {
                     ingest_node_log_stream(BufReader::new(out), &logs_bg, &status_bg, upd.as_ref());
-                })
-                .ok()
-        });
+                }) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Failed to spawn managed node stdout reader: {err}"));
+                }
+            }
+        } else {
+            None
+        };
 
-        let stderr_thread = child.stderr.take().and_then(|err_pipe| {
+        let stderr_thread = if let Some(err_pipe) = child.stderr.take() {
             let logs_bg = Arc::clone(&logs);
             let status_bg = Arc::clone(&status);
             let upd = on_update;
-            thread::Builder::new()
+            match thread::Builder::new()
                 .name("koban-node-stderr".to_string())
                 .spawn(move || {
                     ingest_node_log_stream(
@@ -182,9 +210,20 @@ impl ManagedNodeSupervisor {
                         &status_bg,
                         upd.as_ref(),
                     );
-                })
-                .ok()
-        });
+                }) {
+                Ok(h) => Some(h),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_thread {
+                        let _ = h.join();
+                    }
+                    return Err(format!("Failed to spawn managed node stderr reader: {err}"));
+                }
+            }
+        } else {
+            None
+        };
 
         Ok(Self {
             child: Some(child),
@@ -199,26 +238,19 @@ impl ManagedNodeSupervisor {
     /// cloning `recent_logs` (for high-frequency UI polling).
     #[must_use]
     pub fn telemetry_snapshot(&self) -> ManagedNodeStatus {
-        if let Ok(g) = self.status.lock() {
-            let mut snap = g.clone();
-            snap.recent_logs = Vec::new();
-            snap
-        } else {
-            ManagedNodeStatus {
-                running: false,
-                binary_name: "dcroxide".to_string(),
-                rpc_addr: String::new(),
-                rpc_user: String::new(),
-                rpc_pass: String::new(),
-                cert_path: PathBuf::new(),
-                stage: "Unavailable".to_string(),
-                peer_count: 0,
-                sync_height: None,
-                sync_progress_tenths: None,
-                sync_summary: None,
-                recent_logs: Vec::new(),
-            }
+        let g = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        g.clone()
+    }
+
+    /// Returns up to `max_lines` of the most recent captured node log lines.
+    #[must_use]
+    pub fn recent_logs_tail(&self, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 {
+            return Vec::new();
         }
+        let g = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
+        let skip = g.len().saturating_sub(max_lines);
+        g.iter().skip(skip).cloned().collect()
     }
 
     /// Returns a snapshot of the node's parsed telemetry and recent logs without
@@ -228,8 +260,10 @@ impl ManagedNodeSupervisor {
         let recent_logs: Vec<String> = self
             .logs
             .lock()
-            .map(|g| g.iter().cloned().collect())
-            .unwrap_or_default();
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
         let mut snap = self.telemetry_snapshot();
         snap.recent_logs = recent_logs;
         snap
@@ -244,69 +278,80 @@ impl ManagedNodeSupervisor {
         let recent_logs: Vec<String> = self
             .logs
             .lock()
-            .map(|g| g.iter().cloned().collect())
-            .unwrap_or_default();
-        if let Ok(mut g) = self.status.lock() {
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        let mut snap = {
+            let mut g = self.status.lock().unwrap_or_else(PoisonError::into_inner);
             g.running = alive;
             if !alive {
                 g.stage = format!("Managed {} exited", g.binary_name);
             }
-            g.recent_logs = recent_logs;
+            // Keep `self.status.recent_logs` empty so telemetry_snapshot() never clones stale logs.
             g.clone()
-        } else {
-            ManagedNodeStatus {
-                running: alive,
-                binary_name: "dcroxide".to_string(),
-                rpc_addr: String::new(),
-                rpc_user: String::new(),
-                rpc_pass: String::new(),
-                cert_path: PathBuf::new(),
-                stage: "Unavailable".to_string(),
-                peer_count: 0,
-                sync_height: None,
-                sync_progress_tenths: None,
-                sync_summary: None,
-                recent_logs,
-            }
-        }
+        };
+        snap.recent_logs = recent_logs;
+        snap
     }
 
     /// Reads the managed node's generated TLS `rpc.cert` PEM bytes once ready.
     #[must_use]
     pub fn read_rpc_cert_pem(&self) -> Option<Vec<u8>> {
-        let path = self.status.lock().ok()?.cert_path.clone();
-        fs::read(path).ok().filter(|b| !b.is_empty())
+        let path = self
+            .status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cert_path
+            .clone();
+        read_bounded_cert_pem(&path).ok()
     }
 
     /// Gracefully stops the supervised node so its UTXO cache flushes cleanly,
     /// falling back to forced termination if it does not exit within the timeout.
     pub fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let already_exited = matches!(child.try_wait(), Ok(Some(_)));
+            let already_exited = match child.try_wait() {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(_) => true,
+            };
             if !already_exited {
-                let rpc_info = self.status.lock().ok().map(|g| {
+                let rpc_info = {
+                    let g = self.status.lock().unwrap_or_else(PoisonError::into_inner);
                     (
                         g.rpc_addr.clone(),
                         g.rpc_user.clone(),
                         g.rpc_pass.clone(),
                         g.cert_path.clone(),
                     )
-                });
-                let rpc_stopped = rpc_info.as_ref().is_some_and(|(addr, user, pass, cert)| {
-                    send_rpc_stop(addr, user, pass, cert).is_ok()
-                });
+                };
+                let rpc_stopped =
+                    send_rpc_stop(&rpc_info.0, &rpc_info.1, &rpc_info.2, &rpc_info.3).is_ok();
                 if !rpc_stopped {
                     request_os_graceful_stop(&child);
                 }
 
                 let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
                 let mut exited = false;
+                let backoff_ms = [2u64, 5, 10, 25, 50];
+                let mut step = 0usize;
                 while Instant::now() < deadline {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        exited = true;
-                        break;
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            exited = true;
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            // Wait state is indeterminate; avoid polling for 10 s or signaling a stale PID.
+                            exited = true;
+                            break;
+                        }
                     }
-                    thread::sleep(Duration::from_millis(50));
+                    let wait_ms = backoff_ms[step.min(backoff_ms.len() - 1)];
+                    step = step.saturating_add(1);
+                    thread::sleep(Duration::from_millis(wait_ms));
                 }
                 if !exited {
                     let _ = child.kill();
@@ -320,10 +365,9 @@ impl ManagedNodeSupervisor {
         if let Some(h) = self.stderr_thread.take() {
             let _ = h.join();
         }
-        if let Ok(mut g) = self.status.lock() {
-            g.running = false;
-            g.stage = format!("Managed {} stopped", g.binary_name);
-        }
+        let mut g = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        g.running = false;
+        g.stage = format!("Managed {} stopped", g.binary_name);
     }
 }
 
@@ -376,25 +420,43 @@ fn write_managed_node_config(
         }
     }
     let conf_path = cfg.data_dir.join(MANAGED_CONF_NAME);
-    #[cfg(unix)]
+    if let Ok(meta) = fs::symlink_metadata(&conf_path)
+        && meta.file_type().is_symlink()
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&conf_path)
-            .map_err(|err| format!("Failed to create managed node config: {err}"))?;
-        f.write_all(conf.as_bytes())
-            .map_err(|err| format!("Failed to write managed node config: {err}"))?;
-        fs::set_permissions(&conf_path, fs::Permissions::from_mode(0o600))
-            .map_err(|err| format!("Failed to set 0600 permissions on node config: {err}"))?;
+        return Err(format!(
+            "Refusing to overwrite symlinked node config: {}",
+            conf_path.display()
+        ));
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(&conf_path, conf.as_bytes())
-            .map_err(|err| format!("Failed to write managed node config: {err}"))?;
+    let nonce = generate_rpc_secret()?;
+    let tmp_path = cfg
+        .data_dir
+        .join(format!(".{MANAGED_CONF_NAME}.{nonce}.tmp"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(conf.as_bytes())?;
+        f.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write managed node config: {err}"));
+    }
+    if let Err(err) = fs::rename(&tmp_path, &conf_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to commit managed node config: {err}"));
     }
     Ok(conf_path)
 }
@@ -423,9 +485,12 @@ pub fn build_node_args(
         args.push("--simnet".to_string());
     }
     if let Some((ref proxy_addr, _, _)) = cfg.socks_proxy {
-        args.push(format!("--proxy={proxy_addr}"));
-        if cfg.tor_isolation {
-            args.push("--torisolation".to_string());
+        let trimmed = proxy_addr.trim();
+        if !trimmed.is_empty() {
+            args.push(format!("--proxy={trimmed}"));
+            if cfg.tor_isolation {
+                args.push("--torisolation".to_string());
+            }
         }
     }
     args
@@ -456,6 +521,31 @@ pub fn resolve_node_binary(explicit: Option<&Path>) -> Result<PathBuf, String> {
     )
 }
 
+fn is_safe_node_binary_candidate(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Reject world-writable executables and executables residing in non-sticky world-writable dirs.
+        if let Ok(meta) = fs::metadata(path)
+            && meta.permissions().mode() & 0o002 != 0
+        {
+            return false;
+        }
+        if let Some(parent) = path.parent()
+            && let Ok(pmeta) = fs::metadata(parent)
+        {
+            let mode = pmeta.permissions().mode();
+            if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn resolve_node_binary_in(
     explicit: Option<&Path>,
     env_override: Option<&Path>,
@@ -463,16 +553,22 @@ fn resolve_node_binary_in(
     path_dirs: &[PathBuf],
 ) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
-        if p.is_file() {
+        if is_safe_node_binary_candidate(p) {
             return Ok(p.to_path_buf());
         }
-        return Err(format!("Configured node binary not found: {}", p.display()));
+        return Err(format!(
+            "Configured node binary not found or unsafe: {}",
+            p.display()
+        ));
     }
     if let Some(p) = env_override {
-        if p.is_file() {
+        if is_safe_node_binary_candidate(p) {
             return Ok(p.to_path_buf());
         }
-        return Err(format!("{DCROXIDE_BIN_ENV} not found: {}", p.display()));
+        return Err(format!(
+            "{DCROXIDE_BIN_ENV} not found or unsafe: {}",
+            p.display()
+        ));
     }
 
     let names = if cfg!(windows) {
@@ -494,17 +590,20 @@ fn resolve_node_binary_in(
     for name in names {
         for dir in &bundled_dirs {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if is_safe_node_binary_candidate(&candidate) {
                 return Ok(candidate);
             }
         }
     }
 
-    // 2. Host PATH fallback
+    // 2. Host PATH fallback (ignore empty or relative PATH components).
     for name in names {
         for dir in path_dirs {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if is_safe_node_binary_candidate(&candidate) {
                 return Ok(candidate);
             }
         }
@@ -582,6 +681,31 @@ impl ServerCertVerifier for PinnedSelfSignedVerifier {
     }
 }
 
+const MAX_RPC_CERT_BYTES: u64 = 256 * 1024;
+
+fn read_bounded_cert_pem(cert_path: &Path) -> Result<Vec<u8>, String> {
+    let lmeta = fs::symlink_metadata(cert_path).map_err(|e| format!("stat cert: {e}"))?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err("refusing non-regular or symlinked rpc.cert".to_string());
+    }
+    let f = fs::File::open(cert_path).map_err(|e| format!("open cert: {e}"))?;
+    let meta = f.metadata().map_err(|e| format!("fstat cert: {e}"))?;
+    if meta.len() > MAX_RPC_CERT_BYTES {
+        return Err(format!("rpc.cert exceeds {MAX_RPC_CERT_BYTES} bytes"));
+    }
+    let mut pem = Vec::with_capacity(meta.len() as usize);
+    f.take(MAX_RPC_CERT_BYTES + 1)
+        .read_to_end(&mut pem)
+        .map_err(|e| format!("read cert: {e}"))?;
+    if pem.is_empty() {
+        return Err("empty cert".to_string());
+    }
+    if (pem.len() as u64) > MAX_RPC_CERT_BYTES {
+        return Err(format!("rpc.cert exceeds {MAX_RPC_CERT_BYTES} bytes"));
+    }
+    Ok(pem)
+}
+
 /// Sends a JSON-RPC `stop` command to the managed node over loopback HTTPS so
 /// it flushes its UTXO cache and closes its block database cleanly on all OSes.
 fn send_rpc_stop(
@@ -590,10 +714,7 @@ fn send_rpc_stop(
     rpc_pass: &str,
     cert_path: &Path,
 ) -> Result<(), String> {
-    let pem = fs::read(cert_path).map_err(|e| format!("read cert: {e}"))?;
-    if pem.is_empty() {
-        return Err("empty cert".to_string());
-    }
+    let pem = read_bounded_cert_pem(cert_path)?;
     let expected: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(&pem)
         .flatten()
         .map(|c| c.as_ref().to_vec())
@@ -617,8 +738,10 @@ fn send_rpc_stop(
     let sock_addr: std::net::SocketAddr = rpc_addr.parse().map_err(|e| format!("addr: {e}"))?;
     let tcp = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2))
         .map_err(|e| format!("tcp: {e}"))?;
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+    tcp.set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| format!("set_write_timeout: {e}"))?;
 
     let server_name = ServerName::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST).into());
     let conn = ClientConnection::new(Arc::new(tls_cfg), server_name)
@@ -670,7 +793,14 @@ fn read_rpc_stop_status<R: Read>(reader: &mut R) -> Result<(), String> {
 
 #[cfg(unix)]
 fn request_os_graceful_stop(child: &Child) {
-    let _ = Command::new("kill")
+    let kill_bin = if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else if Path::new("/usr/bin/kill").is_file() {
+        "/usr/bin/kill"
+    } else {
+        return;
+    };
+    let _ = Command::new(kill_bin)
         .args(["-TERM", &child.id().to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -705,14 +835,19 @@ fn generate_rpc_secret() -> Result<String, String> {
 
 const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
 
-fn read_bounded_log_line<R: BufRead>(
+fn read_bounded_log_line_into<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
+    kept: &mut Vec<u8>,
 ) -> std::io::Result<Option<String>> {
-    let mut kept = Vec::new();
+    kept.clear();
     let mut saw_any = false;
     loop {
-        let avail = reader.fill_buf()?;
+        let avail = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         if avail.is_empty() {
             break;
         }
@@ -740,7 +875,48 @@ fn read_bounded_log_line<R: BufRead>(
     if kept.last().copied() == Some(b'\r') {
         kept.pop();
     }
-    Ok(Some(String::from_utf8_lossy(&kept).into_owned()))
+    Ok(Some(String::from_utf8_lossy(kept).into_owned()))
+}
+
+enum ParsedLogTelemetry {
+    PeerAdded,
+    PeerRemoved,
+    SyncSummary(&'static str),
+    SyncHeadersStart,
+    Progress {
+        tenths: u16,
+        height: Option<u32>,
+        is_header: bool,
+        is_block: bool,
+    },
+}
+
+fn parse_log_telemetry(line: &str) -> Option<ParsedLogTelemetry> {
+    if line.contains("New valid peer ") {
+        return Some(ParsedLogTelemetry::PeerAdded);
+    }
+    if line.contains("Lost peer ") || line.contains("Disconnected peer ") {
+        return Some(ParsedLogTelemetry::PeerRemoved);
+    }
+    if line.contains("Loading block database") || line.contains("Loading block index") {
+        return Some(ParsedLogTelemetry::SyncSummary("Loading chain DB..."));
+    }
+    if line.contains("UTXO cache initializing") {
+        return Some(ParsedLogTelemetry::SyncSummary("Loading UTXO cache..."));
+    }
+    if line.contains("Syncing headers to block height ") {
+        return Some(ParsedLogTelemetry::SyncHeadersStart);
+    }
+    if let Some(pct) = parse_progress_pct(line) {
+        let tenths = (pct.clamp(0.0, 100.0) * 10.0).round() as u16;
+        return Some(ParsedLogTelemetry::Progress {
+            tenths,
+            height: parse_height_field(line),
+            is_header: line.contains(" header"),
+            is_block: line.contains(" block"),
+        });
+    }
+    None
 }
 
 fn ingest_node_log_stream<R: BufRead>(
@@ -749,76 +925,107 @@ fn ingest_node_log_stream<R: BufRead>(
     status: &Arc<Mutex<ManagedNodeStatus>>,
     on_update: Option<&Sender<()>>,
 ) {
-    while let Ok(Some(line)) = read_bounded_log_line(&mut reader, MAX_LOG_LINE_BYTES) {
-        push_log_line(logs, &line);
-        observe_node_log_line(status, &line);
-        if let Some(tx) = on_update {
+    let mut scratch = Vec::with_capacity(256);
+    while let Ok(Some(line)) =
+        read_bounded_log_line_into(&mut reader, MAX_LOG_LINE_BYTES, &mut scratch)
+    {
+        let telemetry_changed = if let Some(ev) = parse_log_telemetry(&line) {
+            let mut g = status.lock().unwrap_or_else(PoisonError::into_inner);
+            apply_telemetry_event(&mut g, ev)
+        } else {
+            false
+        };
+        push_log_line(logs, line);
+        if telemetry_changed && let Some(tx) = on_update {
             let _ = tx.try_send(());
         }
     }
 }
 
-fn push_log_line(logs: &Arc<Mutex<VecDeque<String>>>, line: &str) {
-    if let Ok(mut g) = logs.lock() {
-        if g.len() >= MAX_LOG_LINES {
-            g.pop_front();
-        }
-        g.push_back(line.to_string());
+fn push_log_line(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
+    let mut g = logs.lock().unwrap_or_else(PoisonError::into_inner);
+    if g.len() >= MAX_LOG_LINES {
+        g.pop_front();
     }
+    g.push_back(line);
 }
 
-fn observe_node_log_line(status: &Arc<Mutex<ManagedNodeStatus>>, line: &str) {
-    let Ok(mut g) = status.lock() else {
-        return;
-    };
-    apply_log_line_to_status(&mut g, line);
-}
-
+#[cfg(test)]
 fn apply_log_line_to_status(st: &mut ManagedNodeStatus, line: &str) {
-    if line.contains("New valid peer ") {
-        st.peer_count = st.peer_count.saturating_add(1);
-    } else if line.contains("Lost peer ") || line.contains("Disconnected peer ") {
-        st.peer_count = st.peer_count.saturating_sub(1);
+    if let Some(ev) = parse_log_telemetry(line) {
+        let _ = apply_telemetry_event(st, ev);
     }
+}
 
-    if line.contains("Loading block database") || line.contains("Loading block index") {
-        st.sync_summary = Some("Loading chain DB...".to_string());
-        return;
-    }
-    if line.contains("UTXO cache initializing") {
-        st.sync_summary = Some("Loading UTXO cache...".to_string());
-        return;
-    }
-    if line.contains("Syncing headers to block height ") {
-        if st.sync_progress_tenths.is_none() {
-            st.sync_summary = Some("Headers 0.0%".to_string());
+fn apply_telemetry_event(st: &mut ManagedNodeStatus, ev: ParsedLogTelemetry) -> bool {
+    match ev {
+        ParsedLogTelemetry::PeerAdded => {
+            st.peer_count = st.peer_count.saturating_add(1);
+            true
         }
-        return;
-    }
-
-    if let Some(pct) = parse_progress_pct(line) {
-        let tenths = (pct.clamp(0.0, 100.0) * 10.0).round() as u16;
-        st.sync_progress_tenths = Some(tenths);
-        if let Some(height) = parse_height_field(line) {
-            st.sync_height = Some(height);
+        ParsedLogTelemetry::PeerRemoved => {
+            let next = st.peer_count.saturating_sub(1);
+            let changed = next != st.peer_count;
+            st.peer_count = next;
+            changed
         }
-        let whole = tenths / 10;
-        let frac = tenths % 10;
-        if line.contains(" header") {
-            st.sync_summary = Some(format!("Headers {whole}.{frac}%"));
-        } else if line.contains(" block") {
-            let summary = match st.sync_height {
-                Some(h) if tenths >= 1000 => {
-                    format!("Synced · #{}", format_u64_commas(u64::from(h)))
+        ParsedLogTelemetry::SyncSummary(label) => {
+            let changed = st.sync_summary.as_deref() != Some(label);
+            if changed {
+                st.sync_summary = Some(label.to_string());
+            }
+            changed
+        }
+        ParsedLogTelemetry::SyncHeadersStart => {
+            if st.sync_progress_tenths.is_none()
+                && st.sync_summary.as_deref() != Some("Headers 0.0%")
+            {
+                st.sync_summary = Some("Headers 0.0%".to_string());
+                true
+            } else {
+                false
+            }
+        }
+        ParsedLogTelemetry::Progress {
+            tenths,
+            height,
+            is_header,
+            is_block,
+        } => {
+            let mut changed = st.sync_progress_tenths != Some(tenths);
+            st.sync_progress_tenths = Some(tenths);
+            if let Some(h) = height {
+                if st.sync_height != Some(h) {
+                    changed = true;
                 }
-                Some(h) => format!(
-                    "Blocks {whole}.{frac}% · #{}",
-                    format_u64_commas(u64::from(h))
-                ),
-                None if tenths >= 1000 => "Synced".to_string(),
-                None => format!("Blocks {whole}.{frac}%"),
+                st.sync_height = Some(h);
+            }
+            let whole = tenths / 10;
+            let frac = tenths % 10;
+            let new_summary = if is_header {
+                Some(format!("Headers {whole}.{frac}%"))
+            } else if is_block {
+                Some(match st.sync_height {
+                    Some(h) if tenths >= 1000 => {
+                        format!("Synced · #{}", format_u64_commas(u64::from(h)))
+                    }
+                    Some(h) => format!(
+                        "Blocks {whole}.{frac}% · #{}",
+                        format_u64_commas(u64::from(h))
+                    ),
+                    None if tenths >= 1000 => "Synced".to_string(),
+                    None => format!("Blocks {whole}.{frac}%"),
+                })
+            } else {
+                None
             };
-            st.sync_summary = Some(summary);
+            if let Some(summary) = new_summary
+                && st.sync_summary.as_deref() != Some(summary.as_str())
+            {
+                st.sync_summary = Some(summary);
+                changed = true;
+            }
+            changed
         }
     }
 }
@@ -890,7 +1097,8 @@ mod tests {
 
     #[test]
     fn build_node_args_omits_secrets_from_argv() {
-        let dir = std::env::temp_dir().join(format!("koban-node-sec-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("koban-node-sec-{}", generate_rpc_secret().unwrap()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         tighten_dir_permissions(&dir).unwrap();
@@ -1006,7 +1214,10 @@ mod tests {
 
     #[test]
     fn resolves_bundled_sibling_and_private_lib_before_path() {
-        let root = std::env::temp_dir().join(format!("koban-node-resolve-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "koban-node-resolve-{}",
+            generate_rpc_secret().unwrap()
+        ));
         let _ = fs::remove_dir_all(&root);
         let bin_dir = root.join("bin");
         let lib_dir = root.join("lib").join("dcr-koban");
@@ -1128,6 +1339,53 @@ mod tests {
         let full = sup.status_snapshot();
         assert_eq!(full.recent_logs.len(), 2);
         assert_eq!(full.peer_count, 4);
+        assert_eq!(sup.recent_logs_tail(1), vec!["line 2".to_string()]);
+        // Debug formatting must redact rpc_pass
+        let mut st_redacted = full;
+        st_redacted.rpc_pass = "top-secret-password".to_string();
+        assert!(!format!("{st_redacted:?}").contains("top-secret-password"));
+    }
+
+    #[test]
+    fn empty_proxy_addr_is_not_emitted_and_non_telemetry_lines_do_not_notify() {
+        let cfg = ManagedNodeConfig {
+            binary_path: None,
+            data_dir: PathBuf::from("/tmp/koban-node-proxy-test"),
+            network: "mainnet".to_string(),
+            socks_proxy: Some(("   ".to_string(), String::new(), String::new())),
+            tor_isolation: true,
+        };
+        let args = build_node_args(&cfg, "127.0.0.1:19109", "koban", "pass");
+        assert!(!args.iter().any(|a| a.starts_with("--proxy=")));
+        assert!(!args.contains(&"--torisolation".to_string()));
+
+        let logs = Arc::new(Mutex::new(VecDeque::new()));
+        let status = Arc::new(Mutex::new(ManagedNodeStatus {
+            running: true,
+            binary_name: "dcroxide".to_string(),
+            rpc_addr: String::new(),
+            rpc_user: String::new(),
+            rpc_pass: String::new(),
+            cert_path: PathBuf::new(),
+            stage: String::new(),
+            peer_count: 0,
+            sync_height: None,
+            sync_progress_tenths: None,
+            sync_summary: None,
+            recent_logs: Vec::new(),
+        }));
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        ingest_node_log_stream(
+            std::io::Cursor::new(b"unrelated debug noise\nanother ordinary line\n"),
+            &logs,
+            &status,
+            Some(&tx),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "non-telemetry lines must not fire on_update"
+        );
+        assert_eq!(logs.lock().unwrap().len(), 2);
     }
 
     #[test]
