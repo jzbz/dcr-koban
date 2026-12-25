@@ -860,6 +860,16 @@ impl PreparedTicketPurchase {
                     let lower = raw.to_ascii_lowercase();
                     if lower.contains("mixing client is not running") {
                         "StakeShuffle mixing client is still starting — wait for chain sync to complete and try again".to_string()
+                    } else if self.mixing && lower.contains("ticket price changed") {
+                        format!(
+                            "Ticket price changed while waiting for StakeShuffle++ mix ({raw}) — review the updated price and try again"
+                        )
+                    } else if self.mixing && lower.contains("excluded") {
+                        format!(
+                            "StakeShuffle++ temporarily excluded these inputs after repeated session timeouts ({raw}) — try again later or mix additional outputs first"
+                        )
+                    } else if self.mixing && lower.contains("double spends outpoints") {
+                        "A previously canceled StakeShuffle++ mix request is still active on the network for these UTXOs — wait 1 block and try again".to_string()
                     } else if self.mixing && lower.contains("expired") {
                         format!(
                             "StakeShuffle++ mix request expired before enough peers paired at this ticket price ({raw})"
