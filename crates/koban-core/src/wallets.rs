@@ -769,6 +769,39 @@ impl WalletRegistry {
         &self.root_dir
     }
 
+    /// Re-reads `wallet.meta` from `entry.dir_path` when present so reopening a
+    /// wallet never drops persisted settings (such as `auto_mix`, `auto_stake`,
+    /// `liquid_reserve`, or `preferred_vsp`) from a stale in-memory `WalletEntry`.
+    #[must_use]
+    pub fn reload_entry(entry: WalletEntry) -> WalletEntry {
+        if !entry.dir_path.join("wallet.meta").is_file() {
+            return entry;
+        }
+        let (
+            name,
+            watch_only,
+            auto_mix,
+            auto_stake,
+            liquid_reserve_atoms,
+            hardware_vendor,
+            hardware_model,
+            preferred_vsp_url,
+        ) = read_wallet_meta(&entry.dir_path, &entry.slug);
+        WalletEntry {
+            slug: entry.slug,
+            name,
+            network: entry.network,
+            dir_path: entry.dir_path,
+            watch_only,
+            auto_mix,
+            auto_stake,
+            liquid_reserve_atoms,
+            hardware_vendor,
+            hardware_model,
+            preferred_vsp_url,
+        }
+    }
+
     /// Lists all existing wallets across Mainnet, Testnet3, and Simnet.
     #[must_use]
     pub fn list_wallets(&self) -> Vec<WalletEntry> {

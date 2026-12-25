@@ -297,6 +297,7 @@ export component KobanInput inherits Rectangle {
     in property <bool> monospace: false;
     in property <bool> password: false;
     in property <bool> show-paste: true;
+    in property <bool> centered: false;
     callback edited(string);
     callback accepted(string);
 
@@ -322,8 +323,8 @@ export component KobanInput inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: root.show-paste ? 6px : 12px;
+        padding-left: root.centered ? 6px : 12px;
+        padding-right: root.show-paste ? 6px : (root.centered ? 6px : 12px);
         spacing: root.show-paste ? 4px : 0px;
         alignment: stretch;
 
@@ -335,6 +336,7 @@ export component KobanInput inherits Rectangle {
                 text: root.placeholder;
                 color: Theme.text-muted;
                 font-size: 13px;
+                horizontal-alignment: root.centered ? TextHorizontalAlignment.center : TextHorizontalAlignment.left;
                 vertical-alignment: center;
                 x: 0;
                 width: parent.width;
@@ -397,6 +399,7 @@ export component KobanInput inherits Rectangle {
                     font-family: root.monospace ? Theme.font-mono : Theme.font-sans;
                     font-size: 13px;
                     input-type: root.password ? InputType.password : InputType.text;
+                    horizontal-alignment: root.centered ? TextHorizontalAlignment.center : TextHorizontalAlignment.left;
                     vertical-alignment: center;
                     single-line: true;
                     cursor-position-changed(cursor-position) => {

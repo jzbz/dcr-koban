@@ -1388,6 +1388,7 @@ export component MainWindow inherits Window {
                         strict-privacy: root.strict-privacy;
                         privacy-pct: root.privacy-pct;
                         mini-privacy-gauge-image: root.mini-privacy-gauge-image;
+                        auto-mix-enabled: root.auto-mix-enabled;
                         auto-mix-active: root.auto-mix-enabled && !root.mix-paused;
                         auto-staking-active: root.auto-staking-enabled;
                         live-tickets-label: root.live-tickets-label;
@@ -1840,6 +1841,7 @@ export component MainWindow inherits Window {
                             height: 36px;
                             monospace: true;
                             show-paste: false;
+                            centered: true;
                             text <=> root.confirm-ticket-count-input;
                             placeholder: "1";
                             edited(v) => { root.update-ticket-confirm-count(v); }
@@ -1924,7 +1926,9 @@ export component MainWindow inherits Window {
                             alignment: space-between;
                             Text { text: "Privacy Routing"; color: Theme.text-muted; font-size: 12px; }
                             Text {
-                                text: root.confirm-ticket-mixing ? "StakeShuffle mixed funds" : "Standard (unmixed)";
+                                text: root.confirm-ticket-mixing
+                                    ? "StakeShuffle mixed funds"
+                                    : "Standard (unmixed · Auto-Mix Off)";
                                 color: root.confirm-ticket-mixing ? Theme.accent-mint : Theme.text-secondary;
                                 font-size: 12px;
                                 font-weight: root.confirm-ticket-mixing ? 600 : 500;

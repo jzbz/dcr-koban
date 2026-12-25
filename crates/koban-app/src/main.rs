@@ -1583,7 +1583,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             let entry = usize::try_from(idx)
                 .ok()
-                .and_then(|i| s.wallets.get(i).cloned());
+                .and_then(|i| s.wallets.get(i).cloned())
+                .map(WalletRegistry::reload_entry);
             let Some(entry) = entry else {
                 return;
             };
@@ -2789,7 +2790,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 sync_ui(&w, &snap, &mut s);
             }
             match res {
-                Ok(msg) => show_toast(&w, &msg, false),
+                Ok(msg) => {
+                    s.refresh_wallet_list();
+                    show_toast(&w, &msg, false);
+                }
                 Err(err) => {
                     if err.contains("Unlock wallet") {
                         w.set_show_unlock_modal(true);
@@ -2816,7 +2820,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 sync_ui(&w, &snap, &mut s);
             }
             match res {
-                Ok(msg) => show_toast(&w, &msg, false),
+                Ok(msg) => {
+                    s.refresh_wallet_list();
+                    show_toast(&w, &msg, false);
+                }
                 Err(err) => show_toast(&w, &err, true),
             }
         });
@@ -3330,7 +3337,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 sync_ui(&w, &snap, &mut s);
             }
             match res {
-                Ok(msg) => show_toast(&w, &msg, false),
+                Ok(msg) => {
+                    s.refresh_wallet_list();
+                    show_toast(&w, &msg, false);
+                }
                 Err(err) => {
                     if err.contains("Unlock wallet") {
                         w.set_show_unlock_modal(true);
@@ -3357,8 +3367,16 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 sync_ui(&w, &snap, &mut s);
             }
             match res {
-                Ok(msg) => show_toast(&w, msg, false),
-                Err(err) => show_toast(&w, &err, true),
+                Ok(msg) => {
+                    s.refresh_wallet_list();
+                    show_toast(&w, msg, false);
+                }
+                Err(err) => {
+                    if err.contains("Unlock wallet") {
+                        w.set_show_unlock_modal(true);
+                    }
+                    show_toast(&w, &err, true);
+                }
             }
         });
     }
@@ -8274,12 +8292,20 @@ mod tests {
                 && !main_code.contains("sess.set_tspend_vote("),
             "Governance agenda and tspend choice updates must push VSP setvotechoice off the UI thread"
         );
+        let overview = include_str!("../../koban-ui/ui/views/overview.slint");
+        let components = include_str!("../../koban-ui/ui/components.slint");
         assert!(
             staking.contains("in property <bool> auto-mix-enabled")
                 && staking.contains("disable Auto-Privacy to buy unmixed tickets")
+                && staking.contains("centered: true;")
+                && overview.contains("in property <bool> auto-mix-enabled")
+                && overview.contains("Automatic StakeShuffle is off")
+                && components.contains("in property <bool> centered: false;")
                 && app.contains("auto-mix-enabled: root.auto-mix-enabled;")
-                && app.contains("Standard (unmixed)"),
-            "StakingView and Confirm Ticket Purchase modal must reflect mixed vs unmixed routing clearly"
+                && app.contains("Standard (unmixed · Auto-Mix Off)")
+                && app.contains("centered: true;")
+                && main_code.contains("WalletRegistry::reload_entry"),
+            "StakingView, OverviewView, and Confirm Ticket Purchase modal must reflect mixed vs unmixed routing clearly"
         );
     }
 }

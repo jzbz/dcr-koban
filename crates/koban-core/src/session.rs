@@ -67,6 +67,7 @@ use purse_ticketbuyer::{Config as TicketBuyerConfig, TB};
 use purse_txauthor::{AuthoredTx, ChangeSource};
 use purse_udb::addrmgr::{EXTERNAL_BRANCH, IMPORTED_ADDR_ACCOUNT, INTERNAL_BRANCH};
 use purse_udb::txstore::verify_backup as verify_udb_backup;
+use purse_udb::vsp::{VSP_FEE_PROCESS_CONFIRMED, VSP_FEE_PROCESS_PAID, get_vsp_ticket};
 use purse_wallet::{
     AccountsResult, Balances, BlockIdentifier, CONSOLIDATION_MIN_CONF, Config as PurseWalletConfig,
     GapPolicy, Input as PurseInput, MAINNET_CONSOLIDATION_MAX_TX_SIZE, OutputSelectionAlgorithm,
@@ -1718,6 +1719,7 @@ impl PurseSession {
         start_spv: bool,
         on_update: Option<Sender<()>>,
     ) -> Result<Self, String> {
+        let entry = WalletRegistry::reload_entry(entry);
         let params = entry.network.chain_params();
         let loader = Arc::new(Loader::new(
             params.clone(),
@@ -6602,20 +6604,25 @@ impl PurseSession {
     }
 
     fn classify_ticket_vsp(&self, ticket_hash: Hash) -> (String, bool, bool) {
-        match self.wallet.new_vsp_ticket(ticket_hash) {
-            Ok(vt) => match vt.vsp_ticket_info() {
-                Ok(info) => (
-                    info.host
-                        .trim_start_matches("https://")
-                        .trim_start_matches("http://")
-                        .trim_end_matches('/')
-                        .to_string(),
-                    true,
-                    info.fee_tx_status == 1 || info.fee_tx_status == 3,
-                ),
-                Err(_) if !self.requires_vsp() => ("Solo".to_string(), true, true),
-                Err(_) => ("No VSP".to_string(), false, false),
-            },
+        // Read VSP ticket metadata directly from the `vsp` DB bucket rather than
+        // going through `Wallet::new_vsp_ticket`, which decrypts the voting WIF
+        // private key and fails whenever the wallet is locked or watch-only.
+        let vsp_rec = self.wallet.store().view(|tx| {
+            let mut r = tx;
+            get_vsp_ticket(&mut r, &Hash32(ticket_hash.0))
+        });
+        match vsp_rec {
+            Ok(rec) => {
+                let host = String::from_utf8_lossy(&rec.host);
+                let clean_host = host
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .trim_end_matches('/')
+                    .to_string();
+                let fee_paid = rec.fee_tx_status == VSP_FEE_PROCESS_PAID
+                    || rec.fee_tx_status == VSP_FEE_PROCESS_CONFIRMED;
+                (clean_host, true, fee_paid)
+            }
             Err(_) if !self.requires_vsp() => ("Solo".to_string(), true, true),
             Err(_) => ("No VSP".to_string(), false, false),
         }
@@ -10012,6 +10019,131 @@ mod tests {
         }
 
         drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_ticket_vsp_reads_vsp_status_while_wallet_is_locked() {
+        use purse_udb::vsp::{
+            VSP_FEE_PROCESS_CONFIRMED, VSP_FEE_PROCESS_ERRORED, VspTicket as UdbVspTicket,
+            set_vsp_ticket,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("koban-locked-vsp-status-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Locked VSP Ticket Status",
+            NetworkKind::Testnet3,
+            seed.bytes.as_bytes(),
+            b"locked-vsp-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+
+        let confirmed_hash = Hash([0x11; 32]);
+        let errored_hash = Hash([0x22; 32]);
+        let missing_hash = Hash([0x33; 32]);
+
+        session
+            .wallet
+            .store()
+            .update(|wtx| {
+                set_vsp_ticket(
+                    wtx,
+                    &Hash32(confirmed_hash.0),
+                    &UdbVspTicket {
+                        fee_hash: Hash32([0xaa; 32]),
+                        fee_tx_status: VSP_FEE_PROCESS_CONFIRMED,
+                        vsp_host_id: 1,
+                        host: b"https://testnet-vsp.jholdstock.uk/".to_vec(),
+                        pub_key: vec![7u8; 32],
+                    },
+                )?;
+                set_vsp_ticket(
+                    wtx,
+                    &Hash32(errored_hash.0),
+                    &UdbVspTicket {
+                        fee_hash: Hash32([0xbb; 32]),
+                        fee_tx_status: VSP_FEE_PROCESS_ERRORED,
+                        vsp_host_id: 1,
+                        host: b"https://testnet-vsp.jholdstock.uk".to_vec(),
+                        pub_key: vec![7u8; 32],
+                    },
+                )?;
+                Ok::<(), PurseAnyError>(())
+            })
+            .expect("seed vsp ticket records");
+
+        // Ensure the wallet is locked before reading VSP ticket status.
+        session.lock();
+        assert!(session.is_locked());
+
+        assert_eq!(
+            session.classify_ticket_vsp(confirmed_hash),
+            ("testnet-vsp.jholdstock.uk".to_string(), true, true),
+            "confirmed VSP ticket must report host and Paid while wallet is locked"
+        );
+        assert_eq!(
+            session.classify_ticket_vsp(errored_hash),
+            ("testnet-vsp.jholdstock.uk".to_string(), true, false),
+            "errored VSP ticket must report host and Unpaid while wallet is locked"
+        );
+        assert_eq!(
+            session.classify_ticket_vsp(missing_hash),
+            ("No VSP".to_string(), false, false),
+            "unregistered ticket must still report No VSP while wallet is locked"
+        );
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_existing_reloads_persisted_auto_mix_from_disk_even_with_stale_entry() {
+        let dir =
+            std::env::temp_dir().join(format!("koban-stale-automix-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Stale Entry AutoMix",
+            NetworkKind::Testnet3,
+            seed.bytes.as_bytes(),
+            b"stale-meta-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+        // Capture a stale WalletEntry from before enabling Automatic Privacy (mimics
+        // AppState.wallets cached at startup before toggle_auto_mix).
+        let stale_entry = session.entry().clone();
+        assert!(!stale_entry.auto_mix);
+
+        session.unlock("stale-meta-pass-123").unwrap();
+        session.toggle_auto_mix().unwrap();
+        assert!(session.snapshot().mix.enabled);
+        drop(session);
+
+        // Reopening with the stale entry must reload auto_mix=true from wallet.meta.
+        let mut reopened = PurseSession::open_existing(stale_entry, false, None).unwrap();
+        assert!(
+            reopened.snapshot().mix.enabled,
+            "open_existing must reload auto_mix=true from disk instead of trusting stale WalletEntry"
+        );
+        let backend = Arc::new(purse_wallet::ScriptedBackend::new());
+        reopened.wallet.set_network_backend(Some(backend));
+        reopened.unlock("stale-meta-pass-123").unwrap();
+        let preview = reopened.preview_buy_tickets(1).unwrap();
+        assert!(preview.mixing_enabled);
+        assert_eq!(preview.source_account_name, "mixed");
+
+        drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }
 }

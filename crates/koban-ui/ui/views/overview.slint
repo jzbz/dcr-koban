@@ -30,6 +30,7 @@ export component OverviewView inherits ScrollView {
 
     in property <int> privacy-pct: 94;
     in property <image> mini-privacy-gauge-image;
+    in property <bool> auto-mix-enabled: true;
     in property <bool> auto-mix-active: true;
     in property <bool> auto-staking-active: true;
     in property <string> live-tickets-label: "14";
@@ -257,7 +258,7 @@ export component OverviewView inherits ScrollView {
                         alignment: space-between;
                         Text { text: "Privacy Mixing"; color: Theme.text-secondary; font-size: 13px; font-weight: 500; vertical-alignment: center; }
                         KobanPill {
-                            label: auto-mix-active ? "Active" : "Paused";
+                            label: auto-mix-active ? "Active" : (auto-mix-enabled ? "Paused" : "Off");
                             tone: auto-mix-active ? 2 : 0;
                             show-dot: true;
                             pulse-dot: auto-mix-active;
@@ -275,7 +276,9 @@ export component OverviewView inherits ScrollView {
                                 font-weight: 700;
                             }
                             Text {
-                                text: "Auto-mixing change · StakeShuffle";
+                                text: auto-mix-enabled
+                                    ? "Auto-mixing change · StakeShuffle"
+                                    : "Automatic StakeShuffle is off";
                                 color: Theme.text-muted;
                                 font-size: 12px;
                             }
