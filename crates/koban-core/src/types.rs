@@ -660,6 +660,407 @@ pub struct VspOption {
     pub recommended: bool,
 }
 
+/// One bucket of the wallet's PoS vote-time distribution histogram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoteTimeBucket {
+    /// Human-readable duration range label (e.g. `"0–7d"`, `"7–14d"`, `"14–28d"`).
+    pub label: String,
+    /// Number of voted tickets falling into this duration bucket.
+    pub count: u32,
+    /// Share of all timed voted tickets in tenths of a percent (`0..=1000`, e.g. `245` = `24.5%`).
+    pub share_tenths: u16,
+    /// Bar height normalized against the tallest bucket (`0..=1000`, where `1000` = `1.0`).
+    pub height_ratio_thousandths: u16,
+}
+
+/// Inputs required to derive a complete [`StakingStatistics`] summary.
+#[derive(Debug, Clone, Copy)]
+pub struct StakingStatisticsInput<'a> {
+    /// Live matured ticket count across the entire wallet.
+    pub live_tickets: u32,
+    /// Immature and unmined ticket count across the entire wallet.
+    pub immature_tickets: u32,
+    /// Voted ticket count across the entire wallet.
+    pub voted_tickets: u32,
+    /// Missed ticket count (revoked prior to expiry).
+    pub missed_tickets: u32,
+    /// Expired ticket count (revoked at or after ticket expiry).
+    pub expired_tickets: u32,
+    /// Remaining revoked or unknown historical ticket count.
+    pub revoked_other_tickets: u32,
+    /// Reconciled lifetime vote subsidy earned across all voted tickets.
+    pub lifetime_rewards: Atoms,
+    /// Vote rewards earned over the last 30 days.
+    pub rewards_30d: Atoms,
+    /// Vote rewards earned over the last 365 days.
+    pub rewards_1y: Atoms,
+    /// Sum of purchase prices (in atoms) across all wallet tickets with known prices.
+    pub all_prices_sum_atoms: i128,
+    /// Number of wallet tickets contributing to `all_prices_sum_atoms`.
+    pub all_prices_count: u32,
+    /// Sum of purchase prices (in atoms) across voted tickets with known price and reward.
+    pub voted_prices_sum_atoms: i128,
+    /// Sum of vote rewards (in atoms) across voted tickets with known price and reward.
+    pub voted_rewards_sum_atoms: i128,
+    /// Purchase-to-vote durations in seconds for every timed voted ticket.
+    pub vote_durations_secs: &'a [u64],
+    /// Currently staked balance (live + immature) used for forward income projection.
+    pub active_staked: Atoms,
+    /// Live estimated network staking APY percentage (e.g. `6.4` for `6.4%`).
+    pub est_apy_pct: Option<f64>,
+    /// Network theoretical expected purchase-to-vote duration in seconds.
+    pub expected_vote_secs: u64,
+    /// Network ticket expiry window in seconds.
+    pub expiry_secs: u64,
+}
+
+/// Comprehensive wallet-wide PoS staking statistics across the full wallet history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StakingStatistics {
+    /// Total tickets ever recorded across all statuses.
+    pub total_tickets: u32,
+    /// Currently live matured tickets.
+    pub live_tickets: u32,
+    /// Currently immature or unmined tickets.
+    pub immature_tickets: u32,
+    /// Total voted tickets.
+    pub voted_tickets: u32,
+    /// Total missed tickets (revoked before expiry).
+    pub missed_tickets: u32,
+    /// Total expired tickets (revoked at or after expiry).
+    pub expired_tickets: u32,
+    /// Other revoked / unknown-status historical tickets.
+    pub revoked_other_tickets: u32,
+    /// Lifetime staking rewards earned.
+    pub lifetime_rewards: Atoms,
+    /// Staking rewards earned in the last 30 days.
+    pub rewards_30d: Atoms,
+    /// Staking rewards earned in the last 365 days.
+    pub rewards_1y: Atoms,
+    /// Mean vote reward per voted ticket.
+    pub avg_reward_per_vote: Atoms,
+    /// Mean purchase price across all wallet tickets with a known price.
+    pub avg_ticket_price: Atoms,
+    /// Cumulative DCR volume cycled through all ticket purchases.
+    pub total_staked_volume: Atoms,
+    /// Realized average return per voted ticket in basis points (`100` = `1.00%`).
+    pub avg_return_per_ticket_bps: Option<u32>,
+    /// Realized annualized staking yield in tenths of a percent (`68` = `6.8%`).
+    pub realized_apy_tenths: Option<u32>,
+    /// Projected monthly rewards from currently staked balance at live network APY.
+    pub projected_monthly_rewards: Atoms,
+    /// Projected annual rewards from currently staked balance at live network APY.
+    pub projected_annual_rewards: Atoms,
+    /// Vote success rate across resolved tickets in tenths of a percent (`993` = `99.3%`).
+    pub vote_success_rate_tenths: Option<u16>,
+    /// Number of voted tickets with valid purchase-to-vote timestamps.
+    pub timed_votes: u32,
+    /// Mean purchase-to-vote duration in seconds.
+    pub avg_vote_secs: Option<u64>,
+    /// Median purchase-to-vote duration in seconds.
+    pub median_vote_secs: Option<u64>,
+    /// Fastest ticket vote duration in seconds.
+    pub fastest_vote_secs: Option<u64>,
+    /// Slowest ticket vote duration in seconds.
+    pub slowest_vote_secs: Option<u64>,
+    /// Network theoretical expected vote duration in seconds.
+    pub expected_vote_secs: u64,
+    /// Network ticket expiry window in seconds.
+    pub expiry_secs: u64,
+    /// Six-bucket vote-time distribution histogram.
+    pub vote_time_buckets: [VoteTimeBucket; 6],
+}
+
+impl StakingStatistics {
+    /// Returns zeroed statistics for an empty wallet using Mainnet benchmarks.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::compute(StakingStatisticsInput {
+            live_tickets: 0,
+            immature_tickets: 0,
+            voted_tickets: 0,
+            missed_tickets: 0,
+            expired_tickets: 0,
+            revoked_other_tickets: 0,
+            lifetime_rewards: Atoms::ZERO,
+            rewards_30d: Atoms::ZERO,
+            rewards_1y: Atoms::ZERO,
+            all_prices_sum_atoms: 0,
+            all_prices_count: 0,
+            voted_prices_sum_atoms: 0,
+            voted_rewards_sum_atoms: 0,
+            vote_durations_secs: &[],
+            active_staked: Atoms::ZERO,
+            est_apy_pct: None,
+            expected_vote_secs: (8_192 + 256) * 300,
+            expiry_secs: 40_960 * 300,
+        })
+    }
+
+    /// Computes full wallet-wide PoS statistics from raw uncapped ticket telemetry.
+    #[must_use]
+    pub fn compute(input: StakingStatisticsInput<'_>) -> Self {
+        const HOUR: u64 = 3_600;
+        const DAY: u64 = 86_400;
+
+        let revoked_total = input
+            .missed_tickets
+            .saturating_add(input.expired_tickets)
+            .saturating_add(input.revoked_other_tickets);
+        let total_tickets = input
+            .live_tickets
+            .saturating_add(input.immature_tickets)
+            .saturating_add(input.voted_tickets)
+            .saturating_add(revoked_total);
+        let resolved = input.voted_tickets.saturating_add(revoked_total);
+
+        let vote_success_rate_tenths = if resolved > 0 {
+            let tenths = (u64::from(input.voted_tickets)
+                .saturating_mul(1_000)
+                .saturating_add(u64::from(resolved) / 2))
+                / u64::from(resolved);
+            Some(tenths.min(1_000) as u16)
+        } else {
+            None
+        };
+
+        let avg_reward_per_vote = if input.voted_tickets > 0 && input.lifetime_rewards.0 > 0 {
+            Atoms(input.lifetime_rewards.0 / i64::from(input.voted_tickets))
+        } else {
+            Atoms::ZERO
+        };
+
+        let avg_ticket_price = if input.all_prices_count > 0 && input.all_prices_sum_atoms > 0 {
+            let avg = input.all_prices_sum_atoms / i128::from(input.all_prices_count);
+            Atoms(avg.clamp(0, i128::from(i64::MAX)) as i64)
+        } else {
+            Atoms::ZERO
+        };
+
+        let total_staked_volume =
+            Atoms(input.all_prices_sum_atoms.clamp(0, i128::from(i64::MAX)) as i64);
+
+        let avg_return_per_ticket_bps = if input.voted_prices_sum_atoms > 0
+            && input.voted_rewards_sum_atoms > 0
+        {
+            let bps = (input.voted_rewards_sum_atoms as f64 / input.voted_prices_sum_atoms as f64)
+                * 10_000.0;
+            if bps.is_finite() && bps > 0.0 {
+                Some((bps.round() as u32).min(100_000))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut sorted_durations = input.vote_durations_secs.to_vec();
+        sorted_durations.sort_unstable();
+        let timed_votes = u32::try_from(sorted_durations.len()).unwrap_or(u32::MAX);
+        let (avg_vote_secs, median_vote_secs, fastest_vote_secs, slowest_vote_secs) =
+            if sorted_durations.is_empty() {
+                (None, None, None, None)
+            } else {
+                let n = sorted_durations.len();
+                let sum: u128 = sorted_durations.iter().map(|&d| u128::from(d)).sum();
+                let avg = (sum / n as u128) as u64;
+                let median = if n % 2 == 1 {
+                    sorted_durations[n / 2]
+                } else {
+                    let lo = sorted_durations[n / 2 - 1];
+                    let hi = sorted_durations[n / 2];
+                    (lo / 2)
+                        .saturating_add(hi / 2)
+                        .saturating_add((lo & 1) & (hi & 1))
+                };
+                (
+                    Some(avg),
+                    Some(median),
+                    Some(sorted_durations[0]),
+                    Some(sorted_durations[n - 1]),
+                )
+            };
+
+        // Require at least 3 timed votes and a reasonable average hold window before
+        // reporting an annualized realized yield so one lucky early vote does not
+        // produce a misleading triple-digit spike.
+        let min_avg_secs = (input.expected_vote_secs / 10).clamp(HOUR, 3 * DAY);
+        let realized_apy_tenths = if timed_votes >= 3
+            && let Some(avg_secs) = avg_vote_secs
+            && avg_secs >= min_avg_secs
+            && input.voted_prices_sum_atoms > 0
+            && input.voted_rewards_sum_atoms > 0
+        {
+            let per_ticket =
+                (input.voted_rewards_sum_atoms as f64) / (input.voted_prices_sum_atoms as f64);
+            let cycles_per_year = (365.2425 * (DAY as f64)) / (avg_secs as f64);
+            let compound_pct = ((1.0 + per_ticket).powf(cycles_per_year) - 1.0) * 100.0;
+            let apy = if compound_pct.is_finite() && (0.0..=999.9).contains(&compound_pct) {
+                compound_pct
+            } else {
+                let simple = per_ticket * cycles_per_year * 100.0;
+                if simple.is_finite() && simple > 0.0 {
+                    simple.min(999.9)
+                } else {
+                    0.0
+                }
+            };
+            if apy > 0.0 {
+                Some(((apy * 10.0).round() as u32).min(9_999))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (projected_monthly_rewards, projected_annual_rewards) = if input.active_staked.0 > 0
+            && let Some(apy_pct) = input.est_apy_pct
+            && apy_pct.is_finite()
+            && apy_pct > 0.0
+        {
+            let annual = (input.active_staked.0 as f64) * (apy_pct / 100.0);
+            let annual_atoms = annual.round().clamp(0.0, i64::MAX as f64) as i64;
+            let monthly_atoms = (annual / 12.0).round().clamp(0.0, i64::MAX as f64) as i64;
+            (Atoms(monthly_atoms), Atoms(annual_atoms))
+        } else {
+            (Atoms::ZERO, Atoms::ZERO)
+        };
+
+        let bucket_specs: [(&str, u64); 6] = if input.expected_vote_secs >= 5 * DAY {
+            [
+                ("0–7d", 7 * DAY),
+                ("7–14d", 14 * DAY),
+                ("14–28d", 28 * DAY),
+                ("28–56d", 56 * DAY),
+                ("56–90d", 90 * DAY),
+                ("90–142d", u64::MAX),
+            ]
+        } else if input.expected_vote_secs >= HOUR {
+            [
+                ("0–12h", 12 * HOUR),
+                ("12–24h", 24 * HOUR),
+                ("1–2d", 2 * DAY),
+                ("2–4d", 4 * DAY),
+                ("4–6d", 6 * DAY),
+                ("6d+", u64::MAX),
+            ]
+        } else {
+            [
+                ("0–30s", 30),
+                ("30s–1m", 60),
+                ("1–2m", 120),
+                ("2–4m", 240),
+                ("4–6m", 360),
+                ("6m+", u64::MAX),
+            ]
+        };
+
+        let mut bucket_counts = [0u32; 6];
+        for &d in &sorted_durations {
+            for (idx, &(_, upper)) in bucket_specs.iter().enumerate() {
+                if d < upper || idx == 5 {
+                    bucket_counts[idx] = bucket_counts[idx].saturating_add(1);
+                    break;
+                }
+            }
+        }
+        let max_bucket = bucket_counts.iter().copied().max().unwrap_or(0);
+        let vote_time_buckets = std::array::from_fn(|idx| {
+            let count = bucket_counts[idx];
+            let share_tenths = if timed_votes > 0 {
+                let s = (u64::from(count)
+                    .saturating_mul(1_000)
+                    .saturating_add(u64::from(timed_votes) / 2))
+                    / u64::from(timed_votes);
+                s.min(1_000) as u16
+            } else {
+                0
+            };
+            let height_ratio_thousandths = if max_bucket > 0 {
+                let h = (u64::from(count)
+                    .saturating_mul(1_000)
+                    .saturating_add(u64::from(max_bucket) / 2))
+                    / u64::from(max_bucket);
+                h.min(1_000) as u16
+            } else {
+                0
+            };
+            VoteTimeBucket {
+                label: bucket_specs[idx].0.to_string(),
+                count,
+                share_tenths,
+                height_ratio_thousandths,
+            }
+        });
+
+        Self {
+            total_tickets,
+            live_tickets: input.live_tickets,
+            immature_tickets: input.immature_tickets,
+            voted_tickets: input.voted_tickets,
+            missed_tickets: input.missed_tickets,
+            expired_tickets: input.expired_tickets,
+            revoked_other_tickets: input.revoked_other_tickets,
+            lifetime_rewards: input.lifetime_rewards,
+            rewards_30d: input.rewards_30d,
+            rewards_1y: input.rewards_1y,
+            avg_reward_per_vote,
+            avg_ticket_price,
+            total_staked_volume,
+            avg_return_per_ticket_bps,
+            realized_apy_tenths,
+            projected_monthly_rewards,
+            projected_annual_rewards,
+            vote_success_rate_tenths,
+            timed_votes,
+            avg_vote_secs,
+            median_vote_secs,
+            fastest_vote_secs,
+            slowest_vote_secs,
+            expected_vote_secs: input.expected_vote_secs,
+            expiry_secs: input.expiry_secs,
+            vote_time_buckets,
+        }
+    }
+
+    /// Total revoked tickets (`missed + expired + revoked_other`).
+    #[must_use]
+    pub const fn revoked_total(&self) -> u32 {
+        self.missed_tickets
+            .saturating_add(self.expired_tickets)
+            .saturating_add(self.revoked_other_tickets)
+    }
+}
+
+/// Formats a ticket vote duration compactly (`"42s"`, `"18.5m"`, `"14.2h"`, or `"26.4d"`).
+#[must_use]
+pub fn format_vote_duration_compact(secs: u64) -> String {
+    if secs < 120 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{:.1}m", secs as f64 / 60.0)
+    } else if secs < 86_400 {
+        format!("{:.1}h", secs as f64 / 3_600.0)
+    } else {
+        format!("{:.1}d", secs as f64 / 86_400.0)
+    }
+}
+
+/// Formats a ticket vote duration for prominent stat headlines (`"42 secs"`, `"14.2 hrs"`, `"26.4 days"`).
+#[must_use]
+pub fn format_vote_duration_long(secs: u64) -> String {
+    if secs < 120 {
+        format!("{secs} secs")
+    } else if secs < 3_600 {
+        format!("{:.1} mins", secs as f64 / 60.0)
+    } else if secs < 86_400 {
+        format!("{:.1} hrs", secs as f64 / 3_600.0)
+    } else {
+        format!("{:.1} days", secs as f64 / 86_400.0)
+    }
+}
+
 /// Automated staking configuration and live metrics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StakingConfig {
@@ -699,6 +1100,8 @@ pub struct StakingConfig {
     pub available_vsps: Vec<VspOption>,
     /// Real historical staking reward curves for `30D`, `90D`, `1Y`, and `ALL`.
     pub reward_series: StakingRewardSeries,
+    /// Comprehensive wallet-wide PoS staking statistics.
+    pub statistics: StakingStatistics,
 }
 
 /// Status of a Politeia governance proposal.
@@ -2599,5 +3002,123 @@ mod tests {
         assert_eq!(csv_escape("@SUM(A1)"), "'@SUM(A1)");
         assert_eq!(percent_decode_uri_value("%FF"), None);
         assert_eq!(percent_decode_uri_value("%2"), None);
+    }
+
+    #[test]
+    fn staking_statistics_computes_distribution_yield_and_network_buckets() {
+        const DAY: u64 = 86_400;
+        const HOUR: u64 = 3_600;
+
+        let empty = StakingStatistics::empty();
+        assert_eq!(empty.total_tickets, 0);
+        assert_eq!(empty.vote_success_rate_tenths, None);
+        assert_eq!(empty.avg_vote_secs, None);
+        assert_eq!(empty.realized_apy_tenths, None);
+        assert_eq!(empty.vote_time_buckets[0].label, "0–7d");
+        assert_eq!(empty.vote_time_buckets[5].label, "90–142d");
+        assert!(empty.vote_time_buckets.iter().all(|b| b.count == 0));
+
+        // Mainnet wallet with 6 timed voted tickets, 1 expired, 0 missed, 2 live, 1 immature.
+        let durations = [2 * DAY, 10 * DAY, 20 * DAY, 30 * DAY, 60 * DAY, 100 * DAY];
+        let ticket_price = Atoms::from_dcr_cents(200, 0).0;
+        let reward_per_vote = Atoms::from_dcr_cents(1, 0).0;
+        let stats = StakingStatistics::compute(StakingStatisticsInput {
+            live_tickets: 2,
+            immature_tickets: 1,
+            voted_tickets: 6,
+            missed_tickets: 0,
+            expired_tickets: 1,
+            revoked_other_tickets: 0,
+            lifetime_rewards: Atoms(6 * reward_per_vote),
+            rewards_30d: Atoms(2 * reward_per_vote),
+            rewards_1y: Atoms(6 * reward_per_vote),
+            all_prices_sum_atoms: 10 * i128::from(ticket_price),
+            all_prices_count: 10,
+            voted_prices_sum_atoms: 6 * i128::from(ticket_price),
+            voted_rewards_sum_atoms: 6 * i128::from(reward_per_vote),
+            vote_durations_secs: &durations,
+            active_staked: Atoms(3 * ticket_price),
+            est_apy_pct: Some(6.0),
+            expected_vote_secs: (8_192 + 256) * 300,
+            expiry_secs: 40_960 * 300,
+        });
+        assert_eq!(stats.total_tickets, 10);
+        assert_eq!(stats.revoked_total(), 1);
+        assert_eq!(stats.vote_success_rate_tenths, Some(857)); // 6 / 7 = 85.7%
+        assert_eq!(stats.avg_reward_per_vote, Atoms(reward_per_vote));
+        assert_eq!(stats.avg_ticket_price, Atoms(ticket_price));
+        assert_eq!(stats.total_staked_volume, Atoms(10 * ticket_price));
+        assert_eq!(stats.avg_return_per_ticket_bps, Some(50)); // 0.50% per ticket
+        assert_eq!(stats.fastest_vote_secs, Some(2 * DAY));
+        assert_eq!(stats.slowest_vote_secs, Some(100 * DAY));
+        assert_eq!(stats.median_vote_secs, Some(25 * DAY)); // midpoint(20d, 30d)
+        assert_eq!(stats.avg_vote_secs, Some(37 * DAY)); // 222d / 6 = 37d
+        assert!(stats.realized_apy_tenths.is_some());
+        // 600 DCR staked * 6.0% = 36 DCR/yr, 3 DCR/mo
+        assert_eq!(stats.projected_annual_rewards, Atoms::from_dcr_cents(36, 0));
+        assert_eq!(stats.projected_monthly_rewards, Atoms::from_dcr_cents(3, 0));
+        assert!(stats.vote_time_buckets.iter().all(|b| b.count == 1));
+        assert!(
+            stats
+                .vote_time_buckets
+                .iter()
+                .all(|b| b.height_ratio_thousandths == 1_000)
+        );
+
+        // Fewer than 3 timed votes suppresses noisy realized APY while keeping per-ticket return.
+        let small = StakingStatistics::compute(StakingStatisticsInput {
+            live_tickets: 1,
+            immature_tickets: 0,
+            voted_tickets: 1,
+            missed_tickets: 0,
+            expired_tickets: 0,
+            revoked_other_tickets: 0,
+            lifetime_rewards: Atoms(reward_per_vote),
+            rewards_30d: Atoms(reward_per_vote),
+            rewards_1y: Atoms(reward_per_vote),
+            all_prices_sum_atoms: 2 * i128::from(ticket_price),
+            all_prices_count: 2,
+            voted_prices_sum_atoms: i128::from(ticket_price),
+            voted_rewards_sum_atoms: i128::from(reward_per_vote),
+            vote_durations_secs: &[2 * DAY],
+            active_staked: Atoms(ticket_price),
+            est_apy_pct: Some(6.0),
+            expected_vote_secs: (8_192 + 256) * 300,
+            expiry_secs: 40_960 * 300,
+        });
+        assert_eq!(small.avg_return_per_ticket_bps, Some(50));
+        assert_eq!(small.realized_apy_tenths, None);
+
+        // Testnet3 uses sub-day/multi-day buckets matching its ~1.4d mean.
+        let testnet = StakingStatistics::compute(StakingStatisticsInput {
+            live_tickets: 0,
+            immature_tickets: 0,
+            voted_tickets: 2,
+            missed_tickets: 0,
+            expired_tickets: 0,
+            revoked_other_tickets: 0,
+            lifetime_rewards: Atoms::ZERO,
+            rewards_30d: Atoms::ZERO,
+            rewards_1y: Atoms::ZERO,
+            all_prices_sum_atoms: 0,
+            all_prices_count: 0,
+            voted_prices_sum_atoms: 0,
+            voted_rewards_sum_atoms: 0,
+            vote_durations_secs: &[4 * HOUR, 36 * HOUR],
+            active_staked: Atoms::ZERO,
+            est_apy_pct: None,
+            expected_vote_secs: (1_024 + 16) * 120,
+            expiry_secs: 6_144 * 120,
+        });
+        assert_eq!(testnet.vote_time_buckets[0].label, "0–12h");
+        assert_eq!(testnet.vote_time_buckets[0].count, 1);
+        assert_eq!(testnet.vote_time_buckets[2].label, "1–2d");
+        assert_eq!(testnet.vote_time_buckets[2].count, 1);
+
+        assert_eq!(format_vote_duration_compact(45), "45s");
+        assert_eq!(format_vote_duration_compact(900), "15.0m");
+        assert_eq!(format_vote_duration_compact(18 * HOUR), "18.0h");
+        assert_eq!(format_vote_duration_compact(26 * DAY + 12 * HOUR), "26.5d");
+        assert_eq!(format_vote_duration_long(26 * DAY + 12 * HOUR), "26.5 days");
     }
 }

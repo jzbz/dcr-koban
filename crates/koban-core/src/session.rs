@@ -85,12 +85,13 @@ use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
     GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage,
     MixStatus, NetworkPrivacyConfig, OpReturnInputMode, ProposalStatus, SendPreview, StakingConfig,
-    StakingRewardSeries, SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketRecord,
-    TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord,
-    UtxoConsolidationMode, VoteChoice, VspOption, WalletSnapshot, build_op_return_script,
-    decode_printable_op_return_utf8, encode_hex_lower, extract_op_return_payload,
-    format_timestamps_csv, format_timestamps_json, format_transactions_csv, format_with_commas,
-    parse_decred_uri, resolve_op_return_payload_with_mode, resolve_send_amount,
+    StakingRewardSeries, StakingStatistics, StakingStatisticsInput, SyncBackendMode, ThemeMode,
+    TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode,
+    TreasurySpend, TxKind, TxRecord, UtxoConsolidationMode, VoteChoice, VspOption, WalletSnapshot,
+    build_op_return_script, decode_printable_op_return_utf8, encode_hex_lower,
+    extract_op_return_payload, format_timestamps_csv, format_timestamps_json,
+    format_transactions_csv, format_with_commas, parse_decred_uri,
+    resolve_op_return_payload_with_mode, resolve_send_amount,
 };
 use crate::wallets::{
     BIRTHDAY_HEIGHT_SAFETY_BLOCKS, NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday,
@@ -1257,14 +1258,15 @@ impl PreparedVspVoteChoiceSync {
 
 /// Estimates annualized Decred PoS staking APY from consensus block subsidy,
 /// network ticket pool size, and current ticket price.
-#[must_use]
-pub fn estimate_staking_apy(
+/// Computes the live estimated annual staking yield percentage from consensus
+/// parameters, tip height, ticket pool size, and current ticket price.
+fn estimate_staking_apy_pct(
     params: &Params,
     network: NetworkKind,
     tip_height: i32,
     pool_size: u32,
     ticket_price: Atoms,
-) -> String {
+) -> Option<f64> {
     if pool_size == 0
         || ticket_price.0 <= 0
         || i64::from(tip_height) < params.stake_validation_height
@@ -1273,7 +1275,7 @@ pub fn estimate_staking_apy(
         || params.subsidy_reduction_interval <= 0
         || params.target_time_per_block_secs <= 0
     {
-        return "—".to_string();
+        return None;
     }
 
     let height = i64::from(tip_height);
@@ -1286,7 +1288,7 @@ pub fn estimate_staking_apy(
         }
     }
     if block_subsidy <= 0 {
-        return "—".to_string();
+        return None;
     }
 
     // Decred PoS vote subsidy proportion (DCP0012 = 89%, DCP0010 = 80%, original = 30%).
@@ -1303,7 +1305,7 @@ pub fn estimate_staking_apy(
     let vote_subsidy =
         (block_subsidy.saturating_mul(stake_num) / stake_den) / i64::from(params.tickets_per_block);
     if vote_subsidy <= 0 {
-        return "—".to_string();
+        return None;
     }
 
     let tickets_per_block = f64::from(params.tickets_per_block);
@@ -1311,7 +1313,7 @@ pub fn estimate_staking_apy(
         + f64::from(pool_size) / tickets_per_block
         + f64::from(params.coinbase_maturity);
     if avg_cycle_blocks <= 0.0 {
-        return "—".to_string();
+        return None;
     }
 
     const SECS_PER_YEAR: f64 = 365.2425 * 86_400.0;
@@ -1319,29 +1321,48 @@ pub fn estimate_staking_apy(
     let cycles_per_year = blocks_per_year / avg_cycle_blocks;
     let return_per_cycle = (vote_subsidy as f64) / (ticket_price.0 as f64);
     let compound_apy = ((1.0 + return_per_cycle).powf(cycles_per_year) - 1.0) * 100.0;
-    let apy = if compound_apy.is_finite() && (0.0..=999.9).contains(&compound_apy) {
-        compound_apy
+    if compound_apy.is_finite() && (0.0..=999.9).contains(&compound_apy) {
+        Some(compound_apy)
     } else {
         let simple_apr = return_per_cycle * cycles_per_year * 100.0;
-        if !simple_apr.is_finite() || simple_apr <= 0.0 {
-            return "—".to_string();
-        }
-        if simple_apr > 999.9 {
-            return ">999%".to_string();
-        }
-        simple_apr
-    };
-    format!("~{apy:.1}%")
+        (simple_apr.is_finite() && simple_apr > 0.0).then_some(simple_apr)
+    }
 }
 
-/// Uncapped wallet-wide ticket counts across all statuses.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct WalletTicketCounts {
+/// Formats the live estimated annual staking yield string from consensus
+/// parameters, tip height, ticket pool size, and current ticket price.
+#[must_use]
+pub fn estimate_staking_apy(
+    params: &Params,
+    network: NetworkKind,
+    tip_height: i32,
+    pool_size: u32,
+    ticket_price: Atoms,
+) -> String {
+    match estimate_staking_apy_pct(params, network, tip_height, pool_size, ticket_price) {
+        None => "—".to_string(),
+        Some(apy) if apy > 999.9 => ">999%".to_string(),
+        Some(apy) => format!("~{apy:.1}%"),
+    }
+}
+
+/// Uncapped wallet-wide ticket telemetry aggregated in a single `get_tickets` pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct WalletTicketTelemetry {
     live: u32,
     immature: u32,
+    voted: u32,
+    missed: u32,
+    expired: u32,
+    revoked_other: u32,
     active_fee_paid: u32,
     active_unregistered: u32,
     total: u32,
+    all_prices_sum_atoms: i128,
+    all_prices_count: u32,
+    voted_prices_sum_atoms: i128,
+    voted_rewards_sum_atoms: i128,
+    vote_durations_secs: Vec<u64>,
 }
 
 /// Owned, `Send`-safe Politeia proposal sync request prepared from a
@@ -7657,13 +7678,43 @@ impl PurseSession {
         let agendas = self.read_agendas();
         let tspends = self.read_tspends(tip_height);
         let live_ticket_count = ticket_counts.live;
-        let est_apy = estimate_staking_apy(
+        let est_apy_pct = estimate_staking_apy_pct(
             &self.params,
             self.entry.network,
             tip_height,
             stake_info.pool_size,
             ticket_price,
         );
+        let est_apy = match est_apy_pct {
+            None => "—".to_string(),
+            Some(apy) if apy > 999.9 => ">999%".to_string(),
+            Some(apy) => format!("~{apy:.1}%"),
+        };
+        let block_secs = self.params.target_time_per_block_secs.max(1) as u64;
+        let expected_vote_secs = (u64::from(self.params.ticket_pool_size)
+            + u64::from(self.params.ticket_maturity))
+        .saturating_mul(block_secs);
+        let expiry_secs = u64::from(self.params.ticket_expiry).saturating_mul(block_secs);
+        let statistics = StakingStatistics::compute(StakingStatisticsInput {
+            live_tickets: ticket_counts.live,
+            immature_tickets: ticket_counts.immature,
+            voted_tickets: ticket_counts.voted,
+            missed_tickets: ticket_counts.missed,
+            expired_tickets: ticket_counts.expired,
+            revoked_other_tickets: ticket_counts.revoked_other,
+            lifetime_rewards: total_rewards,
+            rewards_30d: reward_series.ranges[0].earned,
+            rewards_1y: reward_series.ranges[2].earned,
+            all_prices_sum_atoms: ticket_counts.all_prices_sum_atoms,
+            all_prices_count: ticket_counts.all_prices_count,
+            voted_prices_sum_atoms: ticket_counts.voted_prices_sum_atoms,
+            voted_rewards_sum_atoms: ticket_counts.voted_rewards_sum_atoms,
+            vote_durations_secs: &ticket_counts.vote_durations_secs,
+            active_staked: Atoms(staked),
+            est_apy_pct: est_apy_pct.filter(|&v| v <= 999.9),
+            expected_vote_secs,
+            expiry_secs,
+        });
         let proposals = self
             .proposals
             .iter()
@@ -7816,6 +7867,7 @@ impl PurseSession {
                 total_ticket_count: ticket_counts.total,
                 available_vsps,
                 reward_series,
+                statistics,
             },
             network: NetworkPrivacyConfig {
                 sync_mode: self.sync_mode,
@@ -7900,7 +7952,9 @@ impl PurseSession {
             })
     }
 
-    fn read_tickets_and_rewards(&self) -> (Vec<TicketRecord>, Vec<(i64, i64)>, WalletTicketCounts) {
+    fn read_tickets_and_rewards(
+        &self,
+    ) -> (Vec<TicketRecord>, Vec<(i64, i64)>, WalletTicketTelemetry) {
         const MAX_DISPLAY_TICKETS: usize = 100;
         struct RawTicketRow {
             hash: Hash,
@@ -7912,12 +7966,32 @@ impl PurseSession {
         let mut candidates: Vec<RawTicketRow> = Vec::new();
         let mut historical_seen = 0usize;
         let mut vote_rewards = Vec::new();
-        let mut counts = WalletTicketCounts::default();
+        let mut counts = WalletTicketTelemetry::default();
         let _ = self.wallet.get_tickets(
             Some(BlockIdentifier::from_height(-1)),
             Some(BlockIdentifier::from_height(0)),
             |summaries, _hdr| {
                 for s in summaries {
+                    let price: i64 = s
+                        .ticket
+                        .my_outputs
+                        .iter()
+                        .find(|o| o.index == 0)
+                        .map(|o| o.amount.0)
+                        .filter(|&v| v > 0)
+                        .or_else(|| {
+                            MsgTx::from_bytes(&s.ticket.transaction)
+                                .ok()
+                                .and_then(|(m, _)| m.tx_out.first().map(|o| o.value))
+                        })
+                        .unwrap_or(0);
+                    if price > 0 {
+                        counts.all_prices_sum_atoms = counts
+                            .all_prices_sum_atoms
+                            .saturating_add(i128::from(price));
+                        counts.all_prices_count = counts.all_prices_count.saturating_add(1);
+                    }
+
                     if s.status == PurseTicketStatus::Voted
                         && let Some(ref vote_tx) = s.spender
                     {
@@ -7935,29 +8009,50 @@ impl PurseSession {
                         };
                         if subsidy > 0 {
                             vote_rewards.push((vote_tx.timestamp, subsidy));
+                            if price > 0 {
+                                counts.voted_prices_sum_atoms = counts
+                                    .voted_prices_sum_atoms
+                                    .saturating_add(i128::from(price));
+                                counts.voted_rewards_sum_atoms = counts
+                                    .voted_rewards_sum_atoms
+                                    .saturating_add(i128::from(subsidy));
+                            }
+                        }
+                        if s.ticket.timestamp > 0 && vote_tx.timestamp >= s.ticket.timestamp {
+                            counts
+                                .vote_durations_secs
+                                .push((vote_tx.timestamp - s.ticket.timestamp) as u64);
                         }
                     }
 
                     let status = match s.status {
-                        PurseTicketStatus::Live | PurseTicketStatus::Unspent => TicketStatus::Live,
+                        PurseTicketStatus::Live | PurseTicketStatus::Unspent => {
+                            counts.live = counts.live.saturating_add(1);
+                            TicketStatus::Live
+                        }
                         PurseTicketStatus::Immature | PurseTicketStatus::Unmined => {
+                            counts.immature = counts.immature.saturating_add(1);
                             TicketStatus::Immature
                         }
-                        PurseTicketStatus::Voted => TicketStatus::Voted,
-                        PurseTicketStatus::Missed
-                        | PurseTicketStatus::Expired
-                        | PurseTicketStatus::Revoked
-                        | PurseTicketStatus::Unknown => TicketStatus::Revoked,
+                        PurseTicketStatus::Voted => {
+                            counts.voted = counts.voted.saturating_add(1);
+                            TicketStatus::Voted
+                        }
+                        PurseTicketStatus::Missed => {
+                            counts.missed = counts.missed.saturating_add(1);
+                            TicketStatus::Revoked
+                        }
+                        PurseTicketStatus::Expired => {
+                            counts.expired = counts.expired.saturating_add(1);
+                            TicketStatus::Revoked
+                        }
+                        PurseTicketStatus::Revoked | PurseTicketStatus::Unknown => {
+                            counts.revoked_other = counts.revoked_other.saturating_add(1);
+                            TicketStatus::Revoked
+                        }
                     };
                     counts.total = counts.total.saturating_add(1);
                     let is_active = matches!(status, TicketStatus::Live | TicketStatus::Immature);
-                    match status {
-                        TicketStatus::Live => counts.live = counts.live.saturating_add(1),
-                        TicketStatus::Immature => {
-                            counts.immature = counts.immature.saturating_add(1);
-                        }
-                        TicketStatus::Voted | TicketStatus::Revoked => {}
-                    }
 
                     if !is_active {
                         if historical_seen >= MAX_DISPLAY_TICKETS {
@@ -7965,7 +8060,6 @@ impl PurseSession {
                         }
                         historical_seen += 1;
                     }
-                    let price: i64 = s.ticket.my_outputs.first().map(|o| o.amount.0).unwrap_or(0);
                     candidates.push(RawTicketRow {
                         hash: s.ticket.hash,
                         status,

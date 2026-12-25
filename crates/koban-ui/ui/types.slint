@@ -37,6 +37,51 @@ export struct TicketRow {
     age: string,
 }
 
+export struct VoteTimeBucketRow {
+    label: string,
+    count-label: string,
+    share-label: string,
+    height-ratio: float,
+}
+
+export struct StakingStatsData {
+    has-tickets: bool,
+    has-timed-votes: bool,
+    total-tickets-label: string,
+    voted-tickets-label: string,
+    live-tickets-label: string,
+    immature-tickets-label: string,
+    revoked-tickets-label: string,
+    missed-expired-label: string,
+    vote-success-label: string,
+    /// 0 = neutral (no resolved), 1 = mint (>=98%), 2 = gold/amber (95-98%), 3 = danger (<95%)
+    vote-success-tone: int,
+    lifetime-rewards-label: string,
+    avg-reward-label: string,
+    rewards-30d-label: string,
+    rewards-1y-label: string,
+    avg-vote-time-label: string,
+    vote-speed-badge: string,
+    /// 0 = neutral, 1 = faster than expected (mint), 2 = slower than expected (amber)
+    vote-speed-tone: int,
+    median-vote-time-label: string,
+    fastest-slowest-label: string,
+    yield-headline-label: string,
+    yield-source-badge: string,
+    yield-is-realized: bool,
+    avg-return-per-ticket-label: string,
+    avg-ticket-price-label: string,
+    total-volume-label: string,
+    projected-monthly-label: string,
+    projected-annual-label: string,
+    benchmark-caption: string,
+    voted-ratio: float,
+    live-ratio: float,
+    immature-ratio: float,
+    revoked-ratio: float,
+    buckets: [VoteTimeBucketRow],
+}
+
 export struct VspRow {
     url: string,
     host: string,

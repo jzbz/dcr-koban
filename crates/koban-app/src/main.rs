@@ -30,22 +30,22 @@ use koban_core::{
     MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage, MockWalletEngine,
     NetworkKind, OpReturnInputMode, PoliteiaProposal, PreparedVspTicketSync,
     PreparedVspVoteChoiceSync, ProposalStatus, PurseSession, SeedFormat, SendPreview,
-    StakingTaskCancel, SyncBackendMode, ThemeMode, TicketPurchaseOutcome, TicketPurchasePreview,
-    TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind, TxRecord,
-    UtxoConsolidationMode, VoteChoice, VspSyncOutcome, VspVoteChoiceSyncOutcome, WalletEntry,
-    WalletRegistry, WalletSnapshot, build_receive_payment_uri, discover_devices, enumerate_devices,
-    execute_dcrtime_submit, execute_dcrtime_verify, fetch_dcr_usd_cents, format_byte_size,
-    format_op_return_input_status, format_timestamps_csv, format_timestamps_json,
-    format_transactions_csv, format_with_commas, matches_wallet_delete_confirmation,
-    normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
-    parse_formatted_seed_backup, parse_ticket_count, random_token_hex_64, resolve_target_digest,
-    resolve_uri_op_return, short_hex_id, try_read_proof_json_input, unescape_file_uri,
-    verify_digests_chunked, write_private_file,
+    StakingStatistics, StakingTaskCancel, SyncBackendMode, ThemeMode, TicketPurchaseOutcome,
+    TicketPurchasePreview, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind,
+    TxRecord, UtxoConsolidationMode, VoteChoice, VspSyncOutcome, VspVoteChoiceSyncOutcome,
+    WalletEntry, WalletRegistry, WalletSnapshot, build_receive_payment_uri, discover_devices,
+    enumerate_devices, execute_dcrtime_submit, execute_dcrtime_verify, fetch_dcr_usd_cents,
+    format_byte_size, format_op_return_input_status, format_timestamps_csv, format_timestamps_json,
+    format_transactions_csv, format_vote_duration_compact, format_vote_duration_long,
+    format_with_commas, matches_wallet_delete_confirmation, normalize_sha256_hex, open_device,
+    parse_birthday_input, parse_decred_uri, parse_formatted_seed_backup, parse_ticket_count,
+    random_token_hex_64, resolve_target_digest, resolve_uri_op_return, short_hex_id,
+    try_read_proof_json_input, unescape_file_uri, verify_digests_chunked, write_private_file,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
-    ProposalRow, RewardChartSeries, SeedWordItem, TSpendRow, Theme, TicketRow, TimestampRow, TxRow,
-    VspRow, WalletListItem,
+    ProposalRow, RewardChartSeries, SeedWordItem, StakingStatsData, TSpendRow, Theme, TicketRow,
+    TimestampRow, TxRow, VoteTimeBucketRow, VspRow, WalletListItem,
 };
 use qrcode::{Color as QrColor, EcLevel, QrCode};
 use slint::{
@@ -7165,6 +7165,220 @@ fn sync_selected_send_account(ui: &MainWindow, snap: &WalletSnapshot) {
     }
 }
 
+fn build_staking_stats_data(stats: &StakingStatistics, est_apy: &str) -> StakingStatsData {
+    let fmt_dcr = |a: Atoms| -> String {
+        if a.0 > 0 && a.0 < 1_000_000 {
+            a.format_ledger()
+        } else {
+            a.format_short()
+        }
+    };
+
+    let revoked_total = stats.revoked_total();
+    let total_tickets_label = format_with_commas(u64::from(stats.total_tickets));
+    let voted_tickets_label = format_with_commas(u64::from(stats.voted_tickets));
+    let live_tickets_label = format_with_commas(u64::from(stats.live_tickets));
+    let immature_tickets_label = format_with_commas(u64::from(stats.immature_tickets));
+    let revoked_tickets_label = format_with_commas(u64::from(revoked_total));
+
+    let missed = format_with_commas(u64::from(stats.missed_tickets));
+    let expired = format_with_commas(u64::from(stats.expired_tickets));
+    let missed_expired_label = if stats.revoked_other_tickets > 0 {
+        format!(
+            "{missed} missed · {expired} expired · {} other",
+            format_with_commas(u64::from(stats.revoked_other_tickets))
+        )
+    } else {
+        format!("{missed} missed · {expired} expired")
+    };
+
+    let (vote_success_label, vote_success_tone) = match stats.vote_success_rate_tenths {
+        Some(1_000) => ("100% voted".to_string(), 1),
+        Some(tenths) => {
+            let tone = if tenths >= 980 {
+                1
+            } else if tenths >= 950 {
+                2
+            } else {
+                3
+            };
+            (format!("{:.1}% voted", f64::from(tenths) / 10.0), tone)
+        }
+        None => ("Pending".to_string(), 0),
+    };
+
+    let lifetime_rewards_label = format!("+{} DCR", fmt_dcr(stats.lifetime_rewards));
+    let avg_reward_label = if stats.voted_tickets > 0 {
+        format!(
+            "Avg +{} DCR / vote",
+            stats.avg_reward_per_vote.format_ledger()
+        )
+    } else {
+        "No voted tickets yet".to_string()
+    };
+    let rewards_30d_label = format!("+{}", fmt_dcr(stats.rewards_30d));
+    let rewards_1y_label = format!("+{}", fmt_dcr(stats.rewards_1y));
+
+    let avg_vote_time_label = stats
+        .avg_vote_secs
+        .map_or_else(|| "—".to_string(), format_vote_duration_long);
+    let (vote_speed_badge, vote_speed_tone) = match stats.avg_vote_secs {
+        Some(avg) if stats.expected_vote_secs > 0 => {
+            let diff = avg.abs_diff(stats.expected_vote_secs);
+            let tol = (stats.expected_vote_secs / 20).max(1);
+            if diff <= tol {
+                ("On avg".to_string(), 0)
+            } else if avg < stats.expected_vote_secs {
+                (format!("{} faster", format_vote_duration_compact(diff)), 1)
+            } else {
+                (format!("+{} vs avg", format_vote_duration_compact(diff)), 2)
+            }
+        }
+        _ => (String::new(), 0),
+    };
+
+    let median_vote_time_label = stats
+        .median_vote_secs
+        .map_or_else(|| "—".to_string(), format_vote_duration_compact);
+    let fastest_slowest_label = match (stats.fastest_vote_secs, stats.slowest_vote_secs) {
+        (Some(f), Some(s)) => format!(
+            "{} – {}",
+            format_vote_duration_compact(f),
+            format_vote_duration_compact(s)
+        ),
+        _ => "Awaiting votes".to_string(),
+    };
+
+    let (yield_headline_label, yield_source_badge, yield_is_realized) =
+        if let Some(tenths) = stats.realized_apy_tenths {
+            (
+                format!("{:.1}% APY", f64::from(tenths) / 10.0),
+                "Realized".to_string(),
+                true,
+            )
+        } else if !est_apy.is_empty() && est_apy != "—" {
+            (format!("{est_apy} APY"), "Est. Network".to_string(), false)
+        } else {
+            ("—".to_string(), "Pending".to_string(), false)
+        };
+
+    let avg_return_per_ticket_label = stats.avg_return_per_ticket_bps.map_or_else(
+        || "— / tkt".to_string(),
+        |bps| format!("+{:.2}% / tkt", f64::from(bps) / 100.0),
+    );
+
+    let avg_ticket_price_label = if stats.avg_ticket_price.0 > 0 {
+        format!("{} DCR", stats.avg_ticket_price.format_short())
+    } else {
+        "—".to_string()
+    };
+    let total_volume_label = if stats.total_staked_volume.0 > 0 {
+        format!("{} DCR", stats.total_staked_volume.format_short())
+    } else {
+        "0.00 DCR".to_string()
+    };
+    let projected_monthly_label = if stats.projected_monthly_rewards.0 > 0 {
+        format!("+{} DCR/mo", fmt_dcr(stats.projected_monthly_rewards))
+    } else {
+        "No active stake".to_string()
+    };
+    let projected_annual_label = if stats.projected_annual_rewards.0 > 0 {
+        format!("+{} DCR / yr", fmt_dcr(stats.projected_annual_rewards))
+    } else {
+        "—".to_string()
+    };
+
+    let benchmark_caption = if stats.expected_vote_secs >= 5 * 86_400 {
+        format!(
+            "Expected mean: {} · Expiry: {}d",
+            format_vote_duration_compact(stats.expected_vote_secs),
+            stats.expiry_secs / 86_400
+        )
+    } else if stats.expected_vote_secs >= 3_600 {
+        format!(
+            "Expected mean: {} · Expiry: {}",
+            format_vote_duration_compact(stats.expected_vote_secs),
+            format_vote_duration_compact(stats.expiry_secs)
+        )
+    } else if stats.expected_vote_secs > 0 {
+        format!(
+            "Simnet · Mean {} · Expiry {}",
+            format_vote_duration_compact(stats.expected_vote_secs),
+            format_vote_duration_compact(stats.expiry_secs)
+        )
+    } else {
+        "Decred PoS".to_string()
+    };
+
+    let (voted_ratio, live_ratio, immature_ratio, revoked_ratio) = if stats.total_tickets > 0 {
+        let total = stats.total_tickets as f32;
+        (
+            (stats.voted_tickets as f32 / total).clamp(0.0, 1.0),
+            (stats.live_tickets as f32 / total).clamp(0.0, 1.0),
+            (stats.immature_tickets as f32 / total).clamp(0.0, 1.0),
+            (revoked_total as f32 / total).clamp(0.0, 1.0),
+        )
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    };
+
+    let bucket_rows: Vec<VoteTimeBucketRow> = stats
+        .vote_time_buckets
+        .iter()
+        .map(|b| {
+            let share_label = if stats.timed_votes == 0 || b.count == 0 {
+                "0%".to_string()
+            } else if b.share_tenths < 5 {
+                "<1%".to_string()
+            } else {
+                format!("{:.0}%", f64::from(b.share_tenths) / 10.0)
+            };
+            VoteTimeBucketRow {
+                label: b.label.clone().into(),
+                count_label: format_with_commas(u64::from(b.count)).into(),
+                share_label: share_label.into(),
+                height_ratio: (f32::from(b.height_ratio_thousandths) / 1000.0).clamp(0.0, 1.0),
+            }
+        })
+        .collect();
+
+    StakingStatsData {
+        has_tickets: stats.total_tickets > 0,
+        has_timed_votes: stats.timed_votes > 0,
+        total_tickets_label: total_tickets_label.into(),
+        voted_tickets_label: voted_tickets_label.into(),
+        live_tickets_label: live_tickets_label.into(),
+        immature_tickets_label: immature_tickets_label.into(),
+        revoked_tickets_label: revoked_tickets_label.into(),
+        missed_expired_label: missed_expired_label.into(),
+        vote_success_label: vote_success_label.into(),
+        vote_success_tone,
+        lifetime_rewards_label: lifetime_rewards_label.into(),
+        avg_reward_label: avg_reward_label.into(),
+        rewards_30d_label: rewards_30d_label.into(),
+        rewards_1y_label: rewards_1y_label.into(),
+        avg_vote_time_label: avg_vote_time_label.into(),
+        vote_speed_badge: vote_speed_badge.into(),
+        vote_speed_tone,
+        median_vote_time_label: median_vote_time_label.into(),
+        fastest_slowest_label: fastest_slowest_label.into(),
+        yield_headline_label: yield_headline_label.into(),
+        yield_source_badge: yield_source_badge.into(),
+        yield_is_realized,
+        avg_return_per_ticket_label: avg_return_per_ticket_label.into(),
+        avg_ticket_price_label: avg_ticket_price_label.into(),
+        total_volume_label: total_volume_label.into(),
+        projected_monthly_label: projected_monthly_label.into(),
+        projected_annual_label: projected_annual_label.into(),
+        benchmark_caption: benchmark_caption.into(),
+        voted_ratio,
+        live_ratio,
+        immature_ratio,
+        revoked_ratio,
+        buckets: ModelRc::new(VecModel::from(bucket_rows)),
+    }
+}
+
 fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     let vote_wallet_key = match &state.backend {
         ActiveBackend::Live(sess) => Some(sess.entry().storage_key()),
@@ -7454,6 +7668,14 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         String::new()
     };
     ui.set_ticket_list_note(ticket_list_note.into());
+    if prev.is_none_or(|p| {
+        p.staking.statistics != snap.staking.statistics || p.staking.est_apy != snap.staking.est_apy
+    }) {
+        ui.set_staking_stats(build_staking_stats_data(
+            &snap.staking.statistics,
+            &snap.staking.est_apy,
+        ));
+    }
     sync_staking_status(ui, state);
 
     // Receive address + live QR code & optional ?amount= URI generation
@@ -9352,5 +9574,56 @@ mod tests {
                 && session_code.contains("WalletRegistry::reload_entry"),
             "StakingView, OverviewView, and Confirm Ticket Purchase modal must reflect mixed vs unmixed routing clearly"
         );
+    }
+
+    #[test]
+    fn staking_statistics_tab_and_formatting_are_wired() {
+        let staking = include_str!("../../koban-ui/ui/views/staking.slint");
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        let main_src = include_str!("main.rs");
+        let main_code = main_src.split("#[cfg(test)]").next().unwrap_or(main_src);
+
+        assert!(
+            staking.contains(
+                "options: [\"All\", \"Live\", \"Immature\", \"Voted\", \"Revoked\", \"Statistics\"];"
+            ) && staking.contains("in property <StakingStatsData> staking-stats;")
+                && staking.contains("if root.ticket-filter == 5")
+                && staking.contains("if root.ticket-filter != 5")
+                && staking.contains("Vote Time Distribution")
+                && staking.contains("Ticket Lifecycle")
+                && staking.contains("hide-balances ? \"+•••• DCR\" : root.staking-stats.lifetime-rewards-label")
+                && app.contains("in property <StakingStatsData> staking-stats;")
+                && app.contains("staking-stats: root.staking-stats;")
+                && main_code.contains("ui.set_staking_stats(build_staking_stats_data("),
+            "StakingView, MainWindow, and main.rs must wire the Statistics tab next to Revoked with privacy masking"
+        );
+
+        let empty =
+            super::build_staking_stats_data(&koban_core::StakingStatistics::empty(), "6.4%");
+        assert!(!empty.has_tickets);
+        assert!(!empty.has_timed_votes);
+        assert_eq!(empty.vote_success_label.as_str(), "Pending");
+        assert_eq!(empty.yield_source_badge.as_str(), "Est. Network");
+        assert_eq!(empty.yield_headline_label.as_str(), "6.4% APY");
+
+        let demo = koban_core::MockWalletEngine::new();
+        let snap = demo.snapshot();
+        let ui_stats =
+            super::build_staking_stats_data(&snap.staking.statistics, &snap.staking.est_apy);
+        assert!(ui_stats.has_tickets);
+        assert!(ui_stats.has_timed_votes);
+        assert_eq!(ui_stats.voted_tickets_label.as_str(), "72");
+        assert_eq!(ui_stats.vote_success_tone, 1);
+        assert!(ui_stats.yield_is_realized);
+        assert_eq!(ui_stats.yield_source_badge.as_str(), "Realized");
+        assert!(ui_stats.yield_headline_label.as_str().ends_with("% APY"));
+        assert!(ui_stats.lifetime_rewards_label.as_str().contains("DCR"));
+        assert!(
+            ui_stats
+                .missed_expired_label
+                .as_str()
+                .contains("0 missed · 1 expired")
+        );
+        assert!(ui_stats.voted_ratio > 0.8 && ui_stats.live_ratio > 0.0);
     }
 }

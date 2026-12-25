@@ -23,9 +23,9 @@ use crate::types::{
     AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
     GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage,
     MixStatus, NetworkPrivacyConfig, ProposalStatus, StakingConfig, StakingRewardSeries,
-    SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord,
-    TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, VspOption,
-    WalletSnapshot, format_timestamps_csv, format_timestamps_json,
+    StakingStatistics, StakingStatisticsInput, SyncBackendMode, ThemeMode, TicketPurchasePreview,
+    TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind,
+    TxRecord, VoteChoice, VspOption, WalletSnapshot, format_timestamps_csv, format_timestamps_json,
 };
 
 const RECEIVE_ADDR_POOL: &[&str] = &[
@@ -176,6 +176,107 @@ impl MockWalletEngine {
                         ],
                         now,
                     )
+                },
+                statistics: {
+                    const DAY: u64 = 86_400;
+                    // Realistic Mainnet vote-duration spread across 72 historical demo votes
+                    // (mean ~26.4d, median ~19.5d, range 1.5d–114.0d, 1 natural expiry).
+                    let demo_durations: [u64; 72] = [
+                        DAY + 43_200,
+                        2 * DAY,
+                        3 * DAY,
+                        4 * DAY,
+                        4 * DAY + 43_200,
+                        5 * DAY,
+                        5 * DAY,
+                        6 * DAY,
+                        6 * DAY,
+                        6 * DAY + 43_200,
+                        6 * DAY + 43_200,
+                        7 * DAY + 21_600,
+                        8 * DAY,
+                        8 * DAY,
+                        9 * DAY,
+                        10 * DAY,
+                        10 * DAY,
+                        11 * DAY,
+                        11 * DAY + 43_200,
+                        12 * DAY,
+                        12 * DAY,
+                        13 * DAY,
+                        13 * DAY,
+                        13 * DAY + 43_200,
+                        14 * DAY + 43_200,
+                        15 * DAY,
+                        15 * DAY,
+                        16 * DAY,
+                        16 * DAY,
+                        17 * DAY,
+                        17 * DAY + 43_200,
+                        18 * DAY,
+                        18 * DAY,
+                        19 * DAY,
+                        19 * DAY,
+                        19 * DAY + 43_200,
+                        20 * DAY,
+                        21 * DAY,
+                        22 * DAY,
+                        22 * DAY,
+                        23 * DAY,
+                        24 * DAY,
+                        25 * DAY,
+                        26 * DAY,
+                        27 * DAY,
+                        28 * DAY + 43_200,
+                        30 * DAY,
+                        31 * DAY,
+                        32 * DAY,
+                        34 * DAY,
+                        36 * DAY,
+                        37 * DAY,
+                        39 * DAY,
+                        41 * DAY,
+                        43 * DAY,
+                        45 * DAY,
+                        47 * DAY,
+                        50 * DAY,
+                        52 * DAY,
+                        54 * DAY,
+                        58 * DAY,
+                        62 * DAY,
+                        66 * DAY,
+                        71 * DAY,
+                        76 * DAY,
+                        81 * DAY,
+                        86 * DAY,
+                        92 * DAY,
+                        98 * DAY,
+                        104 * DAY,
+                        109 * DAY,
+                        114 * DAY,
+                    ];
+                    let avg_price = Atoms::from_dcr_cents(221, 50).0;
+                    let total_rewards = Atoms::from_dcr_cents(84, 62);
+                    StakingStatistics::compute(StakingStatisticsInput {
+                        live_tickets: 3,
+                        immature_tickets: 1,
+                        voted_tickets: 72,
+                        missed_tickets: 0,
+                        expired_tickets: 1,
+                        revoked_other_tickets: 0,
+                        lifetime_rewards: total_rewards,
+                        rewards_30d: Atoms::from_dcr_cents(12, 90),
+                        rewards_1y: Atoms::from_dcr_cents(64, 2),
+                        all_prices_sum_atoms: 77 * i128::from(avg_price),
+                        all_prices_count: 77,
+                        voted_prices_sum_atoms: 72 * i128::from(avg_price),
+                        voted_rewards_sum_atoms: i128::from(total_rewards.0),
+                        vote_durations_secs: &demo_durations,
+                        active_staked: Atoms::from_dcr_cents(3140, 0),
+                        est_apy_pct: Some(6.4),
+                        expected_vote_secs: (8_192 + 256) * 300,
+                        expiry_secs: 40_960 * 300,
+                    })
                 },
             },
             network: NetworkPrivacyConfig {
@@ -1089,6 +1190,14 @@ impl MockWalletEngine {
                 .saturating_add(1);
             self.snapshot.staking.total_ticket_count =
                 self.snapshot.staking.total_ticket_count.saturating_add(1);
+            let st = &mut self.snapshot.staking.statistics;
+            st.immature_tickets = st.immature_tickets.saturating_add(1);
+            st.total_tickets = st.total_tickets.saturating_add(1);
+            st.total_staked_volume = Atoms(st.total_staked_volume.0.saturating_add(price.0));
+            let annual = (self.snapshot.balances.staked.0 as f64) * 0.064;
+            st.projected_annual_rewards = Atoms(annual.round().clamp(0.0, i64::MAX as f64) as i64);
+            st.projected_monthly_rewards =
+                Atoms((annual / 12.0).round().clamp(0.0, i64::MAX as f64) as i64);
             self.snapshot.transactions.insert(
                 0,
                 TxRecord {

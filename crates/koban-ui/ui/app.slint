@@ -12,7 +12,8 @@ import { Palette } from "std-widgets.slint";
 import { Theme } from "tokens.slint";
 import {
     TxRow, TicketRow, VspRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem,
-    HardwareDeviceItem, SeedWordItem, ChartHoverPoint, RewardChartSeries, TimestampRow, CommandItem
+    HardwareDeviceItem, SeedWordItem, ChartHoverPoint, RewardChartSeries, TimestampRow, CommandItem,
+    VoteTimeBucketRow, StakingStatsData
 } from "types.slint";
 import {
     KobanLogo, IconOverview, IconTransactions, IconStaking, IconPrivacy,
@@ -31,7 +32,7 @@ import { DcrtimeView } from "views/dcrtime.slint";
 import { ToolsView } from "views/tools.slint";
 import { SettingsView } from "views/settings.slint";
 
-export { Theme, TxRow, TicketRow, VspRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem, HardwareDeviceItem, SeedWordItem, ChartHoverPoint, RewardChartSeries, TimestampRow, CommandItem }
+export { Theme, TxRow, TicketRow, VspRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem, HardwareDeviceItem, SeedWordItem, ChartHoverPoint, RewardChartSeries, TimestampRow, CommandItem, VoteTimeBucketRow, StakingStatsData }
 
 component NavRow inherits Rectangle {
     in property <string> label;
@@ -342,6 +343,7 @@ export component MainWindow inherits Window {
     in property <string> staking-status-text: "";
     in property <bool> staking-can-cancel: false;
     in property <string> ticket-list-note: "";
+    in property <StakingStatsData> staking-stats;
 
     // Transactions / Receive
     in-out property <int> tx-active-filter: 0;
@@ -1559,6 +1561,7 @@ export component MainWindow inherits Window {
                         auto-vsp: root.auto-vsp;
                         vsps: root.vsps;
                         tickets: root.tickets;
+                        staking-stats: root.staking-stats;
                         toggle-auto-staking => { root.toggle-auto-staking(); }
                         apply-liquid-reserve(v) => { root.apply-liquid-reserve(v); }
                         preview-buy-tickets(c) => { root.preview-buy-tickets(c); }

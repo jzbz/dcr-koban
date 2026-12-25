@@ -4,7 +4,7 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
-import { TicketRow, VspRow } from "../types.slint";
+import { TicketRow, VspRow, StakingStatsData } from "../types.slint";
 import { SmoothCircle } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, KpiCard, FilterChip, KobanSegmentedBar } from "../components.slint";
 
@@ -32,6 +32,7 @@ export component StakingView inherits ScrollView {
     in property <bool> auto-vsp: true;
     in property <[VspRow]> vsps;
     in property <[TicketRow]> tickets;
+    in property <StakingStatsData> staking-stats;
 
     callback toggle-auto-staking();
     callback apply-liquid-reserve(string);
@@ -44,7 +45,7 @@ export component StakingView inherits ScrollView {
     callback cancel-staking-action();
     callback retry-ticket-fee(string);
 
-    property <int> ticket-filter: 0; // 0=All, 1=Live, 2=Immature, 3=Voted, 4=Revoked
+    property <int> ticket-filter: 0; // 0=All, 1=Live, 2=Immature, 3=Voted, 4=Revoked, 5=Statistics
     property <bool> show-vsp-picker: false;
     in-out property <string> custom-vsp-input: "";
 
@@ -511,7 +512,7 @@ export component StakingView inherits ScrollView {
             }
         }
 
-        // My Tickets Table
+        // My Tickets Table & Staking Statistics
         KobanCard {
             VerticalLayout {
                 padding: 20px;
@@ -519,10 +520,18 @@ export component StakingView inherits ScrollView {
 
                 HorizontalLayout {
                     alignment: space-between;
+                    spacing: 12px;
+
                     HorizontalLayout {
                         spacing: 10px;
                         Text { text: "My Tickets"; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
-                        if root.ticket-list-note != "" && !hide-balances : Text {
+                        if root.ticket-filter == 5 && root.staking-stats.has-tickets : Text {
+                            text: "All-time wallet totals";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        if root.ticket-filter != 5 && root.ticket-list-note != "" && !hide-balances : Text {
                             text: root.ticket-list-note;
                             color: Theme.text-muted;
                             font-size: 12px;
@@ -531,15 +540,581 @@ export component StakingView inherits ScrollView {
                     }
 
                     KobanSegmentedBar {
-                        options: ["All", "Live", "Immature", "Voted", "Revoked"];
+                        options: ["All", "Live", "Immature", "Voted", "Revoked", "Statistics"];
                         active-index <=> root.ticket-filter;
-                        item-width: 78px;
+                        item-width: 82px;
                         compact: true;
                     }
                 }
 
-                // Header row (exact 6-column grid matching ticket rows)
-                Rectangle {
+                // Statistics Tab (ticket-filter == 5)
+                if root.ticket-filter == 5 : Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                if root.ticket-filter == 5 && !root.staking-stats.has-tickets : Rectangle {
+                    height: 108px;
+                    border-radius: Theme.radius-md;
+                    background: Theme.glass-track;
+                    border-width: 1px;
+                    border-color: Theme.glass-track-border;
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 5px;
+                        padding-left: 20px;
+                        padding-right: 20px;
+                        Text {
+                            text: "No staking statistics yet";
+                            color: Theme.text-primary;
+                            font-size: 14px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "Enable Automatic Staking or buy a ticket above. Once tickets mature and vote, lifetime rewards, vote timing, and realized yield appear here.";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.ticket-filter == 5 && root.staking-stats.has-tickets : VerticalLayout {
+                    spacing: 14px;
+
+                    // Top 4 highlight stat tiles
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        // 1. Lifetime Rewards
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: Theme.radius-md;
+                            background: Theme.glass-track;
+                            border-width: 1px;
+                            border-color: Theme.glass-track-border;
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 6px;
+                                    Text {
+                                        text: "LIFETIME REWARDS";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.staking-stats.rewards-30d-label != "" && root.staking-stats.rewards-30d-label != "+0.00" : KobanPill {
+                                        label: hide-balances ? "+•••• 30d" : (root.staking-stats.rewards-30d-label + " 30d");
+                                        tone: 2;
+                                    }
+                                }
+
+                                Text {
+                                    text: hide-balances ? "+•••• DCR" : root.staking-stats.lifetime-rewards-label;
+                                    color: Theme.accent-mint;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: hide-balances ? "Avg •••• / vote" : root.staking-stats.avg-reward-label;
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        // 2. Tickets Voted & Success Rate
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: Theme.radius-md;
+                            background: Theme.glass-track;
+                            border-width: 1px;
+                            border-color: Theme.glass-track-border;
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 6px;
+                                    Text {
+                                        text: "TICKETS VOTED";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                        vertical-alignment: center;
+                                    }
+                                    KobanPill {
+                                        label: root.staking-stats.vote-success-label;
+                                        tone: root.staking-stats.vote-success-tone == 1 ? 2
+                                            : root.staking-stats.vote-success-tone == 2 ? 1
+                                            : root.staking-stats.vote-success-tone == 3 ? 4
+                                            : 0;
+                                    }
+                                }
+
+                                Text {
+                                    text: hide-balances ? "••" : root.staking-stats.voted-tickets-label;
+                                    color: Theme.accent-gold;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: hide-balances
+                                        ? "•• live · •• immature · •• revoked"
+                                        : (root.staking-stats.live-tickets-label + " live · " + root.staking-stats.immature-tickets-label + " imm · " + root.staking-stats.revoked-tickets-label + " rev");
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        // 3. Average Vote Time
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: Theme.radius-md;
+                            background: Theme.glass-track;
+                            border-width: 1px;
+                            border-color: Theme.glass-track-border;
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 6px;
+                                    Text {
+                                        text: "AVG VOTE TIME";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.staking-stats.vote-speed-badge != "" : KobanPill {
+                                        label: root.staking-stats.vote-speed-badge;
+                                        tone: root.staking-stats.vote-speed-tone == 1 ? 2
+                                            : root.staking-stats.vote-speed-tone == 2 ? 1
+                                            : 0;
+                                    }
+                                }
+
+                                Text {
+                                    text: root.staking-stats.avg-vote-time-label;
+                                    color: Theme.text-primary;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: root.staking-stats.has-timed-votes
+                                        ? ("Median " + root.staking-stats.median-vote-time-label + " · " + root.staking-stats.fastest-slowest-label)
+                                        : "Awaiting first voted ticket";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        // 4. Realized / Projected Yield
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: Theme.radius-md;
+                            background: Theme.glass-track;
+                            border-width: 1px;
+                            border-color: Theme.glass-track-border;
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 6px;
+                                    Text {
+                                        text: "STAKING YIELD";
+                                        color: Theme.text-muted;
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                        vertical-alignment: center;
+                                    }
+                                    KobanPill {
+                                        label: root.staking-stats.yield-source-badge;
+                                        tone: root.staking-stats.yield-is-realized ? 2 : 0;
+                                    }
+                                }
+
+                                Text {
+                                    text: root.staking-stats.yield-headline-label;
+                                    color: Theme.accent-mint;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+
+                                Text {
+                                    text: hide-balances
+                                        ? (root.staking-stats.avg-return-per-ticket-label + " · ••••/mo")
+                                        : (root.staking-stats.avg-return-per-ticket-label + " · " + root.staking-stats.projected-monthly-label);
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    // Bottom 2-column analytical panels: Vote Time Distribution + Lifecycle & Summary
+                    HorizontalLayout {
+                        spacing: 14px;
+
+                        // Left: Interactive 6-Bucket Vote Time Distribution Histogram
+                        Rectangle {
+                            horizontal-stretch: 56;
+                            border-radius: Theme.radius-md;
+                            background: Theme.bg-elevated;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Vote Time Distribution";
+                                        color: Theme.text-primary;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.staking-stats.benchmark-caption;
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+
+                                    for b in root.staking-stats.buckets : Rectangle {
+                                        height: 156px;
+                                        horizontal-stretch: 1;
+                                        background: transparent;
+
+                                        bar-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                        }
+
+                                        // Value / hover readout above bar
+                                        Text {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width;
+                                            height: 20px;
+                                            text: bar-ta.has-hover
+                                                ? (hide-balances ? b.share-label : (b.count-label + " · " + b.share-label))
+                                                : b.share-label;
+                                            color: bar-ta.has-hover ? Theme.accent-gold : Theme.text-secondary;
+                                            font-size: 10px;
+                                            font-weight: bar-ta.has-hover ? 700 : 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        // Vertical frosted-glass bar track
+                                        Rectangle {
+                                            x: 2px;
+                                            y: 24px;
+                                            width: max(12px, parent.width - 4px);
+                                            height: 108px;
+                                            border-radius: Theme.radius-sm;
+                                            background: bar-ta.has-hover ? Theme.bg-hover : Theme.glass-track;
+                                            border-width: 1px;
+                                            border-color: bar-ta.has-hover ? Theme.border-gold : Theme.glass-track-border;
+                                            clip: true;
+                                            animate background, border-color { duration: 140ms; easing: ease-out; }
+
+                                            // Subtle 50% horizontal reference hairline
+                                            Rectangle {
+                                                x: 0px;
+                                                y: parent.height * 0.5;
+                                                width: parent.width;
+                                                height: 1px;
+                                                background: Theme.border-subtle;
+                                                opacity: 0.45;
+                                            }
+
+                                            // Bottom-anchored luminous gold bar fill
+                                            Rectangle {
+                                                x: 2px;
+                                                width: max(4px, parent.width - 4px);
+                                                height: b.height-ratio > 0.0
+                                                    ? max(6px, (parent.height - 6px) * clamp(b.height-ratio, 0.0, 1.0))
+                                                    : 2px;
+                                                y: parent.height - self.height - 2px;
+                                                border-radius: 5px;
+                                                background: b.height-ratio > 0.0
+                                                    ? @linear-gradient(180deg, Theme.bar-gold-hi 0%, Theme.bar-gold 100%)
+                                                    : Theme.border-subtle;
+                                                opacity: b.height-ratio > 0.0 ? (bar-ta.has-hover ? 1.0 : 0.88) : 0.4;
+                                                animate height, opacity { duration: 200ms; easing: ease-out; }
+
+                                                if b.height-ratio > 0.0 : Rectangle {
+                                                    x: 3px;
+                                                    y: 1px;
+                                                    width: max(0px, parent.width - 6px);
+                                                    height: 1px;
+                                                    background: Theme.accent-btn-sheen;
+                                                }
+                                            }
+                                        }
+
+                                        // Bucket axis label
+                                        Text {
+                                            x: 0px;
+                                            y: 136px;
+                                            width: parent.width;
+                                            height: 20px;
+                                            text: b.label;
+                                            color: bar-ta.has-hover ? Theme.text-primary : Theme.text-muted;
+                                            font-family: Theme.font-mono;
+                                            font-size: 10px;
+                                            font-weight: bar-ta.has-hover ? 600 : 400;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                if !root.staking-stats.has-timed-votes : Text {
+                                    text: "Vote duration bars will populate automatically once your tickets begin voting.";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Right: Ticket Lifecycle Stacked Bar & Key Lifetime Metrics
+                        Rectangle {
+                            horizontal-stretch: 44;
+                            border-radius: Theme.radius-md;
+                            background: Theme.bg-elevated;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Ticket Lifecycle";
+                                        color: Theme.text-primary;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                    KobanPill {
+                                        label: hide-balances ? "•• total" : (root.staking-stats.total-tickets-label + " total");
+                                        tone: 0;
+                                    }
+                                }
+
+                                // Stacked 4-segment lifecycle composition bar
+                                Rectangle {
+                                    height: 10px;
+                                    border-radius: Theme.radius-pill;
+                                    background: Theme.glass-track;
+                                    border-width: 1px;
+                                    border-color: Theme.glass-track-border;
+                                    clip: true;
+
+                                    property <float> p-voted: clamp(root.staking-stats.voted-ratio, 0.0, 1.0);
+                                    property <float> p-live: clamp(root.staking-stats.live-ratio, 0.0, 1.0);
+                                    property <float> p-imm: clamp(root.staking-stats.immature-ratio, 0.0, 1.0);
+                                    property <float> p-rev: clamp(root.staking-stats.revoked-ratio, 0.0, 1.0);
+
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: parent.width * parent.p-voted;
+                                        height: parent.height;
+                                        background: Theme.bar-mint;
+                                    }
+                                    Rectangle {
+                                        x: parent.width * parent.p-voted;
+                                        y: 0px;
+                                        width: parent.width * parent.p-live;
+                                        height: parent.height;
+                                        background: Theme.bar-gold;
+                                    }
+                                    Rectangle {
+                                        x: parent.width * (parent.p-voted + parent.p-live);
+                                        y: 0px;
+                                        width: parent.width * parent.p-imm;
+                                        height: parent.height;
+                                        background: Theme.bar-cobalt;
+                                    }
+                                    Rectangle {
+                                        x: parent.width * (parent.p-voted + parent.p-live + parent.p-imm);
+                                        y: 0px;
+                                        width: parent.width * parent.p-rev;
+                                        height: parent.height;
+                                        background: Theme.bar-danger;
+                                    }
+                                }
+
+                                // Compact 4-item legend
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        SmoothCircle { width: 7px; height: 7px; y: (parent.height - self.height) / 2; fill-color: Theme.accent-mint; }
+                                        Text {
+                                            text: "Voted " + (hide-balances ? "••" : root.staking-stats.voted-tickets-label);
+                                            color: Theme.text-secondary;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        SmoothCircle { width: 7px; height: 7px; y: (parent.height - self.height) / 2; fill-color: Theme.accent-gold; }
+                                        Text {
+                                            text: "Live " + (hide-balances ? "••" : root.staking-stats.live-tickets-label);
+                                            color: Theme.text-secondary;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        SmoothCircle { width: 7px; height: 7px; y: (parent.height - self.height) / 2; fill-color: Theme.accent-cobalt; }
+                                        Text {
+                                            text: "Imm " + (hide-balances ? "••" : root.staking-stats.immature-tickets-label);
+                                            color: Theme.text-secondary;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        SmoothCircle { width: 7px; height: 7px; y: (parent.height - self.height) / 2; fill-color: Theme.accent-danger; }
+                                        Text {
+                                            text: "Rev " + (hide-balances ? "••" : root.staking-stats.revoked-tickets-label);
+                                            color: Theme.text-secondary;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                // Key lifetime breakdown rows
+                                VerticalLayout {
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 8px;
+                                        Text { text: "Average Ticket Price"; color: Theme.text-muted; font-size: 12px; }
+                                        Text {
+                                            text: hide-balances ? "•••• DCR" : root.staking-stats.avg-ticket-price-label;
+                                            color: Theme.text-primary;
+                                            font-family: Theme.font-mono;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 8px;
+                                        Text { text: "Lifetime Volume Staked"; color: Theme.text-muted; font-size: 12px; }
+                                        Text {
+                                            text: hide-balances ? "•••• DCR" : root.staking-stats.total-volume-label;
+                                            color: Theme.text-primary;
+                                            font-family: Theme.font-mono;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 8px;
+                                        Text { text: "Rewards (1Y / 30D)"; color: Theme.text-muted; font-size: 12px; }
+                                        Text {
+                                            text: hide-balances
+                                                ? "+•••• / +•••• DCR"
+                                                : (root.staking-stats.rewards-1y-label + " / " + root.staking-stats.rewards-30d-label + " DCR");
+                                            color: Theme.text-primary;
+                                            font-family: Theme.font-mono;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 8px;
+                                        Text { text: "Missed / Expired"; color: Theme.text-muted; font-size: 12px; }
+                                        Text {
+                                            text: hide-balances ? "•• missed · •• expired" : root.staking-stats.missed-expired-label;
+                                            color: Theme.text-secondary;
+                                            font-family: Theme.font-mono;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 8px;
+                                        Text { text: "Projected Annual Yield"; color: Theme.text-muted; font-size: 12px; }
+                                        Text {
+                                            text: hide-balances ? "+•••• DCR / yr" : root.staking-stats.projected-annual-label;
+                                            color: Theme.accent-mint;
+                                            font-family: Theme.font-mono;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Ticket Table (ticket-filter != 5)
+                if root.ticket-filter != 5 : Rectangle {
                     height: 20px;
                     property <length> w: self.width - 24px;
                     Text { x: 12px; width: parent.w * 0.14; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
@@ -550,9 +1125,9 @@ export component StakingView inherits ScrollView {
                     Text { x: 12px + parent.w * 0.88; width: parent.w * 0.12; height: parent.height; text: "Age"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
                 }
 
-                Rectangle { height: 1px; background: Theme.border-subtle; }
+                if root.ticket-filter != 5 : Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                if hide-balances : Rectangle {
+                if root.ticket-filter != 5 && hide-balances : Rectangle {
                     height: 56px;
                     Text {
                         text: "Ticket list hidden while balances are hidden.";
@@ -563,7 +1138,7 @@ export component StakingView inherits ScrollView {
                     }
                 }
 
-                if !hide-balances && tickets.length == 0 : Rectangle {
+                if root.ticket-filter != 5 && !hide-balances && tickets.length == 0 : Rectangle {
                     height: 84px;
                     border-radius: Theme.radius-md;
                     background: Theme.glass-track;
@@ -589,7 +1164,7 @@ export component StakingView inherits ScrollView {
                     }
                 }
 
-                if !hide-balances && tickets.length > 0 : VerticalLayout {
+                if root.ticket-filter != 5 && !hide-balances && tickets.length > 0 : VerticalLayout {
                     spacing: 0px;
 
                     for t in tickets : Rectangle {
