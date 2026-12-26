@@ -53,7 +53,7 @@ arboard = "3.7.0"
 arti-client = { version = "0.49.0", default-features = false, features = ["tokio", "rustls", "static-sqlite", "compression"] }
 base64 = "0.23.1"
 crossbeam-channel = "0.5.17"
-dcr-rs = { path = "../dcr-rs", default-features = false, features = ["std", "airgap", "digest-011"] }
+dcr-rs = { git = "https://github.com/jzbz/dcr-rs", rev = "d3a73d44f3437753d7393910755c087130de936e", default-features = false, features = ["std", "airgap", "digest-011"] }
 flate2 = "1.1.11"
 foundation-ur = "0.4.0"
 futures = "0.3.34"

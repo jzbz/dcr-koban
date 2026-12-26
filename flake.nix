@@ -54,6 +54,7 @@
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {
+              "dcr-rs-0.6.3" = "sha256-tRH3Rgd2Qlnis00nS8Vu9KgROwpIreVqyqpoNbknT2w=";
               "dcroxide-base58-0.1.0" = "sha256-4uhschDybuv/m/2Tq6FYlIL0/3TbYLGi6Ju2HV8oBIM=";
               "purse-chain-0.1.0" = "sha256-P0GrT6SMVaWG8DzSpxi3/JgzpdaTWRY8mf5tB5ia1i0=";
             };

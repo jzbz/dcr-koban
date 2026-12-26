@@ -1676,6 +1676,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 [[package]]
 name = "dcr-rs"
 version = "0.6.3"
+source = "git+https://github.com/jzbz/dcr-rs?rev=d3a73d44f3437753d7393910755c087130de936e#d3a73d44f3437753d7393910755c087130de936e"
 dependencies = [
  "bip39",
  "bs58",
