@@ -88,6 +88,56 @@ pub fn entropy_to_bip39_words(entropy: &[u8]) -> Result<Vec<String>, String> {
 
 /// Validates a BIP-39 English mnemonic (`12`, `15`, `18`, `21`, or `24` words)
 /// against the canonical 2,048-word list and SHA-256 checksum, returning its
+/// raw entropy bytes (`16`, `20`, `24`, `28`, or `32` bytes).
+///
+/// # Errors
+/// Returns a redacted error string if word count, wordlist membership, or
+/// checksum validation fails.
+pub fn extract_bip39_entropy(mnemonic: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let (_canonical, entropy) = validate_bip39_mnemonic_inner(mnemonic)?;
+    Ok(entropy)
+}
+
+/// Derives the 64-byte (`512-bit`) BIP-39 master seed corresponding to a
+/// **Foundation Passport Prime** (`passport-decred`) wallet directly from the
+/// device's 12- or 24-word Passport master seed backup and optional Decred
+/// BIP-39 passphrase.
+///
+/// Reproduces KeyOS `os/security::GetAppSeed`:
+/// 1. Validates the Passport master mnemonic and extracts raw master entropy.
+/// 2. Computes `app_entropy = HMAC-SHA256(key = b"Decred Passport\0", msg = master_entropy)`.
+/// 3. Encodes `app_entropy` as a 24-word BIP-39 mnemonic and expands with
+///    PBKDF2-HMAC-SHA512 using `decred_passphrase`.
+///
+/// # Errors
+/// Returns a redacted error if `master_mnemonic` is not a valid 12- or 24-word
+/// BIP-39 phrase.
+pub fn derive_passport_recovery_seed(
+    master_mnemonic: &str,
+    decred_passphrase: &str,
+) -> Result<SecretBytes, String> {
+    let master_entropy = extract_bip39_entropy(master_mnemonic)?;
+    if !matches!(master_entropy.len(), 16 | 32) {
+        return Err(
+            "Passport Prime master seed must be a 12-word or 24-word BIP-39 phrase".to_string(),
+        );
+    }
+    let app_entropy = Zeroizing::new(koban_hw::passport::derive_passport_app_entropy(
+        &master_entropy,
+    ));
+    let mut words = entropy_to_bip39_words(&*app_entropy)?;
+    let canonical = Zeroizing::new(words.join(" "));
+    for w in &mut words {
+        zeroize::Zeroize::zeroize(w);
+    }
+    Ok(derive_bip39_seed_from_canonical(
+        canonical.as_str(),
+        decred_passphrase,
+    ))
+}
+
+/// Validates a BIP-39 English mnemonic (`12`, `15`, `18`, `21`, or `24` words)
+/// against the canonical 2,048-word list and SHA-256 checksum, returning its
 /// canonical NFKD-normalized lowercase space-separated phrase.
 ///
 /// Error messages are strictly redacted and never quote user seed words.
@@ -96,6 +146,13 @@ pub fn entropy_to_bip39_words(entropy: &[u8]) -> Result<Vec<String>, String> {
 /// Returns a redacted error string if word count, wordlist membership, or
 /// checksum validation fails.
 pub fn validate_bip39_mnemonic(mnemonic: &str) -> Result<Zeroizing<String>, String> {
+    let (canonical, _entropy) = validate_bip39_mnemonic_inner(mnemonic)?;
+    Ok(canonical)
+}
+
+fn validate_bip39_mnemonic_inner(
+    mnemonic: &str,
+) -> Result<(Zeroizing<String>, Zeroizing<Vec<u8>>), String> {
     let nfkd = DecomposingNormalizerBorrowed::new_nfkd();
     let normalized = Zeroizing::new(nfkd.normalize(mnemonic).into_owned());
     let lowered = Zeroizing::new(normalized.to_lowercase());
@@ -156,7 +213,7 @@ pub fn validate_bip39_mnemonic(mnemonic: &str) -> Result<Zeroizing<String>, Stri
         );
     }
 
-    Ok(canonical)
+    Ok((canonical, entropy))
 }
 
 /// Derives the 64-byte (`512-bit`) BIP-39 master seed from an already-validated
@@ -255,5 +312,26 @@ mod tests {
             "error leaked input word: {err}"
         );
         assert!(err.contains("Word #4"));
+    }
+
+    #[test]
+    fn passport_master_seed_recovery_matches_keyos_get_app_seed() {
+        let master_phrase =
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let master_entropy = extract_bip39_entropy(master_phrase).unwrap();
+        assert_eq!(&*master_entropy, &[0u8; 16]);
+
+        let recovered_seed = derive_passport_recovery_seed(master_phrase, "").unwrap();
+        assert_eq!(recovered_seed.len(), 64);
+
+        // Must match deriving directly from the 32-byte KeyOS AppSeed entropy.
+        let app_entropy = koban_hw::passport::derive_passport_app_entropy(&master_entropy);
+        let app_words = entropy_to_bip39_words(&app_entropy).unwrap();
+        let direct_seed = validate_and_derive_bip39_seed(&app_words.join(" "), "").unwrap();
+        assert_eq!(recovered_seed.as_bytes(), direct_seed.as_bytes());
+
+        // Hidden wallet passphrase changes the derived seed.
+        let hidden_seed = derive_passport_recovery_seed(master_phrase, "vault-42").unwrap();
+        assert_ne!(recovered_seed.as_bytes(), hidden_seed.as_bytes());
     }
 }

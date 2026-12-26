@@ -148,10 +148,14 @@ pub struct WalletEntry {
     pub auto_stake: bool,
     /// Liquid spendable DCR reserve maintained by Auto-Staking (in atoms).
     pub liquid_reserve_atoms: i64,
-    /// Paired hardware wallet vendor (`"trezor"`, `"ledger"`, or `"mock"`), if any.
+    /// Paired hardware wallet vendor (`"trezor"`, `"ledger"`, `"passport"`, `"keystone"`, or `"mock"`), if any.
     pub hardware_vendor: Option<String>,
-    /// Paired hardware wallet model label (e.g. `"Trezor Safe 3"`, `"Ledger Nano X"`).
+    /// Paired hardware wallet model label (e.g. `"Trezor Safe 3"`, `"Keystone 3 Pro"`).
     pub hardware_model: Option<String>,
+    /// BIP-44 hardware account index paired into this watch-only wallet (`0..=4`, default `0`).
+    pub hardware_account: u32,
+    /// Preferred hardware transport (`"usb"`, `"airgap"`, etc.), if any.
+    pub hardware_transport: Option<String>,
     /// User-pinned Voting Service Provider URL (`None` = Auto-VSP).
     pub preferred_vsp_url: Option<String>,
 }
@@ -791,6 +795,8 @@ impl WalletRegistry {
             liquid_reserve_atoms: meta.liquid_reserve_atoms,
             hardware_vendor: meta.hardware_vendor,
             hardware_model: meta.hardware_model,
+            hardware_account: meta.hardware_account,
+            hardware_transport: meta.hardware_transport,
             preferred_vsp_url: meta.preferred_vsp_url,
         }
     }
@@ -826,6 +832,8 @@ impl WalletRegistry {
                     liquid_reserve_atoms: meta.liquid_reserve_atoms,
                     hardware_vendor: meta.hardware_vendor,
                     hardware_model: meta.hardware_model,
+                    hardware_account: meta.hardware_account,
+                    hardware_transport: meta.hardware_transport,
                     preferred_vsp_url: meta.preferred_vsp_url,
                 });
             }
@@ -1064,6 +1072,40 @@ impl WalletRegistry {
         hardware_model: Option<&str>,
         preferred_vsp_url: Option<&str>,
     ) -> Result<(), String> {
+        Self::write_wallet_meta_extended(
+            dir,
+            name,
+            watch_only,
+            auto_mix,
+            auto_stake,
+            liquid_reserve_atoms,
+            hardware_vendor,
+            hardware_model,
+            0,
+            None,
+            preferred_vsp_url,
+        )
+    }
+
+    /// Writes `wallet.meta` including hardware account index, transport mode,
+    /// and optional user-pinned VSP URL.
+    ///
+    /// # Errors
+    /// Returns an I/O error message if writing fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_wallet_meta_extended(
+        dir: &Path,
+        name: &str,
+        watch_only: bool,
+        auto_mix: bool,
+        auto_stake: bool,
+        liquid_reserve_atoms: i64,
+        hardware_vendor: Option<&str>,
+        hardware_model: Option<&str>,
+        hardware_account: u32,
+        hardware_transport: Option<&str>,
+        preferred_vsp_url: Option<&str>,
+    ) -> Result<(), String> {
         let mut content = format!(
             "name={}\nwatch_only={}\nauto_mix={}\nauto_stake={}\nliquid_reserve={}\n",
             name.trim().replace(['\n', '\r'], " "),
@@ -1086,6 +1128,17 @@ impl WalletRegistry {
             content.push_str(&format!(
                 "hardware_model={}\n",
                 m.trim().replace(['\n', '\r'], " ")
+            ));
+        }
+        if hardware_account > 0 {
+            content.push_str(&format!("hardware_account={hardware_account}\n"));
+        }
+        if let Some(t) = hardware_transport
+            && !t.trim().is_empty()
+        {
+            content.push_str(&format!(
+                "hardware_transport={}\n",
+                t.trim().replace(['\n', '\r'], " ")
             ));
         }
         if let Some(vsp) = preferred_vsp_url
@@ -1111,6 +1164,8 @@ struct ParsedWalletMeta {
     liquid_reserve_atoms: i64,
     hardware_vendor: Option<String>,
     hardware_model: Option<String>,
+    hardware_account: u32,
+    hardware_transport: Option<String>,
     preferred_vsp_url: Option<String>,
 }
 
@@ -1124,6 +1179,8 @@ fn read_wallet_meta_if_present(dir: &Path, fallback_slug: &str) -> Option<Parsed
         liquid_reserve_atoms: DEFAULT_LIQUID_RESERVE_ATOMS,
         hardware_vendor: None,
         hardware_model: None,
+        hardware_account: 0,
+        hardware_transport: None,
         preferred_vsp_url: None,
     };
     for line in text.lines() {
@@ -1149,6 +1206,14 @@ fn read_wallet_meta_if_present(dir: &Path, fallback_slug: &str) -> Option<Parsed
             && !v.trim().is_empty()
         {
             meta.hardware_model = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("hardware_account=")
+            && let Ok(parsed) = v.trim().parse::<u32>()
+        {
+            meta.hardware_account = parsed;
+        } else if let Some(v) = line.strip_prefix("hardware_transport=")
+            && !v.trim().is_empty()
+        {
+            meta.hardware_transport = Some(v.trim().to_string());
         } else if let Some(v) = line.strip_prefix("preferred_vsp=")
             && !v.trim().is_empty()
         {
@@ -1167,6 +1232,8 @@ fn read_wallet_meta(dir: &Path, fallback_slug: &str) -> ParsedWalletMeta {
         liquid_reserve_atoms: DEFAULT_LIQUID_RESERVE_ATOMS,
         hardware_vendor: None,
         hardware_model: None,
+        hardware_account: 0,
+        hardware_transport: None,
         preferred_vsp_url: None,
     })
 }
@@ -1374,6 +1441,8 @@ mod tests {
             liquid_reserve_atoms: DEFAULT_LIQUID_RESERVE_ATOMS,
             hardware_vendor: None,
             hardware_model: None,
+            hardware_account: 0,
+            hardware_transport: None,
             preferred_vsp_url: None,
         }
     }

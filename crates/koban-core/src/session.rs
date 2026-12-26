@@ -31,6 +31,17 @@ use dcroxide_txscript::stdaddr::{
 use dcroxide_txscript::stdscript::{extract_addrs, extract_addrs_v0, extract_pub_key_hash_v0};
 use dcroxide_txscript::{Engine as ScriptEngine, SIG_HASH_ALL, ScriptFlags};
 use dcroxide_wire::{CurrencyNet, MsgTx, TxIn, TxOut, var_int_serialize_size};
+use koban_hw::keystone::{
+    DEFAULT_QR_FRAGMENT_BYTES, KeystoneSignMessagePackage, KeystoneSignTxPackage,
+    build_keystone_sign_message_package, build_keystone_sign_tx_package, build_sstx_ticket_outputs,
+    parse_keystone_accounts_input, parse_keystone_signed_message, parse_keystone_signed_tx,
+};
+use koban_hw::passport::{
+    PassportBalancePackage, PassportSignMessagePackage, PassportSignTxPackage,
+    account_fingerprint_from_xpub, build_passport_balance_package,
+    build_passport_sign_message_package, build_passport_sign_tx_package,
+    parse_passport_account_input, parse_passport_signed_message, parse_passport_signed_tx,
+};
 use koban_hw::{
     DerivationPath, HardwareSignTxRequest, HardwareSignedTx, HardwareSigner, HardwareTxInput,
     HardwareTxOutput, PrevTxData, try_build_p2pkh_script_sig,
@@ -1821,6 +1832,364 @@ impl PreparedHardwareSignMessage {
     }
 }
 
+/// `Send`-safe air-gapped Foundation Passport Prime transaction signing job.
+///
+/// Carries the `dcr-rs` airgap v3 CBOR + `UR:DCR-SIGN-REQUEST` package built
+/// from the authored unsigned transaction and verifies Passport's returned
+/// signatures through Decred's consensus `ScriptEngine` before broadcasting.
+pub struct PreparedPassportSendTx {
+    wallet: Arc<Wallet>,
+    tx: MsgTx,
+    req: HardwareSignTxRequest,
+    acct_name: String,
+    amount: Atoms,
+    package: PassportSignTxPackage,
+    verified_tx: Option<MsgTx>,
+}
+
+impl PreparedPassportSendTx {
+    /// Returns the encoded airgap v3 CBOR + UR QR package for Passport Prime.
+    #[must_use]
+    pub fn package(&self) -> &PassportSignTxPackage {
+        &self.package
+    }
+
+    /// Returns the spend amount in atoms.
+    #[must_use]
+    pub const fn amount(&self) -> Atoms {
+        self.amount
+    }
+
+    /// Returns the source account name.
+    #[must_use]
+    pub fn account_name(&self) -> &str {
+        &self.acct_name
+    }
+
+    /// Parses Passport Prime's signed response (`.dcrtx` bytes, hex, or
+    /// `UR:DCR-SIGNED-TX` frames), verifies prefix immutability and every input
+    /// ECDSA signature via Decred's consensus `ScriptEngine`, and runs high-fee
+    /// safety checks without touching the network.
+    ///
+    /// Leaves the job reusable on error so the user can retry with another file
+    /// or QR payload.
+    ///
+    /// # Errors
+    /// Returns an error if parsing, signature verification, or fee checks fail.
+    pub fn verify_signed(&mut self, signed_raw: &[u8]) -> Result<(), String> {
+        let total_input = Amount(
+            self.req
+                .inputs
+                .iter()
+                .map(|i| i.amount)
+                .fold(0i64, i64::saturating_add),
+        );
+        let signed = parse_passport_signed_tx(signed_raw, &self.tx, &self.req)?;
+        verify_hardware_signed_tx(&self.tx, &self.req, &signed)?;
+        let mut candidate = self.tx.clone();
+        for (tx_in, script_sig) in candidate.tx_in.iter_mut().zip(signed.script_sigs) {
+            tx_in.signature_script = script_sig;
+        }
+        self.wallet
+            .check_high_fees(total_input, &candidate)
+            .map_err(|err| {
+                format!(
+                    "Passport Prime send aborted (high fee safety check): {}",
+                    sanitize_wallet_error(&err.to_string())
+                )
+            })?;
+        self.verified_tx = Some(candidate);
+        Ok(())
+    }
+
+    /// Broadcasts the signed transaction previously verified by
+    /// [`Self::verify_signed`]. Safe to invoke on a background worker thread.
+    ///
+    /// # Errors
+    /// Returns an error if no verified signature has been applied yet, the
+    /// wallet is offline, or publication fails.
+    pub fn broadcast_verified(self) -> Result<String, String> {
+        let signed_tx = self
+            .verified_tx
+            .as_ref()
+            .ok_or_else(|| "Transaction has not been signed and verified yet".to_string())?;
+        self.broadcast_tx(signed_tx)
+    }
+
+    /// Imports Passport Prime's signed response (`.dcrtx` bytes, hex, or
+    /// `UR:DCR-SIGNED-TX` frames), verifies prefix immutability and every input
+    /// ECDSA signature via `ScriptEngine`, checks high fees, and broadcasts.
+    ///
+    /// # Errors
+    /// Returns an error if parsing, signature verification, fee checks, or
+    /// network publication fail.
+    pub fn finalize_and_broadcast(&mut self, signed_raw: &[u8]) -> Result<String, String> {
+        self.verify_signed(signed_raw)?;
+        let signed_tx = self
+            .verified_tx
+            .clone()
+            .ok_or_else(|| "Transaction has not been signed and verified yet".to_string())?;
+        self.broadcast_tx(&signed_tx)
+    }
+
+    fn broadcast_tx(&self, signed_tx: &MsgTx) -> Result<String, String> {
+        let has_op_return = self.req.outputs.iter().any(|o| o.op_return_data.is_some());
+        let backend = self.wallet.network_backend().map_err(|err| {
+            format!(
+                "Network offline — cannot broadcast signed tx: {}",
+                sanitize_wallet_error(&err.to_string())
+            )
+        })?;
+        let ctx = Ctx::background();
+        let hash = self
+            .wallet
+            .publish_transaction(&ctx, signed_tx, &*backend)
+            .map_err(|err| {
+                format!(
+                    "Broadcast of Passport Prime transaction failed: {}",
+                    sanitize_wallet_error(&err.to_string())
+                )
+            })?;
+        let short = truncate_middle(&hash.to_string(), 8, 6);
+        if has_op_return {
+            Ok(format!(
+                "Signed on Passport Prime & broadcast {} DCR with OP_RETURN from {} ({short})",
+                self.amount.format_precise(),
+                self.acct_name
+            ))
+        } else {
+            Ok(format!(
+                "Signed on Passport Prime & broadcast {} DCR from {} ({short})",
+                self.amount.format_precise(),
+                self.acct_name
+            ))
+        }
+    }
+}
+
+/// `Send`-safe air-gapped Foundation Passport Prime message signing job.
+pub struct PreparedPassportSignMessage {
+    params: Params,
+    address: String,
+    message: String,
+    package: PassportSignMessagePackage,
+}
+
+impl PreparedPassportSignMessage {
+    /// Returns the encoded CBOR v1 + `UR:DCR-SIGN-MESSAGE` package.
+    #[must_use]
+    pub fn package(&self) -> &PassportSignMessagePackage {
+        &self.package
+    }
+
+    /// Returns the requested Decred signing address.
+    #[must_use]
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Verifies Passport Prime's signed response (`.dcrmsg` file,
+    /// `UR:DCR-SIGNATURE`, or raw Base64) against the requested address and
+    /// message, returning the verified Base64 signature.
+    ///
+    /// # Errors
+    /// Returns an error if parsing fails, the signer address does not match, or
+    /// cryptographic message verification fails.
+    pub fn verify_response(&self, signed_raw: &[u8]) -> Result<String, String> {
+        let resp = parse_passport_signed_message(signed_raw)?;
+        if let Some(ref signed_addr) = resp.address
+            && signed_addr.trim() != self.address
+        {
+            return Err(format!(
+                "Passport signed for {signed_addr}, but Koban requested {}",
+                self.address
+            ));
+        }
+        let addr = decode_address(&self.address, &self.params)
+            .map_err(|_| "Invalid Decred address".to_string())?;
+        let valid = purse_verify_message(&self.message, &addr, &resp.signature, &self.params)
+            .map_err(|err| format!("Verification error: {err}"))?;
+        if !valid {
+            return Err(
+                "Passport Prime returned a signature that failed verification against the requested address"
+                    .to_string(),
+            );
+        }
+        Ok(resp.signature_base64)
+    }
+}
+
+/// `Send`-safe air-gapped **Keystone 3 Pro** transaction (or `SStx` ticket
+/// purchase) signing job.
+///
+/// Carries the `dcr-rs` air-gap v3 + network CBOR wrapped in Keystone's
+/// `UR:DCR-SIGN-REQUEST/...` package and verifies Keystone's returned
+/// `UR:DCR-SIGNED-TX/...` response through Decred's consensus `ScriptEngine`
+/// before broadcasting.
+pub struct PreparedKeystoneSendTx {
+    wallet: Arc<Wallet>,
+    tx: MsgTx,
+    req: HardwareSignTxRequest,
+    acct_name: String,
+    amount: Atoms,
+    package: KeystoneSignTxPackage,
+    verified_tx: Option<MsgTx>,
+}
+
+impl PreparedKeystoneSendTx {
+    /// Returns the encoded Keystone BC-UR + CBOR signing package.
+    #[must_use]
+    pub fn package(&self) -> &KeystoneSignTxPackage {
+        &self.package
+    }
+
+    /// Returns the spend (or ticket price) amount in atoms.
+    #[must_use]
+    pub const fn amount(&self) -> Atoms {
+        self.amount
+    }
+
+    /// Returns the source account name.
+    #[must_use]
+    pub fn account_name(&self) -> &str {
+        &self.acct_name
+    }
+
+    /// Parses and cryptographically verifies Keystone 3 Pro's signed response
+    /// (`UR:DCR-SIGNED-TX/...`, hex, or raw signed tx bytes) locally via
+    /// `ScriptEngine` and high-fee safety checks before broadcasting.
+    ///
+    /// # Errors
+    /// Returns an actionable error if parsing, prefix immutability, ECDSA
+    /// verification, or high-fee checks fail.
+    pub fn verify_signed(&mut self, signed_raw: &[u8]) -> Result<(), String> {
+        let total_input = Amount(
+            self.req
+                .inputs
+                .iter()
+                .map(|i| i.amount)
+                .fold(0i64, i64::saturating_add),
+        );
+        let signed = parse_keystone_signed_tx(signed_raw, &self.tx, &self.req)?;
+        verify_hardware_signed_tx(&self.tx, &self.req, &signed)?;
+        let mut verified = self.tx.clone();
+        for (tx_in, script_sig) in verified.tx_in.iter_mut().zip(signed.script_sigs) {
+            tx_in.signature_script = script_sig;
+        }
+        self.wallet
+            .check_high_fees(total_input, &verified)
+            .map_err(|err| {
+                format!(
+                    "Keystone 3 Pro send aborted (high fee safety check): {}",
+                    sanitize_wallet_error(&err.to_string())
+                )
+            })?;
+        self.verified_tx = Some(verified);
+        Ok(())
+    }
+
+    /// Broadcasts the transaction verified by [`Self::verify_signed`].
+    ///
+    /// # Errors
+    /// Returns an error if [`Self::verify_signed`] was not called or the
+    /// network backend cannot publish the transaction.
+    pub fn broadcast_verified(self) -> Result<String, String> {
+        let tx = self.verified_tx.ok_or_else(|| {
+            "Keystone 3 Pro transaction has not been verified before broadcast".to_string()
+        })?;
+        let has_op_return = self.req.outputs.iter().any(|o| o.op_return_data.is_some());
+        let is_ticket = self.package.is_ticket_purchase;
+        let backend = self.wallet.network_backend().map_err(|err| {
+            format!(
+                "Network offline — cannot broadcast signed tx: {}",
+                sanitize_wallet_error(&err.to_string())
+            )
+        })?;
+        let ctx = Ctx::background();
+        let hash = self
+            .wallet
+            .publish_transaction(&ctx, &tx, &*backend)
+            .map_err(|err| {
+                format!(
+                    "Broadcast of Keystone 3 Pro transaction failed: {}",
+                    sanitize_wallet_error(&err.to_string())
+                )
+            })?;
+        let short = truncate_middle(&hash.to_string(), 8, 6);
+        if is_ticket {
+            Ok(format!(
+                "Signed SStx ticket ({} DCR) on Keystone 3 Pro & broadcast ({short})",
+                self.amount.format_precise(),
+            ))
+        } else if has_op_return {
+            Ok(format!(
+                "Signed on Keystone 3 Pro & broadcast {} DCR with OP_RETURN from {} ({short})",
+                self.amount.format_precise(),
+                self.acct_name
+            ))
+        } else {
+            Ok(format!(
+                "Signed on Keystone 3 Pro & broadcast {} DCR from {} ({short})",
+                self.amount.format_precise(),
+                self.acct_name
+            ))
+        }
+    }
+
+    /// Verifies and broadcasts Keystone 3 Pro's signed response in one call.
+    ///
+    /// # Errors
+    /// Returns an error if parsing, signature verification, fee checks, or
+    /// network publication fail.
+    pub fn finalize_and_broadcast(mut self, signed_raw: &[u8]) -> Result<String, String> {
+        self.verify_signed(signed_raw)?;
+        self.broadcast_verified()
+    }
+}
+
+/// `Send`-safe air-gapped **Keystone 3 Pro** message signing job.
+pub struct PreparedKeystoneSignMessage {
+    params: Params,
+    address: String,
+    message: String,
+    package: KeystoneSignMessagePackage,
+}
+
+impl PreparedKeystoneSignMessage {
+    /// Returns the encoded Keystone `UR:DCR-SIGN-MESSAGE/...` package.
+    #[must_use]
+    pub fn package(&self) -> &KeystoneSignMessagePackage {
+        &self.package
+    }
+
+    /// Returns the requested Decred signing address.
+    #[must_use]
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Verifies Keystone 3 Pro's signed response (`UR:DCR-SIGNATURE/...`,
+    /// Base64, hex, or raw 65-byte signature) against the requested address
+    /// and message, returning the verified Base64 signature.
+    ///
+    /// # Errors
+    /// Returns an error if parsing or cryptographic verification fails.
+    pub fn verify_response(&self, signed_raw: &[u8]) -> Result<String, String> {
+        let resp = parse_keystone_signed_message(signed_raw)?;
+        let addr = decode_address(&self.address, &self.params)
+            .map_err(|_| "Invalid Decred address".to_string())?;
+        let valid = purse_verify_message(&self.message, &addr, &resp.signature, &self.params)
+            .map_err(|err| format!("Verification error: {err}"))?;
+        if !valid {
+            return Err(
+                "Keystone 3 Pro returned a signature that failed verification against the requested address"
+                    .to_string(),
+            );
+        }
+        Ok(resp.signature_base64)
+    }
+}
+
 /// `Send`-safe off-thread full-history CSV export job.
 pub struct PreparedHistoryCsvExport {
     wallet: Arc<Wallet>,
@@ -2105,6 +2474,8 @@ impl PurseSession {
             liquid_reserve_atoms: Atoms::from_dcr_cents(500, 0).0,
             hardware_vendor: None,
             hardware_model: None,
+            hardware_account: 0,
+            hardware_transport: None,
             preferred_vsp_url: None,
         };
         Ok(Self::finish_open(
@@ -2226,6 +2597,109 @@ impl PurseSession {
             liquid_reserve_atoms: Atoms::from_dcr_cents(500, 0).0,
             hardware_vendor: None,
             hardware_model: None,
+            hardware_account: 0,
+            hardware_transport: None,
+            preferred_vsp_url: None,
+        };
+        Ok(Self::finish_open(
+            entry, params, loader, wallet, start_spv, on_update,
+        ))
+    }
+
+    /// Restores a wallet from a **Foundation Passport Prime** 12- or 24-word
+    /// master seed backup (applying KeyOS `GetAppSeed` derivation for
+    /// `passport-decred` plus an optional Decred BIP-39 passphrase).
+    ///
+    /// # Errors
+    /// Returns an error if the master seed is invalid, wallet name is taken, or
+    /// initialization fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_from_passport_seed_with_options(
+        registry: &WalletRegistry,
+        name: &str,
+        network: NetworkKind,
+        master_seed_input: &str,
+        decred_passphrase: &str,
+        birthday: Option<WalletBirthday>,
+        priv_pass: &[u8],
+        start_spv: bool,
+        on_update: Option<Sender<()>>,
+    ) -> Result<Self, String> {
+        if priv_pass.len() < 4 {
+            return Err("Private passphrase must be at least 4 characters".to_string());
+        }
+        let parsed_backup = crate::parse_formatted_seed_backup(master_seed_input)
+            .map(|(phrase, _)| Zeroizing::new(phrase));
+        let effective = parsed_backup
+            .as_deref()
+            .map_or(master_seed_input, String::as_str);
+        let seed_bytes =
+            crate::bip39::derive_passport_recovery_seed(effective, decred_passphrase)?;
+        let (slug, dir_path) = registry.prepare_wallet_dir(name, network)?;
+        let params = network.chain_params();
+        let loader = Arc::new(Loader::new(
+            params.clone(),
+            dir_path.clone(),
+            default_wallet_config(),
+        ));
+        let mut rollback = NewWalletRollback::new(Arc::clone(&loader), dir_path.clone());
+
+        let wallet = loader
+            .create_new_wallet(
+                INSECURE_PUB_PASSPHRASE.as_bytes(),
+                priv_pass,
+                Some(seed_bytes.as_bytes()),
+            )
+            .map_err(|err| format!("Failed to restore Passport Prime wallet: {err}"))?;
+
+        wallet
+            .upgrade_to_slip0044_coin_type()
+            .map_err(|err| format!("Failed to upgrade restored wallet to SLIP-0044: {err}"))?;
+
+        if let Some(bday) = birthday {
+            let birth = match bday {
+                WalletBirthday::Height(height) => BirthState {
+                    set_from_height: true,
+                    set_from_time: false,
+                    hash: Hash32::default(),
+                    height,
+                    time: 0,
+                },
+                WalletBirthday::Time(time) => BirthState {
+                    set_from_height: false,
+                    set_from_time: true,
+                    hash: Hash32::default(),
+                    height: 0,
+                    time,
+                },
+            };
+            wallet
+                .set_birth_state(&birth)
+                .map_err(|err| format!("Failed to record restored wallet birthday: {err}"))?;
+        }
+
+        WalletRegistry::write_wallet_meta(
+            &dir_path,
+            name,
+            false,
+            false,
+            false,
+            Atoms::from_dcr_cents(500, 0).0,
+        )?;
+        rollback.commit();
+        let entry = WalletEntry {
+            slug,
+            name: name.trim().to_string(),
+            network,
+            dir_path,
+            watch_only: false,
+            auto_mix: false,
+            auto_stake: false,
+            liquid_reserve_atoms: Atoms::from_dcr_cents(500, 0).0,
+            hardware_vendor: None,
+            hardware_model: None,
+            hardware_account: 0,
+            hardware_transport: None,
             preferred_vsp_url: None,
         };
         Ok(Self::finish_open(
@@ -2275,6 +2749,8 @@ impl PurseSession {
             liquid_reserve_atoms: 0,
             hardware_vendor: None,
             hardware_model: None,
+            hardware_account: 0,
+            hardware_transport: None,
             preferred_vsp_url: None,
         };
         Ok(Self::finish_open(
@@ -2282,9 +2758,9 @@ impl PurseSession {
         ))
     }
 
-    /// Pairs a Trezor or Ledger hardware wallet by exporting its BIP-44 account 0
-    /// extended public key (`dpub`/`tpub`/`spub`) and creating a watch-only
-    /// `dcr-purse` database backed by hardware signing.
+    /// Pairs a Trezor, Ledger, or USB Keystone 3 Pro hardware wallet by
+    /// exporting its BIP-44 account `0` extended public key (`dpub`/`tpub`/`spub`)
+    /// and creating a watch-only `dcr-purse` database backed by hardware signing.
     ///
     /// # Errors
     /// Returns an error if the device rejects xpub export, the wallet name is
@@ -2297,8 +2773,35 @@ impl PurseSession {
         start_spv: bool,
         on_update: Option<Sender<()>>,
     ) -> Result<Self, String> {
+        Self::create_hardware_wallet_for_account(
+            registry,
+            name,
+            network,
+            device,
+            0,
+            start_spv,
+            on_update,
+        )
+    }
+
+    /// Pairs a Trezor, Ledger, or USB Keystone 3 Pro hardware wallet at a
+    /// specific BIP-44 account index (`0..=4`), persisting `hardware_account`
+    /// in `wallet.meta` so every signing request targets `m/44'/coin'/account'`.
+    ///
+    /// # Errors
+    /// Returns an error if the device rejects xpub export, the wallet name is
+    /// already taken, or wallet initialization fails.
+    pub fn create_hardware_wallet_for_account(
+        registry: &WalletRegistry,
+        name: &str,
+        network: NetworkKind,
+        device: &dyn HardwareSigner,
+        account_index: u32,
+        start_spv: bool,
+        on_update: Option<Sender<()>>,
+    ) -> Result<Self, String> {
         let info = device.device_info();
-        let xpub = device.export_xpub(network.to_hw_network(), 0, true)?;
+        let xpub = device.export_xpub(network.to_hw_network(), account_index, true)?;
         let (slug, dir_path) = registry.prepare_wallet_dir(name, network)?;
         let params = network.chain_params();
         let loader = Arc::new(Loader::new(
@@ -2311,7 +2814,8 @@ impl PurseSession {
             .create_watching_only_wallet(&xpub, INSECURE_PUB_PASSPHRASE.as_bytes())
             .map_err(|err| format!("Failed to initialize hardware watch-only wallet: {err}"))?;
 
-        WalletRegistry::write_wallet_meta_full(
+        let transport_tag = Some("usb");
+        WalletRegistry::write_wallet_meta_extended(
             &dir_path,
             name,
             true,
@@ -2320,6 +2824,9 @@ impl PurseSession {
             0,
             Some(info.vendor.as_str()),
             Some(&info.model),
+            account_index,
+            transport_tag,
+            None,
         )?;
         rollback.commit();
         let entry = WalletEntry {
@@ -2333,6 +2840,155 @@ impl PurseSession {
             liquid_reserve_atoms: 0,
             hardware_vendor: Some(info.vendor.as_str().to_string()),
             hardware_model: Some(info.model),
+            hardware_account: account_index,
+            hardware_transport: transport_tag.map(str::to_string),
+            preferred_vsp_url: None,
+        };
+        Ok(Self::finish_open(
+            entry, params, loader, wallet, start_spv, on_update,
+        ))
+    }
+
+    /// Pairs an air-gapped **Keystone 3 Pro** wallet from a `UR:DCR-ACCOUNTS/...`
+    /// multi-account QR export or raw `dpub`/`tpub` extended public key.
+    ///
+    /// # Errors
+    /// Returns an error if the payload is invalid, does not contain an account
+    /// matching `network` / `account_index`, or watch-only initialization fails.
+    pub fn create_keystone_airgap_wallet(
+        registry: &WalletRegistry,
+        name: &str,
+        network: NetworkKind,
+        account_input: &str,
+        account_index: Option<u32>,
+        start_spv: bool,
+        on_update: Option<Sender<()>>,
+    ) -> Result<Self, String> {
+        let imported = parse_keystone_accounts_input(account_input)?;
+        let hw_net = network.to_hw_network();
+        let selected = imported.select_account(hw_net, account_index).ok_or_else(|| {
+            match account_index {
+                Some(idx) => format!(
+                    "Keystone export does not contain {} Account #{idx} — check Network or Account selection",
+                    network.display_name()
+                ),
+                None => format!(
+                    "Keystone export does not contain any {} accounts — switch Network and try again",
+                    network.display_name()
+                ),
+            }
+        })?;
+        let (slug, dir_path) = registry.prepare_wallet_dir(name, network)?;
+        let params = network.chain_params();
+        let loader = Arc::new(Loader::new(
+            params.clone(),
+            dir_path.clone(),
+            default_wallet_config(),
+        ));
+        let mut rollback = NewWalletRollback::new(Arc::clone(&loader), dir_path.clone());
+        let wallet = loader
+            .create_watching_only_wallet(&selected.xpub, INSECURE_PUB_PASSPHRASE.as_bytes())
+            .map_err(|err| format!("Failed to initialize Keystone 3 Pro wallet: {err}"))?;
+
+        let model = if selected.account > 0 {
+            format!("{} (Acct #{})", imported.device, selected.account)
+        } else {
+            imported.device.clone()
+        };
+        WalletRegistry::write_wallet_meta_extended(
+            &dir_path,
+            name,
+            true,
+            false,
+            false,
+            0,
+            Some("keystone"),
+            Some(&model),
+            selected.account,
+            Some("airgap"),
+            None,
+        )?;
+        rollback.commit();
+        let entry = WalletEntry {
+            slug,
+            name: name.trim().to_string(),
+            network,
+            dir_path,
+            watch_only: true,
+            auto_mix: false,
+            auto_stake: false,
+            liquid_reserve_atoms: 0,
+            hardware_vendor: Some("keystone".to_string()),
+            hardware_model: Some(model),
+            hardware_account: selected.account,
+            hardware_transport: Some("airgap".to_string()),
+            preferred_vsp_url: None,
+        };
+        Ok(Self::finish_open(
+            entry, params, loader, wallet, start_spv, on_update,
+        ))
+    }
+
+    /// Pairs an air-gapped **Foundation Passport Prime** wallet from a
+    /// `.dcracct` JSON export, `UR:DCR-ACCOUNT/...` QR payload, or raw
+    /// `dpub`/`tpub` extended public key.
+    ///
+    /// # Errors
+    /// Returns an error if the export is invalid, does not match `network`, or
+    /// watch-only initialization fails.
+    pub fn create_passport_wallet(
+        registry: &WalletRegistry,
+        name: &str,
+        network: NetworkKind,
+        account_input: &str,
+        start_spv: bool,
+        on_update: Option<Sender<()>>,
+    ) -> Result<Self, String> {
+        let imported = parse_passport_account_input(account_input)?;
+        if imported.network != network.to_hw_network() {
+            return Err(format!(
+                "Passport export is for {:?}, but {} is selected — switch Network and try again",
+                imported.network,
+                network.display_name()
+            ));
+        }
+        let (slug, dir_path) = registry.prepare_wallet_dir(name, network)?;
+        let params = network.chain_params();
+        let loader = Arc::new(Loader::new(
+            params.clone(),
+            dir_path.clone(),
+            default_wallet_config(),
+        ));
+        let mut rollback = NewWalletRollback::new(Arc::clone(&loader), dir_path.clone());
+        let wallet = loader
+            .create_watching_only_wallet(&imported.xpub, INSECURE_PUB_PASSPHRASE.as_bytes())
+            .map_err(|err| format!("Failed to initialize Passport Prime wallet: {err}"))?;
+
+        let model = format!("Foundation {}", imported.device);
+        WalletRegistry::write_wallet_meta_full(
+            &dir_path,
+            name,
+            true,
+            false,
+            false,
+            0,
+            Some("passport"),
+            Some(&model),
+        )?;
+        rollback.commit();
+        let entry = WalletEntry {
+            slug,
+            name: name.trim().to_string(),
+            network,
+            dir_path,
+            watch_only: true,
+            auto_mix: false,
+            auto_stake: false,
+            liquid_reserve_atoms: 0,
+            hardware_vendor: Some("passport".to_string()),
+            hardware_model: Some(model),
+            hardware_account: imported.index,
+            hardware_transport: Some("airgap".to_string()),
             preferred_vsp_url: None,
         };
         Ok(Self::finish_open(
@@ -2476,10 +3132,36 @@ impl PurseSession {
         &self.entry
     }
 
-    /// Returns whether this wallet is paired with a hardware signer (Trezor / Ledger).
+    /// Returns whether this wallet is paired with a hardware signer (Trezor / Ledger / Passport Prime).
     #[must_use]
     pub fn is_hardware_wallet(&self) -> bool {
         self.entry.hardware_vendor.is_some()
+    }
+
+    /// Returns whether this wallet is paired with an air-gapped Foundation Passport Prime.
+    #[must_use]
+    pub fn is_passport_wallet(&self) -> bool {
+        self.entry.hardware_vendor.as_deref() == Some("passport")
+    }
+
+    /// Returns whether this wallet is paired with a Keystone 3 Pro (QR or USB).
+    #[must_use]
+    pub fn is_keystone_wallet(&self) -> bool {
+        self.entry.hardware_vendor.as_deref() == Some("keystone")
+    }
+
+    /// Returns whether this wallet was paired as an air-gapped Keystone 3 Pro
+    /// (defaults to QR signing unless a USB Keystone is connected).
+    #[must_use]
+    pub fn is_airgap_keystone_wallet(&self) -> bool {
+        self.is_keystone_wallet()
+            && self.entry.hardware_transport.as_deref() == Some("airgap")
+    }
+
+    /// Returns the paired BIP-44 hardware account index (`0..=4`).
+    #[must_use]
+    pub const fn hardware_account(&self) -> u32 {
+        self.entry.hardware_account
     }
 
     /// Returns the paired hardware wallet vendor slug (`"trezor"`, `"ledger"`, `"mock"`).
@@ -3447,7 +4129,7 @@ impl PurseSession {
     }
 
     fn persist_meta(&self) -> Result<(), String> {
-        WalletRegistry::write_wallet_meta_with_vsp(
+        WalletRegistry::write_wallet_meta_extended(
             &self.entry.dir_path,
             &self.entry.name,
             self.entry.watch_only,
@@ -3456,6 +4138,8 @@ impl PurseSession {
             self.liquid_reserve.0,
             self.entry.hardware_vendor.as_deref(),
             self.entry.hardware_model.as_deref(),
+            self.entry.hardware_account,
+            self.entry.hardware_transport.as_deref(),
             self.entry.preferred_vsp_url.as_deref(),
         )
     }
@@ -6075,7 +6759,12 @@ impl PurseSession {
         let hw_net = self.entry.network.to_hw_network();
         match self.find_wallet_address(addr) {
             Some((acct, _, branch, Some(index), _)) => {
-                Ok(DerivationPath::bip44_address(hw_net, acct, branch, index))
+                let real_acct = if self.entry.watch_only && acct == 0 && self.entry.hardware_account > 0 {
+                    self.entry.hardware_account
+                } else {
+                    acct
+                };
+                Ok(DerivationPath::bip44_address(hw_net, real_acct, branch, index))
             }
             Some((_, _, _, None, _)) => Err(format!(
                 "Address {addr} is an imported non-HD address with no BIP-44 hardware derivation path"
@@ -6312,8 +7001,8 @@ impl PurseSession {
         let mut hw_inputs = Vec::with_capacity(authored.tx.tx_in.len());
         for (idx, tx_in) in authored.tx.tx_in.iter().enumerate() {
             let prev_script = authored.prev_scripts.get(idx).cloned().unwrap_or_default();
-            let pkh = extract_pub_key_hash_v0(&prev_script).ok_or_else(|| {
-                format!("Hardware signing only supports P2PKH inputs (input #{idx})")
+            let pkh = extract_p2pkh_or_stake_p2pkh_hash(&prev_script).ok_or_else(|| {
+                format!("Hardware signing only supports P2PKH or mature stake P2PKH inputs (input #{idx})")
             })?;
             let in_addr = new_address_pub_key_hash_ecdsa_secp256k1_v0(pkh, &self.params)
                 .map_err(|e| format!("Invalid input #{idx} address: {e}"))?;
@@ -6469,6 +7158,443 @@ impl PurseSession {
             acct_name,
             amount,
         })
+    }
+
+    /// Prepares a `Send`-safe [`PreparedPassportSendTx`] containing the `dcr-rs`
+    /// airgap v3 CBOR + `UR:DCR-SIGN-REQUEST` package for Passport Prime.
+    ///
+    /// # Errors
+    /// Returns an error if transaction authoring fails, fee tolerance is
+    /// exceeded, or airgap v3 encoding fails.
+    pub fn prepare_passport_send_from_account(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        source_account: Option<u32>,
+        previewed_fee: Option<Atoms>,
+    ) -> Result<PreparedPassportSendTx, String> {
+        let prepared = self.prepare_hardware_send_from_account(
+            recipient_raw,
+            amount_str,
+            op_return_raw,
+            source_account,
+            previewed_fee,
+        )?;
+        let acct_num = prepared
+            .req
+            .inputs
+            .first()
+            .and_then(|inp| inp.derivation.as_slice().get(2))
+            .map_or(0, |&raw| raw & !koban_hw::HARDENED);
+        let acct_xpub = self.account_xpub(acct_num).ok();
+        let package = build_passport_sign_tx_package(&prepared.req, acct_xpub.as_deref())?;
+        Ok(PreparedPassportSendTx {
+            wallet: prepared.wallet,
+            tx: prepared.tx,
+            req: prepared.req,
+            acct_name: prepared.acct_name,
+            amount: prepared.amount,
+            package,
+            verified_tx: None,
+        })
+    }
+
+    /// Prepares an air-gapped Passport Prime message signing request.
+    ///
+    /// # Errors
+    /// Returns an error if the address is unknown to this wallet or message
+    /// encoding fails.
+    pub fn prepare_passport_sign_message(
+        &self,
+        address_str: &str,
+        message: &str,
+    ) -> Result<PreparedPassportSignMessage, String> {
+        let job = self.prepare_sign_message_hardware(address_str, message)?;
+        let package = build_passport_sign_message_package(
+            job.network,
+            &job.path,
+            &job.address,
+            &job.message,
+            job.expected_xpub.as_deref(),
+        )?;
+        Ok(PreparedPassportSignMessage {
+            params: job.params,
+            address: job.address,
+            message: job.message,
+            package,
+        })
+    }
+
+    /// Builds a passive companion balance package (`balance.dcr` +
+    /// `UR:DCR-BALANCE/...`) for Passport Prime's home screen.
+    ///
+    /// # Errors
+    /// Returns an error if balances cannot be queried from the wallet store.
+    pub fn build_passport_balance_export(
+        &self,
+        fiat_rate_usd_cents: Option<u64>,
+    ) -> Result<PassportBalancePackage, String> {
+        let snap = self.snapshot();
+        let total_atoms = snap.balances.total().0;
+        let hw_net = self.entry.network.to_hw_network();
+        let account_fp = self
+            .account_xpub(0)
+            .ok()
+            .and_then(|xpub| account_fingerprint_from_xpub(hw_net, &xpub).ok());
+        let fiat_usd = fiat_rate_usd_cents.map(|cents_per_dcr| {
+            let dcr = (total_atoms.max(0) as f64) / 100_000_000.0;
+            dcr * (cents_per_dcr as f64 / 100.0)
+        });
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let as_of = crate::types::format_utc_timestamp(now_secs);
+        Ok(build_passport_balance_package(
+            hw_net,
+            account_fp,
+            total_atoms,
+            fiat_usd,
+            &as_of,
+        ))
+    }
+
+    /// Returns a clear on-device verification hint for air-gapped Passport Prime
+    /// receive addresses (exact BIP-44 path and index to inspect on Passport).
+    ///
+    /// # Errors
+    /// Returns an error if the active receive address cannot be derived.
+    pub fn passport_receive_verification_hint(&self) -> Result<String, String> {
+        let job = self.prepare_verify_receive_on_device()?;
+        let index = job.path.as_slice().get(4).copied().unwrap_or(0);
+        Ok(format!(
+            "Verify on Passport Prime → Receive → index #{index} ({}) matches {}",
+            job.path, job.expected_addr
+        ))
+    }
+
+    /// Prepares a `Send`-safe [`PreparedKeystoneSendTx`] containing the `dcr-rs`
+    /// air-gap v3 + network CBOR wrapped in Keystone's `UR:DCR-SIGN-REQUEST/...`.
+    ///
+    /// # Errors
+    /// Returns an error if transaction authoring fails, fee tolerance is
+    /// exceeded, or Keystone UR encoding fails.
+    pub fn prepare_keystone_send_from_account(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        source_account: Option<u32>,
+        previewed_fee: Option<Atoms>,
+    ) -> Result<PreparedKeystoneSendTx, String> {
+        let prepared = self.prepare_hardware_send_from_account(
+            recipient_raw,
+            amount_str,
+            op_return_raw,
+            source_account,
+            previewed_fee,
+        )?;
+        let acct_xpub = self.paired_account_xpub(&prepared.req);
+        let package = build_keystone_sign_tx_package(
+            &prepared.req,
+            acct_xpub.as_deref(),
+            DEFAULT_QR_FRAGMENT_BYTES,
+        )?;
+        Ok(PreparedKeystoneSendTx {
+            wallet: prepared.wallet,
+            tx: prepared.tx,
+            req: prepared.req,
+            acct_name: prepared.acct_name,
+            amount: prepared.amount,
+            package,
+            verified_tx: None,
+        })
+    }
+
+    /// Prepares an air-gapped Keystone 3 Pro `UR:DCR-SIGN-MESSAGE/...` job.
+    ///
+    /// # Errors
+    /// Returns an error if the address is unknown to this wallet or message
+    /// encoding fails.
+    pub fn prepare_keystone_sign_message(
+        &self,
+        address_str: &str,
+        message: &str,
+    ) -> Result<PreparedKeystoneSignMessage, String> {
+        let job = self.prepare_sign_message_hardware(address_str, message)?;
+        let package = build_keystone_sign_message_package(
+            job.network,
+            &job.path,
+            &job.message,
+            job.expected_xpub.as_deref(),
+        )?;
+        Ok(PreparedKeystoneSignMessage {
+            params: job.params,
+            address: job.address,
+            message: job.message,
+            package,
+        })
+    }
+
+    /// Returns a clear on-device verification hint for Keystone 3 Pro receive
+    /// addresses showing Network, Account, and Address Index.
+    ///
+    /// # Errors
+    /// Returns an error if the active receive address cannot be derived.
+    pub fn keystone_receive_verification_hint(&self) -> Result<String, String> {
+        let job = self.prepare_verify_receive_on_device()?;
+        let acct = job
+            .path
+            .as_slice()
+            .get(2)
+            .map_or(0, |&raw| raw & !koban_hw::HARDENED);
+        let index = job.path.as_slice().get(4).copied().unwrap_or(0);
+        Ok(format!(
+            "Verify on Keystone 3 Pro → Decred Receive → {} Account #{acct}, Address #{index} ({}) matches {}",
+            self.entry.network.display_name(),
+            job.path,
+            job.expected_addr
+        ))
+    }
+
+    /// Builds an unsigned consensus Decred `SStx` ticket purchase transaction
+    /// and matching [`HardwareSignTxRequest`] for hardware signing (Keystone 3
+    /// Pro over QR or USB).
+    ///
+    /// `voting_address_raw` must be a valid P2PKH or P2SH voting address on the
+    /// active network (e.g. a VSP voting address or solo voting address).
+    /// When `reward_address_raw` is `None` or blank, rewards commit to a fresh
+    /// external receive address owned by this hardware wallet.
+    ///
+    /// # Errors
+    /// Returns an actionable error if the voting/reward address is invalid,
+    /// stake difficulty cannot be queried, or confirmed spendable UTXOs are
+    /// insufficient.
+    pub fn build_hardware_ticket_purchase_request(
+        &self,
+        voting_address_raw: &str,
+        reward_address_raw: Option<&str>,
+    ) -> Result<(MsgTx, HardwareSignTxRequest, Atoms), String> {
+        let voting_trimmed = voting_address_raw.trim();
+        if voting_trimmed.is_empty() {
+            return Err(
+                "Enter a Decred voting address (from your VSP or solo voting wallet)".to_string(),
+            );
+        }
+        let voting_addr = decode_address(voting_trimmed, &self.params).map_err(|_| {
+            format!(
+                "Invalid {} voting address",
+                self.entry.network.display_name()
+            )
+        })?;
+        let (voting_h160, voting_is_p2sh) = extract_address_hash160(&voting_addr)?;
+
+        let sdiff = self
+            .wallet
+            .next_stake_difficulty()
+            .map_err(|err| format!("Cannot read live ticket price (sync wallet first): {err}"))?;
+        let ticket_price = sdiff.0;
+        if ticket_price <= 0 {
+            return Err("Live ticket price is not available yet — finish SPV sync first".to_string());
+        }
+
+        let ctx = Ctx::background();
+        let reward_addr = match reward_address_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => decode_address(raw, &self.params).map_err(|_| {
+                format!(
+                    "Invalid {} reward commitment address",
+                    self.entry.network.display_name()
+                )
+            })?,
+            None => {
+                let derived = self
+                    .wallet
+                    .new_external_address(&ctx, 0, GapPolicy::Wrap)
+                    .map_err(|err| format!("Failed deriving ticket reward address: {err}"))?;
+                decode_address(&derived.to_string(), &self.params)
+                    .map_err(|err| format!("Failed decoding derived reward address: {err}"))?
+            }
+        };
+        let (reward_h160, reward_is_p2sh) = extract_address_hash160(&reward_addr)?;
+
+        let change_xpub = self
+            .wallet
+            .new_change_address(&ctx, 0)
+            .map_err(|err| format!("Failed deriving stake change address: {err}"))?;
+        let change_addr = decode_address(&change_xpub.to_string(), &self.params)
+            .map_err(|err| format!("Failed decoding derived stake change address: {err}"))?;
+        let (change_h160, change_is_p2sh) = extract_address_hash160(&change_addr)?;
+        if change_is_p2sh {
+            return Err("Hardware ticket change address must be P2PKH".to_string());
+        }
+        let change_derivation = self.resolve_address_derivation(&change_addr)?;
+
+        let mut by_acct = unlocked_eligible_inputs_for_accounts_on_wallet(&self.wallet, &[0], 1)?;
+        let mut candidates = by_acct.remove(&0).unwrap_or_default();
+        // Prefer largest UTXOs first to minimize input count and QR size.
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.prev_out.value));
+
+        let relay_fee = self.wallet.relay_fee();
+        let mut selected: Vec<PurseInput> = Vec::new();
+        let mut total_in: i64 = 0;
+        let mut est_fee: i64 = 0;
+        for cand in candidates {
+            if selected.len() >= 64 {
+                break;
+            }
+            if extract_p2pkh_or_stake_p2pkh_hash(&cand.prev_out.pk_script).is_none() {
+                continue;
+            }
+            total_in = total_in.saturating_add(cand.prev_out.value);
+            selected.push(cand);
+            let n = selected.len() as i64;
+            // Conservative SStx serialized size: 16B header + n*(166B signed in) + 37B OP_SSTX + n*(43B commit + 37B change)
+            let est_bytes = 16 + 37 + n * (166 + 43 + 37) + 16;
+            est_fee = fee_for_serialize_size(relay_fee, est_bytes).max(10_000);
+            if total_in >= ticket_price.saturating_add(est_fee) {
+                break;
+            }
+        }
+
+        if selected.is_empty() || total_in < ticket_price.saturating_add(est_fee) {
+            return Err(format!(
+                "Insufficient confirmed funds for ticket purchase: need {} DCR (+ {} DCR fee), found {} DCR",
+                Atoms(ticket_price).format_precise(),
+                Atoms(est_fee).format_precise(),
+                Atoms(total_in).format_precise(),
+            ));
+        }
+
+        let mut unique_prev_hashes: Vec<Hash> = Vec::with_capacity(selected.len());
+        let mut seen: HashSet<Hash> = HashSet::with_capacity(selected.len());
+        for inp in &selected {
+            if seen.insert(inp.outpoint.hash) {
+                unique_prev_hashes.push(inp.outpoint.hash);
+            }
+        }
+        let (prev_txs, _, _) = self.wallet.get_transactions_by_hashes(&unique_prev_hashes);
+        let prev_tx_map: HashMap<Hash, MsgTx> = prev_txs
+            .into_iter()
+            .map(|ptx| (ptx.tx_hash(), ptx))
+            .collect();
+
+        let hw_net = self.entry.network.to_hw_network();
+        let mut hw_inputs = Vec::with_capacity(selected.len());
+        let mut input_amounts = Vec::with_capacity(selected.len());
+        for (idx, inp) in selected.iter().enumerate() {
+            let pkh = extract_p2pkh_or_stake_p2pkh_hash(&inp.prev_out.pk_script).ok_or_else(
+                || format!("Ticket input #{idx} is not a P2PKH or mature stake P2PKH output"),
+            )?;
+            let in_addr = new_address_pub_key_hash_ecdsa_secp256k1_v0(pkh, &self.params)
+                .map_err(|e| format!("Invalid ticket input #{idx} address: {e}"))?;
+            let derivation = self.resolve_address_derivation(&in_addr)?;
+            let prev_tx = prev_tx_map.get(&inp.outpoint.hash).cloned().map(|ptx| PrevTxData {
+                hash: *inp.outpoint.hash.as_bytes(),
+                version: ptx.version,
+                lock_time: ptx.lock_time,
+                expiry: ptx.expiry,
+                tx: ptx,
+            });
+            input_amounts.push(inp.prev_out.value);
+            hw_inputs.push(HardwareTxInput {
+                prev_hash: *inp.outpoint.hash.as_bytes(),
+                prev_index: inp.outpoint.index,
+                tree: inp.outpoint.tree,
+                sequence: u32::MAX,
+                amount: inp.prev_out.value,
+                block_height: 0,
+                block_index: u32::MAX,
+                derivation,
+                prev_script_pk: inp.prev_out.pk_script.clone(),
+                prev_script_version: inp.prev_out.version,
+                prev_tx,
+            });
+        }
+
+        let hw_outputs = build_sstx_ticket_outputs(
+            &voting_h160,
+            voting_is_p2sh,
+            &voting_addr.to_string(),
+            &reward_h160,
+            reward_is_p2sh,
+            &change_h160,
+            &change_addr.to_string(),
+            &change_derivation,
+            ticket_price,
+            &input_amounts,
+            est_fee,
+        )?;
+
+        let req = HardwareSignTxRequest {
+            network: hw_net,
+            tx_version: 1,
+            lock_time: 0,
+            expiry: 0,
+            inputs: hw_inputs,
+            outputs: hw_outputs,
+        };
+        let unsigned_tx = koban_hw::build_unsigned_msg_tx(&req);
+        Ok((unsigned_tx, req, Atoms(ticket_price)))
+    }
+
+    /// Prepares a `Send`-safe [`PreparedHardwareSendTx`] ticket purchase (`SStx`)
+    /// for USB hardware signing (e.g. Keystone 3 Pro USB EAPDU).
+    ///
+    /// # Errors
+    /// Returns an error if ticket transaction construction fails.
+    pub fn prepare_hardware_ticket_purchase(
+        &self,
+        voting_address_raw: &str,
+        reward_address_raw: Option<&str>,
+    ) -> Result<PreparedHardwareSendTx, String> {
+        let (tx, req, price) =
+            self.build_hardware_ticket_purchase_request(voting_address_raw, reward_address_raw)?;
+        Ok(PreparedHardwareSendTx {
+            wallet: Arc::clone(&self.wallet),
+            tx,
+            req,
+            acct_name: "staking".to_string(),
+            amount: price,
+        })
+    }
+
+    /// Prepares a `Send`-safe [`PreparedKeystoneSendTx`] ticket purchase (`SStx`)
+    /// for air-gapped Keystone 3 Pro QR signing.
+    ///
+    /// # Errors
+    /// Returns an error if ticket construction or Keystone UR encoding fails.
+    pub fn prepare_keystone_ticket_purchase(
+        &self,
+        voting_address_raw: &str,
+        reward_address_raw: Option<&str>,
+    ) -> Result<PreparedKeystoneSendTx, String> {
+        let (tx, req, price) =
+            self.build_hardware_ticket_purchase_request(voting_address_raw, reward_address_raw)?;
+        let acct_xpub = self.paired_account_xpub(&req);
+        let package =
+            build_keystone_sign_tx_package(&req, acct_xpub.as_deref(), DEFAULT_QR_FRAGMENT_BYTES)?;
+        Ok(PreparedKeystoneSendTx {
+            wallet: Arc::clone(&self.wallet),
+            tx,
+            req,
+            acct_name: "staking".to_string(),
+            amount: price,
+            package,
+            verified_tx: None,
+        })
+    }
+
+    fn paired_account_xpub(&self, req: &HardwareSignTxRequest) -> Option<String> {
+        if self.entry.watch_only {
+            return self.account_xpub(0).ok();
+        }
+        let acct_num = req
+            .inputs
+            .first()
+            .and_then(|inp| inp.derivation.as_slice().get(2))
+            .map_or(0, |&raw| raw & !koban_hw::HARDENED);
+        self.account_xpub(acct_num).ok()
     }
 
     /// Authors an unsigned transaction from `source_account` (or the smart
@@ -6712,7 +7838,12 @@ impl PurseSession {
             .as_slice()
             .get(2)
             .map(|&raw_acct| raw_acct & !koban_hw::HARDENED);
-        let expected_xpub = account.and_then(|acct| self.account_xpub(acct).ok());
+        let db_acct = if self.entry.watch_only {
+            0
+        } else {
+            account.unwrap_or(0)
+        };
+        let expected_xpub = self.account_xpub(db_acct).ok();
         Ok(PreparedHardwareSignMessage {
             params: self.params.clone(),
             network: self.entry.network.to_hw_network(),
@@ -10003,6 +11134,36 @@ fn find_unmixed_account(ar: &AccountsResult) -> Option<u32> {
         .map(|a| a.properties.account_number)
 }
 
+fn extract_p2pkh_or_stake_p2pkh_hash(script: &[u8]) -> Option<&[u8]> {
+    if let Some(pkh) = extract_pub_key_hash_v0(script) {
+        return Some(pkh);
+    }
+    // Mature stake-tagged P2PKH outputs (OP_SSGEN=0xbb, OP_SSRTX=0xbc, OP_SSTXCHANGE=0xbd).
+    if script.len() == 26 && matches!(script[0], 0xbb..=0xbd) {
+        return extract_pub_key_hash_v0(&script[1..]);
+    }
+    None
+}
+
+fn extract_address_hash160(addr: &Address) -> Result<([u8; 20], bool), String> {
+    let (_ver, script) = addr.payment_script();
+    if let Some(pkh) = extract_pub_key_hash_v0(&script)
+        && let Ok(arr) = <[u8; 20]>::try_from(pkh)
+    {
+        return Ok((arr, false));
+    }
+    // Standard v0 P2SH: OP_HASH160 (0xa9) PUSH20 (0x14) <20B> OP_EQUAL (0x87)
+    if script.len() == 23 && script[0] == 0xa9 && script[1] == 0x14 && script[22] == 0x87 {
+        let arr: [u8; 20] = script[2..22]
+            .try_into()
+            .map_err(|_| "Invalid P2SH hash length".to_string())?;
+        return Ok((arr, true));
+    }
+    Err(format!(
+        "Address {addr} is not a standard Decred P2PKH or P2SH address"
+    ))
+}
+
 fn verify_hardware_signed_tx(
     unsigned_tx: &MsgTx,
     req: &HardwareSignTxRequest,
@@ -10023,7 +11184,7 @@ fn verify_hardware_signed_tx(
                 inp.prev_script_version
             ));
         }
-        let expected_pkh = extract_pub_key_hash_v0(&inp.prev_script_pk).ok_or_else(|| {
+        let expected_pkh = extract_p2pkh_or_stake_p2pkh_hash(&inp.prev_script_pk).ok_or_else(|| {
             format!("Hardware signing verification rejected non-P2PKH script on input #{i}")
         })?;
         let pk = &signed.pubkeys[i];
@@ -12303,6 +13464,116 @@ mod tests {
         assert_eq!(preview.source_account_name, "mixed");
 
         drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passport_prime_end_to_end_pairing_recovery_sign_message_and_balance() {
+        let dir = std::env::temp_dir().join(format!(
+            "koban-passport-e2e-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+
+        // Standard 12-word BIP-39 test vector (16 bytes of all-zero master entropy).
+        let master_mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+        // 1. Recover from Passport Prime master seed (reproduces KeyOS GetAppSeed HMAC-SHA256).
+        let mut recovered = PurseSession::restore_from_passport_seed_with_options(
+            &registry,
+            "Recovered Passport",
+            NetworkKind::Testnet3,
+            master_mnemonic,
+            "vault-pass",
+            None,
+            b"local-pass-1234",
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!recovered.is_passport_wallet());
+        let recovered_xpub = recovered.account_xpub(0).unwrap();
+        let recovered_addr0 = recovered.current_receive_address();
+        let fp = account_fingerprint_from_xpub(koban_hw::HardwareNetwork::Testnet3, &recovered_xpub)
+            .unwrap();
+        let fp_hex = koban_hw::passport::format_fingerprint(fp);
+
+        // 2. Pair a watch-only Passport Prime wallet from `.dcracct` JSON format.
+        let dcracct_json = format!(
+            r#"{{
+                "format": "dcr-passport-account",
+                "version": 1,
+                "device": "Passport Prime",
+                "network": "testnet3",
+                "passphrase_active": true,
+                "accounts": [{{
+                    "index": 0,
+                    "name": "Default",
+                    "xpub": "{recovered_xpub}",
+                    "fingerprint": "{fp_hex}"
+                }}]
+            }}"#
+        );
+        let paired = PurseSession::create_passport_wallet(
+            &registry,
+            "My Passport Prime",
+            NetworkKind::Testnet3,
+            &dcracct_json,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(paired.is_passport_wallet());
+        assert!(paired.is_hardware_wallet());
+        assert_eq!(
+            paired.current_receive_address(),
+            recovered_addr0,
+            "paired Passport Prime watch-only wallet and recovered master-seed wallet must derive identical address #0"
+        );
+        let hint = paired.passport_receive_verification_hint().unwrap();
+        assert!(
+            hint.contains("m/44'/1'/0'/0/0") && hint.contains(&recovered_addr0),
+            "unexpected receive verification hint: {hint}"
+        );
+
+        // 3. Air-gapped Sign Message request -> signed by matching key -> verified by Koban.
+        let msg = "Decred Passport Prime + Koban verification";
+        let prepared_msg = paired
+            .prepare_passport_sign_message(&recovered_addr0, msg)
+            .unwrap();
+        assert!(!prepared_msg.package().ur_frames.is_empty());
+        assert!(
+            prepared_msg.package().ur_frames[0].starts_with("UR:DCR-SIGN-MESSAGE/"),
+            "expected UR:DCR-SIGN-MESSAGE frame"
+        );
+        recovered.unlock("local-pass-1234").unwrap();
+        let real_sig_b64 = recovered.sign_message(&recovered_addr0, msg).unwrap();
+        let verified_b64 = prepared_msg
+            .verify_response(real_sig_b64.as_bytes())
+            .unwrap();
+        assert_eq!(verified_b64, real_sig_b64);
+
+        // Tampered Base64 signature must be rejected.
+        let mut bad_sig = BASE64_STD.decode(&real_sig_b64).unwrap();
+        bad_sig[10] ^= 0xff;
+        assert!(
+            prepared_msg
+                .verify_response(BASE64_STD.encode(&bad_sig).as_bytes())
+                .is_err()
+        );
+
+        // 4. Companion Balance export (UR:DCR-BALANCE + balance.dcr text).
+        let bal = paired.build_passport_balance_export(Some(2_050)).unwrap();
+        assert_eq!(bal.suggested_filename, "balance.dcr");
+        assert!(bal.ur_string.starts_with("UR:DCR-BALANCE/"));
+        assert!(bal.text_payload.contains("version=1"));
+        assert!(bal.text_payload.contains("network=testnet3"));
+        assert!(bal.text_payload.contains(&format!("account_fp={fp_hex}")));
+        assert!(bal.text_payload.contains("via=Koban"));
+
+        drop(paired);
+        drop(recovered);
         let _ = fs::remove_dir_all(&dir);
     }
 }

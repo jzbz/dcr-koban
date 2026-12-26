@@ -68,11 +68,21 @@ export component LauncherView inherits ScrollView {
     callback create-wallet(string, int, string, string, string, string, string, string);
     /// (name, network_code, seed_input, bip39_pass, birthday_str, pass, confirm_pass)
     callback restore-wallet(string, int, string, string, string, string, string);
+    /// (name, network_code, passport_master_seed, decred_bip39_pass, birthday_str, pass, confirm_pass)
+    callback restore-passport-wallet(string, int, string, string, string, string, string);
     /// (name, network_code, xpub)
     callback create-watch-only(string, int, string);
     callback scan-hardware();
     /// (device_index, name, network_code)
     callback pair-hardware-wallet(int, string, int);
+    callback import-keystone-account-file();
+    callback import-keystone-account-qr-image();
+    callback scan-keystone-account-webcam();
+    /// (name, network_code, account_index, account_input)
+    callback pair-keystone-wallet(string, int, int, string);
+    callback import-passport-account-file();
+    /// (name, network_code, account_input)
+    callback pair-passport-wallet(string, int, string);
     callback return-to-wallet();
 
     /// 0 = My Wallets, 1 = Create New, 2 = Restore Seed, 3 = Watch-Only, 4 = Hardware
@@ -99,16 +109,25 @@ export component LauncherView inherits ScrollView {
     in-out property <string> restore-pass-confirm: "";
     property <bool> show-restore-advanced: false;
     property <bool> reveal-restore-seed: false;
+    in-out property <bool> restore-passport-mode: false;
 
     // Watch-only form
     in-out property <string> watch-name: "Watch Wallet";
     in-out property <int> watch-net: 1;
     in-out property <string> watch-xpub: "";
 
-    // Hardware wallet form (Trezor & Ledger)
+    // Hardware wallet form (Trezor, Ledger, Keystone 3 Pro, and air-gapped Passport Prime)
     in-out property <string> hw-name: "Hardware Vault";
     in-out property <int> hw-net: 1;
+    in-out property <int> hw-account: 0;
     in-out property <int> hw-selected: 0;
+    in-out property <string> keystone-name: "Keystone 3 Pro";
+    in-out property <int> keystone-net: 0;
+    in-out property <int> keystone-account: 0;
+    in-out property <string> keystone-account-input: "";
+    in-out property <string> passport-name: "Passport Prime";
+    in-out property <int> passport-net: 0;
+    in-out property <string> passport-account-input: "";
 
     public function clear-sensitive-inputs() {
         root.verify-word-1 = "";
@@ -655,12 +674,37 @@ export component LauncherView inherits ScrollView {
                         }
 
                         if root.show-restore-advanced : VerticalLayout {
-                            spacing: 6px;
-                            Text { text: "BIP-39 Seed Passphrase (Optional 25th Word — BIP-39 seeds only)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
-                            KobanInput {
-                                text <=> root.restore-bip39-pass;
-                                placeholder: "Leave blank unless this BIP-39 seed was created with a passphrase";
-                                password: true;
+                            spacing: 10px;
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text { text: "Recovery Source"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    FilterChip { label: "Standard Seed"; active: !root.restore-passport-mode; clicked => { root.restore-passport-mode = false; } }
+                                    FilterChip { label: "Passport Prime Master Seed"; active: root.restore-passport-mode; clicked => { root.restore-passport-mode = true; } }
+                                }
+                                if root.restore-passport-mode : Text {
+                                    text: "Applies KeyOS GetAppSeed derivation (HMAC-SHA256 with Decred Passport app-id) to your 12- or 24-word Passport master backup, plus any Decred hidden-wallet passphrase below.";
+                                    color: Theme.accent-gold;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: root.restore-passport-mode
+                                        ? "Decred Hidden-Wallet BIP-39 Passphrase (Optional)"
+                                        : "BIP-39 Seed Passphrase (Optional 25th Word — BIP-39 seeds only)";
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                }
+                                KobanInput {
+                                    text <=> root.restore-bip39-pass;
+                                    placeholder: "Leave blank unless this BIP-39 seed was created with a passphrase";
+                                    password: true;
+                                }
                             }
                         }
 
@@ -687,18 +731,32 @@ export component LauncherView inherits ScrollView {
                         }
 
                         KobanButton {
-                            label: "Restore Wallet & Discover Accounts";
+                            label: root.restore-passport-mode
+                                ? "Restore from Passport Prime Seed"
+                                : "Restore Wallet & Discover Accounts";
                             variant: 0;
                             clicked => {
-                                root.restore-wallet(
-                                    root.restore-name,
-                                    root.restore-net,
-                                    root.restore-seed,
-                                    root.restore-bip39-pass,
-                                    root.restore-birthday,
-                                    root.restore-pass,
-                                    root.restore-pass-confirm
-                                );
+                                if root.restore-passport-mode {
+                                    root.restore-passport-wallet(
+                                        root.restore-name,
+                                        root.restore-net,
+                                        root.restore-seed,
+                                        root.restore-bip39-pass,
+                                        root.restore-birthday,
+                                        root.restore-pass,
+                                        root.restore-pass-confirm
+                                    );
+                                } else {
+                                    root.restore-wallet(
+                                        root.restore-name,
+                                        root.restore-net,
+                                        root.restore-seed,
+                                        root.restore-bip39-pass,
+                                        root.restore-birthday,
+                                        root.restore-pass,
+                                        root.restore-pass-confirm
+                                    );
+                                }
                             }
                         }
                     }
@@ -743,7 +801,7 @@ export component LauncherView inherits ScrollView {
                         }
                     }
 
-                    // MODE 4: Hardware Wallet (Trezor & Ledger)
+                    // MODE 4: Hardware Wallet (Trezor, Ledger, Keystone 3 Pro & Passport Prime)
                     if mode == 4 : VerticalLayout {
                         spacing: 14px;
 
@@ -753,8 +811,8 @@ export component LauncherView inherits ScrollView {
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 spacing: 2px;
-                                Text { text: "Trezor & Ledger Hardware Wallets"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
-                                Text { text: "Connect via USB (Trezor Bridge / USB HID, or open the Decred app on Ledger). Keys never leave your device."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                                Text { text: "USB Hardware Wallets (Trezor, Ledger & Keystone 3 Pro)"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
+                                Text { text: "Connect via USB (Trezor Bridge / USB HID, Ledger with Decred app open, or unlocked Keystone 3 Pro). Keys never leave your device."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                             }
                             KobanButton {
                                 label: "Scan USB";
@@ -773,14 +831,14 @@ export component LauncherView inherits ScrollView {
                                 padding: 18px;
                                 spacing: 4px;
                                 Text {
-                                    text: "No Trezor or Ledger device detected yet";
+                                    text: "No USB hardware wallet detected yet";
                                     color: Theme.text-primary;
                                     font-size: 13px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
                                 }
                                 Text {
-                                    text: "Plug in your unlocked Trezor (Model One / T / Safe 3 / Safe 5) or Ledger (Nano S / S Plus / X / Stax / Flex with Decred app open) and click Scan USB.";
+                                    text: "Plug in your unlocked Trezor, Ledger (with Decred app open), or Keystone 3 Pro over USB and click Scan USB.";
                                     color: Theme.text-muted;
                                     font-size: 11px;
                                     horizontal-alignment: center;
@@ -847,12 +905,168 @@ export component LauncherView inherits ScrollView {
                             }
                         }
 
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text { text: "BIP-44 Account:"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; vertical-alignment: center; }
+                            FilterChip { label: "#0"; active: hw-account == 0; clicked => { hw-account = 0; } }
+                            FilterChip { label: "#1"; active: hw-account == 1; clicked => { hw-account = 1; } }
+                            FilterChip { label: "#2"; active: hw-account == 2; clicked => { hw-account = 2; } }
+                            FilterChip { label: "#3"; active: hw-account == 3; clicked => { hw-account = 3; } }
+                            FilterChip { label: "#4"; active: hw-account == 4; clicked => { hw-account = 4; } }
+                        }
+
                         KobanButton {
-                            label: "Pair Hardware Wallet (Export xpub)";
+                            label: "Pair USB Hardware Wallet (Export xpub)";
                             variant: 0;
                             enabled: root.hardware-devices.length > 0;
                             clicked => {
                                 root.pair-hardware-wallet(root.hw-selected, root.hw-name, root.hw-net);
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                        // Air-Gapped Keystone 3 Pro section
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: "Keystone 3 Pro (Air-Gapped QR / File)"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
+                                Text { text: "On Keystone open Connect Wallet -> Decred Koban (UR:DCR-ACCOUNTS) or Decred (dpub), then scan via webcam, load a QR image/file, or paste below."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: end;
+                                KobanButton {
+                                    label: "Scan Webcam";
+                                    variant: 1;
+                                    compact: true;
+                                    clicked => { root.scan-keystone-account-webcam(); }
+                                }
+                                KobanButton {
+                                    label: "QR Image";
+                                    variant: 1;
+                                    compact: true;
+                                    clicked => { root.import-keystone-account-qr-image(); }
+                                }
+                                KobanButton {
+                                    label: "Import File";
+                                    variant: 1;
+                                    compact: true;
+                                    clicked => { root.import-keystone-account-file(); }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: "Keystone Pairing Payload (UR:DCR-ACCOUNTS/... or dpub / tpub)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                            KobanInput {
+                                text <=> root.keystone-account-input;
+                                monospace: true;
+                                placeholder: "UR:DCR-ACCOUNTS/... or dpub... / tpub...";
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 14px;
+                            VerticalLayout {
+                                horizontal-stretch: 2;
+                                spacing: 6px;
+                                Text { text: "Wallet Name"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                KobanInput { text <=> root.keystone-name; placeholder: "Keystone 3 Pro"; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Text { text: "Network"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    FilterChip { label: "Mainnet"; active: keystone-net == 0; clicked => { keystone-net = 0; } }
+                                    FilterChip { label: "Testnet3"; active: keystone-net == 1; clicked => { keystone-net = 1; } }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text { text: "Keystone Account:"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; vertical-alignment: center; }
+                            FilterChip { label: "#0"; active: keystone-account == 0; clicked => { keystone-account = 0; } }
+                            FilterChip { label: "#1"; active: keystone-account == 1; clicked => { keystone-account = 1; } }
+                            FilterChip { label: "#2"; active: keystone-account == 2; clicked => { keystone-account = 2; } }
+                            FilterChip { label: "#3"; active: keystone-account == 3; clicked => { keystone-account = 3; } }
+                            FilterChip { label: "#4"; active: keystone-account == 4; clicked => { keystone-account = 4; } }
+                        }
+
+                        KobanButton {
+                            label: "Pair Keystone 3 Pro (Air-Gapped)";
+                            variant: 0;
+                            enabled: root.keystone-account-input != "";
+                            clicked => {
+                                root.pair-keystone-wallet(root.keystone-name, root.keystone-net, root.keystone-account, root.keystone-account-input);
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                        // Air-Gapped Foundation Passport Prime section
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 16px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: "Foundation Passport Prime (Air-Gapped)"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
+                                Text { text: "Import a .dcracct file saved to Airlock/USB from the Decred app on Passport Prime, or paste a UR:DCR-ACCOUNT / dpub / tpub key."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                            }
+                            KobanButton {
+                                label: "Import .dcracct";
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.import-passport-account-file(); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: "Passport Account Export (.dcracct JSON, UR:DCR-ACCOUNT, or dpub/tpub)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                            KobanInput {
+                                text <=> root.passport-account-input;
+                                monospace: true;
+                                placeholder: "UR:DCR-ACCOUNT/... or dpub... / tpub... (or click Import .dcracct)";
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 14px;
+                            VerticalLayout {
+                                horizontal-stretch: 2;
+                                spacing: 6px;
+                                Text { text: "Wallet Name"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                KobanInput { text <=> root.passport-name; placeholder: "Passport Prime"; }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Text { text: "Network"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    FilterChip { label: "Mainnet"; active: passport-net == 0; clicked => { passport-net = 0; } }
+                                    FilterChip { label: "Testnet3"; active: passport-net == 1; clicked => { passport-net = 1; } }
+                                }
+                            }
+                        }
+
+                        KobanButton {
+                            label: "Pair Passport Prime (Air-Gapped)";
+                            variant: 0;
+                            enabled: root.passport-account-input != "";
+                            clicked => {
+                                root.pair-passport-wallet(root.passport-name, root.passport-net, root.passport-account-input);
                             }
                         }
                     }

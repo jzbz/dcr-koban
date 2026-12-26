@@ -18,8 +18,11 @@
 //!   `purse-hdkeychain` + `dcroxide-dcrec` secp256k1 keys for deterministic
 //!   automated testing without physical USB hardware.
 
+pub mod keystone;
 pub mod ledger;
 pub mod mock;
+pub mod passport;
+pub mod qr_scan;
 pub mod trezor;
 
 use std::fmt;
@@ -43,6 +46,10 @@ pub enum HardwareVendor {
     Trezor,
     /// Ledger (Nano S, Nano S Plus, Nano X, Stax, Flex).
     Ledger,
+    /// Foundation Devices Passport Prime (air-gapped QR / Airlock).
+    Passport,
+    /// Keystone 3 Pro (air-gapped BC-UR QR and USB EAPDU).
+    Keystone,
     /// Deterministic in-memory mock device for automated tests.
     VirtualMock,
 }
@@ -54,16 +61,20 @@ impl HardwareVendor {
         match self {
             Self::Trezor => "trezor",
             Self::Ledger => "ledger",
+            Self::Passport => "passport",
+            Self::Keystone => "keystone",
             Self::VirtualMock => "mock",
         }
     }
 
-    /// Parses a persisted lowercase vendor identifier (e.g. `"trezor"`, `"ledger"`, `"mock"`).
+    /// Parses a persisted lowercase vendor identifier (e.g. `"trezor"`, `"ledger"`, `"passport"`, `"keystone"`, `"mock"`).
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
         match id.trim().to_ascii_lowercase().as_str() {
             "trezor" => Some(Self::Trezor),
             "ledger" => Some(Self::Ledger),
+            "passport" => Some(Self::Passport),
+            "keystone" => Some(Self::Keystone),
             "mock" => Some(Self::VirtualMock),
             _ => None,
         }
@@ -75,6 +86,8 @@ impl HardwareVendor {
         match self {
             Self::Trezor => "Trezor",
             Self::Ledger => "Ledger",
+            Self::Passport => "Passport Prime",
+            Self::Keystone => "Keystone 3 Pro",
             Self::VirtualMock => "Virtual Hardware",
         }
     }
@@ -87,8 +100,12 @@ pub enum HardwareTransportKind {
     TrezorBridge,
     /// Direct USB HID (`/dev/hidraw*`, macOS IOKit, Windows HID).
     UsbHid,
+    /// Keystone 3 Pro USB EAPDU (vendor interface `0xFF`, VID `0x1209` / PID `0x3001`).
+    KeystoneUsb,
     /// Ledger Speculos TCP emulator (`KOBAN_LEDGER_SPECULOS`).
     SpeculosTcp,
+    /// Air-gapped QR (animated UR) and Airlock / USB removable files.
+    Airgapped,
     /// In-memory test signer.
     Mock,
 }
@@ -100,7 +117,9 @@ impl HardwareTransportKind {
         match self {
             Self::TrezorBridge => "Trezor Bridge",
             Self::UsbHid => "USB HID",
+            Self::KeystoneUsb => "Keystone USB",
             Self::SpeculosTcp => "Speculos TCP",
+            Self::Airgapped => "Air-Gapped (QR / Airlock)",
             Self::Mock => "Virtual",
         }
     }
@@ -124,6 +143,16 @@ impl HardwareNetwork {
         match self {
             Self::Mainnet => 42,
             Self::Testnet3 | Self::Simnet => 1,
+        }
+    }
+
+    /// `dcr-rs` air-gap network identifier (`0` = Mainnet, `1` = Testnet3, `2` = Simnet).
+    #[must_use]
+    pub const fn airgap_id(self) -> u8 {
+        match self {
+            Self::Mainnet => 0,
+            Self::Testnet3 => 1,
+            Self::Simnet => 2,
         }
     }
 
@@ -369,15 +398,17 @@ pub trait HardwareSigner: Send + Sync {
     ) -> Result<Vec<u8>, String>;
 }
 
-/// Enumerates all connected **Trezor** (Bridge + USB HID) and **Ledger**
-/// (USB HID + optional `KOBAN_LEDGER_SPECULOS` emulator) hardware wallets,
-/// probing device features/versions for display in the Launcher scanner.
+/// Enumerates all connected **Trezor** (Bridge + USB HID), **Ledger**
+/// (USB HID + optional `KOBAN_LEDGER_SPECULOS` emulator), and **Keystone 3 Pro**
+/// (USB EAPDU) hardware wallets, probing device features/versions for display
+/// in the Launcher scanner.
 #[must_use]
 pub fn enumerate_devices() -> Vec<HardwareDeviceInfo> {
     let api = hidapi::HidApi::new().ok();
     let mut devices = Vec::new();
     devices.extend(trezor::enumerate_trezor_devices_with_api(api.as_ref()));
     devices.extend(ledger::enumerate_ledger_devices_with_api(api.as_ref()));
+    devices.extend(keystone::enumerate_keystone_devices());
     devices
 }
 
@@ -390,11 +421,13 @@ pub fn discover_devices(vendor_filter: Option<HardwareVendor>) -> Vec<HardwareDe
     match vendor_filter {
         Some(HardwareVendor::Trezor) => devices.extend(trezor::discover_trezor_devices()),
         Some(HardwareVendor::Ledger) => devices.extend(ledger::discover_ledger_devices()),
-        Some(HardwareVendor::VirtualMock) => {}
+        Some(HardwareVendor::Keystone) => devices.extend(keystone::discover_keystone_devices()),
+        Some(HardwareVendor::Passport | HardwareVendor::VirtualMock) => {}
         None => {
             let api = hidapi::HidApi::new().ok();
             devices.extend(trezor::discover_trezor_devices_with_api(api.as_ref()));
             devices.extend(ledger::discover_ledger_devices_with_api(api.as_ref()));
+            devices.extend(keystone::discover_keystone_devices());
         }
     }
     devices
@@ -408,6 +441,10 @@ pub fn open_device(info: &HardwareDeviceInfo) -> Result<Box<dyn HardwareSigner>,
     match info.vendor {
         HardwareVendor::Trezor => trezor::open_trezor(info),
         HardwareVendor::Ledger => ledger::open_ledger(info),
+        HardwareVendor::Keystone => keystone::open_keystone(info),
+        HardwareVendor::Passport => Err(
+            "Passport Prime is air-gapped — use QR codes or Airlock files to sign".to_string(),
+        ),
         HardwareVendor::VirtualMock => Err(
             "Virtual mock devices must be constructed via MockHardwareSigner::new_test_device()"
                 .to_string(),

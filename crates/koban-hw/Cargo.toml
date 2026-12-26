@@ -6,12 +6,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Hardware wallet transports and signers (Trezor & Ledger) for Decred Koban"
+description = "Hardware wallet transports and signers (Trezor, Ledger, Passport, Keystone 3 Pro) for Decred Koban"
 
 [lints]
 workspace = true
 
 [dependencies]
+base64.workspace = true
+dcr-rs.workspace = true
 dcroxide-base58.workspace = true
 dcroxide-chaincfg.workspace = true
 dcroxide-chainhash.workspace = true
@@ -19,7 +21,18 @@ dcroxide-crypto.workspace = true
 dcroxide-dcrec.workspace = true
 dcroxide-txscript.workspace = true
 dcroxide-wire.workspace = true
+foundation-ur.workspace = true
 hidapi.workspace = true
+hmac.workspace = true
+image.workspace = true
+minicbor.workspace = true
+nusb.workspace = true
 purse-hdkeychain.workspace = true
+rqrr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+kodecs-v4l.workspace = true

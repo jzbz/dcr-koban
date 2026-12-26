@@ -25,22 +25,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Sender, bounded};
 use koban_core::{
-    AccountRole, AppSettings, Atoms, BlockExplorer, CompletedPoliteiaVote, DcrtimeDigestReport,
-    GeneratedSeed, HardwareDeviceInfo, HardwareSigner, HardwareVendor, HashedTarget,
-    MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage, MockWalletEngine,
-    NetworkKind, OpReturnInputMode, PoliteiaProposal, PreparedVspTicketSync,
-    PreparedVspVoteChoiceSync, ProposalStatus, PurseSession, SeedFormat, SendPreview,
-    StakingStatistics, StakingTaskCancel, SyncBackendMode, ThemeMode, TicketPurchaseOutcome,
-    TicketPurchasePreview, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind,
-    TxRecord, UtxoConsolidationMode, VoteChoice, VspSyncOutcome, VspVoteChoiceSyncOutcome,
-    WalletEntry, WalletRegistry, WalletSnapshot, build_receive_payment_uri, discover_devices,
+    AccountRole, AppSettings, Atoms, BlockExplorer, CameraPreviewFrame, CompletedPoliteiaVote,
+    DcrtimeDigestReport, GeneratedSeed, HardwareDeviceInfo, HardwareNetwork, HardwareSigner,
+    HardwareVendor, HashedTarget, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT,
+    MixEpochStage, MockWalletEngine, NetworkKind, OpReturnInputMode, PassportBalancePackage,
+    PoliteiaProposal, PreparedKeystoneSendTx, PreparedKeystoneSignMessage, PreparedPassportSendTx,
+    PreparedPassportSignMessage, PreparedVspTicketSync, PreparedVspVoteChoiceSync, ProposalStatus,
+    PurseSession, SeedFormat, SendPreview, StakingStatistics, StakingTaskCancel, SyncBackendMode,
+    ThemeMode, TicketPurchaseOutcome, TicketPurchasePreview, TicketStatus, TimestampRecord,
+    TimestampStatus, TorMode, TxKind, TxRecord, UrScanAccumulator, UrScanStep,
+    UtxoConsolidationMode, VoteChoice, VspSyncOutcome, VspVoteChoiceSyncOutcome, WalletEntry,
+    WalletRegistry, WalletSnapshot, WebcamScanUpdate, build_receive_payment_uri,
+    decode_qr_strings_from_image_bytes, detect_passport_airlock_dir, discover_devices,
     enumerate_devices, execute_dcrtime_submit, execute_dcrtime_verify, fetch_dcr_usd_cents,
     format_byte_size, format_op_return_input_status, format_timestamps_csv, format_timestamps_json,
     format_transactions_csv, format_vote_duration_compact, format_vote_duration_long,
     format_with_commas, matches_wallet_delete_confirmation, normalize_sha256_hex, open_device,
-    parse_birthday_input, parse_decred_uri, parse_formatted_seed_backup, parse_ticket_count,
-    random_token_hex_64, resolve_target_digest, resolve_uri_op_return, short_hex_id,
-    try_read_proof_json_input, unescape_file_uri, verify_digests_chunked, write_private_file,
+    parse_birthday_input, parse_decred_uri, parse_formatted_seed_backup,
+    parse_keystone_accounts_input, parse_passport_account_input, parse_ticket_count,
+    random_token_hex_64, resolve_target_digest, resolve_uri_op_return, scan_qr_from_webcam,
+    short_hex_id, try_read_proof_json_input, unescape_file_uri, verify_digests_chunked,
+    write_private_file,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
@@ -574,6 +579,61 @@ enum PoliteiaBgEvent {
         seq: u64,
         result: Result<String, String>,
     },
+    WebcamPreview {
+        seq: u64,
+        frame: CameraPreviewFrame,
+    },
+    WebcamProgress {
+        seq: u64,
+        percent: u8,
+        hint: String,
+    },
+    WebcamCompleted {
+        seq: u64,
+        target: WebcamScanTarget,
+        payload: String,
+    },
+    WebcamError {
+        seq: u64,
+        error: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebcamScanTarget {
+    KeystonePair,
+    AirgapModal,
+}
+
+enum ActivePassportSession {
+    None,
+    SendTx {
+        job: Box<PreparedPassportSendTx>,
+        ur_frames: Vec<String>,
+        qr_cursor: usize,
+        wallet_key: String,
+        seq: u64,
+    },
+    SignMessage {
+        job: Box<PreparedPassportSignMessage>,
+        ur_frames: Vec<String>,
+        qr_cursor: usize,
+    },
+    KeystoneSendTx {
+        job: Box<PreparedKeystoneSendTx>,
+        ur_frames: Vec<String>,
+        qr_cursor: usize,
+        wallet_key: String,
+        seq: u64,
+    },
+    KeystoneSignMessage {
+        job: Box<PreparedKeystoneSignMessage>,
+        ur_frames: Vec<String>,
+        qr_cursor: usize,
+    },
+    BalanceSync {
+        package: PassportBalancePackage,
+    },
 }
 
 struct AppState {
@@ -582,6 +642,7 @@ struct AppState {
     settings_warning: Option<String>,
     wallets: Vec<WalletEntry>,
     hardware_devices: Vec<HardwareDeviceInfo>,
+    passport_session: ActivePassportSession,
     seed_format: SeedFormat,
     pending_seed: Option<GeneratedSeed>,
     pending_send: Option<(SendPreview, String)>,
@@ -628,6 +689,8 @@ struct AppState {
     politeia_events: Arc<Mutex<Vec<PoliteiaBgEvent>>>,
     clipboard: Option<arboard::Clipboard>,
     seed_clipboard_timer: slint::Timer,
+    webcam_stop: Option<Arc<AtomicBool>>,
+    webcam_seq: u64,
     backend: ActiveBackend,
     spv_notify_tx: Sender<()>,
 }
@@ -646,6 +709,7 @@ impl AppState {
             settings_warning,
             wallets,
             hardware_devices: Vec::new(),
+            passport_session: ActivePassportSession::None,
             seed_format,
             pending_seed: None,
             pending_send: None,
@@ -692,6 +756,8 @@ impl AppState {
             politeia_events: Arc::new(Mutex::new(Vec::new())),
             clipboard: None,
             seed_clipboard_timer: slint::Timer::default(),
+            webcam_stop: None,
+            webcam_seq: 0,
             backend: ActiveBackend::None,
             spv_notify_tx,
         }
@@ -737,7 +803,15 @@ impl AppState {
         }
     }
 
+    fn stop_webcam_scanner(&mut self) {
+        if let Some(flag) = self.webcam_stop.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.webcam_seq = self.webcam_seq.wrapping_add(1);
+    }
+
     fn clear_staking_tasks(&mut self) {
+        self.stop_webcam_scanner();
         if let Some(cancel) = self.staking_cancel.take() {
             cancel.cancel();
         }
@@ -756,6 +830,7 @@ impl AppState {
         self.pending_vote_notifications.clear();
         self.timestamp_refresh_wallet = None;
         self.last_timestamp_auto_refresh = None;
+        self.passport_session = ActivePassportSession::None;
     }
 
     fn save_settings(&self) -> Result<(), String> {
@@ -1433,6 +1508,375 @@ fn theme_qr_dark_rgb(theme: ThemeMode) -> Rgb8Pixel {
     }
 }
 
+fn render_airgap_qr_image(payload: &str, theme: ThemeMode) -> Image {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Image::default();
+    }
+    let Ok(code) = QrCode::with_error_correction_level(trimmed.as_bytes(), EcLevel::L)
+        .or_else(|_| QrCode::new(trimmed.as_bytes()))
+    else {
+        return Image::default();
+    };
+    let width = code.width();
+    let quiet = 2usize;
+    let modules = width + quiet * 2;
+    let scale = if width > 64 { 4usize } else { 6usize };
+    let total = modules * scale;
+    let dark_px = theme_qr_dark_rgb(theme);
+    let white_px = Rgb8Pixel::new(255, 255, 255);
+    let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(total as u32, total as u32);
+    let pixels = buf.make_mut_slice();
+    pixels.fill(white_px);
+    for my in 0..width {
+        let base_row = (my + quiet) * scale;
+        let first_row_start = base_row * total;
+        for mx in 0..width {
+            if matches!(code[(mx, my)], QrColor::Dark) {
+                let col_start = first_row_start + (mx + quiet) * scale;
+                pixels[col_start..col_start + scale].fill(dark_px);
+            }
+        }
+        let (head, tail) = pixels.split_at_mut(first_row_start + total);
+        let src_row = &head[first_row_start..];
+        for rep in 1..scale {
+            let dst_start = (rep - 1) * total;
+            tail[dst_start..dst_start + total].copy_from_slice(src_row);
+        }
+    }
+    Image::from_rgb8(buf)
+}
+
+struct PassportModalContent<'a> {
+    kind: i32,
+    title: &'a str,
+    subtitle: &'a str,
+    summary: &'a str,
+    save_label: &'a str,
+    first_frame: &'a str,
+    total_frames: usize,
+}
+
+fn open_passport_modal(w: &MainWindow, content: PassportModalContent<'_>) {
+    let theme = ThemeMode::from_ui_code(w.global::<Theme>().get_theme_mode());
+    w.set_passport_modal_kind(content.kind);
+    w.set_passport_modal_title(content.title.into());
+    w.set_passport_modal_subtitle(content.subtitle.into());
+    w.set_passport_modal_summary(content.summary.into());
+    w.set_passport_save_label(content.save_label.into());
+    w.set_passport_qr_image(render_airgap_qr_image(content.first_frame, theme));
+    w.set_passport_qr_frame(0);
+    w.set_passport_qr_total(i32::try_from(content.total_frames).unwrap_or(1));
+    w.set_passport_qr_paused(false);
+    w.set_passport_signed_input(SharedString::new());
+    w.set_passport_modal_error(SharedString::new());
+    w.set_show_passport_modal(true);
+}
+
+fn render_camera_preview_image(frame: &CameraPreviewFrame) -> Image {
+    let expected = (frame.width as usize)
+        .saturating_mul(frame.height as usize)
+        .saturating_mul(3);
+    if frame.width == 0 || frame.height == 0 || frame.rgb.len() != expected {
+        return Image::default();
+    }
+    let buf = SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
+        &frame.rgb,
+        frame.width,
+        frame.height,
+    );
+    Image::from_rgb8(buf)
+}
+
+fn start_webcam_qr_scanner(
+    ui_weak: &slint::Weak<MainWindow>,
+    w: &MainWindow,
+    s: &mut AppState,
+    target: WebcamScanTarget,
+) {
+    s.stop_webcam_scanner();
+    let stop = Arc::new(AtomicBool::new(false));
+    s.webcam_stop = Some(Arc::clone(&stop));
+    let seq = s.webcam_seq;
+
+    w.set_webcam_preview_image(Image::default());
+    w.set_webcam_progress_pct(0);
+    w.set_webcam_status_text(
+        "Starting camera — hold the Keystone QR code steadily in front of your webcam…".into(),
+    );
+    w.set_show_webcam_scanner(true);
+
+    let events = Arc::clone(&s.politeia_events);
+    let ui_cb = ui_weak.clone();
+    if let Err(err) = thread::Builder::new()
+        .name("koban-webcam-qr".to_string())
+        .spawn(move || {
+            let events_cb = Arc::clone(&events);
+            let ui_update = ui_cb.clone();
+            let res = scan_qr_from_webcam(stop, move |update| {
+                if let Ok(mut g) = events_cb.lock() {
+                    match update {
+                        WebcamScanUpdate::Preview(frame) => {
+                            g.retain(|ev| !matches!(ev, PoliteiaBgEvent::WebcamPreview { .. }));
+                            g.push(PoliteiaBgEvent::WebcamPreview { seq, frame });
+                        }
+                        WebcamScanUpdate::Progress { percent, hint, .. } => {
+                            g.push(PoliteiaBgEvent::WebcamProgress { seq, percent, hint });
+                        }
+                        WebcamScanUpdate::Completed(payload) => {
+                            g.push(PoliteiaBgEvent::WebcamCompleted {
+                                seq,
+                                target,
+                                payload,
+                            });
+                        }
+                    }
+                }
+                let cb = ui_update.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = cb.upgrade() {
+                        win.invoke_drain_politeia_events();
+                    }
+                });
+            });
+            if let Err(error) = res {
+                if let Ok(mut g) = events.lock() {
+                    g.push(PoliteiaBgEvent::WebcamError { seq, error });
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = ui_cb.upgrade() {
+                        win.invoke_drain_politeia_events();
+                    }
+                });
+            }
+        })
+    {
+        s.stop_webcam_scanner();
+        w.set_show_webcam_scanner(false);
+        show_toast(w, &format!("Failed to start webcam QR scanner: {err}"), true);
+    }
+}
+
+fn apply_keystone_pair_payload(w: &MainWindow, raw: &str) {
+    match parse_keystone_accounts_input(raw) {
+        Ok(imported) => {
+            w.set_launcher_error(SharedString::new());
+            w.set_keystone_pair_input(raw.trim().into());
+            let preferred = imported
+                .select_account(HardwareNetwork::Mainnet, Some(0))
+                .or_else(|| imported.accounts.first());
+            if let Some(acct) = preferred {
+                let net_code = match acct.network {
+                    HardwareNetwork::Mainnet => 0,
+                    HardwareNetwork::Testnet3 | HardwareNetwork::Simnet => 1,
+                };
+                w.set_keystone_pair_net(net_code);
+                w.set_keystone_pair_account(i32::try_from(acct.account).unwrap_or(0).clamp(0, 4));
+                let cur_name = w.get_keystone_pair_name();
+                if cur_name.trim().is_empty() || cur_name.as_str() == "Keystone 3 Pro" {
+                    let suggested = if acct.network == HardwareNetwork::Testnet3 {
+                        "Keystone 3 Pro (Testnet3)".to_string()
+                    } else if acct.account > 0 {
+                        format!("Keystone 3 Pro (Acct #{})", acct.account)
+                    } else {
+                        "Keystone 3 Pro".to_string()
+                    };
+                    w.set_keystone_pair_name(suggested.into());
+                }
+            }
+            let fp_suffix = imported
+                .master_fingerprint
+                .as_deref()
+                .map_or_else(String::new, |fp| format!(" · MFP {fp}"));
+            show_toast(
+                w,
+                &format!(
+                    "Loaded {} Keystone account(s){fp_suffix} — choose Network & Account and click Pair",
+                    imported.accounts.len()
+                ),
+                false,
+            );
+        }
+        Err(err) => {
+            w.set_launcher_error(err.clone().into());
+            show_toast(w, &err, true);
+        }
+    }
+}
+
+fn submit_passport_signed_bytes(
+    ui_weak: &slint::Weak<MainWindow>,
+    w: &MainWindow,
+    s: &mut AppState,
+    raw_bytes: &[u8],
+) {
+    match &mut s.passport_session {
+        ActivePassportSession::SendTx {
+            job,
+            wallet_key,
+            seq,
+            ..
+        } => {
+            if s.send_in_flight {
+                w.set_passport_modal_error("A transaction broadcast is already in progress".into());
+                return;
+            }
+            if let Err(err) = job.verify_signed(raw_bytes) {
+                w.set_passport_modal_error(err.into());
+                return;
+            }
+            let wallet_key = wallet_key.clone();
+            let seq = *seq;
+            let ActivePassportSession::SendTx { job, .. } =
+                std::mem::replace(&mut s.passport_session, ActivePassportSession::None)
+            else {
+                return;
+            };
+            w.set_passport_modal_error(SharedString::new());
+            w.set_passport_signed_input(SharedString::new());
+            w.set_show_passport_modal(false);
+
+            s.send_in_flight = true;
+            s.inc_worker(&wallet_key);
+            let events = Arc::clone(&s.politeia_events);
+            let ui_cb = ui_weak.clone();
+            let wk_spawn = wallet_key.clone();
+            show_toast(
+                w,
+                "Passport Prime signature verified — broadcasting transaction…",
+                false,
+            );
+            if let Err(err) = thread::Builder::new()
+                .name("koban-passport-send".to_string())
+                .spawn(move || {
+                    let result = job.broadcast_verified();
+                    if let Ok(mut g) = events.lock() {
+                        g.push(PoliteiaBgEvent::SendFinished {
+                            wallet_key: wk_spawn,
+                            seq,
+                            result,
+                        });
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = ui_cb.upgrade() {
+                            win.invoke_drain_politeia_events();
+                        }
+                    });
+                })
+            {
+                s.send_in_flight = false;
+                s.dec_worker(&wallet_key);
+                show_toast(
+                    w,
+                    &format!("Failed to start Passport broadcast worker: {err}"),
+                    true,
+                );
+            }
+        }
+        ActivePassportSession::SignMessage { job, .. } => match job.verify_response(raw_bytes) {
+            Ok(sig_b64) => {
+                s.passport_session = ActivePassportSession::None;
+                w.set_passport_modal_error(SharedString::new());
+                w.set_passport_signed_input(SharedString::new());
+                w.set_show_passport_modal(false);
+                w.set_last_signature(sig_b64.into());
+                show_toast(
+                    w,
+                    "Passport Prime message signature verified — click Copy Signature to share",
+                    false,
+                );
+            }
+            Err(err) => {
+                w.set_passport_modal_error(err.into());
+            }
+        },
+        ActivePassportSession::KeystoneSendTx {
+            job,
+            wallet_key,
+            seq,
+            ..
+        } => {
+            if s.send_in_flight {
+                w.set_passport_modal_error("A transaction broadcast is already in progress".into());
+                return;
+            }
+            if let Err(err) = job.verify_signed(raw_bytes) {
+                w.set_passport_modal_error(err.into());
+                return;
+            }
+            let wallet_key = wallet_key.clone();
+            let seq = *seq;
+            let ActivePassportSession::KeystoneSendTx { job, .. } =
+                std::mem::replace(&mut s.passport_session, ActivePassportSession::None)
+            else {
+                return;
+            };
+            w.set_passport_modal_error(SharedString::new());
+            w.set_passport_signed_input(SharedString::new());
+            w.set_show_passport_modal(false);
+
+            s.send_in_flight = true;
+            s.inc_worker(&wallet_key);
+            let events = Arc::clone(&s.politeia_events);
+            let ui_cb = ui_weak.clone();
+            let wk_spawn = wallet_key.clone();
+            show_toast(
+                w,
+                "Keystone 3 Pro signature verified — broadcasting transaction…",
+                false,
+            );
+            if let Err(err) = thread::Builder::new()
+                .name("koban-keystone-send".to_string())
+                .spawn(move || {
+                    let result = job.broadcast_verified();
+                    if let Ok(mut g) = events.lock() {
+                        g.push(PoliteiaBgEvent::SendFinished {
+                            wallet_key: wk_spawn,
+                            seq,
+                            result,
+                        });
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = ui_cb.upgrade() {
+                            win.invoke_drain_politeia_events();
+                        }
+                    });
+                })
+            {
+                s.send_in_flight = false;
+                s.dec_worker(&wallet_key);
+                show_toast(
+                    w,
+                    &format!("Failed to start Keystone broadcast worker: {err}"),
+                    true,
+                );
+            }
+        }
+        ActivePassportSession::KeystoneSignMessage { job, .. } => {
+            match job.verify_response(raw_bytes) {
+                Ok(sig_b64) => {
+                    s.passport_session = ActivePassportSession::None;
+                    w.set_passport_modal_error(SharedString::new());
+                    w.set_passport_signed_input(SharedString::new());
+                    w.set_show_passport_modal(false);
+                    w.set_last_signature(sig_b64.into());
+                    show_toast(
+                        w,
+                        "Keystone 3 Pro message signature verified — click Copy Signature to share",
+                        false,
+                    );
+                }
+                Err(err) => {
+                    w.set_passport_modal_error(err.into());
+                }
+            }
+        }
+        ActivePassportSession::BalanceSync { .. } | ActivePassportSession::None => {
+            w.set_show_passport_modal(false);
+        }
+    }
+}
+
 fn render_qr_image(payload: &str, theme: ThemeMode) -> Image {
     let trimmed = payload.trim();
     if trimmed.is_empty() {
@@ -1785,6 +2229,7 @@ fn clear_send_composer_inputs(w: &MainWindow) {
 fn clear_session_transient_state(s: &mut AppState, w: &MainWindow) {
     s.pending_send = None;
     s.pending_ticket_purchase = None;
+    s.passport_session = ActivePassportSession::None;
     s.tx_search_query.clear();
     s.tx_active_filter = 0;
     s.selected_txid.clear();
@@ -1792,6 +2237,9 @@ fn clear_session_transient_state(s: &mut AppState, w: &MainWindow) {
     clear_send_composer_inputs(w);
     w.set_show_send_confirm(false);
     w.set_show_ticket_confirm(false);
+    w.set_show_passport_modal(false);
+    w.set_passport_signed_input(SharedString::new());
+    w.set_passport_modal_error(SharedString::new());
     w.set_buy_ticket_count("1".into());
     w.set_send_source_account(-1);
     w.set_tx_active_filter(0);
@@ -2341,6 +2789,87 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         );
     }
 
+    // Restore from Foundation Passport Prime Master Seed (reproduces KeyOS GetAppSeed HMAC-SHA256)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_restore_passport_wallet(
+            move |name, net_code, seed_input, bip39_pass, birthday_str, pass1, pass2| {
+                if pass1 != pass2 {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_launcher_error("Private passphrases do not match".into());
+                    }
+                    return;
+                }
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let inferred_bday = if birthday_str.trim().is_empty() {
+                    parse_formatted_seed_backup(seed_input.as_str()).and_then(|(_, b)| b)
+                } else {
+                    None
+                };
+                let effective_bday = inferred_bday.as_deref().unwrap_or(birthday_str.as_str());
+                let birthday = match parse_birthday_input(effective_bday, now_secs) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        if let Some(w) = ui_weak.upgrade() {
+                            w.set_launcher_error(err.into());
+                        }
+                        return;
+                    }
+                };
+
+                let mut s = st.borrow_mut();
+                let net = NetworkKind::from_ui_code(net_code);
+                let notify = Some(s.spv_notify_tx.clone());
+
+                match PurseSession::restore_from_passport_seed_with_options(
+                    &s.registry,
+                    name.as_str(),
+                    net,
+                    seed_input.as_str(),
+                    bip39_pass.as_str(),
+                    birthday,
+                    pass1.as_bytes(),
+                    false,
+                    notify,
+                ) {
+                    Ok(mut session) => {
+                        s.clear_staking_tasks();
+                        s.backend = ActiveBackend::None;
+                        let start_err = activate_live_session(&mut session, &s.settings);
+                        let wallet_name = session.entry().name.clone();
+                        let storage_key = session.entry().storage_key();
+                        s.remember_active_wallet(storage_key);
+                        finish_live_wallet_open(
+                            &ui_weak,
+                            &mut s,
+                            session,
+                            start_err,
+                            WalletOpenUiOptions {
+                                err_toast: &format!(
+                                    "Recovered Passport Prime wallet \"{wallet_name}\" — sync paused"
+                                ),
+                                ok_toast: &format!(
+                                    "Recovered Passport Prime wallet \"{wallet_name}\" — discovering accounts"
+                                ),
+                                refresh_list: true,
+                                auto_restore_vsp: false,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(w) = ui_weak.upgrade() {
+                            w.set_launcher_error(err.into());
+                        }
+                    }
+                }
+            },
+        );
+    }
+
     // Create Watch-Only Wallet
     {
         let ui_weak = ui.as_weak();
@@ -2425,12 +2954,15 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Pair selected Trezor / Ledger hardware wallet (exports BIP-44 xpub into watch-only wallet)
+    // Pair selected Trezor / Ledger / Keystone 3 Pro USB hardware wallet (exports BIP-44 xpub)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_pair_hardware_wallet(move |dev_idx, name, net_code| {
             let mut s = st.borrow_mut();
+            let account_index = ui_weak
+                .upgrade()
+                .map_or(0, |w| u32::try_from(w.get_hw_pair_account().clamp(0, 4)).unwrap_or(0));
             let Some(info) = usize::try_from(dev_idx)
                 .ok()
                 .and_then(|i| s.hardware_devices.get(i))
@@ -2438,7 +2970,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             else {
                 if let Some(w) = ui_weak.upgrade() {
                     w.set_launcher_error(
-                        "Connect a Trezor or Ledger device and click Scan USB first".into(),
+                        "Connect a Trezor, Ledger, or Keystone 3 Pro device and click Scan USB first"
+                            .into(),
                     );
                 }
                 return;
@@ -2455,11 +2988,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let net = NetworkKind::from_ui_code(net_code);
             let notify = Some(s.spv_notify_tx.clone());
 
-            match PurseSession::create_hardware_wallet(
+            match PurseSession::create_hardware_wallet_for_account(
                 &s.registry,
                 name.as_str(),
                 net,
                 device.as_ref(),
+                account_index,
                 false,
                 notify,
             ) {
@@ -2497,7 +3031,769 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Verify Receive Address on connected Trezor / Ledger screen (off-thread)
+    // Import Foundation Passport Prime `.dcracct` file from Airlock / disk
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_import_passport_account_file(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let picked = match pick_file_dialog("Select Passport Prime Account File (.dcracct)") {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(err) => {
+                    w.set_launcher_error(err.into());
+                    return;
+                }
+            };
+            let raw = match fs::metadata(&picked) {
+                Ok(m) if m.len() > 512 * 1024 => {
+                    w.set_launcher_error("Selected account file exceeds 512 KiB limit".into());
+                    return;
+                }
+                Ok(_) => match fs::read_to_string(&picked) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        w.set_launcher_error(format!("Failed to read account file: {err}").into());
+                        return;
+                    }
+                },
+                Err(err) => {
+                    w.set_launcher_error(format!("Failed to inspect account file: {err}").into());
+                    return;
+                }
+            };
+            match parse_passport_account_input(&raw) {
+                Ok(acct) => {
+                    w.set_launcher_error(SharedString::new());
+                    w.set_passport_pair_input(raw.trim().into());
+                    let net_code = match acct.network {
+                        HardwareNetwork::Mainnet => 0,
+                        HardwareNetwork::Testnet3 | HardwareNetwork::Simnet => 1,
+                    };
+                    w.set_passport_pair_net(net_code);
+                    let cur_name = w.get_passport_pair_name();
+                    if cur_name.trim().is_empty() || cur_name.as_str() == "Passport Prime" {
+                        let suggested = if acct.passphrase_active {
+                            format!("Passport Prime ({} · Hidden)", acct.name)
+                        } else if !acct.name.is_empty() && acct.name != "Default" {
+                            format!("Passport Prime ({})", acct.name)
+                        } else {
+                            "Passport Prime".to_string()
+                        };
+                        w.set_passport_pair_name(suggested.into());
+                    }
+                    show_toast(
+                        &w,
+                        &format!(
+                            "Loaded Passport account \"{}\" ({}) — click Pair Passport Prime",
+                            acct.name, acct.fingerprint
+                        ),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    w.set_launcher_error(err.into());
+                }
+            }
+        });
+    }
+
+    // Pair air-gapped Foundation Passport Prime watch-only wallet
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_pair_passport_wallet(move |name, net_code, account_input| {
+            let mut s = st.borrow_mut();
+            let net = NetworkKind::from_ui_code(net_code);
+            let notify = Some(s.spv_notify_tx.clone());
+
+            match PurseSession::create_passport_wallet(
+                &s.registry,
+                name.as_str(),
+                net,
+                account_input.as_str(),
+                false,
+                notify,
+            ) {
+                Ok(mut session) => {
+                    s.clear_staking_tasks();
+                    s.backend = ActiveBackend::None;
+                    let start_err = activate_live_session(&mut session, &s.settings);
+                    let wallet_name = session.entry().name.clone();
+                    let storage_key = session.entry().storage_key();
+                    s.remember_active_wallet(storage_key);
+                    finish_live_wallet_open(
+                        &ui_weak,
+                        &mut s,
+                        session,
+                        start_err,
+                        WalletOpenUiOptions {
+                            err_toast: &format!(
+                                "Paired Passport Prime as \"{wallet_name}\" — sync paused"
+                            ),
+                            ok_toast: &format!(
+                                "Paired Passport Prime as \"{wallet_name}\" — sync started"
+                            ),
+                            refresh_list: true,
+                            auto_restore_vsp: false,
+                        },
+                    );
+                }
+                Err(err) => {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_launcher_error(err.into());
+                    }
+                }
+            }
+        });
+    }
+
+    // Import Keystone 3 Pro pairing text file (`UR:DCR-ACCOUNTS/...` or `dpub`/`tpub`)
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_import_keystone_account_file(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let picked =
+                match pick_file_dialog("Select Keystone 3 Pro Account File (.ur / .txt)") {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return,
+                    Err(err) => {
+                        w.set_launcher_error(err.into());
+                        return;
+                    }
+                };
+            let raw = match fs::metadata(&picked) {
+                Ok(m) if m.len() > 512 * 1024 => {
+                    w.set_launcher_error("Selected account file exceeds 512 KiB limit".into());
+                    return;
+                }
+                Ok(_) => match fs::read_to_string(&picked) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        w.set_launcher_error(format!("Failed to read account file: {err}").into());
+                        return;
+                    }
+                },
+                Err(err) => {
+                    w.set_launcher_error(format!("Failed to inspect account file: {err}").into());
+                    return;
+                }
+            };
+            apply_keystone_pair_payload(&w, &raw);
+        });
+    }
+
+    // Import Keystone 3 Pro pairing QR image (`.png` / `.jpg` / `.webp`)
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_import_keystone_account_qr_image(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let picked = match pick_file_dialog("Select Keystone 3 Pro Account QR Image") {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(err) => {
+                    w.set_launcher_error(err.into());
+                    return;
+                }
+            };
+            let bytes = match fs::metadata(&picked) {
+                Ok(m) if m.len() > 16 * 1024 * 1024 => {
+                    w.set_launcher_error("QR image exceeds 16 MiB limit".into());
+                    return;
+                }
+                Ok(_) => match fs::read(&picked) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        w.set_launcher_error(format!("Failed to read QR image: {err}").into());
+                        return;
+                    }
+                },
+                Err(err) => {
+                    w.set_launcher_error(format!("Failed to inspect QR image: {err}").into());
+                    return;
+                }
+            };
+            match decode_qr_strings_from_image_bytes(&bytes) {
+                Ok(payloads) => {
+                    let mut acc = UrScanAccumulator::new();
+                    let mut resolved: Option<String> = None;
+                    for p in &payloads {
+                        if let Ok(UrScanStep::Completed(done)) = acc.push(p) {
+                            resolved = Some(done);
+                            break;
+                        }
+                    }
+                    let chosen = resolved.unwrap_or_else(|| payloads.join("\n"));
+                    apply_keystone_pair_payload(&w, &chosen);
+                }
+                Err(err) => {
+                    w.set_launcher_error(err.clone().into());
+                    show_toast(&w, &err, true);
+                }
+            }
+        });
+    }
+
+    // Scan Keystone 3 Pro pairing QR live via webcam
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_scan_keystone_account_webcam(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            start_webcam_qr_scanner(&ui_weak, &w, &mut s, WebcamScanTarget::KeystonePair);
+        });
+    }
+
+    // Pair air-gapped Keystone 3 Pro watch-only wallet
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_pair_keystone_wallet(move |name, net_code, acct_code, account_input| {
+            let mut s = st.borrow_mut();
+            let net = NetworkKind::from_ui_code(net_code);
+            let account_idx = u32::try_from(acct_code.clamp(0, 4)).unwrap_or(0);
+            let notify = Some(s.spv_notify_tx.clone());
+
+            match PurseSession::create_keystone_airgap_wallet(
+                &s.registry,
+                name.as_str(),
+                net,
+                account_input.as_str(),
+                Some(account_idx),
+                false,
+                notify,
+            ) {
+                Ok(mut session) => {
+                    s.clear_staking_tasks();
+                    s.backend = ActiveBackend::None;
+                    let start_err = activate_live_session(&mut session, &s.settings);
+                    let wallet_name = session.entry().name.clone();
+                    let storage_key = session.entry().storage_key();
+                    s.remember_active_wallet(storage_key);
+                    finish_live_wallet_open(
+                        &ui_weak,
+                        &mut s,
+                        session,
+                        start_err,
+                        WalletOpenUiOptions {
+                            err_toast: &format!(
+                                "Paired Keystone 3 Pro as \"{wallet_name}\" — sync paused"
+                            ),
+                            ok_toast: &format!(
+                                "Paired Keystone 3 Pro as \"{wallet_name}\" — sync started"
+                            ),
+                            refresh_list: true,
+                            auto_restore_vsp: false,
+                        },
+                    );
+                }
+                Err(err) => {
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_launcher_error(err.into());
+                    }
+                }
+            }
+        });
+    }
+
+    // Copy active air-gapped BC-UR payload to clipboard
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_airgap_copy_ur(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            let ur_text = match &s.passport_session {
+                ActivePassportSession::KeystoneSendTx { job, .. } => {
+                    Some(job.package().single_ur.clone())
+                }
+                ActivePassportSession::KeystoneSignMessage { job, .. } => {
+                    Some(job.package().single_ur.clone())
+                }
+                ActivePassportSession::SendTx { ur_frames, .. }
+                | ActivePassportSession::SignMessage { ur_frames, .. } => {
+                    (!ur_frames.is_empty()).then(|| ur_frames.join("\n"))
+                }
+                ActivePassportSession::BalanceSync { package } => Some(package.ur_string.clone()),
+                ActivePassportSession::None => None,
+            };
+            if let Some(text) = ur_text {
+                match copy_to_clipboard(&w, &mut s, &text) {
+                    Ok(()) => show_toast(&w, "Copied BC-UR signing request to clipboard", false),
+                    Err(err) => show_toast(&w, &err, true),
+                }
+            }
+        });
+    }
+
+    // Import signed QR image (`.png` / `.jpg` / `.webp`) in the air-gapped exchange modal
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_airgap_import_qr_image(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let picked = match pick_file_dialog("Select Signed Hardware Wallet QR Image") {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(err) => {
+                    w.set_passport_modal_error(err.into());
+                    return;
+                }
+            };
+            let bytes = match fs::metadata(&picked) {
+                Ok(m) if m.len() > 16 * 1024 * 1024 => {
+                    w.set_passport_modal_error("QR image exceeds 16 MiB limit".into());
+                    return;
+                }
+                Ok(_) => match fs::read(&picked) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        w.set_passport_modal_error(format!("Failed to read QR image: {err}").into());
+                        return;
+                    }
+                },
+                Err(err) => {
+                    w.set_passport_modal_error(format!("Failed to inspect QR image: {err}").into());
+                    return;
+                }
+            };
+            match decode_qr_strings_from_image_bytes(&bytes) {
+                Ok(payloads) => {
+                    let mut acc = UrScanAccumulator::new();
+                    let mut resolved: Option<String> = None;
+                    for p in &payloads {
+                        if let Ok(UrScanStep::Completed(done)) = acc.push(p) {
+                            resolved = Some(done);
+                            break;
+                        }
+                    }
+                    let combined = resolved.unwrap_or_else(|| payloads.join("\n"));
+                    let mut s = st.borrow_mut();
+                    submit_passport_signed_bytes(&ui_weak, &w, &mut s, combined.as_bytes());
+                }
+                Err(err) => {
+                    w.set_passport_modal_error(err.into());
+                }
+            }
+        });
+    }
+
+    // Start live webcam QR scan for signed hardware wallet response
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_airgap_start_webcam_scan(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            start_webcam_qr_scanner(&ui_weak, &w, &mut s, WebcamScanTarget::AirgapModal);
+        });
+    }
+
+    // Stop active webcam QR scan
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_webcam_stop_scan(move || {
+            st.borrow_mut().stop_webcam_scanner();
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_show_webcam_scanner(false);
+            }
+        });
+    }
+
+    // Hardware wallet PoS ticket purchase (`SStx`) via Keystone 3 Pro (air-gapped QR or USB)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_buy_hardware_ticket(move |voting_addr, reward_addr| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let reward_opt = (!reward_addr.trim().is_empty()).then_some(reward_addr.as_str());
+            let s = &mut *s;
+            match &s.backend {
+                ActiveBackend::Live(live) if live.is_airgap_keystone_wallet() => {
+                    if s.send_in_flight {
+                        show_toast(&w, "A transaction broadcast is already in progress", true);
+                        return;
+                    }
+                    let wallet_key = live.entry().storage_key();
+                    let prepared = match live
+                        .prepare_keystone_ticket_purchase(voting_addr.as_str(), reward_opt)
+                    {
+                        Ok(job) => job,
+                        Err(err) => {
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    };
+                    let ur_frames = prepared.package().ur_frames.clone();
+                    let first_frame = ur_frames.first().cloned().unwrap_or_default();
+                    let total_frames = ur_frames.len();
+                    let save_label = format!("Save {}", prepared.package().suggested_filename);
+                    let summary = format!(
+                        "Buy 1 SStx Ticket ({} DCR) · Voting: {}",
+                        prepared.amount().format_precise(),
+                        voting_addr.trim()
+                    );
+                    let seq = s.session_epoch;
+                    s.passport_session = ActivePassportSession::KeystoneSendTx {
+                        job: Box::new(prepared),
+                        ur_frames,
+                        qr_cursor: 0,
+                        wallet_key,
+                        seq,
+                    };
+                    open_passport_modal(
+                        &w,
+                        PassportModalContent {
+                            kind: 0,
+                            title: "Sign Ticket Purchase (SStx) on Keystone 3 Pro",
+                            subtitle: "Verifies voting address, reward commitment, ticket price & stake change on-device",
+                            summary: &summary,
+                            save_label: &save_label,
+                            first_frame: &first_frame,
+                            total_frames,
+                        },
+                    );
+                }
+                ActiveBackend::Live(live)
+                    if live.is_hardware_wallet() && !live.is_passport_wallet() =>
+                {
+                    if s.send_in_flight || s.hw_op_in_flight {
+                        show_toast(
+                            &w,
+                            "A transaction or hardware operation is already in progress",
+                            true,
+                        );
+                        return;
+                    }
+                    let wallet_key = live.entry().storage_key();
+                    let vendor = live.hardware_vendor().map(str::to_string);
+                    let prepared = match live
+                        .prepare_hardware_ticket_purchase(voting_addr.as_str(), reward_opt)
+                    {
+                        Ok(job) => job,
+                        Err(err) => {
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    };
+                    s.send_in_flight = true;
+                    s.hw_op_in_flight = true;
+                    s.inc_worker(&wallet_key);
+                    let seq = s.session_epoch;
+                    let events = Arc::clone(&s.politeia_events);
+                    let ui_cb = ui_weak.clone();
+                    let wk_spawn = wallet_key.clone();
+                    show_toast(
+                        &w,
+                        "Confirm and sign the SStx ticket purchase on your hardware wallet…",
+                        false,
+                    );
+                    if let Err(err) = thread::Builder::new()
+                        .name("koban-hw-ticket".to_string())
+                        .spawn(move || {
+                            let result = connect_matching_hardware(vendor.as_deref())
+                                .and_then(|dev| prepared.execute(dev.as_ref()));
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::SendFinished {
+                                    wallet_key: wk_spawn,
+                                    seq,
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_cb.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        })
+                    {
+                        s.send_in_flight = false;
+                        s.hw_op_in_flight = false;
+                        s.dec_worker(&wallet_key);
+                        show_toast(
+                            &w,
+                            &format!("Failed to start hardware ticket worker: {err}"),
+                            true,
+                        );
+                    }
+                }
+                ActiveBackend::Live(live) if live.is_passport_wallet() => {
+                    show_toast(
+                        &w,
+                        "Direct SStx ticket signing is currently supported on Keystone 3 Pro wallets",
+                        true,
+                    );
+                }
+                _ => {
+                    show_toast(
+                        &w,
+                        "Open a paired hardware wallet to sign SStx ticket purchases on-device",
+                        true,
+                    );
+                }
+            }
+        });
+    }
+
+    // Air-gapped Passport Prime passive companion balance sync (UR:DCR-BALANCE / balance.dcr)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_open_passport_balance_sync(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let res = match &s.backend {
+                ActiveBackend::Live(live) if live.is_passport_wallet() => {
+                    let snap = live.snapshot();
+                    let rate = if snap.network.strict_privacy || snap.usd_cents_per_dcr <= 0 {
+                        None
+                    } else {
+                        u64::try_from(snap.usd_cents_per_dcr).ok()
+                    };
+                    let total_fmt = snap.balances.total().format_precise();
+                    live.build_passport_balance_export(rate)
+                        .map(|pkg| (pkg, total_fmt))
+                }
+                _ => Err("Active wallet is not a Passport Prime wallet".to_string()),
+            };
+            match res {
+                Ok((package, total_fmt)) => {
+                    let ur = package.ur_string.clone();
+                    let save_label = format!("Save {} to Airlock / File", package.suggested_filename);
+                    s.passport_session = ActivePassportSession::BalanceSync { package };
+                    open_passport_modal(
+                        &w,
+                        PassportModalContent {
+                            kind: 2,
+                            title: "Sync Balance to Passport Prime",
+                            subtitle: "Display-only companion update — Passport never receives keys",
+                            summary: &format!("Total Balance: {total_fmt} DCR"),
+                            save_label: &save_label,
+                            first_frame: &ur,
+                            total_frames: 1,
+                        },
+                    );
+                }
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+
+    // Advance animated multi-part UR QR code in air-gapped exchange modal
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_passport_advance_qr(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let theme = ThemeMode::from_ui_code(w.global::<Theme>().get_theme_mode());
+            let next_frame = match &mut s.passport_session {
+                ActivePassportSession::SendTx {
+                    ur_frames,
+                    qr_cursor,
+                    ..
+                }
+                | ActivePassportSession::SignMessage {
+                    ur_frames,
+                    qr_cursor,
+                    ..
+                }
+                | ActivePassportSession::KeystoneSendTx {
+                    ur_frames,
+                    qr_cursor,
+                    ..
+                }
+                | ActivePassportSession::KeystoneSignMessage {
+                    ur_frames,
+                    qr_cursor,
+                    ..
+                } if ur_frames.len() > 1 => {
+                    *qr_cursor = (*qr_cursor + 1) % ur_frames.len();
+                    Some((*qr_cursor, ur_frames[*qr_cursor].clone()))
+                }
+                _ => None,
+            };
+            if let Some((cursor, payload)) = next_frame {
+                w.set_passport_qr_frame(i32::try_from(cursor).unwrap_or(0));
+                w.set_passport_qr_image(render_airgap_qr_image(&payload, theme));
+            }
+        });
+    }
+
+    // Save unsigned `.dcrtx`, `.dcrmsg`, `.ur`, or `balance.dcr` file to Airlock / disk
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_passport_save_file(move || {
+            let s = st.borrow();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let (title, suggested, bytes): (&str, String, Vec<u8>) = match &s.passport_session {
+                ActivePassportSession::SendTx { job, .. } => (
+                    "Save Unsigned Decred Transaction for Passport Prime",
+                    job.package().suggested_filename.clone(),
+                    job.package().cbor_bytes.clone(),
+                ),
+                ActivePassportSession::SignMessage { job, .. } => (
+                    "Save Message Signing Request for Passport Prime",
+                    job.package().suggested_filename.clone(),
+                    job.package().cbor_bytes.clone(),
+                ),
+                ActivePassportSession::KeystoneSendTx { job, .. } => (
+                    "Save Unsigned Decred Transaction UR for Keystone 3 Pro",
+                    job.package().suggested_filename.clone(),
+                    job.package().single_ur.as_bytes().to_vec(),
+                ),
+                ActivePassportSession::KeystoneSignMessage { job, .. } => (
+                    "Save Message Signing Request UR for Keystone 3 Pro",
+                    job.package().suggested_filename.clone(),
+                    job.package().single_ur.as_bytes().to_vec(),
+                ),
+                ActivePassportSession::BalanceSync { package } => (
+                    "Save Balance Update for Passport Prime (balance.dcr)",
+                    package.suggested_filename.clone(),
+                    package.text_payload.as_bytes().to_vec(),
+                ),
+                ActivePassportSession::None => return,
+            };
+            let fallback_root = s.registry.root_dir().join("passport-exchange");
+            let initial_dir =
+                detect_passport_airlock_dir().unwrap_or_else(|| default_qr_export_dir(&fallback_root));
+            drop(s);
+
+            let chosen = match save_passport_file_dialog(title, &initial_dir, &fallback_root, &suggested) {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(err) => {
+                    w.set_passport_modal_error(err.into());
+                    return;
+                }
+            };
+            if let Some(parent) = chosen.parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(err) = fs::create_dir_all(parent)
+            {
+                w.set_passport_modal_error(format!("Failed to create output directory: {err}").into());
+                return;
+            }
+            match write_private_file(&chosen, &bytes) {
+                Ok(()) => {
+                    w.set_passport_modal_error(SharedString::new());
+                    show_toast(&w, &format!("Saved {}", chosen.display()), false);
+                }
+                Err(err) => {
+                    w.set_passport_modal_error(format!("Failed to write file: {err}").into());
+                }
+            }
+        });
+    }
+
+    // Import signed `*-signed.dcrtx`, `*-signed.dcrmsg`, or `.ur` file from Airlock / disk
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_passport_import_signed_file(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let title = match st.borrow().passport_session {
+                ActivePassportSession::SendTx { .. } => {
+                    "Select Passport Prime Signed Transaction (*-signed.dcrtx)"
+                }
+                ActivePassportSession::SignMessage { .. } => {
+                    "Select Passport Prime Signed Message (*-signed.dcrmsg)"
+                }
+                ActivePassportSession::KeystoneSendTx { .. } => {
+                    "Select Keystone 3 Pro Signed Transaction (.ur / .dcrtx)"
+                }
+                ActivePassportSession::KeystoneSignMessage { .. } => {
+                    "Select Keystone 3 Pro Signed Message (.ur / .txt)"
+                }
+                _ => return,
+            };
+            let picked = match pick_file_dialog(title) {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(err) => {
+                    w.set_passport_modal_error(err.into());
+                    return;
+                }
+            };
+            let raw_bytes = match fs::metadata(&picked) {
+                Ok(m) if m.len() > 512 * 1024 => {
+                    w.set_passport_modal_error("Signed file exceeds 512 KiB limit".into());
+                    return;
+                }
+                Ok(_) => match fs::read(&picked) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        w.set_passport_modal_error(format!("Failed to read signed file: {err}").into());
+                        return;
+                    }
+                },
+                Err(err) => {
+                    w.set_passport_modal_error(format!("Failed to inspect signed file: {err}").into());
+                    return;
+                }
+            };
+            let mut s = st.borrow_mut();
+            submit_passport_signed_bytes(&ui_weak, &w, &mut s, &raw_bytes);
+        });
+    }
+
+    // Submit pasted UR:DCR-SIGNED-TX / hex / UR:DCR-SIGNATURE / Base64
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_passport_submit_signed(move |raw_text| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            submit_passport_signed_bytes(&ui_weak, &w, &mut s, raw_text.as_bytes());
+        });
+    }
+
+    // Close / cancel air-gapped exchange modal
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_passport_close_modal(move || {
+            let mut s = st.borrow_mut();
+            s.passport_session = ActivePassportSession::None;
+            s.stop_webcam_scanner();
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_show_webcam_scanner(false);
+                w.set_passport_signed_input(SharedString::new());
+                w.set_passport_modal_error(SharedString::new());
+            }
+        });
+    }
+
+    // Verify Receive Address on connected hardware wallet (or show air-gap verification hint)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -2506,6 +3802,24 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            if let ActiveBackend::Live(live) = &s.backend
+                && live.is_passport_wallet()
+            {
+                match live.passport_receive_verification_hint() {
+                    Ok(hint) => show_toast(&w, &hint, false),
+                    Err(err) => show_toast(&w, &err, true),
+                }
+                return;
+            }
+            if let ActiveBackend::Live(live) = &s.backend
+                && live.is_airgap_keystone_wallet()
+            {
+                match live.keystone_receive_verification_hint() {
+                    Ok(hint) => show_toast(&w, &hint, false),
+                    Err(err) => show_toast(&w, &err, true),
+                }
+                return;
+            }
             if s.hw_op_in_flight {
                 show_toast(
                     &w,
@@ -2914,6 +4228,111 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         }
                         Err(err) => show_toast(&w, &err, true),
                     }
+                }
+                ActiveBackend::Live(live) if live.is_passport_wallet() => {
+                    if s.send_in_flight {
+                        show_toast(&w, "A transaction broadcast is already in progress", true);
+                        return;
+                    }
+                    let wallet_key = live.entry().storage_key();
+                    let prepared = match live.prepare_passport_send_from_account(
+                        &preview.recipient,
+                        &amt_str,
+                        op_hex,
+                        src_acct,
+                        Some(preview.estimated_fee),
+                    ) {
+                        Ok(job) => job,
+                        Err(err) => {
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    };
+                    let ur_frames = prepared.package().ur_frames.clone();
+                    let first_frame = ur_frames.first().cloned().unwrap_or_default();
+                    let total_frames = ur_frames.len();
+                    let save_label = format!(
+                        "Save {} to Airlock / File",
+                        prepared.package().suggested_filename
+                    );
+                    let summary = format!(
+                        "Send {} DCR to {} (fee {} DCR, from {})",
+                        prepared.amount().format_precise(),
+                        preview.recipient,
+                        preview.estimated_fee.format_precise(),
+                        prepared.account_name()
+                    );
+                    let seq = s.session_epoch;
+                    s.passport_session = ActivePassportSession::SendTx {
+                        job: Box::new(prepared),
+                        ur_frames,
+                        qr_cursor: 0,
+                        wallet_key,
+                        seq,
+                    };
+                    open_passport_modal(
+                        &w,
+                        PassportModalContent {
+                            kind: 0,
+                            title: "Sign Transaction on Passport Prime",
+                            subtitle: "Air-gapped dcr-rs v3 package — verifies inputs, outputs & fee on-device",
+                            summary: &summary,
+                            save_label: &save_label,
+                            first_frame: &first_frame,
+                            total_frames,
+                        },
+                    );
+                }
+                ActiveBackend::Live(live) if live.is_airgap_keystone_wallet() => {
+                    if s.send_in_flight {
+                        show_toast(&w, "A transaction broadcast is already in progress", true);
+                        return;
+                    }
+                    let wallet_key = live.entry().storage_key();
+                    let prepared = match live.prepare_keystone_send_from_account(
+                        &preview.recipient,
+                        &amt_str,
+                        op_hex,
+                        src_acct,
+                        Some(preview.estimated_fee),
+                    ) {
+                        Ok(job) => job,
+                        Err(err) => {
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    };
+                    let ur_frames = prepared.package().ur_frames.clone();
+                    let first_frame = ur_frames.first().cloned().unwrap_or_default();
+                    let total_frames = ur_frames.len();
+                    let save_label = format!("Save {}", prepared.package().suggested_filename);
+                    let summary = format!(
+                        "Send {} DCR to {} (fee {} DCR, from {})",
+                        prepared.amount().format_precise(),
+                        preview.recipient,
+                        preview.estimated_fee.format_precise(),
+                        prepared.account_name()
+                    );
+                    let seq = s.session_epoch;
+                    s.passport_session = ActivePassportSession::KeystoneSendTx {
+                        job: Box::new(prepared),
+                        ur_frames,
+                        qr_cursor: 0,
+                        wallet_key,
+                        seq,
+                    };
+                    open_passport_modal(
+                        &w,
+                        PassportModalContent {
+                            kind: 0,
+                            title: "Sign Transaction on Keystone 3 Pro",
+                            subtitle: "Air-gapped UR:DCR-SIGN-REQUEST — verifies inputs, outputs, network & fee on-device",
+                            summary: &summary,
+                            save_label: &save_label,
+                            first_frame: &first_frame,
+                            total_frames,
+                        },
+                    );
                 }
                 ActiveBackend::Live(live) if live.is_hardware_wallet() => {
                     if s.send_in_flight || s.hw_op_in_flight {
@@ -4573,6 +5992,51 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             Err(err) => show_toast(&w, &err, true),
                         }
                     }
+                    PoliteiaBgEvent::WebcamPreview { seq, frame } => {
+                        if seq != s.webcam_seq {
+                            continue;
+                        }
+                        w.set_webcam_preview_image(render_camera_preview_image(&frame));
+                    }
+                    PoliteiaBgEvent::WebcamProgress { seq, percent, hint } => {
+                        if seq != s.webcam_seq {
+                            continue;
+                        }
+                        w.set_webcam_progress_pct(i32::from(percent));
+                        w.set_webcam_status_text(hint.into());
+                    }
+                    PoliteiaBgEvent::WebcamCompleted {
+                        seq,
+                        target,
+                        payload,
+                    } => {
+                        if seq != s.webcam_seq {
+                            continue;
+                        }
+                        s.stop_webcam_scanner();
+                        w.set_show_webcam_scanner(false);
+                        match target {
+                            WebcamScanTarget::KeystonePair => {
+                                apply_keystone_pair_payload(&w, &payload);
+                            }
+                            WebcamScanTarget::AirgapModal => {
+                                submit_passport_signed_bytes(
+                                    &ui_weak,
+                                    &w,
+                                    &mut s,
+                                    payload.as_bytes(),
+                                );
+                            }
+                        }
+                    }
+                    PoliteiaBgEvent::WebcamError { seq, error } => {
+                        if seq != s.webcam_seq {
+                            continue;
+                        }
+                        s.stop_webcam_scanner();
+                        w.set_show_webcam_scanner(false);
+                        show_toast(&w, &error, true);
+                    }
                 }
             }
             if needs_sync_ui {
@@ -5635,6 +7099,72 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             match &s.backend {
+                ActiveBackend::Live(live) if live.is_passport_wallet() => {
+                    let prepared = match live.prepare_passport_sign_message(addr.as_str(), msg.as_str()) {
+                        Ok(j) => j,
+                        Err(err) => {
+                            show_toast(&w, &err, true);
+                            return;
+                        }
+                    };
+                    let ur_frames = prepared.package().ur_frames.clone();
+                    let first_frame = ur_frames.first().cloned().unwrap_or_default();
+                    let total_frames = ur_frames.len();
+                    let save_label = format!(
+                        "Save {} to Airlock / File",
+                        prepared.package().suggested_filename
+                    );
+                    let summary = format!("Signing address: {}", prepared.address());
+                    s.passport_session = ActivePassportSession::SignMessage {
+                        job: Box::new(prepared),
+                        ur_frames,
+                        qr_cursor: 0,
+                    };
+                    open_passport_modal(
+                        &w,
+                        PassportModalContent {
+                            kind: 1,
+                            title: "Sign Message on Passport Prime",
+                            subtitle: "Air-gapped Decred message signature request (UR:DCR-SIGN-MESSAGE)",
+                            summary: &summary,
+                            save_label: &save_label,
+                            first_frame: &first_frame,
+                            total_frames,
+                        },
+                    );
+                }
+                ActiveBackend::Live(live) if live.is_airgap_keystone_wallet() => {
+                    let prepared =
+                        match live.prepare_keystone_sign_message(addr.as_str(), msg.as_str()) {
+                            Ok(j) => j,
+                            Err(err) => {
+                                show_toast(&w, &err, true);
+                                return;
+                            }
+                        };
+                    let ur_frames = prepared.package().ur_frames.clone();
+                    let first_frame = ur_frames.first().cloned().unwrap_or_default();
+                    let total_frames = ur_frames.len();
+                    let save_label = format!("Save {}", prepared.package().suggested_filename);
+                    let summary = format!("Signing address: {}", prepared.address());
+                    s.passport_session = ActivePassportSession::KeystoneSignMessage {
+                        job: Box::new(prepared),
+                        ur_frames,
+                        qr_cursor: 0,
+                    };
+                    open_passport_modal(
+                        &w,
+                        PassportModalContent {
+                            kind: 1,
+                            title: "Sign Message on Keystone 3 Pro",
+                            subtitle: "Air-gapped Decred BLAKE-256 message signature (UR:DCR-SIGN-MESSAGE)",
+                            summary: &summary,
+                            save_label: &save_label,
+                            first_frame: &first_frame,
+                            total_frames,
+                        },
+                    );
+                }
                 ActiveBackend::Live(live) if live.is_hardware_wallet() => {
                     if s.hw_op_in_flight {
                         show_toast(
@@ -6974,6 +8504,7 @@ fn select_matching_hardware_device<'a>(
                 let vendor_label = match v {
                     "trezor" => "Trezor",
                     "ledger" => "Ledger",
+                    "keystone" => "Keystone 3 Pro",
                     other => other,
                 };
                 if devices.is_empty() {
@@ -6987,7 +8518,7 @@ fn select_matching_hardware_device<'a>(
                 }
             }),
         None => devices.first().ok_or_else(|| {
-            "No Trezor or Ledger connected — plug in your hardware wallet (and open the Decred app on Ledger) then retry"
+            "No Trezor, Ledger, or Keystone 3 Pro connected — plug in your hardware wallet then retry"
                 .to_string()
         }),
     }
@@ -7419,6 +8950,18 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
             .unwrap_or_default()
             .into(),
     );
+    ui.set_is_passport_wallet(matches!(
+        &state.backend,
+        ActiveBackend::Live(live) if live.is_passport_wallet()
+    ));
+    ui.set_is_keystone_wallet(matches!(
+        &state.backend,
+        ActiveBackend::Live(live) if live.is_keystone_wallet()
+    ));
+    ui.set_is_airgap_keystone_wallet(matches!(
+        &state.backend,
+        ActiveBackend::Live(live) if live.is_airgap_keystone_wallet()
+    ));
     let (watch_only_no_hw, receive_acct_label) = match &state.backend {
         ActiveBackend::Live(live) => (
             live.is_watch_only_without_hardware(),
@@ -8265,6 +9808,125 @@ fn save_file_dialog(
     Ok(Some(fallback_dir.join(default_filename)))
 }
 
+#[cfg(target_os = "linux")]
+fn save_passport_file_dialog(
+    title: &str,
+    initial_dir: &Path,
+    fallback_dir: &Path,
+    default_filename: &str,
+) -> Result<Option<PathBuf>, String> {
+    let default_path = initial_dir.join(default_filename).display().to_string();
+    let kdialog_path = if default_path.starts_with('-') {
+        format!("./{default_path}")
+    } else {
+        default_path.clone()
+    };
+    let file_arg = format!("--filename={default_path}");
+    let kdialog = (
+        "kdialog",
+        &["--title", title, "--getsavefilename", &kdialog_path][..],
+    );
+    let zenity = (
+        "zenity",
+        &[
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            "--title",
+            title,
+            &file_arg,
+        ][..],
+    );
+    let qarma = (
+        "qarma",
+        &[
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            "--title",
+            title,
+            &file_arg,
+        ][..],
+    );
+    let yad = (
+        "yad",
+        &[
+            "--file",
+            "--save",
+            "--confirm-overwrite",
+            "--title",
+            title,
+            &file_arg,
+        ][..],
+    );
+    let candidates = if prefer_kde_dialogs() {
+        [kdialog, zenity, qarma, yad]
+    } else {
+        [zenity, kdialog, qarma, yad]
+    };
+    match run_linux_dialog_candidates(&candidates)? {
+        Some(chosen) => Ok(chosen),
+        None => Ok(Some(fallback_dir.join(default_filename))),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn save_passport_file_dialog(
+    title: &str,
+    initial_dir: &Path,
+    fallback_dir: &Path,
+    default_filename: &str,
+) -> Result<Option<PathBuf>, String> {
+    save_file_dialog(title, initial_dir, fallback_dir, default_filename)
+}
+
+#[cfg(target_os = "windows")]
+fn save_passport_file_dialog(
+    title: &str,
+    initial_dir: &Path,
+    _fallback_dir: &Path,
+    default_filename: &str,
+) -> Result<Option<PathBuf>, String> {
+    const SCRIPT: &str = "\
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.SaveFileDialog; \
+        $d.Title = $env:KOBAN_DLG_TITLE; \
+        $d.InitialDirectory = $env:KOBAN_DLG_DIR; \
+        $d.FileName = $env:KOBAN_DLG_NAME; \
+        $d.Filter = 'Passport Files (*.dcrtx;*.dcrmsg;*.dcr;*.dcracct)|*.dcrtx;*.dcrmsg;*.dcr;*.dcracct|All Files (*.*)|*.*'; \
+        if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
+            [Console]::Out.Write($d.FileName) \
+        }";
+    let output = Command::new("powershell")
+        .env("KOBAN_DLG_TITLE", title)
+        .env("KOBAN_DLG_DIR", initial_dir.as_os_str())
+        .env("KOBAN_DLG_NAME", default_filename)
+        .args(["-NoProfile", "-Sta", "-Command", SCRIPT])
+        .output()
+        .map_err(|err| format!("Failed to open Windows save dialog: {err}"))?;
+    if output.status.success() {
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if chosen.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(PathBuf::from(chosen)))
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn save_passport_file_dialog(
+    _title: &str,
+    _initial_dir: &Path,
+    fallback_dir: &Path,
+    default_filename: &str,
+) -> Result<Option<PathBuf>, String> {
+    Ok(Some(fallback_dir.join(default_filename)))
+}
+
 fn activate_live_session(session: &mut PurseSession, settings: &AppSettings) -> Option<String> {
     session.activate_with_settings(settings).err()
 }
@@ -8279,8 +9941,11 @@ mod tests {
             "PurseSession::open_existing(",
             "PurseSession::create_new(",
             "PurseSession::restore_from_seed_with_options(",
+            "PurseSession::restore_from_passport_seed_with_options(",
             "PurseSession::create_watch_only(",
-            "PurseSession::create_hardware_wallet(",
+            "PurseSession::create_hardware_wallet_for_account(",
+            "PurseSession::create_passport_wallet(",
+            "PurseSession::create_keystone_airgap_wallet(",
         ];
         for ctor in constructors {
             let start = code
@@ -9133,6 +10798,76 @@ mod tests {
                 .id,
             "ledger-hid-0"
         );
+
+        let keystone_dev = super::HardwareDeviceInfo {
+            id: "keystone-usb:1:4".to_string(),
+            vendor: koban_core::HardwareVendor::Keystone,
+            transport: koban_core::HardwareTransportKind::KeystoneUsb,
+            model: "Keystone 3 Pro".to_string(),
+            label: "Keystone 3 Pro".to_string(),
+            firmware_version: "4.0.6".to_string(),
+            initialized: true,
+        };
+        assert_eq!(
+            super::select_matching_hardware_device(
+                &[ledger_dev.clone(), keystone_dev.clone()],
+                Some("keystone")
+            )
+            .unwrap()
+            .id,
+            "keystone-usb:1:4"
+        );
+        assert!(
+            super::select_matching_hardware_device(
+                std::slice::from_ref(&keystone_dev),
+                Some("ledger")
+            )
+            .is_err()
+        );
+
+        // Verify Keystone 3 Pro launcher, staking SStx, and webcam scanner Slint hooks
+        let app_slint = include_str!("../../koban-ui/ui/app.slint");
+        let launcher_slint = include_str!("../../koban-ui/ui/views/launcher.slint");
+        let staking_slint = include_str!("../../koban-ui/ui/views/staking.slint");
+        assert!(
+            app_slint.contains("callback pair-keystone-wallet(string, int, int, string);")
+                && app_slint.contains("callback airgap-start-webcam-scan();")
+                && app_slint.contains("callback buy-hardware-ticket(string, string);")
+                && launcher_slint.contains("Keystone 3 Pro (Air-Gapped QR / File)")
+                && staking_slint.contains("Hardware Ticket Purchase (SStx)"),
+            "Slint UI must expose Keystone 3 Pro pairing, webcam QR scanner, and hardware SStx ticket purchase"
+        );
+
+        // Verify rendered air-gapped QR luma round-trips back through rqrr decoder
+        let ur_sample = "UR:DCR-ACCOUNTS/OEADAEGDCXIAIHJTIHJTIHJTIHJT";
+        let code = qrcode::QrCode::with_error_correction_level(
+            ur_sample.as_bytes(),
+            qrcode::EcLevel::L,
+        )
+        .expect("encode sample QR");
+        let w = code.width();
+        let quiet = 4usize;
+        let scale = 4usize;
+        let side = (w + quiet * 2) * scale;
+        let mut luma = vec![255u8; side * side];
+        for my in 0..w {
+            for mx in 0..w {
+                if matches!(code[(mx, my)], qrcode::Color::Dark) {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let py = (my + quiet) * scale + dy;
+                            let px = (mx + quiet) * scale + dx;
+                            luma[py * side + px] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        let decoded = koban_core::decode_qr_strings_from_luma(side as u32, side as u32, &luma);
+        assert!(
+            decoded.iter().any(|s| s == ur_sample),
+            "rendered QR must decode back to exact UR string, got {decoded:?}"
+        );
     }
 
     #[test]
@@ -9364,8 +11099,8 @@ mod tests {
         let scrim_sections: Vec<&str> = app.split("background: Theme.bg-scrim;").skip(1).collect();
         assert_eq!(
             scrim_sections.len(),
-            5,
-            "expected 5 modal scrim overlays in app.slint (send confirm, ticket confirm, unlock, delete wallet, command palette)"
+            7,
+            "expected 7 modal scrim overlays in app.slint (send confirm, air-gapped exchange, webcam scanner, ticket confirm, unlock, delete wallet, command palette)"
         );
         for (idx, section) in scrim_sections.iter().enumerate() {
             let Some((_, after_card)) = section.split_once("KobanCard {") else {

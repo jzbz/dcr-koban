@@ -29,6 +29,8 @@ export component StakingView inherits ScrollView {
     in property <bool> staking-can-cancel: false;
     in property <string> ticket-list-note: "";
     in property <bool> hide-balances: false;
+    in property <bool> is-hardware-wallet: false;
+    in property <string> hardware-device: "";
     in property <bool> auto-vsp: true;
     in property <[VspRow]> vsps;
     in property <[TicketRow]> tickets;
@@ -38,6 +40,7 @@ export component StakingView inherits ScrollView {
     callback apply-liquid-reserve(string);
     callback preview-buy-tickets(string);
     callback step-buy-ticket-count(int);
+    callback buy-hardware-ticket(string, string);
     callback sync-vsps();
     callback select-vsp(int);
     callback enable-auto-vsp();
@@ -48,6 +51,8 @@ export component StakingView inherits ScrollView {
     property <int> ticket-filter: 0; // 0=All, 1=Live, 2=Immature, 3=Voted, 4=Revoked, 5=Statistics
     property <bool> show-vsp-picker: false;
     in-out property <string> custom-vsp-input: "";
+    in-out property <string> hw-ticket-voting-input: "";
+    in-out property <string> hw-ticket-reward-input: "";
 
     function toggle-vsp-picker() {
         root.show-vsp-picker = !root.show-vsp-picker;
@@ -282,6 +287,69 @@ export component StakingView inherits ScrollView {
                             variant: 3;
                             compact: true;
                             clicked => { root.cancel-staking-action(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.is-hardware-wallet : KobanCard {
+            gold-accent: true;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "Hardware Ticket Purchase (SStx)";
+                            color: Theme.text-primary;
+                            font-size: 15px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "Build a consensus Decred SStx ticket purchase at the live ticket price (" + root.ticket-price-label + ") and sign it on " + root.hardware-device + " via USB or Air-Gapped QR.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    KobanPill { label: "SStx"; tone: 1; }
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: "Voting Address (VSP or solo voting address)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                    KobanInput {
+                        text <=> root.hw-ticket-voting-input;
+                        monospace: true;
+                        placeholder: "Ds... / Dc... / Ts... / Tc...";
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: "Reward Commitment Address (Optional — defaults to a fresh address on this hardware wallet)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                    KobanInput {
+                        text <=> root.hw-ticket-reward-input;
+                        monospace: true;
+                        placeholder: "Leave blank to commit rewards to this hardware wallet";
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    KobanButton {
+                        label: "Sign Ticket Purchase (" + root.ticket-price-label + ")";
+                        variant: 0;
+                        compact: true;
+                        enabled: !root.staking-busy && root.hw-ticket-voting-input != "";
+                        clicked => {
+                            root.buy-hardware-ticket(root.hw-ticket-voting-input, root.hw-ticket-reward-input);
                         }
                     }
                 }

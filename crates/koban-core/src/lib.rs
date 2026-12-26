@@ -17,7 +17,27 @@ pub mod settings;
 pub mod types;
 pub mod wallets;
 
-pub use bip39::{SeedFormat, entropy_to_bip39_words, validate_and_derive_bip39_seed};
+pub use bip39::{
+    SeedFormat, derive_passport_recovery_seed, entropy_to_bip39_words, extract_bip39_entropy,
+    validate_and_derive_bip39_seed,
+};
+pub use koban_hw::keystone::{
+    DEFAULT_QR_FRAGMENT_BYTES, KEYSTONE_USB_PID, KEYSTONE_USB_VID, KeystoneAccount,
+    KeystoneAccountsImport, KeystoneSignMessagePackage, KeystoneSignTxPackage,
+    KeystoneSignedMessage, build_keystone_sign_message_package, build_keystone_sign_tx_package,
+    build_sstx_ticket_outputs, parse_keystone_accounts_input, parse_keystone_signed_message,
+    parse_keystone_signed_tx,
+};
+pub use koban_hw::passport::{
+    PASSPORT_APP_ID, PASSPORT_APP_ID_HEX, PassportBalancePackage, PassportImportedAccount,
+    PassportSignMessagePackage, PassportSignTxPackage, PassportSignedMessage,
+    build_passport_balance_package, detect_passport_airlock_dir, parse_passport_account_input,
+};
+pub use koban_hw::qr_scan::{
+    CameraPreviewFrame, UrScanAccumulator, UrScanStep, WebcamScanUpdate,
+    decode_qr_strings_from_image_bytes, decode_qr_strings_from_luma, list_webcam_devices,
+    scan_qr_from_webcam,
+};
 pub use koban_hw::{
     DerivationPath, HardwareDeviceInfo, HardwareNetwork, HardwareSignTxRequest, HardwareSignedTx,
     HardwareSigner, HardwareTransportKind, HardwareVendor, discover_devices, enumerate_devices,
@@ -33,13 +53,14 @@ pub use koban_services::rates::fetch_dcr_usd_cents;
 pub use mock::MockWalletEngine;
 pub use session::{
     CompletedPoliteiaVote, PreparedHardwareSendTx, PreparedHardwareSignMessage,
-    PreparedHardwareVerifyAddress, PreparedHistoryCsvExport, PreparedPoliteiaSync,
-    PreparedPoliteiaVote, PreparedSendTx, PreparedTicketFeeRetry, PreparedTicketPurchase,
-    PreparedUtxoConsolidation, PreparedVerifiedBackup, PreparedVspSync, PreparedVspTicketSync,
-    PreparedVspVoteChoiceSync, PurseSession, StakingTaskCancel, TicketPurchaseOutcome,
-    TimestampRefreshSummary, VspSyncOutcome, VspVoteChoiceSyncOutcome, estimate_staking_apy,
-    execute_dcrtime_submit, execute_dcrtime_verify, init_persistent_logging, log_file_path,
-    verify_digests_chunked,
+    PreparedHardwareVerifyAddress, PreparedHistoryCsvExport, PreparedKeystoneSendTx,
+    PreparedKeystoneSignMessage, PreparedPassportSendTx, PreparedPassportSignMessage,
+    PreparedPoliteiaSync, PreparedPoliteiaVote, PreparedSendTx, PreparedTicketFeeRetry,
+    PreparedTicketPurchase, PreparedUtxoConsolidation, PreparedVerifiedBackup, PreparedVspSync,
+    PreparedVspTicketSync, PreparedVspVoteChoiceSync, PurseSession, StakingTaskCancel,
+    TicketPurchaseOutcome, TimestampRefreshSummary, VspSyncOutcome, VspVoteChoiceSyncOutcome,
+    estimate_staking_apy, execute_dcrtime_submit, execute_dcrtime_verify, init_persistent_logging,
+    log_file_path, verify_digests_chunked,
 };
 pub use settings::{AppSettings, random_token_hex_64, write_private_file};
 pub use types::{

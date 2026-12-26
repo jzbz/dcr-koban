@@ -243,6 +243,39 @@ export component MainWindow inherits Window {
     in property <[WalletListItem]> available-wallets;
     in property <[HardwareDeviceItem]> hardware-devices;
     in property <string> hardware-device-label: "";
+    in-out property <int> hw-pair-account: 0;
+    in property <bool> is-passport-wallet: false;
+    in property <bool> is-keystone-wallet: false;
+    in property <bool> is-airgap-keystone-wallet: false;
+    in-out property <string> keystone-pair-name: "Keystone 3 Pro";
+    in-out property <int> keystone-pair-net: 0;
+    in-out property <int> keystone-pair-account: 0;
+    in-out property <string> keystone-pair-input: "";
+    in-out property <string> passport-pair-name: "Passport Prime";
+    in-out property <int> passport-pair-net: 0;
+    in-out property <string> passport-pair-input: "";
+
+    // Air-Gapped Exchange Modal state (Keystone 3 Pro & Passport Prime)
+    in-out property <bool> show-passport-modal: false;
+    /// 0 = Transaction Sign, 1 = Message Sign, 2 = Balance Sync
+    in property <int> passport-modal-kind: 0;
+    in property <string> passport-modal-title: "Keystone 3 Pro";
+    in property <string> passport-modal-subtitle: "";
+    in property <string> passport-modal-summary: "";
+    in property <image> passport-qr-image;
+    in property <int> passport-qr-frame: 0;
+    in property <int> passport-qr-total: 0;
+    in-out property <bool> passport-qr-paused: false;
+    in-out property <int> airgap-qr-speed: 1; // 0 = Slow (550ms), 1 = Normal (340ms), 2 = Fast (200ms)
+    in property <string> passport-save-label: "Save to File";
+    in-out property <string> passport-signed-input: "";
+    in property <string> passport-modal-error: "";
+
+    // Live Webcam QR Scanner Overlay state
+    in-out property <bool> show-webcam-scanner: false;
+    in property <image> webcam-preview-image;
+    in property <string> webcam-status-text: "Starting camera...";
+    in property <int> webcam-progress-pct: 0;
     in property <string> sync-backend-label: "SPV";
     in-out property <int> seed-format: 0;
     in property <[SeedWordItem]> seed-col-1;
@@ -269,7 +302,9 @@ export component MainWindow inherits Window {
         || root.show-ticket-confirm
         || root.show-unlock-modal
         || root.show-delete-wallet-modal
-        || root.show-command-palette;
+        || root.show-command-palette
+        || root.show-passport-modal
+        || root.show-webcam-scanner;
 
     // Header / global wallet state
     in property <string> wallet-name: "Main Wallet";
@@ -411,9 +446,27 @@ export component MainWindow inherits Window {
     callback set-seed-format(int);
     callback create-wallet(string, int, string, string, string, string, string, string);
     callback restore-wallet(string, int, string, string, string, string, string);
+    callback restore-passport-wallet(string, int, string, string, string, string, string);
     callback create-watch-only(string, int, string);
     callback scan-hardware();
     callback pair-hardware-wallet(int, string, int);
+    callback import-keystone-account-file();
+    callback import-keystone-account-qr-image();
+    callback scan-keystone-account-webcam();
+    callback pair-keystone-wallet(string, int, int, string);
+    callback import-passport-account-file();
+    callback pair-passport-wallet(string, int, string);
+    callback open-passport-balance-sync();
+    callback passport-advance-qr();
+    callback airgap-copy-ur();
+    callback passport-save-file();
+    callback passport-import-signed-file();
+    callback airgap-import-qr-image();
+    callback airgap-start-webcam-scan();
+    callback webcam-stop-scan();
+    callback passport-submit-signed(string);
+    callback passport-close-modal();
+    callback buy-hardware-ticket(string, string);
     callback verify-receive-on-device();
     callback submit-unlock(string);
 
@@ -686,6 +739,12 @@ export component MainWindow inherits Window {
             }
 
             if event.text == Key.Escape {
+                if root.show-passport-modal {
+                    root.show-passport-modal = false;
+                    root.passport-close-modal();
+                    self.focus();
+                    return accept;
+                }
                 if root.show-send-confirm {
                     root.show-send-confirm = false;
                     root.cancel-send-confirm();
@@ -736,7 +795,10 @@ export component MainWindow inherits Window {
             if root.show-send-confirm {
                 return accept;
             }
-            if (root.show-ticket-confirm || root.show-unlock-modal || root.show-delete-wallet-modal)
+            if (root.show-ticket-confirm
+                || root.show-unlock-modal
+                || root.show-delete-wallet-modal
+                || root.show-passport-modal)
                 && event.text == Key.Tab
             {
                 return accept;
@@ -877,9 +939,24 @@ export component MainWindow inherits Window {
         set-seed-format(f) => { root.set-seed-format(f); }
         create-wallet(n, net, w1, w2, bp1, bp2, p1, p2) => { root.create-wallet(n, net, w1, w2, bp1, bp2, p1, p2); }
         restore-wallet(n, net, s, bp, b, p1, p2) => { root.restore-wallet(n, net, s, bp, b, p1, p2); }
+        restore-passport-wallet(n, net, s, bp, b, p1, p2) => { root.restore-passport-wallet(n, net, s, bp, b, p1, p2); }
         create-watch-only(n, net, x) => { root.create-watch-only(n, net, x); }
         scan-hardware => { root.scan-hardware(); }
+        hw-account <=> root.hw-pair-account;
         pair-hardware-wallet(idx, n, net) => { root.pair-hardware-wallet(idx, n, net); }
+        keystone-name <=> root.keystone-pair-name;
+        keystone-net <=> root.keystone-pair-net;
+        keystone-account <=> root.keystone-pair-account;
+        keystone-account-input <=> root.keystone-pair-input;
+        import-keystone-account-file => { root.import-keystone-account-file(); }
+        import-keystone-account-qr-image => { root.import-keystone-account-qr-image(); }
+        scan-keystone-account-webcam => { root.scan-keystone-account-webcam(); }
+        pair-keystone-wallet(n, net, acct, acc) => { root.pair-keystone-wallet(n, net, acct, acc); }
+        passport-name <=> root.passport-pair-name;
+        passport-net <=> root.passport-pair-net;
+        passport-account-input <=> root.passport-pair-input;
+        import-passport-account-file => { root.import-passport-account-file(); }
+        pair-passport-wallet(n, net, acc) => { root.pair-passport-wallet(n, net, acc); }
         return-to-wallet => { root.show-launcher = false; }
     }
 
@@ -1349,6 +1426,15 @@ export component MainWindow inherits Window {
                             }
                         }
 
+                        // Sync Balance action for air-gapped Passport Prime wallets
+                        if is-passport-wallet : KobanButton {
+                            y: 7px;
+                            label: "Sync Balance";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.open-passport-balance-sync(); }
+                        }
+
                         // Hardware Wallet badge (when paired) OR Software Lock / Unlock toggle
                         if hardware-device-label != "" : Rectangle {
                             height: 34px; y: 7px;
@@ -1558,6 +1644,8 @@ export component MainWindow inherits Window {
                         staking-can-cancel: root.staking-can-cancel;
                         ticket-list-note: root.ticket-list-note;
                         hide-balances: root.hide-balances;
+                        is-hardware-wallet: root.hardware-device-label != "";
+                        hardware-device: root.hardware-device-label;
                         auto-vsp: root.auto-vsp;
                         vsps: root.vsps;
                         tickets: root.tickets;
@@ -1565,6 +1653,7 @@ export component MainWindow inherits Window {
                         toggle-auto-staking => { root.toggle-auto-staking(); }
                         apply-liquid-reserve(v) => { root.apply-liquid-reserve(v); }
                         preview-buy-tickets(c) => { root.preview-buy-tickets(c); }
+                        buy-hardware-ticket(vote, reward) => { root.buy-hardware-ticket(vote, reward); }
                         step-buy-ticket-count(d) => { root.step-buy-ticket-count(d); }
                         sync-vsps => { root.sync-vsps(); }
                         select-vsp(i) => { root.select-vsp(i); }
@@ -1823,7 +1912,13 @@ export component MainWindow inherits Window {
                         }
                     }
                     KobanButton {
-                        label: hardware-device-label != "" ? "Sign on Device & Broadcast" : "Confirm & Broadcast";
+                        label: is-passport-wallet
+                            ? "Export for Passport Prime"
+                            : (is-airgap-keystone-wallet
+                                ? "Sign on Keystone (QR)"
+                                : (is-keystone-wallet
+                                    ? "Sign on Keystone & Broadcast"
+                                    : (hardware-device-label != "" ? "Sign on Device & Broadcast" : "Confirm & Broadcast")));
                         variant: 0;
                         compact: true;
                         enabled: root.show-send-confirm;
@@ -1832,6 +1927,335 @@ export component MainWindow inherits Window {
                                 root.show-send-confirm = false;
                                 root.confirm-send();
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // GLASSY CONFIRM TICKET PURCHASE MODAL (smooth fade + gentle lift)
+    // First: animated UR QR timer for Air-Gapped Exchange modal (Keystone 3 Pro & Passport Prime)
+    Timer {
+        interval: root.airgap-qr-speed == 0 ? 550ms : (root.airgap-qr-speed == 2 ? 200ms : 340ms);
+        running: root.show-passport-modal && root.passport-qr-total > 1 && !root.passport-qr-paused;
+        triggered => { root.passport-advance-qr(); }
+    }
+
+    // AIR-GAPPED PASSPORT PRIME EXCHANGE MODAL (QR + Airlock File)
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.bg-scrim;
+        opacity: show-passport-modal ? 1.0 : 0.0;
+        visible: root.show-passport-modal || self.opacity > 0.01;
+        animate opacity { duration: 200ms; easing: ease-in-out; }
+
+        TouchArea {
+            clicked => {
+                root.show-passport-modal = false;
+                root.passport-close-modal();
+            }
+        }
+
+        KobanCard {
+            width: 560px;
+            height: passport-modal-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: show-passport-modal
+                ? (parent.height - self.height) / 2
+                : (parent.height - self.height) / 2 + 12px;
+            gold-accent: true;
+            animate y { duration: 220ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+            TouchArea { }
+
+            passport-modal-layout := VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        Text {
+                            text: root.passport-modal-title;
+                            color: Theme.text-primary;
+                            font-size: 18px;
+                            font-weight: 700;
+                        }
+                        if root.passport-modal-subtitle != "" : Text {
+                            text: root.passport-modal-subtitle;
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    KobanPill {
+                        label: root.passport-modal-kind == 0
+                            ? "Airgap v3"
+                            : (root.passport-modal-kind == 1 ? "Sign Message" : "Balance");
+                        tone: 1;
+                    }
+                }
+
+                if root.passport-modal-summary != "" : Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    VerticalLayout {
+                        padding: 12px;
+                        Text {
+                            text: root.passport-modal-summary;
+                            color: Theme.text-primary;
+                            font-family: Theme.font-mono;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Step 1: Scan QR or Save to Airlock / USB
+                HorizontalLayout {
+                    spacing: 18px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 224px;
+                        height: 224px;
+                        border-radius: 14px;
+                        background: #ffffff;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        Image {
+                            x: 10px;
+                            y: 10px;
+                            width: 204px;
+                            height: 204px;
+                            source: root.passport-qr-image;
+                            image-fit: contain;
+                            image-rendering: pixelated;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 10px;
+                        alignment: center;
+
+                        Text {
+                            text: root.passport-modal-kind == 2
+                                ? "Scan this QR with your hardware wallet (or save balance.dcr to Airlock)."
+                                : "1. Scan this animated QR on your hardware wallet, copy the UR text, or save to a file.";
+                            color: Theme.text-primary;
+                            font-size: 13px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+
+                        if root.passport-qr-total > 1 : HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            KobanPill {
+                                label: "Frame " + (root.passport-qr-frame + 1) + " / " + root.passport-qr-total;
+                                tone: 2;
+                            }
+                            KobanButton {
+                                label: root.passport-qr-paused ? "Resume" : "Pause";
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.passport-qr-paused = !root.passport-qr-paused; }
+                            }
+                            KobanButton {
+                                label: "Next";
+                                variant: 2;
+                                compact: true;
+                                clicked => { root.passport-advance-qr(); }
+                            }
+                            KobanButton {
+                                label: root.airgap-qr-speed == 0 ? "Slow" : (root.airgap-qr-speed == 2 ? "Fast" : "Normal");
+                                variant: 2;
+                                compact: true;
+                                clicked => { root.airgap-qr-speed = Math.mod(root.airgap-qr-speed + 1, 3); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            KobanButton {
+                                label: "Copy UR";
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.airgap-copy-ur(); }
+                            }
+                            KobanButton {
+                                label: root.passport-save-label;
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.passport-save-file(); }
+                            }
+                        }
+
+                        if root.passport-modal-kind != 2 : Text {
+                            text: "2. Review & confirm on your hardware wallet, then scan the signed QR with webcam, load a QR image/file, or paste below.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Step 2: Import signed response (Tx or Message mode)
+                if root.passport-modal-kind != 2 : VerticalLayout {
+                    spacing: 8px;
+                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        KobanInput {
+                            horizontal-stretch: 1;
+                            text <=> root.passport-signed-input;
+                            monospace: true;
+                            placeholder: root.passport-modal-kind == 0
+                                ? "Paste UR:DCR-SIGNED-TX/... or signed tx hex..."
+                                : "Paste UR:DCR-SIGNATURE/... or Base64 signature...";
+                        }
+                        KobanButton {
+                            label: "Webcam";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.airgap-start-webcam-scan(); }
+                        }
+                        KobanButton {
+                            label: "QR Image";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.airgap-import-qr-image(); }
+                        }
+                        KobanButton {
+                            label: "File";
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.passport-import-signed-file(); }
+                        }
+                    }
+                }
+
+                if root.passport-modal-error != "" : Text {
+                    text: root.passport-modal-error;
+                    color: Theme.accent-danger;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+
+                    KobanButton {
+                        label: root.passport-modal-kind == 2 ? "Done" : "Cancel";
+                        variant: root.passport-modal-kind == 2 ? 0 : 1;
+                        compact: true;
+                        clicked => {
+                            root.show-passport-modal = false;
+                            root.passport-close-modal();
+                        }
+                    }
+
+                    if root.passport-modal-kind != 2 : KobanButton {
+                        label: root.passport-modal-kind == 0 ? "Verify & Broadcast" : "Verify Signature";
+                        variant: 0;
+                        compact: true;
+                        enabled: root.passport-signed-input != "";
+                        clicked => {
+                            root.passport-submit-signed(root.passport-signed-input);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // LIVE WEBCAM QR SCANNER OVERLAY (works from Launcher & Air-Gapped Signing Modal)
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.bg-scrim;
+        opacity: show-webcam-scanner ? 1.0 : 0.0;
+        visible: root.show-webcam-scanner || self.opacity > 0.01;
+        animate opacity { duration: 180ms; easing: ease-in-out; }
+
+        TouchArea {
+            clicked => {
+                root.show-webcam-scanner = false;
+                root.webcam-stop-scan();
+            }
+        }
+
+        KobanCard {
+            width: 520px;
+            height: webcam-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            gold-accent: true;
+
+            TouchArea { }
+
+            webcam-layout := VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "Scan QR Code via Webcam";
+                        color: Theme.text-primary;
+                        font-size: 17px;
+                        font-weight: 700;
+                    }
+                    if root.webcam-progress-pct > 0 : KobanPill {
+                        label: root.webcam-progress-pct + "%";
+                        tone: 2;
+                    }
+                }
+
+                Rectangle {
+                    height: 320px;
+                    border-radius: Theme.radius-md;
+                    background: #000000;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    clip: true;
+
+                    Image {
+                        width: parent.width;
+                        height: parent.height;
+                        source: root.webcam-preview-image;
+                        image-fit: contain;
+                    }
+                }
+
+                Text {
+                    text: root.webcam-status-text;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    KobanButton {
+                        label: "Stop Camera";
+                        variant: 1;
+                        compact: true;
+                        clicked => {
+                            root.show-webcam-scanner = false;
+                            root.webcam-stop-scan();
                         }
                     }
                 }
