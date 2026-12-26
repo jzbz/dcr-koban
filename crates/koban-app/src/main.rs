@@ -568,6 +568,7 @@ enum PoliteiaBgEvent {
     },
     HardwareScanFinished {
         devices: Vec<HardwareDeviceInfo>,
+        silent: bool,
     },
     HardwareVerifyFinished {
         wallet_key: String,
@@ -601,6 +602,7 @@ enum PoliteiaBgEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WebcamScanTarget {
+    PassportPair,
     KeystonePair,
     AirgapModal,
 }
@@ -1598,9 +1600,18 @@ fn start_webcam_qr_scanner(
 
     w.set_webcam_preview_image(Image::default());
     w.set_webcam_progress_pct(0);
-    w.set_webcam_status_text(
-        "Starting camera — hold the Keystone QR code steadily in front of your webcam…".into(),
-    );
+    let start_hint = match target {
+        WebcamScanTarget::PassportPair => {
+            "Starting camera — hold the Passport Prime QR code steadily in front of your webcam…"
+        }
+        WebcamScanTarget::KeystonePair => {
+            "Starting camera — hold the Keystone QR code steadily in front of your webcam…"
+        }
+        WebcamScanTarget::AirgapModal => {
+            "Starting camera — hold the signed hardware wallet QR code steadily in front of your webcam…"
+        }
+    };
+    w.set_webcam_status_text(start_hint.into());
     w.set_show_webcam_scanner(true);
 
     let events = Arc::clone(&s.politeia_events);
@@ -1656,6 +1667,66 @@ fn start_webcam_qr_scanner(
             true,
         );
     }
+}
+
+fn apply_passport_pair_payload(w: &MainWindow, raw: &str) {
+    match parse_passport_account_input(raw) {
+        Ok(acct) => {
+            w.set_launcher_error(SharedString::new());
+            w.set_passport_pair_input(raw.trim().into());
+            let net_code = match acct.network {
+                HardwareNetwork::Mainnet => 0,
+                HardwareNetwork::Testnet3 | HardwareNetwork::Simnet => 1,
+            };
+            w.set_passport_pair_net(net_code);
+            let cur_name = w.get_passport_pair_name();
+            if cur_name.trim().is_empty() || cur_name.as_str() == "Passport Prime" {
+                let suggested = if acct.passphrase_active {
+                    format!("Passport Prime ({} · Hidden)", acct.name)
+                } else if !acct.name.is_empty() && acct.name != "Default" {
+                    format!("Passport Prime ({})", acct.name)
+                } else {
+                    "Passport Prime".to_string()
+                };
+                w.set_passport_pair_name(suggested.into());
+            }
+            show_toast(
+                w,
+                &format!(
+                    "Loaded Passport account \"{}\" ({}) — click Pair Passport Prime",
+                    acct.name, acct.fingerprint
+                ),
+                false,
+            );
+        }
+        Err(err) => {
+            w.set_launcher_error(err.clone().into());
+            show_toast(w, &err, true);
+        }
+    }
+}
+
+fn pick_and_decode_qr_image(dialog_title: &str) -> Result<Option<String>, String> {
+    let Some(picked) = pick_file_dialog(dialog_title)? else {
+        return Ok(None);
+    };
+    let bytes = match fs::metadata(&picked) {
+        Ok(m) if m.len() > 16 * 1024 * 1024 => {
+            return Err("QR image exceeds 16 MiB limit".to_string());
+        }
+        Ok(_) => fs::read(&picked).map_err(|err| format!("Failed to read QR image: {err}"))?,
+        Err(err) => return Err(format!("Failed to inspect QR image: {err}")),
+    };
+    let payloads = decode_qr_strings_from_image_bytes(&bytes)?;
+    let mut acc = UrScanAccumulator::new();
+    let mut resolved: Option<String> = None;
+    for p in &payloads {
+        if let Ok(UrScanStep::Completed(done)) = acc.push(p) {
+            resolved = Some(done);
+            break;
+        }
+    }
+    Ok(Some(resolved.unwrap_or_else(|| payloads.join("\n"))))
 }
 
 fn apply_keystone_pair_payload(w: &MainWindow, raw: &str) {
@@ -2919,11 +2990,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Scan connected Trezor & Ledger hardware wallets off-thread (Bridge + USB HID + Speculos)
+    // Scan connected Keystone, Ledger, and Trezor USB hardware wallets off-thread
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
-        ui.on_scan_hardware(move || {
+        ui.on_scan_hardware(move |silent| {
             let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
@@ -2932,7 +3003,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             }
             s.hw_op_in_flight = true;
-            w.set_launcher_error(SharedString::new());
+            w.set_hw_scanning(true);
+            if !silent {
+                w.set_launcher_error(SharedString::new());
+            }
             let events = Arc::clone(&s.politeia_events);
             let ui_cb = ui_weak.clone();
             if let Err(err) = thread::Builder::new()
@@ -2940,7 +3014,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 .spawn(move || {
                     let devices = enumerate_devices();
                     if let Ok(mut g) = events.lock() {
-                        g.push(PoliteiaBgEvent::HardwareScanFinished { devices });
+                        g.push(PoliteiaBgEvent::HardwareScanFinished { devices, silent });
                     }
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(win) = ui_cb.upgrade() {
@@ -2950,12 +3024,15 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 })
             {
                 s.hw_op_in_flight = false;
-                show_toast(&w, &format!("Failed to start USB scan worker: {err}"), true);
+                w.set_hw_scanning(false);
+                if !silent {
+                    show_toast(&w, &format!("Failed to start USB scan worker: {err}"), true);
+                }
             }
         });
     }
 
-    // Pair selected Trezor / Ledger / Keystone 3 Pro USB hardware wallet (exports BIP-44 xpub)
+    // Pair selected Keystone 3 Pro / Ledger / Trezor USB hardware wallet (exports BIP-44 xpub)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -2971,7 +3048,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             else {
                 if let Some(w) = ui_weak.upgrade() {
                     w.set_launcher_error(
-                        "Connect a Trezor, Ledger, or Keystone 3 Pro device and click Scan USB first"
+                        "Connect a Keystone 3 Pro, Ledger, or Trezor device and click Scan USB first"
                             .into(),
                     );
                 }
@@ -3064,39 +3141,38 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     return;
                 }
             };
-            match parse_passport_account_input(&raw) {
-                Ok(acct) => {
-                    w.set_launcher_error(SharedString::new());
-                    w.set_passport_pair_input(raw.trim().into());
-                    let net_code = match acct.network {
-                        HardwareNetwork::Mainnet => 0,
-                        HardwareNetwork::Testnet3 | HardwareNetwork::Simnet => 1,
-                    };
-                    w.set_passport_pair_net(net_code);
-                    let cur_name = w.get_passport_pair_name();
-                    if cur_name.trim().is_empty() || cur_name.as_str() == "Passport Prime" {
-                        let suggested = if acct.passphrase_active {
-                            format!("Passport Prime ({} · Hidden)", acct.name)
-                        } else if !acct.name.is_empty() && acct.name != "Default" {
-                            format!("Passport Prime ({})", acct.name)
-                        } else {
-                            "Passport Prime".to_string()
-                        };
-                        w.set_passport_pair_name(suggested.into());
-                    }
-                    show_toast(
-                        &w,
-                        &format!(
-                            "Loaded Passport account \"{}\" ({}) — click Pair Passport Prime",
-                            acct.name, acct.fingerprint
-                        ),
-                        false,
-                    );
-                }
+            apply_passport_pair_payload(&w, &raw);
+        });
+    }
+
+    // Import Foundation Passport Prime pairing QR image (`.png` / `.jpg` / `.webp`)
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_import_passport_account_qr_image(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            match pick_and_decode_qr_image("Select Passport Prime Account QR Image") {
+                Ok(Some(chosen)) => apply_passport_pair_payload(&w, &chosen),
+                Ok(None) => {}
                 Err(err) => {
-                    w.set_launcher_error(err.into());
+                    w.set_launcher_error(err.clone().into());
+                    show_toast(&w, &err, true);
                 }
             }
+        });
+    }
+
+    // Scan Foundation Passport Prime pairing QR live via webcam
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_scan_passport_account_webcam(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            start_webcam_qr_scanner(&ui_weak, &w, &mut s, WebcamScanTarget::PassportPair);
         });
     }
 
@@ -3193,44 +3269,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let picked = match pick_file_dialog("Select Keystone 3 Pro Account QR Image") {
-                Ok(Some(path)) => path,
-                Ok(None) => return,
-                Err(err) => {
-                    w.set_launcher_error(err.into());
-                    return;
-                }
-            };
-            let bytes = match fs::metadata(&picked) {
-                Ok(m) if m.len() > 16 * 1024 * 1024 => {
-                    w.set_launcher_error("QR image exceeds 16 MiB limit".into());
-                    return;
-                }
-                Ok(_) => match fs::read(&picked) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        w.set_launcher_error(format!("Failed to read QR image: {err}").into());
-                        return;
-                    }
-                },
-                Err(err) => {
-                    w.set_launcher_error(format!("Failed to inspect QR image: {err}").into());
-                    return;
-                }
-            };
-            match decode_qr_strings_from_image_bytes(&bytes) {
-                Ok(payloads) => {
-                    let mut acc = UrScanAccumulator::new();
-                    let mut resolved: Option<String> = None;
-                    for p in &payloads {
-                        if let Ok(UrScanStep::Completed(done)) = acc.push(p) {
-                            resolved = Some(done);
-                            break;
-                        }
-                    }
-                    let chosen = resolved.unwrap_or_else(|| payloads.join("\n"));
-                    apply_keystone_pair_payload(&w, &chosen);
-                }
+            match pick_and_decode_qr_image("Select Keystone 3 Pro Account QR Image") {
+                Ok(Some(chosen)) => apply_keystone_pair_payload(&w, &chosen),
+                Ok(None) => {}
                 Err(err) => {
                     w.set_launcher_error(err.clone().into());
                     show_toast(&w, &err, true);
@@ -5945,23 +5986,26 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             Err(err) => show_toast(&w, &err, true),
                         }
                     }
-                    PoliteiaBgEvent::HardwareScanFinished { devices } => {
+                    PoliteiaBgEvent::HardwareScanFinished { devices, silent } => {
                         s.hw_op_in_flight = false;
+                        w.set_hw_scanning(false);
                         let count = devices.len();
                         s.hardware_devices = devices;
                         sync_hardware_list(&w, &s);
-                        if count == 0 {
-                            show_toast(
-                                &w,
-                                "No Trezor or Ledger found — connect via USB, unlock device, and open the Decred app",
-                                true,
-                            );
-                        } else {
-                            show_toast(
-                                &w,
-                                &format!("Detected {count} hardware wallet device(s)"),
-                                false,
-                            );
+                        if !silent {
+                            if count == 0 {
+                                show_toast(
+                                    &w,
+                                    "No Keystone, Ledger, or Trezor USB device found — connect via USB and unlock your device",
+                                    true,
+                                );
+                            } else {
+                                show_toast(
+                                    &w,
+                                    &format!("Detected {count} USB hardware wallet(s)"),
+                                    false,
+                                );
+                            }
                         }
                     }
                     PoliteiaBgEvent::HardwareVerifyFinished {
@@ -6025,6 +6069,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         s.stop_webcam_scanner();
                         w.set_show_webcam_scanner(false);
                         match target {
+                            WebcamScanTarget::PassportPair => {
+                                apply_passport_pair_payload(&w, &payload);
+                            }
                             WebcamScanTarget::KeystonePair => {
                                 apply_keystone_pair_payload(&w, &payload);
                             }
@@ -8486,19 +8533,34 @@ fn sync_launcher(ui: &MainWindow, state: &AppState) {
 }
 
 fn sync_hardware_list(ui: &MainWindow, state: &AppState) {
-    let hw_items: Vec<HardwareDeviceItem> = state
-        .hardware_devices
-        .iter()
-        .map(|d| HardwareDeviceItem {
+    let mut all_items = Vec::with_capacity(state.hardware_devices.len());
+    let mut keystone_items = Vec::new();
+    let mut ledger_items = Vec::new();
+    let mut trezor_items = Vec::new();
+
+    for (idx, d) in state.hardware_devices.iter().enumerate() {
+        let item = HardwareDeviceItem {
             id: d.id.clone().into(),
+            device_index: i32::try_from(idx).unwrap_or(0),
             vendor: d.vendor.display_name().into(),
             model: d.model.clone().into(),
             label: d.label.clone().into(),
             transport: d.transport.label().into(),
             firmware: d.firmware_version.clone().into(),
-        })
-        .collect();
-    ui.set_hardware_devices(ModelRc::new(VecModel::from(hw_items)));
+        };
+        match d.vendor {
+            HardwareVendor::Keystone => keystone_items.push(item.clone()),
+            HardwareVendor::Ledger => ledger_items.push(item.clone()),
+            HardwareVendor::Trezor => trezor_items.push(item.clone()),
+            HardwareVendor::Passport | HardwareVendor::VirtualMock => {}
+        }
+        all_items.push(item);
+    }
+
+    ui.set_hardware_devices(ModelRc::new(VecModel::from(all_items)));
+    ui.set_keystone_usb_devices(ModelRc::new(VecModel::from(keystone_items)));
+    ui.set_ledger_usb_devices(ModelRc::new(VecModel::from(ledger_items)));
+    ui.set_trezor_usb_devices(ModelRc::new(VecModel::from(trezor_items)));
 }
 
 fn select_matching_hardware_device<'a>(
@@ -10834,17 +10896,45 @@ mod tests {
             .is_err()
         );
 
-        // Verify Keystone 3 Pro launcher, staking SStx, and webcam scanner Slint hooks
+        // Verify Hardware Wallet showcase order (Passport → Keystone → Ledger → Trezor),
+        // Keystone & Passport pairing, webcam QR scanner, and hardware SStx ticket purchase
         let app_slint = include_str!("../../koban-ui/ui/app.slint");
+        let icons_slint = include_str!("../../koban-ui/ui/icons.slint");
         let launcher_slint = include_str!("../../koban-ui/ui/views/launcher.slint");
         let staking_slint = include_str!("../../koban-ui/ui/views/staking.slint");
         assert!(
             app_slint.contains("callback pair-keystone-wallet(string, int, int, string);")
+                && app_slint.contains("callback scan-passport-account-webcam();")
+                && app_slint.contains("callback import-passport-account-qr-image();")
                 && app_slint.contains("callback airgap-start-webcam-scan();")
                 && app_slint.contains("callback buy-hardware-ticket(string, string);")
-                && launcher_slint.contains("Keystone 3 Pro (Air-Gapped QR / File)")
+                && icons_slint.contains("export component IconHwPassport")
+                && icons_slint.contains("export component IconHwKeystone")
+                && icons_slint.contains("export component IconHwLedger")
+                && icons_slint.contains("export component IconHwTrezor")
+                && launcher_slint.contains("in-out property <int> hw-vendor: 0;")
                 && staking_slint.contains("Hardware Ticket Purchase (SStx)"),
-            "Slint UI must expose Keystone 3 Pro pairing, webcam QR scanner, and hardware SStx ticket purchase"
+            "Slint UI must expose Passport/Keystone pairing, custom hardware icons, webcam QR scanner, and hardware SStx ticket purchase"
+        );
+        let showcase_start = launcher_slint
+            .find("// 4-Vendor Showcase Selector:")
+            .expect("LauncherView must define the 4-Vendor Showcase Selector");
+        let showcase = &launcher_slint[showcase_start..];
+        let passport_pos = showcase
+            .find("title: \"Passport Prime\";")
+            .expect("Passport Prime card missing");
+        let keystone_pos = showcase
+            .find("title: \"Keystone 3 Pro\";")
+            .expect("Keystone 3 Pro card missing");
+        let ledger_pos = showcase
+            .find("title: \"Ledger\";")
+            .expect("Ledger card missing");
+        let trezor_pos = showcase
+            .find("title: \"Trezor\";")
+            .expect("Trezor card missing");
+        assert!(
+            passport_pos < keystone_pos && keystone_pos < ledger_pos && ledger_pos < trezor_pos,
+            "Hardware vendor cards must be ordered Passport Prime → Keystone 3 Pro → Ledger → Trezor"
         );
 
         // Verify rendered air-gapped QR luma round-trips back through rqrr decoder

@@ -398,17 +398,17 @@ pub trait HardwareSigner: Send + Sync {
     ) -> Result<Vec<u8>, String>;
 }
 
-/// Enumerates all connected **Trezor** (Bridge + USB HID), **Ledger**
-/// (USB HID + optional `KOBAN_LEDGER_SPECULOS` emulator), and **Keystone 3 Pro**
-/// (USB EAPDU) hardware wallets, probing device features/versions for display
-/// in the Launcher scanner.
+/// Enumerates all connected **Keystone 3 Pro** (USB EAPDU), **Ledger**
+/// (USB HID + optional `KOBAN_LEDGER_SPECULOS` emulator), and **Trezor**
+/// (Bridge + USB HID) hardware wallets, probing device features/versions for
+/// display in the Launcher scanner.
 #[must_use]
 pub fn enumerate_devices() -> Vec<HardwareDeviceInfo> {
     let api = hidapi::HidApi::new().ok();
     let mut devices = Vec::new();
-    devices.extend(trezor::enumerate_trezor_devices_with_api(api.as_ref()));
-    devices.extend(ledger::enumerate_ledger_devices_with_api(api.as_ref()));
     devices.extend(keystone::enumerate_keystone_devices());
+    devices.extend(ledger::enumerate_ledger_devices_with_api(api.as_ref()));
+    devices.extend(trezor::enumerate_trezor_devices_with_api(api.as_ref()));
     devices
 }
 
@@ -419,15 +419,15 @@ pub fn enumerate_devices() -> Vec<HardwareDeviceInfo> {
 pub fn discover_devices(vendor_filter: Option<HardwareVendor>) -> Vec<HardwareDeviceInfo> {
     let mut devices = Vec::new();
     match vendor_filter {
-        Some(HardwareVendor::Trezor) => devices.extend(trezor::discover_trezor_devices()),
-        Some(HardwareVendor::Ledger) => devices.extend(ledger::discover_ledger_devices()),
         Some(HardwareVendor::Keystone) => devices.extend(keystone::discover_keystone_devices()),
+        Some(HardwareVendor::Ledger) => devices.extend(ledger::discover_ledger_devices()),
+        Some(HardwareVendor::Trezor) => devices.extend(trezor::discover_trezor_devices()),
         Some(HardwareVendor::Passport | HardwareVendor::VirtualMock) => {}
         None => {
             let api = hidapi::HidApi::new().ok();
-            devices.extend(trezor::discover_trezor_devices_with_api(api.as_ref()));
-            devices.extend(ledger::discover_ledger_devices_with_api(api.as_ref()));
             devices.extend(keystone::discover_keystone_devices());
+            devices.extend(ledger::discover_ledger_devices_with_api(api.as_ref()));
+            devices.extend(trezor::discover_trezor_devices_with_api(api.as_ref()));
         }
     }
     devices

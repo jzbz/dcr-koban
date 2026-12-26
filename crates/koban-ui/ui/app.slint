@@ -242,6 +242,10 @@ export component MainWindow inherits Window {
     in property <bool> send-op-return-is-error: false;
     in property <[WalletListItem]> available-wallets;
     in property <[HardwareDeviceItem]> hardware-devices;
+    in property <[HardwareDeviceItem]> keystone-usb-devices;
+    in property <[HardwareDeviceItem]> ledger-usb-devices;
+    in property <[HardwareDeviceItem]> trezor-usb-devices;
+    in property <bool> hw-scanning: false;
     in property <string> hardware-device-label: "";
     in-out property <int> hw-pair-account: 0;
     in property <bool> is-passport-wallet: false;
@@ -448,14 +452,16 @@ export component MainWindow inherits Window {
     callback restore-wallet(string, int, string, string, string, string, string);
     callback restore-passport-wallet(string, int, string, string, string, string, string);
     callback create-watch-only(string, int, string);
-    callback scan-hardware();
+    callback scan-hardware(bool);
     callback pair-hardware-wallet(int, string, int);
+    callback import-passport-account-file();
+    callback import-passport-account-qr-image();
+    callback scan-passport-account-webcam();
+    callback pair-passport-wallet(string, int, string);
     callback import-keystone-account-file();
     callback import-keystone-account-qr-image();
     callback scan-keystone-account-webcam();
     callback pair-keystone-wallet(string, int, int, string);
-    callback import-passport-account-file();
-    callback pair-passport-wallet(string, int, string);
     callback open-passport-balance-sync();
     callback passport-advance-qr();
     callback airgap-copy-ur();
@@ -921,6 +927,10 @@ export component MainWindow inherits Window {
         height: parent.height;
         wallets: root.available-wallets;
         hardware-devices: root.hardware-devices;
+        keystone-usb-devices: root.keystone-usb-devices;
+        ledger-usb-devices: root.ledger-usb-devices;
+        trezor-usb-devices: root.trezor-usb-devices;
+        hw-scanning: root.hw-scanning;
         sync-backend-label: root.sync-backend-label;
         seed-format <=> root.seed-format;
         seed-col-1: root.seed-col-1;
@@ -941,9 +951,16 @@ export component MainWindow inherits Window {
         restore-wallet(n, net, s, bp, b, p1, p2) => { root.restore-wallet(n, net, s, bp, b, p1, p2); }
         restore-passport-wallet(n, net, s, bp, b, p1, p2) => { root.restore-passport-wallet(n, net, s, bp, b, p1, p2); }
         create-watch-only(n, net, x) => { root.create-watch-only(n, net, x); }
-        scan-hardware => { root.scan-hardware(); }
+        scan-hardware(silent) => { root.scan-hardware(silent); }
         hw-account <=> root.hw-pair-account;
         pair-hardware-wallet(idx, n, net) => { root.pair-hardware-wallet(idx, n, net); }
+        passport-name <=> root.passport-pair-name;
+        passport-net <=> root.passport-pair-net;
+        passport-account-input <=> root.passport-pair-input;
+        import-passport-account-file => { root.import-passport-account-file(); }
+        import-passport-account-qr-image => { root.import-passport-account-qr-image(); }
+        scan-passport-account-webcam => { root.scan-passport-account-webcam(); }
+        pair-passport-wallet(n, net, acc) => { root.pair-passport-wallet(n, net, acc); }
         keystone-name <=> root.keystone-pair-name;
         keystone-net <=> root.keystone-pair-net;
         keystone-account <=> root.keystone-pair-account;
@@ -952,11 +969,6 @@ export component MainWindow inherits Window {
         import-keystone-account-qr-image => { root.import-keystone-account-qr-image(); }
         scan-keystone-account-webcam => { root.scan-keystone-account-webcam(); }
         pair-keystone-wallet(n, net, acct, acc) => { root.pair-keystone-wallet(n, net, acct, acc); }
-        passport-name <=> root.passport-pair-name;
-        passport-net <=> root.passport-pair-net;
-        passport-account-input <=> root.passport-pair-input;
-        import-passport-account-file => { root.import-passport-account-file(); }
-        pair-passport-wallet(n, net, acc) => { root.pair-passport-wallet(n, net, acc); }
         return-to-wallet => { root.show-launcher = false; }
     }
 
