@@ -442,9 +442,9 @@ pub fn open_device(info: &HardwareDeviceInfo) -> Result<Box<dyn HardwareSigner>,
         HardwareVendor::Trezor => trezor::open_trezor(info),
         HardwareVendor::Ledger => ledger::open_ledger(info),
         HardwareVendor::Keystone => keystone::open_keystone(info),
-        HardwareVendor::Passport => Err(
-            "Passport Prime is air-gapped — use QR codes or Airlock files to sign".to_string(),
-        ),
+        HardwareVendor::Passport => {
+            Err("Passport Prime is air-gapped — use QR codes or Airlock files to sign".to_string())
+        }
         HardwareVendor::VirtualMock => Err(
             "Virtual mock devices must be constructed via MockHardwareSigner::new_test_device()"
                 .to_string(),

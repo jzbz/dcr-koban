@@ -316,8 +316,7 @@ mod tests {
 
     #[test]
     fn passport_master_seed_recovery_matches_keyos_get_app_seed() {
-        let master_phrase =
-            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let master_phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let master_entropy = extract_bip39_entropy(master_phrase).unwrap();
         assert_eq!(&*master_entropy, &[0u8; 16]);
 

@@ -1580,11 +1580,8 @@ fn render_camera_preview_image(frame: &CameraPreviewFrame) -> Image {
     if frame.width == 0 || frame.height == 0 || frame.rgb.len() != expected {
         return Image::default();
     }
-    let buf = SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
-        &frame.rgb,
-        frame.width,
-        frame.height,
-    );
+    let buf =
+        SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(&frame.rgb, frame.width, frame.height);
     Image::from_rgb8(buf)
 }
 
@@ -1653,7 +1650,11 @@ fn start_webcam_qr_scanner(
     {
         s.stop_webcam_scanner();
         w.set_show_webcam_scanner(false);
-        show_toast(w, &format!("Failed to start webcam QR scanner: {err}"), true);
+        show_toast(
+            w,
+            &format!("Failed to start webcam QR scanner: {err}"),
+            true,
+        );
     }
 }
 
@@ -3156,15 +3157,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
-            let picked =
-                match pick_file_dialog("Select Keystone 3 Pro Account File (.ur / .txt)") {
-                    Ok(Some(path)) => path,
-                    Ok(None) => return,
-                    Err(err) => {
-                        w.set_launcher_error(err.into());
-                        return;
-                    }
-                };
+            let picked = match pick_file_dialog("Select Keystone 3 Pro Account File (.ur / .txt)") {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(err) => {
+                    w.set_launcher_error(err.into());
+                    return;
+                }
+            };
             let raw = match fs::metadata(&picked) {
                 Ok(m) if m.len() > 512 * 1024 => {
                     w.set_launcher_error("Selected account file exceeds 512 KiB limit".into());
@@ -3360,7 +3360,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 Ok(_) => match fs::read(&picked) {
                     Ok(b) => b,
                     Err(err) => {
-                        w.set_passport_modal_error(format!("Failed to read QR image: {err}").into());
+                        w.set_passport_modal_error(
+                            format!("Failed to read QR image: {err}").into(),
+                        );
                         return;
                     }
                 },
@@ -3680,23 +3682,26 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActivePassportSession::None => return,
             };
             let fallback_root = s.registry.root_dir().join("passport-exchange");
-            let initial_dir =
-                detect_passport_airlock_dir().unwrap_or_else(|| default_qr_export_dir(&fallback_root));
+            let initial_dir = detect_passport_airlock_dir()
+                .unwrap_or_else(|| default_qr_export_dir(&fallback_root));
             drop(s);
 
-            let chosen = match save_passport_file_dialog(title, &initial_dir, &fallback_root, &suggested) {
-                Ok(Some(path)) => path,
-                Ok(None) => return,
-                Err(err) => {
-                    w.set_passport_modal_error(err.into());
-                    return;
-                }
-            };
+            let chosen =
+                match save_passport_file_dialog(title, &initial_dir, &fallback_root, &suggested) {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return,
+                    Err(err) => {
+                        w.set_passport_modal_error(err.into());
+                        return;
+                    }
+                };
             if let Some(parent) = chosen.parent()
                 && !parent.as_os_str().is_empty()
                 && let Err(err) = fs::create_dir_all(parent)
             {
-                w.set_passport_modal_error(format!("Failed to create output directory: {err}").into());
+                w.set_passport_modal_error(
+                    format!("Failed to create output directory: {err}").into(),
+                );
                 return;
             }
             match write_private_file(&chosen, &bytes) {
@@ -3750,12 +3755,16 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 Ok(_) => match fs::read(&picked) {
                     Ok(b) => b,
                     Err(err) => {
-                        w.set_passport_modal_error(format!("Failed to read signed file: {err}").into());
+                        w.set_passport_modal_error(
+                            format!("Failed to read signed file: {err}").into(),
+                        );
                         return;
                     }
                 },
                 Err(err) => {
-                    w.set_passport_modal_error(format!("Failed to inspect signed file: {err}").into());
+                    w.set_passport_modal_error(
+                        format!("Failed to inspect signed file: {err}").into(),
+                    );
                     return;
                 }
             };
@@ -10840,11 +10849,9 @@ mod tests {
 
         // Verify rendered air-gapped QR luma round-trips back through rqrr decoder
         let ur_sample = "UR:DCR-ACCOUNTS/OEADAEGDCXIAIHJTIHJTIHJTIHJT";
-        let code = qrcode::QrCode::with_error_correction_level(
-            ur_sample.as_bytes(),
-            qrcode::EcLevel::L,
-        )
-        .expect("encode sample QR");
+        let code =
+            qrcode::QrCode::with_error_correction_level(ur_sample.as_bytes(), qrcode::EcLevel::L)
+                .expect("encode sample QR");
         let w = code.width();
         let quiet = 4usize;
         let scale = 4usize;

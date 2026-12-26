@@ -2633,8 +2633,7 @@ impl PurseSession {
         let effective = parsed_backup
             .as_deref()
             .map_or(master_seed_input, String::as_str);
-        let seed_bytes =
-            crate::bip39::derive_passport_recovery_seed(effective, decred_passphrase)?;
+        let seed_bytes = crate::bip39::derive_passport_recovery_seed(effective, decred_passphrase)?;
         let (slug, dir_path) = registry.prepare_wallet_dir(name, network)?;
         let params = network.chain_params();
         let loader = Arc::new(Loader::new(
@@ -2774,13 +2773,7 @@ impl PurseSession {
         on_update: Option<Sender<()>>,
     ) -> Result<Self, String> {
         Self::create_hardware_wallet_for_account(
-            registry,
-            name,
-            network,
-            device,
-            0,
-            start_spv,
-            on_update,
+            registry, name, network, device, 0, start_spv, on_update,
         )
     }
 
@@ -3154,8 +3147,7 @@ impl PurseSession {
     /// (defaults to QR signing unless a USB Keystone is connected).
     #[must_use]
     pub fn is_airgap_keystone_wallet(&self) -> bool {
-        self.is_keystone_wallet()
-            && self.entry.hardware_transport.as_deref() == Some("airgap")
+        self.is_keystone_wallet() && self.entry.hardware_transport.as_deref() == Some("airgap")
     }
 
     /// Returns the paired BIP-44 hardware account index (`0..=4`).
@@ -6759,12 +6751,15 @@ impl PurseSession {
         let hw_net = self.entry.network.to_hw_network();
         match self.find_wallet_address(addr) {
             Some((acct, _, branch, Some(index), _)) => {
-                let real_acct = if self.entry.watch_only && acct == 0 && self.entry.hardware_account > 0 {
-                    self.entry.hardware_account
-                } else {
-                    acct
-                };
-                Ok(DerivationPath::bip44_address(hw_net, real_acct, branch, index))
+                let real_acct =
+                    if self.entry.watch_only && acct == 0 && self.entry.hardware_account > 0 {
+                        self.entry.hardware_account
+                    } else {
+                        acct
+                    };
+                Ok(DerivationPath::bip44_address(
+                    hw_net, real_acct, branch, index,
+                ))
             }
             Some((_, _, _, None, _)) => Err(format!(
                 "Address {addr} is an imported non-HD address with no BIP-44 hardware derivation path"
@@ -7396,7 +7391,9 @@ impl PurseSession {
             .map_err(|err| format!("Cannot read live ticket price (sync wallet first): {err}"))?;
         let ticket_price = sdiff.0;
         if ticket_price <= 0 {
-            return Err("Live ticket price is not available yet — finish SPV sync first".to_string());
+            return Err(
+                "Live ticket price is not available yet — finish SPV sync first".to_string(),
+            );
         }
 
         let ctx = Ctx::background();
@@ -7483,19 +7480,23 @@ impl PurseSession {
         let mut hw_inputs = Vec::with_capacity(selected.len());
         let mut input_amounts = Vec::with_capacity(selected.len());
         for (idx, inp) in selected.iter().enumerate() {
-            let pkh = extract_p2pkh_or_stake_p2pkh_hash(&inp.prev_out.pk_script).ok_or_else(
-                || format!("Ticket input #{idx} is not a P2PKH or mature stake P2PKH output"),
-            )?;
+            let pkh =
+                extract_p2pkh_or_stake_p2pkh_hash(&inp.prev_out.pk_script).ok_or_else(|| {
+                    format!("Ticket input #{idx} is not a P2PKH or mature stake P2PKH output")
+                })?;
             let in_addr = new_address_pub_key_hash_ecdsa_secp256k1_v0(pkh, &self.params)
                 .map_err(|e| format!("Invalid ticket input #{idx} address: {e}"))?;
             let derivation = self.resolve_address_derivation(&in_addr)?;
-            let prev_tx = prev_tx_map.get(&inp.outpoint.hash).cloned().map(|ptx| PrevTxData {
-                hash: *inp.outpoint.hash.as_bytes(),
-                version: ptx.version,
-                lock_time: ptx.lock_time,
-                expiry: ptx.expiry,
-                tx: ptx,
-            });
+            let prev_tx = prev_tx_map
+                .get(&inp.outpoint.hash)
+                .cloned()
+                .map(|ptx| PrevTxData {
+                    hash: *inp.outpoint.hash.as_bytes(),
+                    version: ptx.version,
+                    lock_time: ptx.lock_time,
+                    expiry: ptx.expiry,
+                    tx: ptx,
+                });
             input_amounts.push(inp.prev_out.value);
             hw_inputs.push(HardwareTxInput {
                 prev_hash: *inp.outpoint.hash.as_bytes(),
@@ -11184,9 +11185,10 @@ fn verify_hardware_signed_tx(
                 inp.prev_script_version
             ));
         }
-        let expected_pkh = extract_p2pkh_or_stake_p2pkh_hash(&inp.prev_script_pk).ok_or_else(|| {
-            format!("Hardware signing verification rejected non-P2PKH script on input #{i}")
-        })?;
+        let expected_pkh =
+            extract_p2pkh_or_stake_p2pkh_hash(&inp.prev_script_pk).ok_or_else(|| {
+                format!("Hardware signing verification rejected non-P2PKH script on input #{i}")
+            })?;
         let pk = &signed.pubkeys[i];
         let sig = &signed.signatures[i];
         let script_sig = &signed.script_sigs[i];
@@ -13469,10 +13471,7 @@ mod tests {
 
     #[test]
     fn passport_prime_end_to_end_pairing_recovery_sign_message_and_balance() {
-        let dir = std::env::temp_dir().join(format!(
-            "koban-passport-e2e-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("koban-passport-e2e-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let registry = WalletRegistry::new(dir.clone());
 
@@ -13495,8 +13494,9 @@ mod tests {
         assert!(!recovered.is_passport_wallet());
         let recovered_xpub = recovered.account_xpub(0).unwrap();
         let recovered_addr0 = recovered.current_receive_address();
-        let fp = account_fingerprint_from_xpub(koban_hw::HardwareNetwork::Testnet3, &recovered_xpub)
-            .unwrap();
+        let fp =
+            account_fingerprint_from_xpub(koban_hw::HardwareNetwork::Testnet3, &recovered_xpub)
+                .unwrap();
         let fp_hex = koban_hw::passport::format_fingerprint(fp);
 
         // 2. Pair a watch-only Passport Prime wallet from `.dcracct` JSON format.

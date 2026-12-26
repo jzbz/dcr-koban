@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 /// Maximum image file size accepted for QR image import (16 MiB).
 const MAX_QR_IMAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -100,8 +100,8 @@ impl UrScanAccumulator {
         }
 
         let lower = trimmed.to_ascii_lowercase();
-        let parsed = foundation_ur::UR::parse(&lower)
-            .map_err(|e| format!("Invalid UR QR frame: {e:?}"))?;
+        let parsed =
+            foundation_ur::UR::parse(&lower).map_err(|e| format!("Invalid UR QR frame: {e:?}"))?;
         let ur_type = parsed.as_type().to_string();
 
         match parsed {
@@ -258,6 +258,7 @@ where
     F: FnMut(WebcamScanUpdate),
 {
     use std::num::NonZeroU32;
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use kodecs_v4l::capability::Flags as CapFlags;
@@ -333,9 +334,7 @@ where
                     on_update(WebcamScanUpdate::Progress {
                         received,
                         percent,
-                        hint: format!(
-                            "Scanning UR:{ur_type} — {percent}% ({received} frames)..."
-                        ),
+                        hint: format!("Scanning UR:{ur_type} — {percent}% ({received} frames)..."),
                     });
                 }
                 Ok(UrScanStep::Completed(payload)) => {
@@ -367,10 +366,7 @@ where
 }
 
 #[cfg(target_os = "linux")]
-fn decode_v4l_frame(
-    buf: &[u8],
-    fmt: kodecs_v4l::Format,
-) -> Option<(u32, u32, Vec<u8>, Vec<u8>)> {
+fn decode_v4l_frame(buf: &[u8], fmt: kodecs_v4l::Format) -> Option<(u32, u32, Vec<u8>, Vec<u8>)> {
     let fourcc = fmt.fourcc.repr;
     let w = fmt.width as usize;
     let h = fmt.height as usize;
@@ -422,10 +418,9 @@ fn decode_v4l_frame(
         let rgb = buf[..expected].to_vec();
         let mut luma = Vec::with_capacity(w * h);
         for px in rgb.as_chunks::<3>().0 {
-            let y = ((77u32 * u32::from(px[0])
-                + 150u32 * u32::from(px[1])
-                + 29u32 * u32::from(px[2]))
-                >> 8) as u8;
+            let y =
+                ((77u32 * u32::from(px[0]) + 150u32 * u32::from(px[1]) + 29u32 * u32::from(px[2]))
+                    >> 8) as u8;
             luma.push(y);
         }
         return Some((fmt.width, fmt.height, luma, rgb));

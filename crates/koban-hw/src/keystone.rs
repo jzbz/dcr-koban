@@ -308,10 +308,8 @@ fn decode_dcr_accounts_cbor(cbor: &[u8]) -> Result<KeystoneAccountsImport, Strin
                                     .to_string();
                             }
                             3 => {
-                                network_id = Some(
-                                    dec.u8()
-                                        .map_err(|e| format!("Invalid network id: {e}"))?,
-                                );
+                                network_id =
+                                    Some(dec.u8().map_err(|e| format!("Invalid network id: {e}"))?);
                             }
                             4 => {
                                 account_idx = Some(
@@ -374,8 +372,9 @@ fn decode_dcr_accounts_cbor(cbor: &[u8]) -> Result<KeystoneAccountsImport, Strin
                 }
             }
             _ => {
-                dec.skip()
-                    .map_err(|e| format!("Failed skipping unknown field in UR:DCR-ACCOUNTS: {e}"))?;
+                dec.skip().map_err(|e| {
+                    format!("Failed skipping unknown field in UR:DCR-ACCOUNTS: {e}")
+                })?;
             }
         }
     }
@@ -674,10 +673,9 @@ pub fn build_sstx_ticket_outputs(
         let contrib = in_val.min(remaining_needed);
         remaining_needed -= contrib;
         let change_val = in_val - contrib;
-        let commit_script =
-            build_sstx_commitment_script(reward_kind, reward_hash160, contrib, 0)
-                .map_err(|e| format!("Failed building SStx commitment script: {e}"))?
-                .to_vec();
+        let commit_script = build_sstx_commitment_script(reward_kind, reward_hash160, contrib, 0)
+            .map_err(|e| format!("Failed building SStx commitment script: {e}"))?
+            .to_vec();
         outputs.push(crate::HardwareTxOutput {
             amount: 0,
             script_pk: commit_script,
@@ -862,7 +860,11 @@ pub fn build_keystone_sign_message_package(
         .map_err(|e| format!("Failed to encode Keystone message sign request: {e}"))?;
     let ur_cbor = encode_bytes_map_cbor(&cbor_bytes)?;
     let single_ur = encode_single_ur(UR_TYPE_DCR_SIGN_MESSAGE, &ur_cbor);
-    let ur_frames = encode_ur_frames(UR_TYPE_DCR_SIGN_MESSAGE, &ur_cbor, DEFAULT_QR_FRAGMENT_BYTES);
+    let ur_frames = encode_ur_frames(
+        UR_TYPE_DCR_SIGN_MESSAGE,
+        &ur_cbor,
+        DEFAULT_QR_FRAGMENT_BYTES,
+    );
     let suggested_filename = format!("koban-keystone-{}-msg.ur", network_slug(network));
     Ok(KeystoneSignMessagePackage {
         cbor_bytes,
@@ -939,11 +941,7 @@ pub fn parse_keystone_signed_message(raw_input: &[u8]) -> Result<KeystoneSignedM
 /// `eapdu_framing.c` wire layout:
 /// `CLA(1)=0x00 | INS(2 BE) | total_packets(2 BE) | packet_index(2 BE) | request_id(2 BE) | data(<=55B)`.
 #[must_use]
-pub fn encode_eapdu_request_packets(
-    command: u16,
-    request_id: u16,
-    data: &[u8],
-) -> Vec<Vec<u8>> {
+pub fn encode_eapdu_request_packets(command: u16, request_id: u16, data: &[u8]) -> Vec<Vec<u8>> {
     let chunks: Vec<&[u8]> = if data.is_empty() {
         vec![&[]]
     } else {
@@ -1146,10 +1144,9 @@ impl KeystoneUsbTransport {
                 "Keystone 3 Pro disconnected — plug it in via USB and unlock it".to_string()
             })?;
 
-        let device = dev_info
-            .open()
-            .wait()
-            .map_err(|e| format!("Could not open Keystone 3 Pro over USB (check udev permissions): {e}"))?;
+        let device = dev_info.open().wait().map_err(|e| {
+            format!("Could not open Keystone 3 Pro over USB (check udev permissions): {e}")
+        })?;
 
         let cfg = device
             .active_configuration()
@@ -1324,8 +1321,12 @@ impl KeystoneUsbSigner {
             return Err("Keystone 3 Pro returned an empty Decred public key".to_string());
         }
         // Validate exact Base58Check and target network version bytes.
-        ExtendedKey::new_key_from_string(&parsed.pubkey, &network.hd_versions())
-            .map_err(|e| format!("Keystone returned invalid {} xpub: {e}", network_slug(network)))?;
+        ExtendedKey::new_key_from_string(&parsed.pubkey, &network.hd_versions()).map_err(|e| {
+            format!(
+                "Keystone returned invalid {} xpub: {e}",
+                network_slug(network)
+            )
+        })?;
         Ok(parsed.pubkey)
     }
 }
@@ -1782,10 +1783,9 @@ mod tests {
         let in_h160 = pk_hash160(&in_child);
         let chg_h160 = pk_hash160(&chg_child);
         let sstx_out = stake_p2pkh_script(StakeTag::Sstx, &vote_h160).to_vec();
-        let commit_out =
-            build_sstx_commitment_script(AddressKind::P2pkh, &in_h160, 200_010_000, 0)
-                .unwrap()
-                .to_vec();
+        let commit_out = build_sstx_commitment_script(AddressKind::P2pkh, &in_h160, 200_010_000, 0)
+            .unwrap()
+            .to_vec();
         let chg_out = stake_p2pkh_script(StakeTag::SstxChange, &chg_h160).to_vec();
 
         let hw_req = HardwareSignTxRequest {
@@ -1801,12 +1801,7 @@ mod tests {
                 amount: 500_000_000,
                 block_height: 50,
                 block_index: 1,
-                derivation: DerivationPath::bip44_address(
-                    HardwareNetwork::Testnet3,
-                    account,
-                    0,
-                    0,
-                ),
+                derivation: DerivationPath::bip44_address(HardwareNetwork::Testnet3, account, 0, 0),
                 prev_script_pk: in_script.clone(),
                 prev_script_version: 0,
                 prev_tx: Some(PrevTxData {
@@ -1939,7 +1934,8 @@ mod tests {
         assert_eq!(u16::from_be_bytes([pkts[0][7], pkts[0][8]]), 7);
 
         // Simulate 2-packet Keystone response carrying JSON payload + trailing 2B status.
-        let json = br#"{"payload":"UR:DCR-SIGNED-TX/TESTPAYLOAD0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"}"#;
+        let json =
+            br#"{"payload":"UR:DCR-SIGNED-TX/TESTPAYLOAD0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"}"#;
         let mut assembler = EapduResponseAssembler::new(CMD_RESOLVE_UR, 7);
         let chunks: Vec<&[u8]> = json.chunks(53).collect();
         let mut result = None;

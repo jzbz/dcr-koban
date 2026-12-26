@@ -258,10 +258,7 @@ pub fn parse_passport_account_input(input: &str) -> Result<PassportImportedAccou
             return Err("Trailing bytes in UR:DCR-ACCOUNT payload".to_string());
         }
         if qr.version != ACCOUNT_FORMAT_VERSION {
-            return Err(format!(
-                "Unsupported UR:DCR-ACCOUNT version {}",
-                qr.version
-            ));
+            return Err(format!("Unsupported UR:DCR-ACCOUNT version {}", qr.version));
         }
         let net = parse_wire_network(&qr.network)
             .or_else(|| detect_xpub_network(&qr.xpub))
@@ -785,9 +782,7 @@ pub fn detect_passport_airlock_dir() -> Option<PathBuf> {
         };
         for ent in entries.flatten() {
             let name = ent.file_name().to_string_lossy().to_ascii_uppercase();
-            if (name.contains("PASSPORT") || name.contains("AIRLOCK"))
-                && ent.path().is_dir()
-            {
+            if (name.contains("PASSPORT") || name.contains("AIRLOCK")) && ent.path().is_dir() {
                 return Some(ent.path());
             }
         }
@@ -902,7 +897,8 @@ fn decode_ur_payload(text: &str, expected_type: &str) -> Result<Vec<u8>, String>
     let mut dec = foundation_ur::Decoder::default();
     for part in lines {
         let lower = part.to_ascii_lowercase();
-        let ur = foundation_ur::UR::parse(&lower).map_err(|e| format!("Invalid UR frame: {e:?}"))?;
+        let ur =
+            foundation_ur::UR::parse(&lower).map_err(|e| format!("Invalid UR frame: {e:?}"))?;
         if ur.as_type() != expected_type {
             return Err(format!(
                 "Expected UR type {expected_type}, got {}",
