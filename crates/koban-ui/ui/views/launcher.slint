@@ -42,7 +42,7 @@ component HardwareVendorCard inherits Rectangle {
     callback clicked();
 
     horizontal-stretch: 1;
-    height: 142px;
+    height: 146px;
     border-radius: 14px;
     background: selected
         ? @linear-gradient(160deg, Theme.accent-gold-soft 0%, Theme.bg-surface-hi 100%)
@@ -1379,19 +1379,30 @@ export component LauncherView inherits ScrollView {
                             background: @linear-gradient(180deg, Theme.bg-elevated 0%, Theme.bg-input 100%);
                             border-width: 1px;
                             border-color: Theme.border-subtle;
+                            preferred-height: hw-stage-body.preferred-height;
+                            min-height: hw-stage-body.preferred-height;
 
                             Rectangle {
-                                x: 14px;
-                                y: 1px;
-                                width: max(0px, parent.width - 28px);
-                                height: 1px;
-                                background: Theme.glass-sheen;
+                                width: parent.width;
+                                height: parent.height;
+                                border-radius: parent.border-radius;
+                                clip: true;
+
+                                Rectangle {
+                                    x: 14px;
+                                    y: 1px;
+                                    width: max(0px, parent.width - 28px);
+                                    height: 1px;
+                                    background: Theme.glass-sheen;
+                                }
                             }
 
-                            // 0 · Foundation Passport Prime (Air-Gapped)
-                            if root.hw-vendor == 0 : VerticalLayout {
+                            hw-stage-body := VerticalLayout {
                                 padding: 20px;
-                                spacing: 15px;
+
+                                // 0 · Foundation Passport Prime (Air-Gapped)
+                                if root.hw-vendor == 0 : VerticalLayout {
+                                    spacing: 15px;
 
                                 HorizontalLayout {
                                     alignment: space-between;
@@ -1472,13 +1483,12 @@ export component LauncherView inherits ScrollView {
                                 HorizontalLayout {
                                     spacing: 14px;
                                     VerticalLayout {
-                                        horizontal-stretch: 2;
+                                        horizontal-stretch: 1;
                                         spacing: 6px;
                                         Text { text: "Wallet Name"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                                         KobanInput { text <=> root.passport-name; placeholder: "Passport Prime"; }
                                     }
                                     VerticalLayout {
-                                        horizontal-stretch: 1;
                                         spacing: 6px;
                                         Text { text: "Network"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                                         HorizontalLayout {
@@ -1524,6 +1534,8 @@ export component LauncherView inherits ScrollView {
                                             root.mode = 2;
                                         }
                                         Text {
+                                            width: parent.width;
+                                            height: parent.height;
                                             text: "Master Seed Recovery →";
                                             color: Theme.accent-gold;
                                             font-size: 11px;
@@ -1537,7 +1549,6 @@ export component LauncherView inherits ScrollView {
 
                             // 1 · Keystone 3 Pro (Air-Gapped QR / File + USB Cable)
                             if root.hw-vendor == 1 : VerticalLayout {
-                                padding: 20px;
                                 spacing: 15px;
 
                                 HorizontalLayout {
@@ -1630,13 +1641,12 @@ export component LauncherView inherits ScrollView {
                                     HorizontalLayout {
                                         spacing: 14px;
                                         VerticalLayout {
-                                            horizontal-stretch: 2;
+                                            horizontal-stretch: 1;
                                             spacing: 6px;
                                             Text { text: "Wallet Name"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                                             KobanInput { text <=> root.keystone-name; placeholder: "Keystone 3 Pro"; }
                                         }
                                         VerticalLayout {
-                                            horizontal-stretch: 1;
                                             spacing: 6px;
                                             Text { text: "Network"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                                             HorizontalLayout {
@@ -1711,13 +1721,12 @@ export component LauncherView inherits ScrollView {
                                     HorizontalLayout {
                                         spacing: 14px;
                                         VerticalLayout {
-                                            horizontal-stretch: 2;
+                                            horizontal-stretch: 1;
                                             spacing: 6px;
                                             Text { text: "Wallet Name"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                                             KobanInput { text <=> root.keystone-name; placeholder: "Keystone 3 Pro"; }
                                         }
                                         VerticalLayout {
-                                            horizontal-stretch: 1;
                                             spacing: 6px;
                                             Text { text: "Network"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                                             HorizontalLayout {
@@ -1760,7 +1769,6 @@ export component LauncherView inherits ScrollView {
 
                             // 2 · Ledger (USB HID)
                             if root.hw-vendor == 2 : VerticalLayout {
-                                padding: 20px;
                                 spacing: 15px;
 
                                 HorizontalLayout {
@@ -1821,13 +1829,12 @@ export component LauncherView inherits ScrollView {
                                 HorizontalLayout {
                                     spacing: 14px;
                                     VerticalLayout {
-                                        horizontal-stretch: 2;
+                                        horizontal-stretch: 1;
                                         spacing: 6px;
                                         Text { text: "Wallet Name"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                                         KobanInput { text <=> root.ledger-name; placeholder: "Ledger"; }
                                     }
                                     VerticalLayout {
-                                        horizontal-stretch: 1;
                                         spacing: 6px;
                                         Text { text: "Network"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                                         HorizontalLayout {
@@ -1869,7 +1876,6 @@ export component LauncherView inherits ScrollView {
 
                             // 3 · Trezor (USB HID / Bridge)
                             if root.hw-vendor == 3 : VerticalLayout {
-                                padding: 20px;
                                 spacing: 15px;
 
                                 HorizontalLayout {
@@ -1930,13 +1936,12 @@ export component LauncherView inherits ScrollView {
                                 HorizontalLayout {
                                     spacing: 14px;
                                     VerticalLayout {
-                                        horizontal-stretch: 2;
+                                        horizontal-stretch: 1;
                                         spacing: 6px;
                                         Text { text: "Wallet Name"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                                         KobanInput { text <=> root.trezor-name; placeholder: "Trezor"; }
                                     }
                                     VerticalLayout {
-                                        horizontal-stretch: 1;
                                         spacing: 6px;
                                         Text { text: "Network"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                                         HorizontalLayout {
@@ -1974,6 +1979,7 @@ export component LauncherView inherits ScrollView {
                                         }
                                     }
                                 }
+                            }
                             }
                         }
                     }

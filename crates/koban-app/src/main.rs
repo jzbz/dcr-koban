@@ -10913,6 +10913,8 @@ mod tests {
                 && icons_slint.contains("export component IconHwLedger")
                 && icons_slint.contains("export component IconHwTrezor")
                 && launcher_slint.contains("in-out property <int> hw-vendor: 0;")
+                && launcher_slint.contains("hw-stage-body := VerticalLayout {")
+                && launcher_slint.contains("preferred-height: hw-stage-body.preferred-height;")
                 && staking_slint.contains("Hardware Ticket Purchase (SStx)"),
             "Slint UI must expose Passport/Keystone pairing, custom hardware icons, webcam QR scanner, and hardware SStx ticket purchase"
         );
