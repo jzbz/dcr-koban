@@ -32,7 +32,7 @@ use dcr_rs::airgap::{
 use dcroxide_wire::{MsgTx, TxSerializeType};
 use nusb::MaybeFuture as _;
 use nusb::descriptors::TransferType;
-use nusb::transfer::{Buffer, Bulk, Direction, In, Interrupt, Out};
+use nusb::transfer::{Buffer, Bulk, Direction, In, Interrupt, Out, TransferError};
 use purse_hdkeychain::ExtendedKey;
 use serde::Deserialize;
 
@@ -61,9 +61,15 @@ pub const UR_TYPE_DCR_ACCOUNTS: &str = "dcr-accounts";
 
 /// Default BC-UR fragment payload length for animated QR display on desktop.
 pub const DEFAULT_QR_FRAGMENT_BYTES: usize = 160;
+/// Consensus maximum inputs in a Decred `SStx` ticket purchase (`64`).
+pub const MAX_SSTX_INPUTS: usize = dcr_rs::airgap::MAX_INPUTS_PER_SSTX;
 
 const MAX_IMPORT_BYTES: usize = 512 * 1024;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+const MAX_ACCOUNTS_ENTRIES: u64 = 64;
+const MAX_UR_LINES: usize = 2048;
+/// Minimum non-dust `OP_SSTXCHANGE` output amount (atoms) at default 10,000 atoms/kB relay fee.
+const SSTX_CHANGE_DUST_THRESHOLD: i64 = 6_030;
 
 // EAPDU framing constants matching `eapdu_protocol_parser.h`.
 const EAPDU_CLA: u8 = 0x00;
@@ -71,6 +77,8 @@ const EAPDU_PACKET_SIZE: usize = 64;
 const EAPDU_HEADER_SIZE: usize = 9;
 const EAPDU_MAX_REQ_DATA: usize = EAPDU_PACKET_SIZE - EAPDU_HEADER_SIZE; // 55
 const EAPDU_RSP_STATUS_LEN: usize = 2;
+const MAX_EAPDU_REQUEST_PACKETS: usize = 200; // Matches firmware `EAPDU_MAX_PACKETS` (11,000 bytes)
+const MAX_EAPDU_RESPONSE_PACKETS: usize = 512;
 
 const CMD_RESOLVE_UR: u16 = 2;
 const CMD_CHECK_LOCK_STATUS: u16 = 3;
@@ -90,6 +98,17 @@ const USB_USER_APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
 
 static NEXT_REQUEST_ID: AtomicU16 = AtomicU16::new(1);
 
+/// Allocates the next non-reserved EAPDU request ID in `1..=0xFFFE`
+/// (skipping `0x0000` and Keystone's reserved `REQUEST_ID_IDLE = 0xFFFF`).
+fn next_eapdu_request_id() -> u16 {
+    loop {
+        let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 && id != u16::MAX {
+            return id;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CBOR wire helpers matching `keystone3-firmware/rust/apps/decred/src/ur.rs`
 // ---------------------------------------------------------------------------
@@ -106,52 +125,33 @@ fn encode_bytes_map_cbor(payload: &[u8]) -> Result<Vec<u8>, String> {
     Ok(enc.into_writer())
 }
 
-/// Decodes Keystone's `{ 1: bytes }` map wrapper, returning the inner byte
-/// slice.
+/// Decodes Keystone's `{ 1: bytes }` definite map wrapper, rejecting
+/// indefinite maps, duplicate/unknown keys, and trailing bytes.
 fn decode_bytes_map_cbor(cbor: &[u8]) -> Result<Vec<u8>, String> {
     let mut dec = minicbor::Decoder::new(cbor);
-    let entries = dec
+    let count = dec
         .map()
-        .map_err(|e| format!("Expected Keystone CBOR map: {e}"))?;
-    let mut found: Option<Vec<u8>> = None;
-    match entries {
-        Some(count) => {
-            for _ in 0..count {
-                let key = dec
-                    .u64()
-                    .map_err(|e| format!("Invalid CBOR map key: {e}"))?;
-                if key == 1 {
-                    let b = dec
-                        .bytes()
-                        .map_err(|e| format!("Invalid CBOR byte payload: {e}"))?;
-                    found = Some(b.to_vec());
-                } else {
-                    dec.skip()
-                        .map_err(|e| format!("Failed skipping unknown CBOR field: {e}"))?;
-                }
-            }
-        }
-        None => loop {
-            if matches!(dec.datatype(), Ok(minicbor::data::Type::Break)) {
-                dec.skip()
-                    .map_err(|e| format!("Failed reading CBOR map break: {e}"))?;
-                break;
-            }
-            let key = dec
-                .u64()
-                .map_err(|e| format!("Invalid CBOR map key: {e}"))?;
-            if key == 1 {
-                let b = dec
-                    .bytes()
-                    .map_err(|e| format!("Invalid CBOR byte payload: {e}"))?;
-                found = Some(b.to_vec());
-            } else {
-                dec.skip()
-                    .map_err(|e| format!("Failed skipping unknown CBOR field: {e}"))?;
-            }
-        },
+        .map_err(|e| format!("Expected Keystone CBOR map: {e}"))?
+        .ok_or_else(|| "Indefinite CBOR map not supported in Keystone payload".to_string())?;
+    if count != 1 {
+        return Err(format!(
+            "Expected single-entry Keystone CBOR map, got {count} entries"
+        ));
     }
-    found.ok_or_else(|| "Missing payload key 1 in Keystone CBOR map".to_string())
+    let key = dec
+        .u64()
+        .map_err(|e| format!("Invalid CBOR map key: {e}"))?;
+    if key != 1 {
+        return Err(format!("Unexpected key {key} in Keystone CBOR map"));
+    }
+    let payload = dec
+        .bytes()
+        .map_err(|e| format!("Invalid CBOR byte payload: {e}"))?
+        .to_vec();
+    if dec.position() != cbor.len() {
+        return Err("Trailing bytes in Keystone CBOR map".to_string());
+    }
+    Ok(payload)
 }
 
 /// One Decred account exported by Keystone 3 Pro (`UR:DCR-ACCOUNTS/...`, raw
@@ -204,11 +204,12 @@ impl KeystoneAccountsImport {
     }
 }
 
-/// Encodes a `DcrAccounts` CBOR payload matching Keystone's `ur:dcr-accounts`
-/// format (tag `8705`). Useful for round-trip tests and tooling.
+/// Encodes a `DcrAccounts` CBOR payload matching Keystone's canonical
+/// `ur:dcr-accounts` wire format:
+/// `{ 1: master_fp, 2: [ { 1: xpub, 2: path, 3: network, 4: account, 5: account_fp }, ... ], ?3: device }`.
 ///
 /// # Errors
-/// Returns an error if CBOR encoding fails.
+/// Returns an error if any account xpub is invalid or CBOR encoding fails.
 pub fn encode_dcr_accounts_cbor(
     master_fp: [u8; 4],
     accounts: &[KeystoneAccount],
@@ -225,7 +226,8 @@ pub fn encode_dcr_accounts_cbor(
         .and_then(|e| e.array(accounts.len() as u64))
         .map_err(|e| format!("CBOR encode error: {e}"))?;
     for acct in accounts {
-        enc.map(4)
+        let fp = account_fingerprint_from_xpub(acct.network, &acct.xpub)?;
+        enc.map(5)
             .and_then(|e| e.u8(1))
             .and_then(|e| e.str(&acct.xpub))
             .and_then(|e| e.u8(2))
@@ -234,6 +236,8 @@ pub fn encode_dcr_accounts_cbor(
             .and_then(|e| e.u8(acct.network.airgap_id()))
             .and_then(|e| e.u8(4))
             .and_then(|e| e.u32(acct.account))
+            .and_then(|e| e.u8(5))
+            .and_then(|e| e.bytes(&fp))
             .map_err(|e| format!("CBOR encode error: {e}"))?;
     }
     if let Some(label) = device {
@@ -244,16 +248,93 @@ pub fn encode_dcr_accounts_cbor(
     Ok(enc.into_writer())
 }
 
+fn validate_imported_account_xpub(
+    xpub: &str,
+    expected_net: Option<HardwareNetwork>,
+    declared_acct: Option<u32>,
+    declared_path: Option<&str>,
+    declared_fp: Option<[u8; 4]>,
+) -> Result<KeystoneAccount, String> {
+    let trimmed = xpub.trim();
+    let detected_net = detect_xpub_network(trimmed).ok_or_else(|| {
+        "Unrecognized Decred extended public key — expected dpub / tpub / spub".to_string()
+    })?;
+    if let Some(net) = expected_net
+        && net != detected_net
+    {
+        return Err(format!(
+            "Account xpub network mismatch ({detected_net:?} vs declared {net:?})"
+        ));
+    }
+
+    let parsed = ExtendedKey::new_key_from_string(trimmed, &detected_net.hd_versions())
+        .map_err(|e| format!("Invalid Decred extended public key: {e}"))?;
+    if parsed.is_private() {
+        return Err(
+            "Private extended keys (dprv/tprv) are not allowed — export a public dpub / tpub key"
+                .to_string(),
+        );
+    }
+    if parsed.depth() != 3 {
+        return Err(format!(
+            "Expected a BIP-44 account-level xpub at depth 3, got depth {}",
+            parsed.depth()
+        ));
+    }
+    if parsed.child_num() < HARDENED {
+        return Err("Expected a hardened BIP-44 account-level xpub".to_string());
+    }
+    let derived_acct = parsed.child_num() & !HARDENED;
+    if let Some(acct) = declared_acct {
+        if acct >= HARDENED {
+            return Err("Hardened account index is not allowed in UR:DCR-ACCOUNTS".to_string());
+        }
+        if acct != derived_acct {
+            return Err(format!(
+                "Account index mismatch in UR:DCR-ACCOUNTS (xpub is account #{derived_acct}, metadata claims #{acct})"
+            ));
+        }
+    }
+
+    let canonical_path = format!("m/44'/{}'/{}'", detected_net.coin_type(), derived_acct);
+    if let Some(path) = declared_path.map(str::trim).filter(|s| !s.is_empty())
+        && !path.eq_ignore_ascii_case(&canonical_path)
+    {
+        return Err(format!(
+            "Account path '{path}' does not match expected '{canonical_path}'"
+        ));
+    }
+
+    let pk = compress_secp256k1_pubkey(parsed.serialized_pub_key())?;
+    let derived_fp = decred_pubkey_fingerprint(&pk);
+    if let Some(fp) = declared_fp
+        && fp != derived_fp
+    {
+        return Err("Account fingerprint in UR:DCR-ACCOUNTS does not match xpub".to_string());
+    }
+
+    Ok(KeystoneAccount {
+        account: derived_acct,
+        network: detected_net,
+        xpub: trimmed.to_string(),
+        path: canonical_path,
+        fingerprint: format_fp(derived_fp),
+    })
+}
+
 fn decode_dcr_accounts_cbor(cbor: &[u8]) -> Result<KeystoneAccountsImport, String> {
     let mut dec = minicbor::Decoder::new(cbor);
     let count = dec
         .map()
         .map_err(|e| format!("Invalid UR:DCR-ACCOUNTS CBOR map: {e}"))?
         .ok_or_else(|| "Indefinite CBOR map not supported in UR:DCR-ACCOUNTS".to_string())?;
+    if count > 3 {
+        return Err("Unexpected extra fields in UR:DCR-ACCOUNTS map".to_string());
+    }
 
     let mut master_fp: Option<[u8; 4]> = None;
-    let mut device = "Keystone 3 Pro".to_string();
-    let mut accounts = Vec::new();
+    let mut device: Option<String> = None;
+    let mut accounts: Option<Vec<KeystoneAccount>> = None;
 
     for _ in 0..count {
         let key = dec
@@ -261,131 +342,174 @@ fn decode_dcr_accounts_cbor(cbor: &[u8]) -> Result<KeystoneAccountsImport, Strin
             .map_err(|e| format!("Invalid key in UR:DCR-ACCOUNTS: {e}"))?;
         match key {
             1 => {
+                if master_fp.is_some() {
+                    return Err("Duplicate master fingerprint key in UR:DCR-ACCOUNTS".to_string());
+                }
                 let bytes = dec
                     .bytes()
                     .map_err(|e| format!("Invalid master fingerprint in UR:DCR-ACCOUNTS: {e}"))?;
-                if bytes.len() != 4 {
-                    return Err(format!(
+                let fp: [u8; 4] = bytes.try_into().map_err(|_| {
+                    format!(
                         "Invalid master fingerprint length {} (expected 4)",
                         bytes.len()
-                    ));
-                }
-                let mut fp = [0u8; 4];
-                fp.copy_from_slice(bytes);
+                    )
+                })?;
                 master_fp = Some(fp);
             }
             2 => {
+                if accounts.is_some() {
+                    return Err("Duplicate accounts key in UR:DCR-ACCOUNTS".to_string());
+                }
                 let arr_len = dec
                     .array()
                     .map_err(|e| format!("Invalid accounts array in UR:DCR-ACCOUNTS: {e}"))?
                     .ok_or_else(|| "Indefinite accounts array not supported".to_string())?;
+                if arr_len == 0 || arr_len > MAX_ACCOUNTS_ENTRIES {
+                    return Err(format!(
+                        "Invalid account count {arr_len} in UR:DCR-ACCOUNTS (expected 1..={MAX_ACCOUNTS_ENTRIES})"
+                    ));
+                }
+                let mut list = Vec::with_capacity(arr_len as usize);
                 for _ in 0..arr_len {
                     let fields = dec
                         .map()
                         .map_err(|e| format!("Invalid account entry in UR:DCR-ACCOUNTS: {e}"))?
                         .ok_or_else(|| "Indefinite account map not supported".to_string())?;
-                    let mut xpub = String::new();
-                    let mut path = String::new();
+                    if fields > 5 {
+                        return Err("Unexpected extra fields in UR:DCR-ACCOUNTS entry".to_string());
+                    }
+                    let mut xpub: Option<String> = None;
+                    let mut path: Option<String> = None;
                     let mut network_id: Option<u8> = None;
                     let mut account_idx: Option<u32> = None;
+                    let mut account_fp: Option<[u8; 4]> = None;
                     for _ in 0..fields {
                         let fk = dec
                             .u64()
                             .map_err(|e| format!("Invalid account field key: {e}"))?;
                         match fk {
                             1 => {
-                                xpub = dec
-                                    .str()
-                                    .map_err(|e| format!("Invalid xpub text: {e}"))?
-                                    .trim()
-                                    .to_string();
+                                if xpub.is_some() {
+                                    return Err("Duplicate xpub field in account entry".to_string());
+                                }
+                                xpub = Some(
+                                    dec.str()
+                                        .map_err(|e| format!("Invalid xpub text: {e}"))?
+                                        .trim()
+                                        .to_string(),
+                                );
                             }
                             2 => {
-                                path = dec
-                                    .str()
-                                    .map_err(|e| format!("Invalid path text: {e}"))?
-                                    .trim()
-                                    .to_string();
+                                if path.is_some() {
+                                    return Err("Duplicate path field in account entry".to_string());
+                                }
+                                path = Some(
+                                    dec.str()
+                                        .map_err(|e| format!("Invalid path text: {e}"))?
+                                        .trim()
+                                        .to_string(),
+                                );
                             }
                             3 => {
+                                if network_id.is_some() {
+                                    return Err(
+                                        "Duplicate network field in account entry".to_string()
+                                    );
+                                }
                                 network_id =
                                     Some(dec.u8().map_err(|e| format!("Invalid network id: {e}"))?);
                             }
                             4 => {
+                                if account_idx.is_some() {
+                                    return Err("Duplicate account index field in account entry"
+                                        .to_string());
+                                }
                                 account_idx = Some(
                                     dec.u32()
                                         .map_err(|e| format!("Invalid account index: {e}"))?,
                                 );
                             }
-                            _ => {
-                                dec.skip()
-                                    .map_err(|e| format!("Failed skipping account field: {e}"))?;
+                            5 => {
+                                if account_fp.is_some() {
+                                    return Err(
+                                        "Duplicate account fingerprint field in account entry"
+                                            .to_string(),
+                                    );
+                                }
+                                let b = dec.bytes().map_err(|e| {
+                                    format!("Invalid account fingerprint bytes: {e}")
+                                })?;
+                                let fp: [u8; 4] = b.try_into().map_err(|_| {
+                                    format!(
+                                        "Invalid account fingerprint length {} (expected 4)",
+                                        b.len()
+                                    )
+                                })?;
+                                account_fp = Some(fp);
                             }
-                        }
-                    }
-                    if xpub.is_empty() {
-                        continue;
-                    }
-                    let detected_net = detect_xpub_network(&xpub).ok_or_else(|| {
-                        "Invalid Decred extended public key in UR:DCR-ACCOUNTS".to_string()
-                    })?;
-                    if let Some(net_id) = network_id {
-                        let declared_net = match net_id {
-                            0 => HardwareNetwork::Mainnet,
-                            1 => HardwareNetwork::Testnet3,
-                            2 => HardwareNetwork::Simnet,
                             other => {
                                 return Err(format!(
-                                    "Unsupported network id {other} in UR:DCR-ACCOUNTS"
+                                    "Unknown key {other} in UR:DCR-ACCOUNTS account entry"
                                 ));
                             }
-                        };
-                        if declared_net != detected_net {
-                            return Err(format!(
-                                "Account xpub network mismatch ({detected_net:?} vs declared {declared_net:?})"
-                            ));
                         }
                     }
-                    let acct = account_idx.unwrap_or(0);
-                    let fp = account_fingerprint_from_xpub(detected_net, &xpub)?;
-                    let canonical_path = if path.is_empty() {
-                        format!("m/44'/{}'/{}'", detected_net.coin_type(), acct)
-                    } else {
-                        path
+                    let xpub_str = xpub.filter(|s| !s.is_empty()).ok_or_else(|| {
+                        "Missing account xpub in UR:DCR-ACCOUNTS entry".to_string()
+                    })?;
+                    let declared_net = match network_id {
+                        Some(0) => Some(HardwareNetwork::Mainnet),
+                        Some(1) => Some(HardwareNetwork::Testnet3),
+                        Some(2) => Some(HardwareNetwork::Simnet),
+                        Some(other) => {
+                            return Err(format!(
+                                "Unsupported network id {other} in UR:DCR-ACCOUNTS"
+                            ));
+                        }
+                        None => None,
                     };
-                    accounts.push(KeystoneAccount {
-                        account: acct,
-                        network: detected_net,
-                        xpub,
-                        path: canonical_path,
-                        fingerprint: format_fp(fp),
-                    });
+                    list.push(validate_imported_account_xpub(
+                        &xpub_str,
+                        declared_net,
+                        account_idx,
+                        path.as_deref(),
+                        account_fp,
+                    )?);
                 }
+                accounts = Some(list);
             }
             3 => {
+                if device.is_some() {
+                    return Err("Duplicate device label key in UR:DCR-ACCOUNTS".to_string());
+                }
                 let lbl = dec
                     .str()
                     .map_err(|e| format!("Invalid device label in UR:DCR-ACCOUNTS: {e}"))?
                     .trim();
-                if !lbl.is_empty() {
-                    device = lbl.to_string();
-                }
+                device = Some(if lbl.is_empty() {
+                    "Keystone 3 Pro".to_string()
+                } else {
+                    lbl.to_string()
+                });
             }
-            _ => {
-                dec.skip().map_err(|e| {
-                    format!("Failed skipping unknown field in UR:DCR-ACCOUNTS: {e}")
-                })?;
+            other => {
+                return Err(format!("Unknown key {other} in UR:DCR-ACCOUNTS map"));
             }
         }
     }
 
+    if dec.position() != cbor.len() {
+        return Err("Trailing bytes in UR:DCR-ACCOUNTS payload".to_string());
+    }
+
+    let accounts = accounts.unwrap_or_default();
     if accounts.is_empty() {
         return Err("UR:DCR-ACCOUNTS payload contains no Decred accounts".to_string());
     }
 
     Ok(KeystoneAccountsImport {
         master_fingerprint: master_fp.map(format_fp),
-        device,
+        device: device.unwrap_or_else(|| "Keystone 3 Pro".to_string()),
         accounts,
     })
 }
@@ -397,8 +521,9 @@ fn decode_dcr_accounts_cbor(cbor: &[u8]) -> Result<KeystoneAccountsImport, Strin
 ///   Decred (dpub)**.
 ///
 /// # Errors
-/// Returns a user-facing error if the payload is empty, malformed, or fails
-/// Decred Base58Check / network validation.
+/// Returns a user-facing error if the payload is empty, malformed, carries a
+/// private key (`dprv`/`tprv`), or fails Decred Base58Check / BIP-44 account
+/// validation.
 pub fn parse_keystone_accounts_input(input: &str) -> Result<KeystoneAccountsImport, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -418,24 +543,11 @@ pub fn parse_keystone_accounts_input(input: &str) -> Result<KeystoneAccountsImpo
         return decode_dcr_accounts_cbor(&cbor);
     }
 
-    let net = detect_xpub_network(trimmed).ok_or_else(|| {
-        "Unrecognized Keystone key — expected UR:DCR-ACCOUNTS/... or a Decred dpub / tpub key"
-            .to_string()
-    })?;
-    let fp = account_fingerprint_from_xpub(net, trimmed)?;
-    let parsed = ExtendedKey::new_key_from_string(trimmed, &net.hd_versions())
-        .map_err(|e| format!("Invalid Decred extended key: {e}"))?;
-    let acct = parsed.child_num() & !HARDENED;
+    let acct = validate_imported_account_xpub(trimmed, None, None, None, None)?;
     Ok(KeystoneAccountsImport {
         master_fingerprint: None,
         device: "Keystone 3 Pro".to_string(),
-        accounts: vec![KeystoneAccount {
-            account: acct,
-            network: net,
-            xpub: trimmed.to_string(),
-            path: format!("m/44'/{}'/{}'", net.coin_type(), acct),
-            fingerprint: format_fp(fp),
-        }],
+        accounts: vec![acct],
     })
 }
 
@@ -484,7 +596,8 @@ pub fn build_keystone_sign_tx_package(
     let mut inputs = Vec::with_capacity(req.inputs.len());
 
     for (idx, inp) in req.inputs.iter().enumerate() {
-        let (acct, branch, addr_index) = extract_bip44_components(&inp.derivation, idx)?;
+        let (acct, branch, addr_index) =
+            extract_bip44_components(req.network, &inp.derivation, idx)?;
         if let Some(prev_acct) = shared_account {
             if prev_acct != acct {
                 return Err(format!(
@@ -527,7 +640,8 @@ pub fn build_keystone_sign_tx_package(
     let mut outputs = Vec::with_capacity(req.outputs.len());
     for (idx, out) in req.outputs.iter().enumerate() {
         let (is_change, branch, index) = if let Some(ref chg_path) = out.change_derivation {
-            let (chg_acct, chg_branch, chg_idx) = extract_bip44_components(chg_path, idx)?;
+            let (chg_acct, chg_branch, chg_idx) =
+                extract_bip44_components(req.network, chg_path, idx)?;
             if chg_acct == account {
                 (true, Some(chg_branch), Some(chg_idx))
             } else {
@@ -669,10 +783,24 @@ pub fn build_sstx_ticket_outputs(
     });
 
     let mut remaining_needed = total_needed;
-    for &in_val in input_amounts {
-        let contrib = in_val.min(remaining_needed);
+    for (idx, &in_val) in input_amounts.iter().enumerate() {
+        if in_val <= 0 {
+            return Err(format!("Ticket input #{idx} must have a positive value"));
+        }
+        if remaining_needed == 0 {
+            return Err(format!(
+                "Surplus ticket input #{idx} contributes 0 atoms — remove unneeded inputs"
+            ));
+        }
+        let mut contrib = in_val.min(remaining_needed);
         remaining_needed -= contrib;
-        let change_val = in_val - contrib;
+        let mut change_val = in_val - contrib;
+        // Fold sub-dust OP_SSTXCHANGE into the transaction fee / commitment so
+        // every output stays standard and commit.amount == in_val - change_val.
+        if change_val > 0 && change_val < SSTX_CHANGE_DUST_THRESHOLD {
+            contrib = in_val;
+            change_val = 0;
+        }
         let commit_script = build_sstx_commitment_script(reward_kind, reward_hash160, contrib, 0)
             .map_err(|e| format!("Failed building SStx commitment script: {e}"))?
             .to_vec();
@@ -840,7 +968,7 @@ pub fn build_keystone_sign_message_package(
             message.len()
         ));
     }
-    let (account, branch, address_index) = extract_bip44_components(path, 0)?;
+    let (account, branch, address_index) = extract_bip44_components(network, path, 0)?;
     let account_fp = match account_xpub {
         Some(xpub) if !xpub.trim().is_empty() => {
             Some(account_fingerprint_from_xpub(network, xpub)?)
@@ -926,6 +1054,12 @@ pub fn parse_keystone_signed_message(raw_input: &[u8]) -> Result<KeystoneSignedM
             sig.len()
         ));
     }
+    if !(31..=34).contains(&sig[0]) {
+        return Err(format!(
+            "Invalid Decred compact recoverable signature header byte 0x{:02x} (expected 31..=34)",
+            sig[0]
+        ));
+    }
     let signature_base64 = BASE64_STD.encode(&sig);
     Ok(KeystoneSignedMessage {
         signature: sig,
@@ -940,13 +1074,29 @@ pub fn parse_keystone_signed_message(raw_input: &[u8]) -> Result<KeystoneSignedM
 /// Splits an EAPDU request payload into 64-byte packets matching Keystone 3 Pro's
 /// `eapdu_framing.c` wire layout:
 /// `CLA(1)=0x00 | INS(2 BE) | total_packets(2 BE) | packet_index(2 BE) | request_id(2 BE) | data(<=55B)`.
-#[must_use]
-pub fn encode_eapdu_request_packets(command: u16, request_id: u16, data: &[u8]) -> Vec<Vec<u8>> {
+///
+/// # Errors
+/// Returns an actionable error if `data` exceeds Keystone's 200-packet
+/// (`11,000`-byte) USB EAPDU framing limit.
+pub fn encode_eapdu_request_packets(
+    command: u16,
+    request_id: u16,
+    data: &[u8],
+) -> Result<Vec<Vec<u8>>, String> {
     let chunks: Vec<&[u8]> = if data.is_empty() {
         vec![&[]]
     } else {
         data.chunks(EAPDU_MAX_REQ_DATA).collect()
     };
+    if chunks.len() > MAX_EAPDU_REQUEST_PACKETS {
+        return Err(format!(
+            "Payload too large for Keystone USB EAPDU ({} bytes, {} packets; max {} bytes / {} packets) — use Air-Gapped QR mode instead",
+            data.len(),
+            chunks.len(),
+            MAX_EAPDU_REQUEST_PACKETS * EAPDU_MAX_REQ_DATA,
+            MAX_EAPDU_REQUEST_PACKETS,
+        ));
+    }
     let total = chunks.len() as u16;
     let mut packets = Vec::with_capacity(chunks.len());
     for (idx, chunk) in chunks.into_iter().enumerate() {
@@ -959,7 +1109,7 @@ pub fn encode_eapdu_request_packets(command: u16, request_id: u16, data: &[u8]) 
         pkt.extend_from_slice(chunk);
         packets.push(pkt);
     }
-    packets
+    Ok(packets)
 }
 
 /// Builds the binary payload for Keystone USB `CMD_GET_DEVICE_USB_PUBKEY` (6)
@@ -1031,9 +1181,9 @@ impl EapduResponseAssembler {
             // Ignore stale packets belonging to an older request ID if any.
             return Ok(None);
         }
-        if total == 0 || index >= total {
+        if total == 0 || usize::from(total) > MAX_EAPDU_RESPONSE_PACKETS || index >= total {
             return Err(format!(
-                "Invalid Keystone EAPDU packet index {index}/{total}"
+                "Invalid Keystone EAPDU packet index {index}/{total} (max {MAX_EAPDU_RESPONSE_PACKETS})"
             ));
         }
 
@@ -1051,7 +1201,11 @@ impl EapduResponseAssembler {
             self.parts[slot] = Some(data.to_vec());
             self.received += 1;
         }
-        self.status = status;
+        // Preserve the first non-zero error status across packets so a later
+        // packet carrying 0 cannot mask a firmware error status.
+        if status != RSP_SUCCESS_CODE && self.status == RSP_SUCCESS_CODE {
+            self.status = status;
+        }
 
         if self.received == usize::from(total) {
             let mut full = Vec::new();
@@ -1236,17 +1390,14 @@ impl KeystoneUsbTransport {
             .map_err(|e| format!("Keystone USB write failed: {e}"))
     }
 
-    fn read_packet(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+    fn read_packet(&mut self, timeout: Duration) -> Result<Vec<u8>, TransferError> {
         let mut buf = Buffer::new(EAPDU_PACKET_SIZE);
         buf.set_requested_len(EAPDU_PACKET_SIZE);
         let completion = match &mut self.pipe {
             UsbPipe::Bulk { in_ep, .. } => in_ep.transfer_blocking(buf, timeout),
             UsbPipe::Interrupt { in_ep, .. } => in_ep.transfer_blocking(buf, timeout),
         };
-        completion
-            .into_result()
-            .map(|b| b.to_vec())
-            .map_err(|e| format!("Keystone USB read failed: {e}"))
+        completion.into_result().map(|b| b.to_vec())
     }
 
     fn exchange(
@@ -1255,8 +1406,8 @@ impl KeystoneUsbTransport {
         payload: &[u8],
         response_timeout: Duration,
     ) -> Result<String, String> {
-        let req_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        let packets = encode_eapdu_request_packets(command, req_id, payload);
+        let req_id = next_eapdu_request_id();
+        let packets = encode_eapdu_request_packets(command, req_id, payload)?;
         for pkt in packets {
             self.write_packet(&pkt, USB_IO_TIMEOUT)?;
         }
@@ -1272,8 +1423,16 @@ impl KeystoneUsbTransport {
             }
             let pkt = match self.read_packet(remaining) {
                 Ok(p) => p,
-                Err(_) if std::time::Instant::now() < deadline => continue,
-                Err(e) => return Err(e),
+                Err(TransferError::Cancelled) if std::time::Instant::now() < deadline => continue,
+                Err(TransferError::Cancelled) => {
+                    return Err("Timed out waiting for Keystone 3 Pro response".to_string());
+                }
+                Err(TransferError::Disconnected) => {
+                    return Err(
+                        "Keystone 3 Pro was disconnected during USB communication".to_string()
+                    );
+                }
+                Err(e) => return Err(format!("Keystone USB read failed: {e}")),
             };
             if let Some((status, bytes)) = assembler.push_packet(&pkt)? {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -1295,9 +1454,10 @@ pub struct KeystoneUsbSigner {
 impl KeystoneUsbSigner {
     fn ensure_unlocked(&self, transport: &mut KeystoneUsbTransport) -> Result<(), String> {
         let raw = transport.exchange(CMD_CHECK_LOCK_STATUS, &[], USB_IO_TIMEOUT)?;
-        if let Ok(parsed) = serde_json::from_str::<EapduLockStatus>(&raw)
-            && parsed.payload
-        {
+        let parsed: EapduLockStatus = serde_json::from_str(&raw).map_err(|e| {
+            format!("Could not verify Keystone 3 Pro lock status (unlock device and retry): {e}")
+        })?;
+        if parsed.payload {
             return Err("Unlock your Keystone 3 Pro screen first, then retry".to_string());
         }
         Ok(())
@@ -1349,12 +1509,16 @@ impl HardwareSigner for KeystoneUsbSigner {
         self.fetch_account_xpub_locked(&mut transport, network, account_index)
     }
 
+    /// Cross-verifies the receive address by querying the connected Keystone's
+    /// account xpub over USB. Note that Keystone's USB EAPDU protocol does not
+    /// have an on-device address-display command, so callers should still direct
+    /// the user to inspect `Decred -> Receive` on the Keystone screen.
     fn display_address(
         &self,
         network: HardwareNetwork,
         path: &DerivationPath,
     ) -> Result<String, String> {
-        let (account, branch, index) = extract_bip44_components(path, 0)?;
+        let (account, branch, index) = extract_bip44_components(network, path, 0)?;
         let mut transport = self
             .transport
             .lock()
@@ -1406,7 +1570,7 @@ impl HardwareSigner for KeystoneUsbSigner {
         path: &DerivationPath,
         message: &str,
     ) -> Result<Vec<u8>, String> {
-        let (account, _, _) = extract_bip44_components(path, 0)?;
+        let (account, _, _) = extract_bip44_components(network, path, 0)?;
         let mut transport = self
             .transport
             .lock()
@@ -1526,11 +1690,27 @@ fn account_fingerprint_from_xpub(network: HardwareNetwork, xpub: &str) -> Result
     Ok(decred_pubkey_fingerprint(&pk))
 }
 
-fn extract_bip44_components(path: &DerivationPath, idx: usize) -> Result<(u32, u32, u32), String> {
+fn extract_bip44_components(
+    network: HardwareNetwork,
+    path: &DerivationPath,
+    idx: usize,
+) -> Result<(u32, u32, u32), String> {
     let s = path.as_slice();
     if s.len() != 5 {
         return Err(format!(
             "Unsupported derivation path {path} for item #{idx} (expected m/44'/coin'/acct'/branch/index)"
+        ));
+    }
+    if s[0] != (44 | HARDENED) {
+        return Err(format!(
+            "Derivation path {path} for item #{idx} must start with purpose 44'"
+        ));
+    }
+    let expected_coin = network.coin_type() | HARDENED;
+    if s[1] != expected_coin {
+        return Err(format!(
+            "Derivation path {path} for item #{idx} coin type does not match {}",
+            network_slug(network)
         ));
     }
     if s[2] & HARDENED == 0 {
@@ -1602,9 +1782,16 @@ fn decode_ur_payload(text: &str, expected_type: &str) -> Result<Vec<u8>, String>
     if lines.is_empty() {
         return Err("Empty UR input".to_string());
     }
+    if lines.len() > MAX_UR_LINES {
+        return Err(format!(
+            "Too many UR frames in input ({} > {MAX_UR_LINES})",
+            lines.len()
+        ));
+    }
 
     if lines.len() == 1 {
         let lower = lines[0].to_ascii_lowercase();
+        crate::qr_scan::validate_ur_frame_bounds(&lower)?;
         let ur = foundation_ur::UR::parse(&lower).map_err(|e| format!("Invalid UR: {e:?}"))?;
         if ur.as_type() != expected_type {
             return Err(format!(
@@ -1629,6 +1816,7 @@ fn decode_ur_payload(text: &str, expected_type: &str) -> Result<Vec<u8>, String>
     let mut dec = foundation_ur::Decoder::default();
     for part in lines {
         let lower = part.to_ascii_lowercase();
+        crate::qr_scan::validate_ur_frame_bounds(&lower)?;
         let ur =
             foundation_ur::UR::parse(&lower).map_err(|e| format!("Invalid UR frame: {e:?}"))?;
         if ur.as_type() != expected_type {
@@ -1646,10 +1834,15 @@ fn decode_ur_payload(text: &str, expected_type: &str) -> Result<Vec<u8>, String>
     if !dec.is_complete() {
         return Err("Incomplete multi-part UR — more frames are required".to_string());
     }
-    dec.message()
+    let payload = dec
+        .message()
         .map_err(|e| format!("Failed extracting UR payload: {e:?}"))?
         .map(<[u8]>::to_vec)
-        .ok_or_else(|| "UR decoder completed without a payload".to_string())
+        .ok_or_else(|| "UR decoder completed without a payload".to_string())?;
+    if payload.len() > crate::qr_scan::MAX_UR_MESSAGE_BYTES {
+        return Err("Reassembled UR payload exceeds safety size limit".to_string());
+    }
+    Ok(payload)
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
@@ -1922,7 +2115,7 @@ mod tests {
     #[test]
     fn eapdu_request_framing_and_response_reassembly_roundtrip() {
         let payload = vec![0x41u8; 130]; // 3 request packets (55 + 55 + 20)
-        let pkts = encode_eapdu_request_packets(CMD_RESOLVE_UR, 7, &payload);
+        let pkts = encode_eapdu_request_packets(CMD_RESOLVE_UR, 7, &payload).unwrap();
         assert_eq!(pkts.len(), 3);
         assert_eq!(pkts[0].len(), 64);
         assert_eq!(pkts[1].len(), 64);
@@ -1932,6 +2125,10 @@ mod tests {
         assert_eq!(u16::from_be_bytes([pkts[0][3], pkts[0][4]]), 3);
         assert_eq!(u16::from_be_bytes([pkts[0][5], pkts[0][6]]), 0);
         assert_eq!(u16::from_be_bytes([pkts[0][7], pkts[0][8]]), 7);
+
+        // Exceeding Keystone's 200-packet / 11,000-byte EAPDU limit must fail cleanly.
+        let oversized = vec![0x41u8; MAX_EAPDU_REQUEST_PACKETS * EAPDU_MAX_REQ_DATA + 1];
+        assert!(encode_eapdu_request_packets(CMD_RESOLVE_UR, 8, &oversized).is_err());
 
         // Simulate 2-packet Keystone response carrying JSON payload + trailing 2B status.
         let json =
@@ -1956,6 +2153,17 @@ mod tests {
         assert_eq!(status, RSP_SUCCESS_CODE);
         assert_eq!(full, json);
 
+        // Response assembler must cap total packets and preserve non-zero status.
+        let mut cap_asm = EapduResponseAssembler::new(CMD_RESOLVE_UR, 9);
+        let mut bad_total = Vec::new();
+        bad_total.push(EAPDU_CLA);
+        bad_total.extend_from_slice(&CMD_RESOLVE_UR.to_be_bytes());
+        bad_total.extend_from_slice(&600u16.to_be_bytes());
+        bad_total.extend_from_slice(&0u16.to_be_bytes());
+        bad_total.extend_from_slice(&9u16.to_be_bytes());
+        bad_total.extend_from_slice(&RSP_SUCCESS_CODE.to_be_bytes());
+        assert!(cap_asm.push_packet(&bad_total).is_err());
+
         // Verify USB pubkey payload format for Mainnet acct 0 and Testnet3 acct 3.
         let p_main = build_usb_pubkey_payload(HardwareNetwork::Mainnet, 0);
         assert_eq!(p_main.len(), 17);
@@ -1968,5 +2176,109 @@ mod tests {
         let p_test = build_usb_pubkey_payload(HardwareNetwork::Testnet3, 3);
         assert_eq!(&p_test[0..4], &1u32.to_be_bytes());
         assert_eq!(&p_test[13..17], &(3u32 | HARDENED).to_be_bytes());
+    }
+
+    #[test]
+    fn golden_dcr_accounts_cbor_matches_keystone_firmware_byte_for_byte() {
+        // Exact canonical CBOR emitted by keystone3-firmware `app_decred::build_accounts_ur`
+        // for ZERO_LEAD_SEED_B account 0 (`m/44'/42'/0'`), master fp 0x11223344, "Keystone 3 Pro".
+        let dpub = "dpubZEwWaBr5dtmp5BfTGwQdZC8feoyGK5JMYHkxycvk58YzPDtMQur5uHmpT2CxorMxmQezrnzrb9Ki5Dq4cfStQtPrHc1eeFqHdKtnyy4pttK";
+        let fp = account_fingerprint_from_xpub(HardwareNetwork::Mainnet, dpub).unwrap();
+        let fp_hex = format_fp(fp);
+        let golden_hex = format!(
+            concat!(
+                "a30144112233440281a501786f",
+                "647075625a4577576142723564746d7035426654477751645a433866656f7947",
+                "4b354a4d59486b787963766b3538597a5044744d5175723575486d7054324378",
+                "6f724d786d51657a726e7a7262394b6935447134636653745174507248633165",
+                "65467148644b746e7979347074744b",
+                "026c6d2f3434272f3432272f3027030004000544",
+                "{}",
+                "036e4b657973746f6e6520332050726f",
+            ),
+            fp_hex
+        );
+
+        let golden_cbor = decode_hex(&golden_hex).unwrap();
+        let acct = KeystoneAccount {
+            account: 0,
+            network: HardwareNetwork::Mainnet,
+            xpub: dpub.to_string(),
+            path: "m/44'/42'/0'".to_string(),
+            fingerprint: fp_hex.clone(),
+        };
+        let encoded =
+            encode_dcr_accounts_cbor([0x11, 0x22, 0x33, 0x44], &[acct], Some("Keystone 3 Pro"))
+                .unwrap();
+        assert_eq!(encoded, golden_cbor);
+
+        // Round-trip through full UR:DCR-ACCOUNTS/... decoding.
+        let ur = encode_single_ur(UR_TYPE_DCR_ACCOUNTS, &golden_cbor);
+        let parsed = parse_keystone_accounts_input(&ur).unwrap();
+        assert_eq!(parsed.master_fingerprint.as_deref(), Some("11223344"));
+        assert_eq!(parsed.device, "Keystone 3 Pro");
+        assert_eq!(parsed.accounts.len(), 1);
+        assert_eq!(parsed.accounts[0].xpub, dpub);
+        assert_eq!(parsed.accounts[0].account, 0);
+        assert_eq!(parsed.accounts[0].fingerprint, fp_hex);
+
+        // Reject private extended keys (dprv), wrong path, wrong account_fp, and bad sig headers.
+        let secp = dcr_rs::secp256k1::Secp256k1::new();
+        let master =
+            dcr_rs::hd::ExtPrivKey::master_from_seed(&[0x42u8; 64], dcr_rs::Network::Mainnet)
+                .unwrap();
+        let dprv = master.account_key(&secp, 0).unwrap().to_base58();
+        assert!(parse_keystone_accounts_input(&dprv).is_err());
+
+        // Reject non-31..=34 compact signature header byte.
+        let mut bad_sig = [0u8; 65];
+        bad_sig[0] = 27;
+        assert!(parse_keystone_signed_message(&bad_sig).is_err());
+    }
+
+    #[test]
+    fn sstx_outputs_reject_surplus_zero_input_and_fold_sub_dust_change() {
+        let vote_h = [0x11u8; 20];
+        let rew_h = [0x22u8; 20];
+        let chg_h = [0x33u8; 20];
+        let chg_path = DerivationPath::bip44_address(HardwareNetwork::Mainnet, 0, 1, 0);
+
+        // Surplus second input (first input already covers price + fee) must fail.
+        assert!(
+            build_sstx_ticket_outputs(
+                &vote_h,
+                false,
+                "DsVote",
+                &rew_h,
+                false,
+                &chg_h,
+                "DsChg",
+                &chg_path,
+                100_000_000,
+                &[200_000_000, 50_000_000],
+                10_000,
+            )
+            .is_err()
+        );
+
+        // Sub-dust change (500 atoms < 6,030) must fold cleanly into fee (change_val = 0, commit = in_val).
+        let outs = build_sstx_ticket_outputs(
+            &vote_h,
+            false,
+            "DsVote",
+            &rew_h,
+            false,
+            &chg_h,
+            "DsChg",
+            &chg_path,
+            100_000_000,
+            &[100_010_500],
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(outs.len(), 3);
+        assert_eq!(outs[2].amount, 0);
+        let commit = dcr_rs::address::parse_sstx_commitment(&outs[1].script_pk).unwrap();
+        assert_eq!(commit.amount, 100_010_500);
     }
 }

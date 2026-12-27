@@ -30,6 +30,7 @@ export component StakingView inherits ScrollView {
     in property <string> ticket-list-note: "";
     in property <bool> hide-balances: false;
     in property <bool> is-hardware-wallet: false;
+    in property <bool> is-keystone-wallet: false;
     in property <string> hardware-device: "";
     in property <bool> auto-vsp: true;
     in property <[VspRow]> vsps;
@@ -72,8 +73,8 @@ export component StakingView inherits ScrollView {
         spacing: 18px;
         alignment: start;
 
-        // Unified Auto-Staking Hero Card with Folded VSP Selector & Buy Ticket CTA
-        KobanCard {
+        // Unified Auto-Staking Hero Card with Folded VSP Selector & Buy Ticket CTA (software wallets only)
+        if !root.is-hardware-wallet : KobanCard {
             gold-accent: true;
 
             VerticalLayout {
@@ -293,7 +294,7 @@ export component StakingView inherits ScrollView {
             }
         }
 
-        if root.is-hardware-wallet : KobanCard {
+        if root.is-keystone-wallet : KobanCard {
             gold-accent: true;
             VerticalLayout {
                 padding: 20px;
@@ -356,7 +357,26 @@ export component StakingView inherits ScrollView {
             }
         }
 
-        if show-vsp-picker : KobanCard {
+        if root.is-hardware-wallet && !root.is-keystone-wallet : KobanCard {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 6px;
+                Text {
+                    text: "Watch-Only Hardware Staking Monitor";
+                    color: Theme.text-primary;
+                    font-size: 15px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "This wallet is paired with " + root.hardware-device + ". Live ticket monitoring is active below; direct SStx ticket signing is currently supported on Keystone 3 Pro wallets.";
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if !root.is-hardware-wallet && show-vsp-picker : KobanCard {
             VerticalLayout {
                 padding: 20px;
                 spacing: 14px;

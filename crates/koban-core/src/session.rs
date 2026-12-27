@@ -1693,16 +1693,31 @@ pub struct PreparedHardwareSendTx {
     req: HardwareSignTxRequest,
     acct_name: String,
     amount: Atoms,
+    expected_account: Option<u32>,
+    expected_xpub: Option<String>,
 }
 
 impl PreparedHardwareSendTx {
-    /// Requests on-device confirmation/signing, verifies signatures locally,
-    /// checks fees, and broadcasts the signed transaction off the UI thread.
+    /// Verifies paired account xpub identity, requests on-device
+    /// confirmation/signing, verifies signatures locally, checks fees, and
+    /// broadcasts the signed transaction off the UI thread.
     ///
     /// # Errors
-    /// Returns an error if device signing, cryptographic verification, or
+    /// Returns an error if the connected device does not match the paired
+    /// wallet, device signing fails, cryptographic verification fails, or
     /// network broadcast fails.
     pub fn execute(mut self, device: &dyn HardwareSigner) -> Result<String, String> {
+        if let (Some(acct), Some(expected_xpub)) =
+            (self.expected_account, self.expected_xpub.as_deref())
+        {
+            let device_xpub = device.export_xpub(self.req.network, acct, false)?;
+            if device_xpub != expected_xpub {
+                return Err(
+                    "Connected hardware wallet does not match this paired wallet's account xpub"
+                        .to_string(),
+                );
+            }
+        }
         let total_input = Amount(
             self.req
                 .inputs
@@ -1767,22 +1782,41 @@ pub struct PreparedHardwareVerifyAddress {
 }
 
 impl PreparedHardwareVerifyAddress {
-    /// Displays the receive address on `device` and verifies exact match.
+    /// Displays the receive address on `device` (or cross-checks USB xpub on
+    /// Keystone 3 Pro, whose USB protocol has no on-device address-display
+    /// command) and verifies exact match.
     ///
     /// # Errors
     /// Returns an error if the device declines or returns a mismatched address.
     pub fn execute(self, device: &dyn HardwareSigner) -> Result<String, String> {
+        let info = device.device_info();
         let displayed = device.display_address(self.network, &self.path)?;
         if displayed != self.expected_addr {
             return Err(format!(
-                "Hardware device mismatch! Device showed {displayed}, wallet expected {}",
+                "Hardware device mismatch! Device returned {displayed}, wallet expected {}",
                 self.expected_addr
+            ));
+        }
+        if info.vendor == koban_hw::HardwareVendor::Keystone {
+            let net_label = match self.network {
+                koban_hw::HardwareNetwork::Mainnet => "Mainnet",
+                koban_hw::HardwareNetwork::Testnet3 => "Testnet3",
+                koban_hw::HardwareNetwork::Simnet => "Simnet",
+            };
+            let acct = self
+                .path
+                .as_slice()
+                .get(2)
+                .map_or(0, |&v| v & !koban_hw::HARDENED);
+            let idx = self.path.as_slice().get(4).copied().unwrap_or(0);
+            return Ok(format!(
+                "USB xpub matches {displayed} ({}) — confirm visually on Keystone 3 Pro: Decred -> Receive -> {net_label} -> Account #{acct} -> Address #{idx}",
+                self.path
             ));
         }
         Ok(format!(
             "Verified {displayed} on {} ({})",
-            device.device_info().model,
-            self.path
+            info.model, self.path
         ))
     }
 }
@@ -2795,6 +2829,35 @@ impl PurseSession {
     ) -> Result<Self, String> {
         let info = device.device_info();
         let xpub = device.export_xpub(network.to_hw_network(), account_index, true)?;
+        Self::create_hardware_wallet_from_exported_xpub(
+            registry,
+            name,
+            network,
+            &info,
+            &xpub,
+            account_index,
+            start_spv,
+            on_update,
+        )
+    }
+
+    /// Creates a paired USB hardware watch-only wallet from an xpub already
+    /// exported off the UI thread.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet name is already taken or wallet
+    /// initialization fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_hardware_wallet_from_exported_xpub(
+        registry: &WalletRegistry,
+        name: &str,
+        network: NetworkKind,
+        info: &koban_hw::HardwareDeviceInfo,
+        xpub: &str,
+        account_index: u32,
+        start_spv: bool,
+        on_update: Option<Sender<()>>,
+    ) -> Result<Self, String> {
         let (slug, dir_path) = registry.prepare_wallet_dir(name, network)?;
         let params = network.chain_params();
         let loader = Arc::new(Loader::new(
@@ -2804,7 +2867,7 @@ impl PurseSession {
         ));
         let mut rollback = NewWalletRollback::new(Arc::clone(&loader), dir_path.clone());
         let wallet = loader
-            .create_watching_only_wallet(&xpub, INSECURE_PUB_PASSPHRASE.as_bytes())
+            .create_watching_only_wallet(xpub, INSECURE_PUB_PASSPHRASE.as_bytes())
             .map_err(|err| format!("Failed to initialize hardware watch-only wallet: {err}"))?;
 
         let transport_tag = Some("usb");
@@ -2832,7 +2895,7 @@ impl PurseSession {
             auto_stake: false,
             liquid_reserve_atoms: 0,
             hardware_vendor: Some(info.vendor.as_str().to_string()),
-            hardware_model: Some(info.model),
+            hardware_model: Some(info.model.clone()),
             hardware_account: account_index,
             hardware_transport: transport_tag.map(str::to_string),
             preferred_vsp_url: None,
@@ -2958,7 +3021,7 @@ impl PurseSession {
             .map_err(|err| format!("Failed to initialize Passport Prime wallet: {err}"))?;
 
         let model = format!("Foundation {}", imported.device);
-        WalletRegistry::write_wallet_meta_full(
+        WalletRegistry::write_wallet_meta_extended(
             &dir_path,
             name,
             true,
@@ -2967,6 +3030,9 @@ impl PurseSession {
             0,
             Some("passport"),
             Some(&model),
+            imported.index,
+            Some("airgap"),
+            None,
         )?;
         rollback.commit();
         let entry = WalletEntry {
@@ -7146,12 +7212,25 @@ impl PurseSession {
                 ));
             }
         }
+        let expected_account = req
+            .inputs
+            .first()
+            .and_then(|i| i.derivation.as_slice().get(2))
+            .map(|&raw| raw & !koban_hw::HARDENED);
+        let db_acct = if self.entry.watch_only {
+            0
+        } else {
+            expected_account.unwrap_or(0)
+        };
+        let expected_xpub = self.account_xpub(db_acct).ok();
         Ok(PreparedHardwareSendTx {
             wallet: Arc::clone(&self.wallet),
             tx,
             req,
             acct_name,
             amount,
+            expected_account,
+            expected_xpub,
         })
     }
 
@@ -7396,48 +7475,39 @@ impl PurseSession {
             );
         }
 
-        let ctx = Ctx::background();
-        let reward_addr = match reward_address_raw.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => decode_address(raw, &self.params).map_err(|_| {
+        // Validate explicit reward address before UTXO selection, but defer
+        // persisting any fresh HD addresses in wallet.redb until confirmed funds
+        // are proven sufficient.
+        let explicit_reward_addr = match reward_address_raw.map(str::trim).filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(decode_address(raw, &self.params).map_err(|_| {
                 format!(
                     "Invalid {} reward commitment address",
                     self.entry.network.display_name()
                 )
-            })?,
-            None => {
-                let derived = self
-                    .wallet
-                    .new_external_address(&ctx, 0, GapPolicy::Wrap)
-                    .map_err(|err| format!("Failed deriving ticket reward address: {err}"))?;
-                decode_address(&derived.to_string(), &self.params)
-                    .map_err(|err| format!("Failed decoding derived reward address: {err}"))?
-            }
+            })?),
+            None => None,
         };
-        let (reward_h160, reward_is_p2sh) = extract_address_hash160(&reward_addr)?;
-
-        let change_xpub = self
-            .wallet
-            .new_change_address(&ctx, 0)
-            .map_err(|err| format!("Failed deriving stake change address: {err}"))?;
-        let change_addr = decode_address(&change_xpub.to_string(), &self.params)
-            .map_err(|err| format!("Failed decoding derived stake change address: {err}"))?;
-        let (change_h160, change_is_p2sh) = extract_address_hash160(&change_addr)?;
-        if change_is_p2sh {
-            return Err("Hardware ticket change address must be P2PKH".to_string());
-        }
-        let change_derivation = self.resolve_address_derivation(&change_addr)?;
 
         let mut by_acct = unlocked_eligible_inputs_for_accounts_on_wallet(&self.wallet, &[0], 1)?;
         let mut candidates = by_acct.remove(&0).unwrap_or_default();
         // Prefer largest UTXOs first to minimize input count and QR size.
         candidates.sort_by_key(|a| std::cmp::Reverse(a.prev_out.value));
 
+        // Keystone firmware enforces MAX_DEVICE_OUTPUTS = 32; an SStx with N
+        // inputs produces 1 + 2*N outputs, so cap Keystone ticket purchases at
+        // 15 inputs (31 outputs).
+        let max_sstx_inputs = if self.is_keystone_wallet() {
+            15
+        } else {
+            koban_hw::keystone::MAX_SSTX_INPUTS
+        };
         let relay_fee = self.wallet.relay_fee();
         let mut selected: Vec<PurseInput> = Vec::new();
         let mut total_in: i64 = 0;
         let mut est_fee: i64 = 0;
         for cand in candidates {
-            if selected.len() >= 64 {
+            if selected.len() >= max_sstx_inputs {
                 break;
             }
             if extract_p2pkh_or_stake_p2pkh_hash(&cand.prev_out.pk_script).is_none() {
@@ -7462,6 +7532,33 @@ impl PurseSession {
                 Atoms(total_in).format_precise(),
             ));
         }
+
+        // Funds are sufficient: now allocate fresh reward/change addresses cleanly.
+        let ctx = Ctx::background();
+        let reward_addr = match explicit_reward_addr {
+            Some(addr) => addr,
+            None => {
+                let derived = self
+                    .wallet
+                    .new_external_address(&ctx, 0, GapPolicy::Wrap)
+                    .map_err(|err| format!("Failed deriving ticket reward address: {err}"))?;
+                decode_address(&derived.to_string(), &self.params)
+                    .map_err(|err| format!("Failed decoding derived reward address: {err}"))?
+            }
+        };
+        let (reward_h160, reward_is_p2sh) = extract_address_hash160(&reward_addr)?;
+
+        let change_xpub = self
+            .wallet
+            .new_change_address(&ctx, 0)
+            .map_err(|err| format!("Failed deriving stake change address: {err}"))?;
+        let change_addr = decode_address(&change_xpub.to_string(), &self.params)
+            .map_err(|err| format!("Failed decoding derived stake change address: {err}"))?;
+        let (change_h160, change_is_p2sh) = extract_address_hash160(&change_addr)?;
+        if change_is_p2sh {
+            return Err("Hardware ticket change address must be P2PKH".to_string());
+        }
+        let change_derivation = self.resolve_address_derivation(&change_addr)?;
 
         let mut unique_prev_hashes: Vec<Hash> = Vec::with_capacity(selected.len());
         let mut seen: HashSet<Hash> = HashSet::with_capacity(selected.len());
@@ -7527,11 +7624,20 @@ impl PurseSession {
             est_fee,
         )?;
 
+        // Set a bounded SStx expiry (~1 stake difficulty window ahead) when
+        // synced so an unmined ticket expires cleanly instead of hanging forever.
+        let (_, tip_height) = self.wallet.main_chain_tip();
+        let expiry = if tip_height > 0 {
+            u32::try_from(tip_height).unwrap_or(0).saturating_add(144)
+        } else {
+            0
+        };
+
         let req = HardwareSignTxRequest {
             network: hw_net,
             tx_version: 1,
             lock_time: 0,
-            expiry: 0,
+            expiry,
             inputs: hw_inputs,
             outputs: hw_outputs,
         };
@@ -7551,12 +7657,25 @@ impl PurseSession {
     ) -> Result<PreparedHardwareSendTx, String> {
         let (tx, req, price) =
             self.build_hardware_ticket_purchase_request(voting_address_raw, reward_address_raw)?;
+        let expected_account = req
+            .inputs
+            .first()
+            .and_then(|i| i.derivation.as_slice().get(2))
+            .map(|&raw| raw & !koban_hw::HARDENED);
+        let db_acct = if self.entry.watch_only {
+            0
+        } else {
+            expected_account.unwrap_or(0)
+        };
+        let expected_xpub = self.account_xpub(db_acct).ok();
         Ok(PreparedHardwareSendTx {
             wallet: Arc::clone(&self.wallet),
             tx,
             req,
             acct_name: "staking".to_string(),
             amount: price,
+            expected_account,
+            expected_xpub,
         })
     }
 
@@ -11211,8 +11330,13 @@ fn verify_hardware_signed_tx(
         candidate_tx.tx_in[i].signature_script = script_sig.clone();
     }
 
-    let flags =
-        ScriptFlags(ScriptFlags::VERIFY_CLEAN_STACK.0 | ScriptFlags::VERIFY_SIG_PUSH_ONLY.0);
+    let flags = ScriptFlags::VERIFY_CLEAN_STACK
+        | ScriptFlags::VERIFY_SIG_PUSH_ONLY
+        | ScriptFlags::DISCOURAGE_UPGRADABLE_NOPS
+        | ScriptFlags::VERIFY_CHECK_LOCK_TIME_VERIFY
+        | ScriptFlags::VERIFY_CHECK_SEQUENCE_VERIFY
+        | ScriptFlags::VERIFY_SHA256
+        | ScriptFlags::VERIFY_TREASURY;
     for (i, inp) in req.inputs.iter().enumerate() {
         let mut engine = ScriptEngine::new(&inp.prev_script_pk, &candidate_tx, i, flags, 0)
             .map_err(|err| format!("Failed to initialize script verifier for input #{i}: {err}"))?;

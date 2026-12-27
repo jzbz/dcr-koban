@@ -7,11 +7,170 @@
 //! reassembly for air-gapped hardware wallets (Keystone 3 Pro & Passport Prime).
 
 use std::collections::HashSet;
+use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 /// Maximum image file size accepted for QR image import (16 MiB).
 const MAX_QR_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum decoded image width or height accepted by `image::Limits` (blocks decompression bombs).
+const MAX_QR_IMAGE_DIMENSION: u32 = 4096;
+/// Maximum decoded image allocation budget (64 MiB).
+const MAX_QR_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum single UR QR text length accepted before bytewords decoding.
+pub(crate) const MAX_UR_FRAME_TEXT_LEN: usize = 8192;
+/// Maximum BC-UR fountain `sequence_count` (`parts`) accepted before calling `foundation_ur`.
+pub(crate) const MAX_UR_FOUNTAIN_PARTS: usize = 512;
+/// Maximum reassembled BC-UR payload size (512 KiB).
+pub(crate) const MAX_UR_MESSAGE_BYTES: usize = 512 * 1024;
+/// Maximum single BC-UR fountain fragment payload byte length.
+pub(crate) const MAX_UR_FRAGMENT_BYTES: usize = 2048;
+/// Maximum distinct multi-part frames retained in [`UrScanAccumulator`].
+const MAX_UR_SEEN_FRAMES: usize = 2048;
+
+/// Pre-validates a lowercase `ur:...` string before handing it to
+/// `foundation_ur::Decoder::receive`.
+///
+/// `foundation-ur 0.4.0` allocates `part.data.len() * part.sequence_count`
+/// without an upper bound, so untrusted QR codes must be validated here first.
+pub(crate) fn validate_ur_frame_bounds(ur_lower: &str) -> Result<(), String> {
+    let rest = ur_lower
+        .strip_prefix("ur:")
+        .ok_or_else(|| "Invalid UR prefix".to_string())?;
+    let mut segs = rest.split('/');
+    let ur_type = segs.next().unwrap_or("");
+    if ur_type.is_empty()
+        || !ur_type
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("Invalid UR type identifier".to_string());
+    }
+    let second = segs
+        .next()
+        .ok_or_else(|| "Incomplete UR payload".to_string())?;
+    let third = segs.next();
+    if segs.next().is_some() {
+        return Err("Unexpected extra path segments in UR".to_string());
+    }
+
+    match third {
+        None => {
+            // Single-part UR: bytewords minimal uses 2 chars per byte + 8-char CRC32.
+            let max_chars = MAX_UR_MESSAGE_BYTES.saturating_mul(2).saturating_add(64);
+            if second.len() > max_chars {
+                return Err("Single-part UR payload exceeds 512 KiB safety limit".to_string());
+            }
+            Ok(())
+        }
+        Some(bytewords) => {
+            if ur_lower.len() > MAX_UR_FRAME_TEXT_LEN {
+                return Err(format!(
+                    "Multi-part UR frame exceeds {MAX_UR_FRAME_TEXT_LEN}-character safety limit"
+                ));
+            }
+            let (seq_str, len_str) = second
+                .split_once('-')
+                .ok_or_else(|| "Invalid multi-part UR sequence header".to_string())?;
+            let path_seq: u32 = seq_str
+                .parse()
+                .map_err(|_| "Invalid UR sequence number".to_string())?;
+            let path_len: u32 = len_str
+                .parse()
+                .map_err(|_| "Invalid UR part count".to_string())?;
+            if path_seq == 0 || path_len == 0 || (path_len as usize) > MAX_UR_FOUNTAIN_PARTS {
+                return Err(format!(
+                    "UR fountain part count {path_len} exceeds safety limit ({MAX_UR_FOUNTAIN_PARTS})"
+                ));
+            }
+
+            let cbor = foundation_ur::bytewords::decode(
+                bytewords,
+                foundation_ur::bytewords::Style::Minimal,
+            )
+            .map_err(|e| format!("Invalid UR fountain bytewords: {e:?}"))?;
+
+            let mut d = minicbor::Decoder::new(&cbor);
+            let arr_len = d
+                .array()
+                .map_err(|e| format!("Invalid UR fountain CBOR header: {e}"))?;
+            if arr_len != Some(5) {
+                return Err("UR fountain part must be a 5-element CBOR array".to_string());
+            }
+            let cbor_seq = d
+                .u32()
+                .map_err(|e| format!("Invalid UR fountain sequence: {e}"))?;
+            let cbor_parts = d
+                .u32()
+                .map_err(|e| format!("Invalid UR fountain part count: {e}"))?;
+            let msg_len = d
+                .u32()
+                .map_err(|e| format!("Invalid UR fountain message length: {e}"))?;
+            let _checksum = d
+                .u32()
+                .map_err(|e| format!("Invalid UR fountain checksum: {e}"))?;
+            let data = d
+                .bytes()
+                .map_err(|e| format!("Invalid UR fountain fragment bytes: {e}"))?;
+            if d.position() != cbor.len() {
+                return Err("Trailing bytes in UR fountain part".to_string());
+            }
+
+            if cbor_seq == 0
+                || cbor_parts == 0
+                || cbor_seq != path_seq
+                || cbor_parts != path_len
+                || (cbor_parts as usize) > MAX_UR_FOUNTAIN_PARTS
+            {
+                return Err("UR fountain sequence/count metadata out of bounds".to_string());
+            }
+            if msg_len == 0 || (msg_len as usize) > MAX_UR_MESSAGE_BYTES {
+                return Err(format!(
+                    "UR fountain message length {msg_len} exceeds {MAX_UR_MESSAGE_BYTES}-byte safety limit"
+                ));
+            }
+            if data.is_empty() || data.len() > MAX_UR_FRAGMENT_BYTES {
+                return Err(format!(
+                    "UR fountain fragment size {} exceeds {MAX_UR_FRAGMENT_BYTES}-byte safety limit",
+                    data.len()
+                ));
+            }
+            let Some(alloc_bytes) = data.len().checked_mul(cbor_parts as usize) else {
+                return Err("UR fountain allocation size overflow".to_string());
+            };
+            if alloc_bytes > MAX_UR_MESSAGE_BYTES.saturating_add(MAX_UR_FRAGMENT_BYTES)
+                || (msg_len as usize) > alloc_bytes
+            {
+                return Err("UR fountain dimensions exceed safety bounds".to_string());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Decodes an image with strict pixel-dimension and allocation caps to prevent
+/// PNG/JPEG/WebP/BMP decompression bombs.
+fn decode_bounded_image(
+    bytes: &[u8],
+    explicit_format: Option<image::ImageFormat>,
+) -> Result<image::DynamicImage, String> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_QR_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_QR_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_QR_IMAGE_ALLOC_BYTES);
+
+    let mut reader = match explicit_format {
+        Some(fmt) => image::ImageReader::with_format(Cursor::new(bytes), fmt),
+        None => image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("Could not detect QR image format: {e}"))?,
+    };
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|e| format!("Could not decode QR image (PNG/JPEG/WebP/BMP): {e}"))
+}
 
 /// Decoded RGB24 preview frame emitted by [`scan_qr_from_webcam`] for live UI
 /// camera feedback.
@@ -84,8 +243,8 @@ impl UrScanAccumulator {
     /// Feeds one QR payload string into the accumulator.
     ///
     /// # Errors
-    /// Returns an error if a multi-part UR mixes incompatible UR types or fails
-    /// fountain decoding.
+    /// Returns an error if a multi-part UR exceeds safety limits, mixes
+    /// incompatible UR types, or fails fountain decoding.
     pub fn push(&mut self, raw: &str) -> Result<UrScanStep, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -100,6 +259,8 @@ impl UrScanAccumulator {
         }
 
         let lower = trimmed.to_ascii_lowercase();
+        validate_ur_frame_bounds(&lower)?;
+
         let parsed =
             foundation_ur::UR::parse(&lower).map_err(|e| format!("Invalid UR QR frame: {e:?}"))?;
         let ur_type = parsed.as_type().to_string();
@@ -126,6 +287,12 @@ impl UrScanAccumulator {
                 if self.seen_frames.contains(&lower) {
                     return Ok(UrScanStep::Duplicate);
                 }
+                if self.seen_frames.len() >= MAX_UR_SEEN_FRAMES {
+                    return Err(
+                        "Too many multi-part UR frames scanned without completing — restart scanning"
+                            .to_string(),
+                    );
+                }
 
                 self.decoder
                     .receive(parsed)
@@ -139,6 +306,11 @@ impl UrScanAccumulator {
                         .message()
                         .map_err(|e| format!("UR message extraction error: {e:?}"))?
                         .ok_or_else(|| "UR completed with empty payload".to_string())?;
+                    if message.len() > MAX_UR_MESSAGE_BYTES {
+                        return Err(format!(
+                            "Reassembled UR payload exceeds {MAX_UR_MESSAGE_BYTES}-byte limit"
+                        ));
+                    }
                     let bw = foundation_ur::bytewords::encode(
                         message,
                         foundation_ur::bytewords::Style::Minimal,
@@ -168,8 +340,8 @@ impl UrScanAccumulator {
 /// WebP, or BMP).
 ///
 /// # Errors
-/// Returns a user-facing error if the image cannot be decoded or contains no
-/// recognizable QR codes.
+/// Returns a user-facing error if the image exceeds size/dimension limits,
+/// cannot be decoded, or contains no recognizable QR codes.
 pub fn decode_qr_strings_from_image_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
     if bytes.is_empty() {
         return Err("QR image file is empty".to_string());
@@ -177,8 +349,7 @@ pub fn decode_qr_strings_from_image_bytes(bytes: &[u8]) -> Result<Vec<String>, S
     if bytes.len() > MAX_QR_IMAGE_BYTES {
         return Err("QR image file exceeds 16 MiB limit".to_string());
     }
-    let dyn_img = image::load_from_memory(bytes)
-        .map_err(|e| format!("Could not decode QR image (PNG/JPEG/WebP/BMP): {e}"))?;
+    let dyn_img = decode_bounded_image(bytes, None)?;
     let gray = dyn_img.to_luma8();
     let (w, h) = gray.dimensions();
     let found = decode_qr_strings_from_luma(w, h, gray.as_raw());
@@ -301,6 +472,7 @@ where
 
     let mut acc = UrScanAccumulator::new();
     let mut last_preview = Instant::now() - Duration::from_secs(1);
+    let mut last_err_hint = Instant::now() - Duration::from_secs(2);
 
     while !stop.load(Ordering::Relaxed) {
         let frame = match stream.next_frame() {
@@ -309,21 +481,22 @@ where
             Err(err) => return Err(format!("Webcam stream interrupted: {err}")),
         };
 
-        let Some((w, h, luma, rgb)) = decode_v4l_frame(frame, negotiated) else {
+        // Throttle preview RGB conversion to ~12 FPS so non-preview frames avoid RGB24 allocation.
+        let need_rgb = last_preview.elapsed() >= Duration::from_millis(80);
+        let Some(decoded) = decode_v4l_frame(frame, negotiated, need_rgb) else {
             continue;
         };
 
-        // Throttle preview frames to ~12 FPS so the UI thread stays crisp.
-        if last_preview.elapsed() >= Duration::from_millis(80) {
+        if let Some(rgb) = decoded.rgb {
             last_preview = Instant::now();
             on_update(WebcamScanUpdate::Preview(CameraPreviewFrame {
-                width: w,
-                height: h,
+                width: decoded.width,
+                height: decoded.height,
                 rgb,
             }));
         }
 
-        for qr_text in decode_qr_strings_from_luma(w, h, &luma) {
+        for qr_text in decode_qr_strings_from_luma(decoded.width, decoded.height, &decoded.luma) {
             match acc.push(&qr_text) {
                 Ok(UrScanStep::Duplicate) => {}
                 Ok(UrScanStep::InProgress {
@@ -341,7 +514,16 @@ where
                     on_update(WebcamScanUpdate::Completed(payload));
                     return Ok(());
                 }
-                Err(_) => {}
+                Err(err) => {
+                    if last_err_hint.elapsed() >= Duration::from_millis(750) {
+                        last_err_hint = Instant::now();
+                        on_update(WebcamScanUpdate::Progress {
+                            received: acc.received_count,
+                            percent: 0,
+                            hint: format!("Ignored invalid QR frame: {err}"),
+                        });
+                    }
+                }
             }
         }
     }
@@ -366,48 +548,72 @@ where
 }
 
 #[cfg(target_os = "linux")]
-fn decode_v4l_frame(buf: &[u8], fmt: kodecs_v4l::Format) -> Option<(u32, u32, Vec<u8>, Vec<u8>)> {
+struct DecodedV4lFrame {
+    width: u32,
+    height: u32,
+    luma: Vec<u8>,
+    rgb: Option<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+fn decode_v4l_frame(
+    buf: &[u8],
+    fmt: kodecs_v4l::Format,
+    need_rgb: bool,
+) -> Option<DecodedV4lFrame> {
     let fourcc = fmt.fourcc.repr;
     let w = fmt.width as usize;
     let h = fmt.height as usize;
 
     if &fourcc == b"MJPG" || &fourcc == b"JPEG" {
-        let img = image::load_from_memory_with_format(buf, image::ImageFormat::Jpeg).ok()?;
-        let rgb_img = img.to_rgb8();
+        let img = decode_bounded_image(buf, Some(image::ImageFormat::Jpeg)).ok()?;
         let luma_img = img.to_luma8();
-        return Some((
-            rgb_img.width(),
-            rgb_img.height(),
-            luma_img.into_raw(),
-            rgb_img.into_raw(),
-        ));
+        let (lw, lh) = luma_img.dimensions();
+        let rgb = need_rgb.then(|| img.to_rgb8().into_raw());
+        return Some(DecodedV4lFrame {
+            width: lw,
+            height: lh,
+            luma: luma_img.into_raw(),
+            rgb,
+        });
     }
 
     if &fourcc == b"YUYV" {
+        // YUYV packs 2 pixels into 4 bytes; require even width to keep row strides aligned.
+        if w < 2 || w % 2 != 0 || h == 0 {
+            return None;
+        }
         let stride = (fmt.stride as usize).max(w * 2);
-        if buf.len() < stride.saturating_mul(h) || w == 0 || h == 0 {
+        if buf.len() < stride.saturating_mul(h) {
             return None;
         }
         let mut luma = Vec::with_capacity(w * h);
-        let mut rgb = Vec::with_capacity(w * h * 3);
+        let mut rgb = need_rgb.then(|| Vec::with_capacity(w * h * 3));
         for row in 0..h {
             let line = &buf[row * stride..row * stride + w * 2];
             for chunk in line.as_chunks::<4>().0 {
-                let y0 = i32::from(chunk[0]);
-                let u = i32::from(chunk[1]) - 128;
-                let y1 = i32::from(chunk[2]);
-                let v = i32::from(chunk[3]) - 128;
                 luma.push(chunk[0]);
                 luma.push(chunk[2]);
-                for y in [y0, y1] {
-                    let r = (y + ((359 * v) >> 8)).clamp(0, 255) as u8;
-                    let g = (y - ((88 * u + 183 * v) >> 8)).clamp(0, 255) as u8;
-                    let b = (y + ((454 * u) >> 8)).clamp(0, 255) as u8;
-                    rgb.extend_from_slice(&[r, g, b]);
+                if let Some(ref mut rgb_out) = rgb {
+                    let y0 = i32::from(chunk[0]);
+                    let u = i32::from(chunk[1]) - 128;
+                    let y1 = i32::from(chunk[2]);
+                    let v = i32::from(chunk[3]) - 128;
+                    for y in [y0, y1] {
+                        let r = (y + ((359 * v) >> 8)).clamp(0, 255) as u8;
+                        let g = (y - ((88 * u + 183 * v) >> 8)).clamp(0, 255) as u8;
+                        let b = (y + ((454 * u) >> 8)).clamp(0, 255) as u8;
+                        rgb_out.extend_from_slice(&[r, g, b]);
+                    }
                 }
             }
         }
-        return Some((fmt.width, fmt.height, luma, rgb));
+        return Some(DecodedV4lFrame {
+            width: fmt.width,
+            height: fmt.height,
+            luma,
+            rgb,
+        });
     }
 
     if &fourcc == b"RGB3" {
@@ -415,15 +621,21 @@ fn decode_v4l_frame(buf: &[u8], fmt: kodecs_v4l::Format) -> Option<(u32, u32, Ve
         if buf.len() < expected || w == 0 || h == 0 {
             return None;
         }
-        let rgb = buf[..expected].to_vec();
+        let slice = &buf[..expected];
         let mut luma = Vec::with_capacity(w * h);
-        for px in rgb.as_chunks::<3>().0 {
+        for px in slice.as_chunks::<3>().0 {
             let y =
                 ((77u32 * u32::from(px[0]) + 150u32 * u32::from(px[1]) + 29u32 * u32::from(px[2]))
                     >> 8) as u8;
             luma.push(y);
         }
-        return Some((fmt.width, fmt.height, luma, rgb));
+        let rgb = need_rgb.then(|| slice.to_vec());
+        return Some(DecodedV4lFrame {
+            width: fmt.width,
+            height: fmt.height,
+            luma,
+            rgb,
+        });
     }
 
     None
@@ -459,17 +671,71 @@ mod tests {
         assert!(decode_qr_strings_from_image_bytes(&[]).is_err());
         assert!(decode_qr_strings_from_image_bytes(b"not an image").is_err());
 
-        // Render a valid synthetic QR PNG and verify PNG -> luma -> rqrr decode!
-        // Use a small 21x21 PNG with zero QR to verify "no QR found" error path.
+        // Render a valid synthetic PNG with zero QR to verify "no QR found" error path.
         let blank = image::GrayImage::from_pixel(64, 64, image::Luma([255]));
         let mut png_bytes = Vec::new();
         blank
-            .write_to(
-                &mut std::io::Cursor::new(&mut png_bytes),
-                image::ImageFormat::Png,
-            )
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
             .unwrap();
         let err = decode_qr_strings_from_image_bytes(&png_bytes).unwrap_err();
         assert!(err.contains("No readable QR code"));
+    }
+
+    #[test]
+    fn ur_fountain_bounds_reject_hostile_part_counts_and_message_lengths() {
+        // Craft a single-QR multi-GB allocation bomb: seq=1, parts=1_000_000, msg_len=1_000_000_000.
+        let mut cbor = Vec::new();
+        minicbor::Encoder::new(&mut cbor)
+            .array(5)
+            .unwrap()
+            .u32(1)
+            .unwrap()
+            .u32(1_000_000)
+            .unwrap()
+            .u32(1_000_000_000)
+            .unwrap()
+            .u32(0)
+            .unwrap()
+            .bytes(&[0xaa; 100])
+            .unwrap();
+        let bw = foundation_ur::bytewords::encode(&cbor, foundation_ur::bytewords::Style::Minimal);
+        let hostile = format!("UR:DCR-SIGNED-TX/1-1000000/{}", bw.to_ascii_uppercase());
+
+        let mut acc = UrScanAccumulator::new();
+        assert!(acc.push(&hostile).is_err());
+
+        // Also reject parts=200 with oversized message_len > 512 KiB.
+        let mut cbor2 = Vec::new();
+        minicbor::Encoder::new(&mut cbor2)
+            .array(5)
+            .unwrap()
+            .u32(1)
+            .unwrap()
+            .u32(200)
+            .unwrap()
+            .u32(600_000)
+            .unwrap()
+            .u32(0)
+            .unwrap()
+            .bytes(&[0xbb; 100])
+            .unwrap();
+        let bw2 =
+            foundation_ur::bytewords::encode(&cbor2, foundation_ur::bytewords::Style::Minimal);
+        let hostile2 = format!("UR:DCR-SIGNED-TX/1-200/{}", bw2.to_ascii_uppercase());
+        assert!(acc.push(&hostile2).is_err());
+    }
+
+    #[test]
+    fn image_limits_reject_oversized_png_dimensions() {
+        // Construct a minimal PNG header claiming 5000x5000 (exceeds 4096x4096 limit).
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&5000u32.to_be_bytes());
+        png.extend_from_slice(&5000u32.to_be_bytes());
+        png.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale
+        png.extend_from_slice(&0u32.to_be_bytes()); // dummy CRC
+        assert!(decode_qr_strings_from_image_bytes(&png).is_err());
     }
 }

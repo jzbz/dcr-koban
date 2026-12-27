@@ -745,6 +745,12 @@ export component MainWindow inherits Window {
             }
 
             if event.text == Key.Escape {
+                if root.show-webcam-scanner {
+                    root.show-webcam-scanner = false;
+                    root.webcam-stop-scan();
+                    self.focus();
+                    return accept;
+                }
                 if root.show-passport-modal {
                     root.show-passport-modal = false;
                     root.passport-close-modal();
@@ -1657,6 +1663,7 @@ export component MainWindow inherits Window {
                         ticket-list-note: root.ticket-list-note;
                         hide-balances: root.hide-balances;
                         is-hardware-wallet: root.hardware-device-label != "";
+                        is-keystone-wallet: root.is-keystone-wallet;
                         hardware-device: root.hardware-device-label;
                         auto-vsp: root.auto-vsp;
                         vsps: root.vsps;
