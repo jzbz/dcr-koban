@@ -1448,7 +1448,7 @@ impl MockWalletEngine {
         };
         let old = acct.name.clone();
         acct.name = clean.to_string();
-        Ok(format!("Renamed account \"{old}\" → \"{clean}\""))
+        Ok(format!("Renamed account \"{old}\" to \"{clean}\""))
     }
 
     /// Abandons an unconfirmed demo transaction.

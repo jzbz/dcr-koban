@@ -3,7 +3,10 @@
 // the LICENSE file.
 
 import { Theme } from "tokens.slint";
-import { SmoothCircle, IconPaste } from "icons.slint";
+import {
+    SmoothCircle, IconPaste, IconChevronUp, IconChevronDown,
+    IconArrowLeft, IconArrowRight, IconArrowUpRight,
+} from "icons.slint";
 
 /// Frosted glass card container with soft ambient elevation, specular top sheen,
 /// subtle inner bottom rim, and optional interactive hover or burnished gold highlight.
@@ -82,7 +85,16 @@ export component KobanButton inherits Rectangle {
     in property <int> variant: 1;
     in property <bool> compact: false;
     in property <bool> enabled: true;
+    /// Optional leading vector icon: 0 = none, 1 = arrow-left
+    in property <int> leading-icon: 0;
+    /// Optional trailing vector icon: 0 = none, 1 = chevron-up, 2 = chevron-down, 3 = arrow-right, 4 = arrow-up-right
+    in property <int> trailing-icon: 0;
     callback clicked();
+
+    property <color> fg-color: variant == 0
+        ? Theme.text-on-gold
+        : (variant == 3 ? Theme.accent-danger : Theme.text-primary);
+    property <length> icon-size: compact ? 13px : 14px;
 
     height: compact ? 32px : 38px;
     border-radius: Theme.radius-md;
@@ -129,16 +141,47 @@ export component KobanButton inherits Rectangle {
     HorizontalLayout {
         padding-left: compact ? 13px : 18px;
         padding-right: compact ? 13px : 18px;
+        spacing: 5px;
         alignment: center;
+
+        if root.leading-icon == 1 : IconArrowLeft {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
 
         Text {
             text: root.label;
-            color: variant == 0
-                ? Theme.text-on-gold
-                : (variant == 3 ? Theme.accent-danger : Theme.text-primary);
+            color: root.fg-color;
             font-size: compact ? 12px : 13px;
             font-weight: variant == 0 ? 600 : 500;
             vertical-alignment: center;
+        }
+
+        if root.trailing-icon == 1 : IconChevronUp {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if root.trailing-icon == 2 : IconChevronDown {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if root.trailing-icon == 3 : IconArrowRight {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if root.trailing-icon == 4 : IconArrowUpRight {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
         }
     }
 }

@@ -398,7 +398,8 @@ export component DcrtimeView inherits ScrollView {
                                     }
                                 }
                                 if root.verify-result.txid != "" && !root.strict-privacy : KobanButton {
-                                    label: "View on " + root.explorer-label + " ↗";
+                                    label: "View on " + root.explorer-label;
+                                    trailing-icon: 4;
                                     variant: 1;
                                     compact: true;
                                     clicked => { root.open-in-explorer(root.verify-result.txid); }
@@ -571,7 +572,8 @@ export component DcrtimeView inherits ScrollView {
                         alignment: end;
 
                         if rec.txid != "" && !root.strict-privacy : KobanButton {
-                            label: "View on " + root.explorer-label + " ↗";
+                            label: "View on " + root.explorer-label;
+                            trailing-icon: 4;
                             variant: 1;
                             compact: true;
                             clicked => { root.open-in-explorer(rec.txid); }

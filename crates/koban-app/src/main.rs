@@ -117,14 +117,14 @@ fn build_command_palette_entries(
         let parsed = parse_decred_uri(trimmed);
         let subtitle = match &parsed.amount {
             Some(amt) => format!("To {} · {amt} DCR", parsed.address),
-            None => format!("Prefill Send DCR composer → {}", parsed.address),
+            None => format!("Prefill Send DCR composer for {}", parsed.address),
         };
         dynamic.push((
             CommandItem {
                 id: "uri-send".into(),
                 title: "Send DCR to Pasted Address / Payment URI".into(),
                 subtitle: subtitle.into(),
-                shortcut: "↵".into(),
+                shortcut: "Enter".into(),
                 tone: 1,
             },
             CommandPaletteAction::PrefillSendUri(trimmed.to_string()),
@@ -136,7 +136,7 @@ fn build_command_palette_entries(
                 id: "hash-tx".into(),
                 title: "Search Transaction History for Hash".into(),
                 subtitle: format!("Filter Activity ledger by {short}").into(),
-                shortcut: "↵".into(),
+                shortcut: "Enter".into(),
                 tone: 1,
             },
             CommandPaletteAction::SearchTx(digest.clone()),
@@ -9891,7 +9891,7 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                     ""
                 };
                 let fee_status_label = if tk.fee_paid {
-                    "Paid ✓"
+                    "Paid"
                 } else if !tk.vsp_registered {
                     "No VSP"
                 } else {
@@ -11478,7 +11478,7 @@ mod tests {
             .expect("Trezor card missing");
         assert!(
             passport_pos < keystone_pos && keystone_pos < ledger_pos && ledger_pos < trezor_pos,
-            "Hardware vendor cards must be ordered Passport Prime → Keystone 3 Pro → Ledger → Trezor"
+            "Hardware vendor cards must be ordered Passport Prime -> Keystone 3 Pro -> Ledger -> Trezor"
         );
 
         // Verify rendered air-gapped QR luma round-trips back through rqrr decoder
@@ -12001,5 +12001,187 @@ mod tests {
                 .contains("0 missed · 1 expired")
         );
         assert!(ui_stats.voted_ratio > 0.8 && ui_stats.live_ratio > 0.0);
+    }
+
+    /// Parses Unicode BMP/full-repertoire codepoints from a TrueType font's `cmap` table.
+    fn ttf_cmap_codepoints(data: &[u8]) -> std::collections::BTreeSet<u32> {
+        let u16_be = |off: usize| u16::from_be_bytes([data[off], data[off + 1]]);
+        let i16_be = |off: usize| i16::from_be_bytes([data[off], data[off + 1]]);
+        let u32_be = |off: usize| {
+            u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+        };
+
+        let num_tables = usize::from(u16_be(4));
+        let mut cmap_off = None;
+        for i in 0..num_tables {
+            let off = 12 + i * 16;
+            if &data[off..off + 4] == b"cmap" {
+                cmap_off = Some(u32_be(off + 8) as usize);
+                break;
+            }
+        }
+        let cmap_off = cmap_off.expect("bundled TTF font must contain a cmap table");
+        let num_sub = usize::from(u16_be(cmap_off + 2));
+        let mut codepoints = std::collections::BTreeSet::new();
+
+        for i in 0..num_sub {
+            let rec = cmap_off + 4 + i * 8;
+            let pid = u16_be(rec);
+            let eid = u16_be(rec + 2);
+            if !matches!((pid, eid), (3, 1) | (3, 10) | (0, 3) | (0, 4)) {
+                continue;
+            }
+            let p = cmap_off + u32_be(rec + 4) as usize;
+            match u16_be(p) {
+                4 => {
+                    let seg_count = usize::from(u16_be(p + 6)) / 2;
+                    let end_base = p + 14;
+                    let start_base = p + 16 + 2 * seg_count;
+                    let delta_base = p + 16 + 4 * seg_count;
+                    let ro_base = p + 16 + 6 * seg_count;
+                    for s in 0..seg_count {
+                        let sc = u16_be(start_base + 2 * s);
+                        let ec = u16_be(end_base + 2 * s);
+                        let delta = i16_be(delta_base + 2 * s);
+                        let ro = u16_be(ro_base + 2 * s);
+                        if sc == 0xFFFF {
+                            continue;
+                        }
+                        for cp in sc..=ec {
+                            let gid = if ro == 0 {
+                                cp.wrapping_add_signed(delta)
+                            } else {
+                                let addr =
+                                    ro_base + 2 * s + usize::from(ro) + 2 * usize::from(cp - sc);
+                                let raw = u16_be(addr);
+                                if raw == 0 {
+                                    0
+                                } else {
+                                    raw.wrapping_add_signed(delta)
+                                }
+                            };
+                            if gid != 0 {
+                                codepoints.insert(u32::from(cp));
+                            }
+                        }
+                    }
+                }
+                12 => {
+                    let n_groups = u32_be(p + 12) as usize;
+                    for g in 0..n_groups {
+                        let base = p + 16 + g * 12;
+                        let sc = u32_be(base);
+                        let ec = u32_be(base + 4);
+                        for cp in sc..=ec {
+                            codepoints.insert(cp);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        codepoints
+    }
+
+    #[test]
+    fn all_ui_glyphs_are_covered_by_bundled_sora_font() {
+        let sora_regular = include_bytes!("../../koban-ui/assets/fonts/Sora-Regular.ttf");
+        let covered = ttf_cmap_codepoints(sora_regular);
+        assert!(
+            covered.len() >= 300,
+            "expected Sora-Regular.ttf to expose >= 300 glyphs, got {}",
+            covered.len()
+        );
+
+        let ui_files: &[(&str, &str)] = &[
+            ("app.slint", include_str!("../../koban-ui/ui/app.slint")),
+            (
+                "components.slint",
+                include_str!("../../koban-ui/ui/components.slint"),
+            ),
+            ("icons.slint", include_str!("../../koban-ui/ui/icons.slint")),
+            (
+                "tokens.slint",
+                include_str!("../../koban-ui/ui/tokens.slint"),
+            ),
+            ("types.slint", include_str!("../../koban-ui/ui/types.slint")),
+            (
+                "views/accounts.slint",
+                include_str!("../../koban-ui/ui/views/accounts.slint"),
+            ),
+            (
+                "views/dcrtime.slint",
+                include_str!("../../koban-ui/ui/views/dcrtime.slint"),
+            ),
+            (
+                "views/governance.slint",
+                include_str!("../../koban-ui/ui/views/governance.slint"),
+            ),
+            (
+                "views/launcher.slint",
+                include_str!("../../koban-ui/ui/views/launcher.slint"),
+            ),
+            (
+                "views/overview.slint",
+                include_str!("../../koban-ui/ui/views/overview.slint"),
+            ),
+            (
+                "views/privacy.slint",
+                include_str!("../../koban-ui/ui/views/privacy.slint"),
+            ),
+            (
+                "views/settings.slint",
+                include_str!("../../koban-ui/ui/views/settings.slint"),
+            ),
+            (
+                "views/staking.slint",
+                include_str!("../../koban-ui/ui/views/staking.slint"),
+            ),
+            (
+                "views/tools.slint",
+                include_str!("../../koban-ui/ui/views/tools.slint"),
+            ),
+            (
+                "views/transactions.slint",
+                include_str!("../../koban-ui/ui/views/transactions.slint"),
+            ),
+        ];
+
+        let mut missing = Vec::new();
+        for &(name, src) in ui_files {
+            for (idx, line) in src.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for ch in line.chars() {
+                    let cp = u32::from(ch);
+                    if cp > 127 && !covered.contains(&cp) {
+                        missing.push(format!("{name}:{} U+{cp:04X} ({ch})", idx + 1));
+                    }
+                }
+            }
+        }
+
+        let main_code = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        for (idx, line) in main_code.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for ch in line.chars() {
+                let cp = u32::from(ch);
+                if cp > 127 && !covered.contains(&cp) {
+                    missing.push(format!("main.rs:{} U+{cp:04X} ({ch})", idx + 1));
+                }
+            }
+        }
+
+        assert!(
+            missing.is_empty(),
+            "UI sources contain characters missing from bundled Sora-Regular.ttf (would render as [?] on Windows); use bundled SVG icons or Sora-covered characters instead:\n{}",
+            missing.join("\n")
+        );
     }
 }

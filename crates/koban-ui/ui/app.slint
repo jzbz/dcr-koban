@@ -18,7 +18,8 @@ import {
 import {
     KobanLogo, IconOverview, IconTransactions, IconStaking, IconPrivacy,
     IconGovernance, IconAccounts, IconTimestamp, IconTools, IconSettings, IconLock, IconUnlock,
-    IconEye, IconEyeOff, IconClose, IconSearch, IconPaste, IconChevronsLeft, IconChevronsRight, SmoothCircle
+    IconEye, IconEyeOff, IconClose, IconSearch, IconPaste, IconChevronsLeft, IconChevronsRight,
+    IconChevronDown, IconChevronRight, IconArrowUpDown, IconReturn, SmoothCircle
 } from "icons.slint";
 import { KobanCard, KobanButton, KobanInput, KobanPill, PulsingDot } from "components.slint";
 import { LauncherView } from "views/launcher.slint";
@@ -1142,11 +1143,11 @@ export component MainWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                             }
-                            Text {
-                                text: "▾";
-                                color: Theme.text-muted;
-                                font-size: 12px;
-                                vertical-alignment: center;
+                            IconChevronDown {
+                                width: 13px;
+                                height: 13px;
+                                y: (parent.height - self.height) / 2;
+                                icon-color: Theme.text-muted;
                             }
                         }
 
@@ -1160,11 +1161,11 @@ export component MainWindow inherits Window {
                                     ? Theme.accent-gold
                                     : (root.peer-count > 0 ? Theme.accent-mint : Theme.text-muted);
                             }
-                            Text {
-                                text: "▾";
-                                color: Theme.text-secondary;
-                                font-size: 11px;
-                                vertical-alignment: center;
+                            IconChevronDown {
+                                width: 11px;
+                                height: 11px;
+                                y: (parent.height - self.height) / 2;
+                                icon-color: Theme.text-secondary;
                             }
                         }
                     }
@@ -2809,13 +2810,11 @@ export component MainWindow inherits Window {
                     padding-bottom: 12px;
                     spacing: 10px;
 
-                    Text {
-                        text: "❯";
-                        color: Theme.accent-gold;
-                        font-family: Theme.font-mono;
-                        font-size: 14px;
-                        font-weight: 700;
-                        vertical-alignment: center;
+                    IconChevronRight {
+                        width: 15px;
+                        height: 15px;
+                        y: (parent.height - self.height) / 2;
+                        icon-color: Theme.accent-gold;
                     }
 
                     Rectangle {
@@ -3074,7 +3073,14 @@ export component MainWindow inherits Window {
                                             HorizontalLayout {
                                                 padding-left: 7px;
                                                 padding-right: 7px;
-                                                Text {
+                                                alignment: center;
+                                                if item.shortcut == "Enter" : IconReturn {
+                                                    width: 11px;
+                                                    height: 11px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    icon-color: cmd-item-box.is-sel ? Theme.accent-gold : Theme.text-muted;
+                                                }
+                                                if item.shortcut != "Enter" : Text {
                                                     text: item.shortcut;
                                                     color: cmd-item-box.is-sel ? Theme.accent-gold : Theme.text-muted;
                                                     font-family: Theme.font-mono;
@@ -3100,10 +3106,45 @@ export component MainWindow inherits Window {
                     padding-top: 8px;
                     padding-bottom: 8px;
                     alignment: space-between;
-                    Text {
-                        text: "↑↓ Navigate   ↵ Execute   Esc Dismiss";
-                        color: Theme.text-muted;
-                        font-size: 11px;
+                    HorizontalLayout {
+                        spacing: 14px;
+                        alignment: start;
+                        HorizontalLayout {
+                            spacing: 4px;
+                            IconArrowUpDown {
+                                width: 12px;
+                                height: 12px;
+                                y: (parent.height - self.height) / 2;
+                                icon-color: Theme.text-muted;
+                            }
+                            Text {
+                                text: "Navigate";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            IconReturn {
+                                width: 12px;
+                                height: 12px;
+                                y: (parent.height - self.height) / 2;
+                                icon-color: Theme.text-muted;
+                            }
+                            Text {
+                                text: "Execute";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Text {
+                            text: "Esc Dismiss";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
                     }
                     KobanPill {
                         label: "Paste decred: URI or address";

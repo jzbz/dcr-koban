@@ -7460,7 +7460,7 @@ impl PurseSession {
         let job = self.prepare_verify_receive_on_device()?;
         let index = job.path.as_slice().get(4).copied().unwrap_or(0);
         Ok(format!(
-            "Verify on Passport Prime → Receive → index #{index} ({}) matches {}",
+            "Verify on Passport Prime > Receive > index #{index} ({}) matches {}",
             job.path, job.expected_addr
         ))
     }
@@ -7542,7 +7542,7 @@ impl PurseSession {
             .map_or(0, |&raw| raw & !koban_hw::HARDENED);
         let index = job.path.as_slice().get(4).copied().unwrap_or(0);
         Ok(format!(
-            "Verify on Keystone 3 Pro → Decred Receive → {} Account #{acct}, Address #{index} ({}) matches {}",
+            "Verify on Keystone 3 Pro > Decred Receive > {} Account #{acct}, Address #{index} ({}) matches {}",
             self.entry.network.display_name(),
             job.path,
             job.expected_addr

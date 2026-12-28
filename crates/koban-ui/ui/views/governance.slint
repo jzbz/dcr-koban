@@ -279,20 +279,31 @@ export component GovernanceView inherits ScrollView {
                         HorizontalLayout {
                             alignment: space-between;
                             spacing: 12px;
-                            Text {
+                            HorizontalLayout {
                                 horizontal-stretch: 1;
-                                text: p.status-code != 0
-                                    ? ("Status: " + p.status-label)
-                                    : (p.user-vote == 1
-                                        ? ("✓ Voted Yes with " + tickets-text + " tickets")
-                                        : (p.user-vote == 2
-                                            ? ("✓ Voted No with " + tickets-text + " tickets")
-                                            : (tickets-text + " eligible tickets ready to vote (0 voted)")));
-                                color: p.user-vote > 0 ? Theme.accent-mint : Theme.text-secondary;
-                                font-size: 13px;
-                                font-weight: 500;
-                                wrap: word-wrap;
-                                vertical-alignment: center;
+                                spacing: 6px;
+                                alignment: start;
+                                if p.status-code == 0 && p.user-vote > 0 : IconCheck {
+                                    width: 14px;
+                                    height: 14px;
+                                    y: (parent.height - self.height) / 2;
+                                    icon-color: Theme.accent-mint;
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: p.status-code != 0
+                                        ? ("Status: " + p.status-label)
+                                        : (p.user-vote == 1
+                                            ? ("Voted Yes with " + tickets-text + " tickets")
+                                            : (p.user-vote == 2
+                                                ? ("Voted No with " + tickets-text + " tickets")
+                                                : (tickets-text + " eligible tickets ready to vote (0 voted)")));
+                                    color: p.user-vote > 0 ? Theme.accent-mint : Theme.text-secondary;
+                                    font-size: 13px;
+                                    font-weight: 500;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                }
                             }
 
                             if p.status-code == 0 : HorizontalLayout {
