@@ -15,6 +15,7 @@ component BalanceLegendItem inherits HorizontalLayout {
     in property <string> frac-part;
     in property <bool> masked;
 
+    min-width: 0px;
     spacing: 8px;
     SmoothCircle {
         width: 8px;
@@ -23,8 +24,9 @@ component BalanceLegendItem inherits HorizontalLayout {
         fill-color: root.dot-color;
     }
     VerticalLayout {
+        min-width: 0px;
         spacing: 2px;
-        Text { text: root.label; color: Theme.text-secondary; font-size: 12px; }
+        Text { text: root.label; color: Theme.text-secondary; font-size: 12px; overflow: elide; }
         SplitBalanceText {
             whole-part: root.whole-part;
             frac-part: root.frac-part;
@@ -134,16 +136,18 @@ export component OverviewView inherits ScrollView {
                 spacing: 18px;
 
                 HorizontalLayout {
-                    alignment: space-between;
                     spacing: 16px;
 
                     VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
                         spacing: 4px;
                         Text {
                             text: "Total Balance";
                             color: Theme.text-secondary;
                             font-size: 13px;
                             font-weight: 500;
+                            overflow: elide;
                         }
                         SplitBalanceText {
                             whole-part: root.total-whole;
@@ -158,6 +162,7 @@ export component OverviewView inherits ScrollView {
                             text: hide-balances ? "~ $•••••• USD" : fiat-balance;
                             color: Theme.text-muted;
                             font-size: 14px;
+                            overflow: elide;
                         }
                     }
 
@@ -193,7 +198,7 @@ export component OverviewView inherits ScrollView {
                 }
 
                 HorizontalLayout {
-                    spacing: 32px;
+                    spacing: 24px;
                     alignment: start;
 
                     BalanceLegendItem {
@@ -228,6 +233,7 @@ export component OverviewView inherits ScrollView {
             // Card 1: Privacy Mixing
             KobanCard {
                 horizontal-stretch: 1;
+                min-width: 0px;
                 interactive: true;
                 hovered: mix-bento-ta.has-hover;
                 mix-bento-ta := TouchArea {
@@ -239,8 +245,17 @@ export component OverviewView inherits ScrollView {
                     spacing: 10px;
 
                     HorizontalLayout {
-                        alignment: space-between;
-                        Text { text: "Privacy Mixing"; color: Theme.text-secondary; font-size: 13px; font-weight: 500; vertical-alignment: center; }
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: "Privacy Mixing";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            font-weight: 500;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
                         KobanPill {
                             label: auto-mix-active ? "Active" : (auto-mix-enabled ? "Paused" : "Off");
                             tone: auto-mix-active ? 2 : 0;
@@ -250,14 +265,17 @@ export component OverviewView inherits ScrollView {
                     }
 
                     HorizontalLayout {
-                        alignment: space-between;
+                        spacing: 8px;
                         VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
                             spacing: 4px;
                             Text {
                                 text: privacy-pct + "% Mixed";
                                 color: Theme.text-primary;
                                 font-size: 22px;
                                 font-weight: 700;
+                                overflow: elide;
                             }
                             Text {
                                 text: auto-mix-enabled
@@ -265,6 +283,7 @@ export component OverviewView inherits ScrollView {
                                     : "Automatic StakeShuffle is off";
                                 color: Theme.text-muted;
                                 font-size: 12px;
+                                overflow: elide;
                             }
                         }
 
@@ -281,6 +300,7 @@ export component OverviewView inherits ScrollView {
             // Card 2: Auto-Staking
             KobanCard {
                 horizontal-stretch: 1;
+                min-width: 0px;
                 interactive: true;
                 hovered: stake-bento-ta.has-hover;
                 stake-bento-ta := TouchArea {
@@ -292,8 +312,17 @@ export component OverviewView inherits ScrollView {
                     spacing: 10px;
 
                     HorizontalLayout {
-                        alignment: space-between;
-                        Text { text: "Auto-Staking"; color: Theme.text-secondary; font-size: 13px; font-weight: 500; vertical-alignment: center; }
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: "Auto-Staking";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            font-weight: 500;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
                         KobanPill {
                             label: auto-staking-active ? "Active" : "Paused";
                             tone: auto-staking-active ? 1 : 0;
@@ -301,12 +330,14 @@ export component OverviewView inherits ScrollView {
                     }
 
                     VerticalLayout {
+                        min-width: 0px;
                         spacing: 4px;
                         Text {
                             text: (hide-balances ? "••" : live-tickets-label) + " Live Tickets";
                             color: Theme.text-primary;
                             font-size: 22px;
                             font-weight: 700;
+                            overflow: elide;
                         }
                         Text {
                             text: (hide-balances ? "•••• DCR" : liquid-reserve-label)
@@ -314,6 +345,7 @@ export component OverviewView inherits ScrollView {
                                 + (vsp-fee-warning ? "VSP Fee Attention" : (vsp-connected ? "VSP Connected" : "No VSP Connected"));
                             color: vsp-fee-warning ? Theme.accent-danger : Theme.text-muted;
                             font-size: 12px;
+                            overflow: elide;
                         }
                     }
                 }
@@ -322,6 +354,7 @@ export component OverviewView inherits ScrollView {
             // Card 3: Governance
             KobanCard {
                 horizontal-stretch: 1;
+                min-width: 0px;
                 interactive: true;
                 hovered: gov-bento-ta.has-hover;
                 gov-bento-ta := TouchArea {
@@ -333,8 +366,17 @@ export component OverviewView inherits ScrollView {
                     spacing: 10px;
 
                     HorizontalLayout {
-                        alignment: space-between;
-                        Text { text: "Governance"; color: Theme.text-secondary; font-size: 13px; font-weight: 500; vertical-alignment: center; }
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: "Governance";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            font-weight: 500;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
                         KobanPill {
                             label: strict-privacy ? "Paused"
                                 : (open-proposals > 0 ? (open-proposals + " Open")
@@ -344,23 +386,27 @@ export component OverviewView inherits ScrollView {
                     }
 
                     VerticalLayout {
+                        min-width: 0px;
                         spacing: 4px;
                         Text {
                             text: (hide-balances ? "••" : eligible-votes-label) + " Eligible Votes";
                             color: Theme.text-primary;
                             font-size: 22px;
                             font-weight: 700;
+                            overflow: elide;
                         }
                         HorizontalLayout {
                             spacing: 5px;
-                            alignment: start;
                             Text {
+                                horizontal-stretch: 0;
+                                min-width: 0px;
                                 text: strict-privacy ? "Politeia paused (Strict Privacy)"
                                     : (open-proposals > 0 ? "Politeia proposals awaiting vote"
                                         : (total-proposals == 0 ? "Sync Politeia to check proposals"
                                             : "All active proposals voted"));
                                 color: Theme.text-muted;
                                 font-size: 12px;
+                                overflow: elide;
                                 vertical-alignment: center;
                             }
                             if !strict-privacy && (open-proposals > 0 || total-proposals == 0) : IconArrowRight {
@@ -375,6 +421,11 @@ export component OverviewView inherits ScrollView {
                                 y: (parent.height - self.height) / 2;
                                 icon-color: Theme.accent-mint;
                             }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                background: transparent;
+                            }
                         }
                     }
                 }
@@ -386,15 +437,25 @@ export component OverviewView inherits ScrollView {
             spacing: 16px;
 
             KobanCard {
-                horizontal-stretch: 58;
+                horizontal-stretch: 1;
+                min-width: 0px;
 
                 VerticalLayout {
                     padding: 20px;
                     spacing: 12px;
 
                     HorizontalLayout {
-                        alignment: space-between;
-                        Text { text: "Recent Activity"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: "Recent Activity";
+                            color: Theme.text-primary;
+                            font-size: 15px;
+                            font-weight: 600;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
                         KobanButton {
                             label: "View All";
                             variant: 2;
@@ -411,6 +472,8 @@ export component OverviewView inherits ScrollView {
                         border-color: Theme.glass-track-border;
 
                         VerticalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
                             alignment: center;
                             spacing: 6px;
                             Text {
@@ -424,6 +487,7 @@ export component OverviewView inherits ScrollView {
                                 text: "Receive DCR or open Transactions to make your first transfer.";
                                 color: Theme.text-muted;
                                 font-size: 12px;
+                                wrap: word-wrap;
                                 horizontal-alignment: center;
                             }
                         }
@@ -435,11 +499,12 @@ export component OverviewView inherits ScrollView {
                         for tx in recent-txs : Rectangle {
                             height: 56px;
 
-                            Rectangle {
+                            row-box := Rectangle {
                                 x: 0px;
                                 y: 2px;
                                 width: parent.width;
                                 height: 52px;
+                                clip: true;
                                 border-radius: Theme.radius-md;
                                 background: row-ta.has-hover ? Theme.bg-hover : transparent;
                                 animate background { duration: 150ms; easing: ease-out; }
@@ -452,11 +517,12 @@ export component OverviewView inherits ScrollView {
                                 HorizontalLayout {
                                     padding-left: 10px;
                                     padding-right: 10px;
-                                    spacing: 12px;
-                                    alignment: space-between;
+                                    spacing: 10px;
 
                                     HorizontalLayout {
-                                        spacing: 12px;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 10px;
                                         Rectangle {
                                             width: 34px; height: 34px;
                                             y: (parent.height - self.height) / 2;
@@ -491,14 +557,30 @@ export component OverviewView inherits ScrollView {
                                         }
 
                                         VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
                                             alignment: center;
                                             spacing: 2px;
-                                            Text { text: tx.kind-label; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
-                                            Text { text: tx.timestamp + " · " + tx.short-txid; color: Theme.text-muted; font-size: 11px; }
+                                            Text {
+                                                text: tx.kind-label;
+                                                color: Theme.text-primary;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: tx.timestamp + " · " + tx.short-txid;
+                                                color: Theme.text-muted;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                            }
                                         }
                                     }
 
                                     Text {
+                                        horizontal-stretch: 0;
+                                        min-width: 0px;
+                                        max-width: max(90px, row-box.width * 0.48);
                                         text: hide-balances ? "••••" : tx.amount-label;
                                         color: tx.kind-code == 0 || tx.kind-code == 4 ? Theme.accent-mint
                                             : tx.kind-code == 1 ? Theme.accent-danger
@@ -506,6 +588,8 @@ export component OverviewView inherits ScrollView {
                                             : Theme.text-primary;
                                         font-size: 13px;
                                         font-weight: 600;
+                                        horizontal-alignment: right;
+                                        overflow: elide;
                                         vertical-alignment: center;
                                     }
                                 }
@@ -517,21 +601,31 @@ export component OverviewView inherits ScrollView {
 
             // Staking Rewards Card with Sliding Frosted-Gold Capsule (#7) & Interactive Hover Crosshair (#9B)
             KobanCard {
-                horizontal-stretch: 42;
+                horizontal-stretch: 0;
+                preferred-width: clamp(root.visible-width * 0.41, 276px, 470px);
+                max-width: clamp(root.visible-width * 0.41, 276px, 470px);
 
                 VerticalLayout {
                     padding: 20px;
                     spacing: 12px;
 
                     HorizontalLayout {
-                        alignment: space-between;
                         spacing: 8px;
-                        Text { text: "Staking Rewards"; color: Theme.text-primary; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: "Staking Rewards";
+                            color: Theme.text-primary;
+                            font-size: 15px;
+                            font-weight: 600;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
 
                         KobanSegmentedBar {
                             options: ["30D", "90D", "1Y", "ALL"];
                             active-index <=> root.chart-range;
-                            item-width: 42px;
+                            item-width: 38px;
                             compact: true;
                         }
                     }
@@ -548,6 +642,7 @@ export component OverviewView inherits ScrollView {
                         color: Theme.accent-gold;
                         font-size: 20px;
                         font-weight: 700;
+                        overflow: elide;
                     }
 
                     // Crisp live vector area chart in Koban Gold with interactive hover scrubbing
@@ -700,9 +795,9 @@ export component OverviewView inherits ScrollView {
                     }
 
                     HorizontalLayout {
-                        alignment: space-between;
+                        spacing: 6px;
                         Text { text: chart-range == 0 ? "30d ago" : chart-range == 1 ? "90d ago" : chart-range == 2 ? "1y ago" : "Genesis"; color: Theme.text-muted; font-size: 11px; }
-                        Text { text: "Hover curve to inspect"; color: Theme.text-muted; font-size: 11px; }
+                        Text { horizontal-stretch: 1; min-width: 0px; text: "Hover curve to inspect"; color: Theme.text-muted; font-size: 11px; horizontal-alignment: center; overflow: elide; }
                         Text { text: "Now"; color: Theme.text-muted; font-size: 11px; }
                     }
                 }

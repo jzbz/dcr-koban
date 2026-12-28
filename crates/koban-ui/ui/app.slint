@@ -1124,8 +1124,10 @@ export component MainWindow inherits Window {
                         if !root.rail-collapsed : HorizontalLayout {
                             padding-left: 11px;
                             padding-right: 11px;
-                            alignment: space-between;
+                            spacing: 8px;
                             HorizontalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
                                 spacing: 8px;
                                 SmoothCircle {
                                     width: 7px; height: 7px;
@@ -1135,6 +1137,8 @@ export component MainWindow inherits Window {
                                         : (root.peer-count > 0 ? Theme.accent-mint : Theme.text-muted);
                                 }
                                 Text {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
                                     text: root.wallet-name;
                                     color: Theme.text-primary;
                                     font-size: 12px;
@@ -1333,6 +1337,7 @@ export component MainWindow inherits Window {
         // Open Borderless Main Workspace Area (zero grid divider lines)
         VerticalLayout {
             horizontal-stretch: 1;
+            min-width: 0px;
 
             // Open Borderless Header sitting directly on the atmospheric canvas
             Rectangle {
@@ -1343,9 +1348,11 @@ export component MainWindow inherits Window {
                     padding-left: 28px;
                     padding-right: 28px;
                     padding-top: 6px;
-                    alignment: space-between;
+                    spacing: 12px;
 
                     Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
                         text: active-route == 0 ? "Overview"
                             : active-route == 1 ? "Transactions"
                             : active-route == 2 ? "Privacy · StakeShuffle"
@@ -1358,6 +1365,7 @@ export component MainWindow inherits Window {
                         color: Theme.text-primary;
                         font-size: 22px;
                         font-weight: 700;
+                        overflow: elide;
                         vertical-alignment: center;
                     }
 

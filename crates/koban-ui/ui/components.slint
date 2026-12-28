@@ -16,6 +16,7 @@ export component KobanCard inherits Rectangle {
     in property <bool> interactive: false;
     in property <bool> hovered: false;
 
+    min-width: 0px;
     background: @linear-gradient(165deg, Theme.bg-surface-hi 0%, Theme.bg-surface 100%);
     border-radius: Theme.radius-lg;
     border-width: 1px;
@@ -802,6 +803,7 @@ export component SplitBalanceText inherits HorizontalLayout {
     in property <color> frac-color: Theme.text-muted;
     in property <color> unit-color: Theme.accent-gold;
 
+    min-width: 0px;
     alignment: start;
     spacing: 0px;
 
@@ -852,6 +854,8 @@ export component KpiCard inherits KobanCard {
     in property <string> subtitle;
     in property <bool> highlight-mint: false;
 
+    min-width: 0px;
+
     VerticalLayout {
         padding: 18px;
         spacing: 6px;
@@ -861,6 +865,7 @@ export component KpiCard inherits KobanCard {
             color: Theme.text-secondary;
             font-size: 12px;
             font-weight: 500;
+            overflow: elide;
         }
 
         Text {
@@ -868,12 +873,14 @@ export component KpiCard inherits KobanCard {
             color: Theme.text-primary;
             font-size: 22px;
             font-weight: 700;
+            overflow: elide;
         }
 
         Text {
             text: root.subtitle;
             color: highlight-mint ? Theme.accent-mint : Theme.text-muted;
             font-size: 12px;
+            overflow: elide;
         }
     }
 }

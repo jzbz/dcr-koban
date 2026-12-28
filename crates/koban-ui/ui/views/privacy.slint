@@ -198,7 +198,8 @@ export component PrivacyView inherits ScrollView {
                     // Left: Radial Progress Ring + Split-Decimal Mixed/Unmixed figures
                     HorizontalLayout {
                         horizontal-stretch: 46;
-                        spacing: 22px;
+                        min-width: 0px;
+                        spacing: 20px;
                         alignment: start;
 
                         KobanRingGauge {
@@ -275,16 +276,20 @@ export component PrivacyView inherits ScrollView {
                     // Right: Horizontal CoinJoin Routing Pipeline Diagram
                     VerticalLayout {
                         horizontal-stretch: 54;
+                        min-width: 0px;
                         spacing: 12px;
                         alignment: center;
 
                         HorizontalLayout {
-                            alignment: space-between;
+                            spacing: 8px;
                             Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
                                 text: "LIVE COINJOIN ROUTING PIPELINE";
                                 color: Theme.text-muted;
                                 font-size: 10px;
                                 font-weight: 700;
+                                overflow: elide;
                                 vertical-alignment: center;
                             }
                             TouchArea {
@@ -326,6 +331,8 @@ export component PrivacyView inherits ScrollView {
                             // Stage 1: Incoming
                             Rectangle {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
+                                clip: true;
                                 height: 54px;
                                 border-radius: Theme.radius-md;
                                 background: Theme.bg-elevated;
@@ -333,10 +340,12 @@ export component PrivacyView inherits ScrollView {
                                 border-color: Theme.border-subtle;
 
                                 VerticalLayout {
+                                    padding-left: 4px;
+                                    padding-right: 4px;
                                     alignment: center;
                                     spacing: 2px;
-                                    Text { text: "Incoming"; color: Theme.text-primary; font-size: 12px; font-weight: 600; horizontal-alignment: center; }
-                                    Text { text: "Fresh Addr"; color: Theme.text-muted; font-size: 10px; horizontal-alignment: center; }
+                                    Text { text: "Incoming"; color: Theme.text-primary; font-size: 12px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
+                                    Text { text: "Fresh Addr"; color: Theme.text-muted; font-size: 10px; horizontal-alignment: center; overflow: elide; }
                                 }
                             }
 
@@ -345,6 +354,8 @@ export component PrivacyView inherits ScrollView {
                             // Stage 2: Unmixed #2
                             Rectangle {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
+                                clip: true;
                                 height: 54px;
                                 border-radius: Theme.radius-md;
                                 background: Theme.accent-gold-soft;
@@ -352,10 +363,12 @@ export component PrivacyView inherits ScrollView {
                                 border-color: Theme.border-gold;
 
                                 VerticalLayout {
+                                    padding-left: 4px;
+                                    padding-right: 4px;
                                     alignment: center;
                                     spacing: 2px;
-                                    Text { text: "Unmixed #2"; color: Theme.accent-gold; font-size: 12px; font-weight: 600; horizontal-alignment: center; }
-                                    Text { text: "+ Change"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; }
+                                    Text { text: "Unmixed #2"; color: Theme.accent-gold; font-size: 12px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
+                                    Text { text: "+ Change"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; overflow: elide; }
                                 }
                             }
 
@@ -364,6 +377,8 @@ export component PrivacyView inherits ScrollView {
                             // Stage 3: StakeShuffle P2P
                             Rectangle {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
+                                clip: true;
                                 height: 54px;
                                 border-radius: Theme.radius-md;
                                 background: Theme.accent-mint-soft;
@@ -371,10 +386,12 @@ export component PrivacyView inherits ScrollView {
                                 border-color: Theme.border-mint;
 
                                 VerticalLayout {
+                                    padding-left: 4px;
+                                    padding-right: 4px;
                                     alignment: center;
                                     spacing: 2px;
-                                    Text { text: "StakeShuffle"; color: Theme.accent-mint; font-size: 12px; font-weight: 600; horizontal-alignment: center; }
-                                    Text { text: "P2P Epoch"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; }
+                                    Text { text: "StakeShuffle"; color: Theme.accent-mint; font-size: 12px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
+                                    Text { text: "P2P Epoch"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; overflow: elide; }
                                 }
                             }
 
@@ -383,6 +400,8 @@ export component PrivacyView inherits ScrollView {
                             // Stage 4: Mixed #1
                             Rectangle {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
+                                clip: true;
                                 height: 54px;
                                 border-radius: Theme.radius-md;
                                 background: Theme.accent-mint-soft;
@@ -390,10 +409,12 @@ export component PrivacyView inherits ScrollView {
                                 border-color: Theme.accent-mint;
 
                                 VerticalLayout {
+                                    padding-left: 4px;
+                                    padding-right: 4px;
                                     alignment: center;
                                     spacing: 2px;
-                                    Text { text: "Mixed #1"; color: Theme.accent-mint; font-size: 12px; font-weight: 700; horizontal-alignment: center; }
-                                    Text { text: "Spend & Stake"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; }
+                                    Text { text: "Mixed #1"; color: Theme.accent-mint; font-size: 12px; font-weight: 700; horizontal-alignment: center; overflow: elide; }
+                                    Text { text: "Spend & Stake"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; overflow: elide; }
                                 }
                             }
                         }

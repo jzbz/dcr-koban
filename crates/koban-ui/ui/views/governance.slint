@@ -92,10 +92,10 @@ export component GovernanceView inherits ScrollView {
             spacing: 16px;
             alignment: stretch;
 
-            // Master List (40%, min 304px so status and time pill always have breathing room)
+            // Master List (40%, min 256px so narrow windows still fit master + detail cleanly)
             VerticalLayout {
                 horizontal-stretch: 40;
-                min-width: 304px;
+                min-width: 256px;
                 spacing: 12px;
                 alignment: start;
 
@@ -184,6 +184,7 @@ export component GovernanceView inherits ScrollView {
             // Detail Reader (60%)
             VerticalLayout {
                 horizontal-stretch: 60;
+                min-width: 0px;
                 alignment: start;
                 property <ProposalRow> p: proposals[root.sel-idx];
                 property <string> tickets-text: hide-balances ? "••" : p.eligible-tickets-label;

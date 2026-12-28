@@ -678,6 +678,8 @@ export component StakingView inherits ScrollView {
                         // 1. Lifetime Rewards
                         Rectangle {
                             horizontal-stretch: 1;
+                            min-width: 0px;
+                            clip: true;
                             border-radius: Theme.radius-md;
                             background: Theme.glass-track;
                             border-width: 1px;
@@ -688,14 +690,16 @@ export component StakingView inherits ScrollView {
                                 spacing: 6px;
 
                                 HorizontalLayout {
-                                    alignment: space-between;
                                     spacing: 6px;
                                     Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
                                         text: "LIFETIME REWARDS";
                                         color: Theme.text-muted;
                                         font-size: 10px;
                                         font-weight: 700;
                                         letter-spacing: 0.6px;
+                                        overflow: elide;
                                         vertical-alignment: center;
                                     }
                                     if root.staking-stats.rewards-30d-label != "" && root.staking-stats.rewards-30d-label != "+0.00" : KobanPill {
@@ -724,6 +728,8 @@ export component StakingView inherits ScrollView {
                         // 2. Tickets Voted & Success Rate
                         Rectangle {
                             horizontal-stretch: 1;
+                            min-width: 0px;
+                            clip: true;
                             border-radius: Theme.radius-md;
                             background: Theme.glass-track;
                             border-width: 1px;
@@ -734,14 +740,16 @@ export component StakingView inherits ScrollView {
                                 spacing: 6px;
 
                                 HorizontalLayout {
-                                    alignment: space-between;
                                     spacing: 6px;
                                     Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
                                         text: "TICKETS VOTED";
                                         color: Theme.text-muted;
                                         font-size: 10px;
                                         font-weight: 700;
                                         letter-spacing: 0.6px;
+                                        overflow: elide;
                                         vertical-alignment: center;
                                     }
                                     KobanPill {
@@ -775,6 +783,8 @@ export component StakingView inherits ScrollView {
                         // 3. Average Vote Time
                         Rectangle {
                             horizontal-stretch: 1;
+                            min-width: 0px;
+                            clip: true;
                             border-radius: Theme.radius-md;
                             background: Theme.glass-track;
                             border-width: 1px;
@@ -785,14 +795,16 @@ export component StakingView inherits ScrollView {
                                 spacing: 6px;
 
                                 HorizontalLayout {
-                                    alignment: space-between;
                                     spacing: 6px;
                                     Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
                                         text: "AVG VOTE TIME";
                                         color: Theme.text-muted;
                                         font-size: 10px;
                                         font-weight: 700;
                                         letter-spacing: 0.6px;
+                                        overflow: elide;
                                         vertical-alignment: center;
                                     }
                                     if root.staking-stats.vote-speed-badge != "" : KobanPill {
@@ -825,6 +837,8 @@ export component StakingView inherits ScrollView {
                         // 4. Realized / Projected Yield
                         Rectangle {
                             horizontal-stretch: 1;
+                            min-width: 0px;
+                            clip: true;
                             border-radius: Theme.radius-md;
                             background: Theme.glass-track;
                             border-width: 1px;
@@ -835,14 +849,16 @@ export component StakingView inherits ScrollView {
                                 spacing: 6px;
 
                                 HorizontalLayout {
-                                    alignment: space-between;
                                     spacing: 6px;
                                     Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
                                         text: "STAKING YIELD";
                                         color: Theme.text-muted;
                                         font-size: 10px;
                                         font-weight: 700;
                                         letter-spacing: 0.6px;
+                                        overflow: elide;
                                         vertical-alignment: center;
                                     }
                                     KobanPill {

@@ -82,18 +82,28 @@ export component AccountsView inherits ScrollView {
 
                 HorizontalLayout {
                     spacing: 16px;
-                    alignment: space-between;
 
                     VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
                         spacing: 6px;
                         HorizontalLayout {
                             spacing: 10px;
-                            Text { text: acct.name; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                            Text {
+                                min-width: 0px;
+                                text: acct.name;
+                                color: Theme.text-primary;
+                                font-size: 16px;
+                                font-weight: 600;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
                             KobanPill {
                                 label: acct.role-label;
                                 tone: acct.role-code == 0 ? 2 : (acct.role-code == 1 ? 1 : 0);
                             }
                             KobanPill { label: "#" + acct.index; tone: 0; }
+                            Rectangle { horizontal-stretch: 1; min-width: 0px; background: transparent; }
                         }
                         Text {
                             text: acct.xpub-full != ""
@@ -102,6 +112,7 @@ export component AccountsView inherits ScrollView {
                             color: Theme.text-muted;
                             font-family: Theme.font-mono;
                             font-size: 11px;
+                            overflow: elide;
                         }
                     }
 

@@ -12309,4 +12309,140 @@ mod tests {
             "main.rs must auto-refresh DCR/USD on wallet open, on the periodic timer, and when Strict Privacy Mode is turned off"
         );
     }
+
+    #[test]
+    fn narrow_window_cards_and_activity_rows_stay_bounded() {
+        let components = include_str!("../../koban-ui/ui/components.slint");
+        let overview = include_str!("../../koban-ui/ui/views/overview.slint");
+        let staking = include_str!("../../koban-ui/ui/views/staking.slint");
+        let privacy = include_str!("../../koban-ui/ui/views/privacy.slint");
+        let accounts = include_str!("../../koban-ui/ui/views/accounts.slint");
+
+        let card_def = components
+            .split("export component KobanCard")
+            .nth(1)
+            .expect("KobanCard definition");
+        assert!(
+            card_def
+                .lines()
+                .take(12)
+                .any(|l| l.contains("min-width: 0px;")),
+            "KobanCard must allow shrinking via min-width: 0px so horizontal card strips stay inside narrow windows"
+        );
+        let kpi_def = components
+            .split("export component KpiCard")
+            .nth(1)
+            .expect("KpiCard definition");
+        assert!(
+            kpi_def.contains("min-width: 0px;") && kpi_def.matches("overflow: elide;").count() >= 3,
+            "KpiCard must allow shrinking and elide title/value/subtitle on narrow widths"
+        );
+        assert!(
+            overview.contains("row-box := Rectangle")
+                && overview.contains("clip: true;")
+                && overview.contains("max-width: max(90px, row-box.width * 0.48);")
+                && overview.matches("min-width: 0px;").count() >= 14,
+            "OverviewView bento cards and Recent Activity rows must shrink, clip, and elide cleanly on narrow windows"
+        );
+        assert!(
+            staking.matches("min-width: 0px;").count() >= 8
+                && privacy.matches("min-width: 0px;").count() >= 6
+                && accounts
+                    .contains("horizontal-stretch: 1;\n                        min-width: 0px;"),
+            "Staking, Privacy, and Accounts multi-column cards must allow shrinking on narrow windows"
+        );
+    }
+
+    #[test]
+    #[ignore = "renders headless software MainWindow snapshots at narrow widths into KOBAN_NARROW_PREVIEW_OUT_DIR"]
+    fn render_narrow_overview_software_preview() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Platform, WindowAdapter};
+        use std::rc::Rc;
+
+        struct HeadlessPlatform {
+            window: Rc<MinimalSoftwareWindow>,
+        }
+        impl Platform for HeadlessPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(Rc::clone(&self.window) as Rc<dyn WindowAdapter>)
+            }
+        }
+
+        let Some(out_dir) =
+            std::env::var_os("KOBAN_NARROW_PREVIEW_OUT_DIR").map(super::PathBuf::from)
+        else {
+            return;
+        };
+        super::fs::create_dir_all(&out_dir).expect("create narrow preview dir");
+
+        let sw_window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(HeadlessPlatform {
+            window: Rc::clone(&sw_window),
+        }))
+        .expect("install headless software platform");
+
+        let ui = super::MainWindow::new().expect("create MainWindow");
+        let (spv_tx, _spv_rx) = super::bounded::<()>(2);
+        let mut mock = super::MockWalletEngine::new();
+        mock.set_theme(super::ThemeMode::Stealth);
+        let mut app_state = super::AppState::new(spv_tx, None);
+        app_state.registry =
+            super::WalletRegistry::new(std::env::temp_dir().join("koban-narrow-preview-reg"));
+        app_state.settings = super::AppSettings {
+            theme: super::ThemeMode::Stealth,
+            ..Default::default()
+        };
+        app_state.backend = super::ActiveBackend::Demo(Box::new(mock));
+        let snap = app_state.snapshot().expect("demo snapshot");
+        super::sync_ui(&ui, &snap, &mut app_state);
+        ui.set_wallet_name("Restored Wallet (Mainnet)".into());
+        ui.set_has_active_wallet(true);
+        ui.set_show_launcher(false);
+        ui.set_active_route(0);
+
+        let demo_rows = vec![
+            super::TxRow {
+                txid: "0e02b2a3fc".into(),
+                short_txid: "0e02b2…a3fc".into(),
+                kind_label: "Received".into(),
+                kind_code: 0,
+                amount_label: "+0.1000 DCR".into(),
+                timestamp: "3h ago".into(),
+                confirmed: true,
+                ..Default::default()
+            },
+            super::TxRow {
+                txid: "9dfb691cab".into(),
+                short_txid: "9dfb69…1cab".into(),
+                kind_label: "StakeShuffle Mix".into(),
+                kind_code: 4,
+                amount_label: "CoinJoin · 0.08 DCR".into(),
+                timestamp: "1d ago".into(),
+                confirmed: true,
+                ..Default::default()
+            },
+        ];
+        ui.set_recent_txs(super::ModelRc::new(super::VecModel::from(demo_rows)));
+
+        for (w, h, fname) in [
+            (960u32, 700u32, "overview_960x700.png"),
+            (1080u32, 700u32, "overview_1080x700.png"),
+        ] {
+            sw_window.set_size(slint::PhysicalSize::new(w, h));
+            let mut pixels = vec![
+                    slint::platform::software_renderer::PremultipliedRgbaColor::default();
+                    (w * h) as usize
+                ];
+            sw_window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, w as usize);
+            });
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for p in pixels {
+                rgba.extend_from_slice(&[p.red, p.green, p.blue, p.alpha]);
+            }
+            let png = super::encode_rgba8_png(w, h, &rgba).expect("encode png");
+            super::fs::write(out_dir.join(fname), png).expect("write narrow preview png");
+        }
+    }
 }
