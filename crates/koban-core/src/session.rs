@@ -57,7 +57,10 @@ use koban_services::politeia::{
     politeia_api_url, validate_vote_bits,
 };
 use koban_services::rates::fetch_dcr_usd_cents;
-use koban_services::{VspListing, fetch_vsp_info, fetch_vsp_registry, select_best_vsp};
+use koban_services::{
+    VspListing, fetch_vsp_info, fetch_vsp_registry, rank_vsp_candidates,
+    resolve_vsp_listing_pubkey, select_best_vsp,
+};
 use koban_tor::ArtiBridge;
 use purse_config::INSECURE_PUB_PASSPHRASE;
 use purse_config::socks::{SocksProxy, build_dial_fn};
@@ -243,12 +246,14 @@ impl StakingTaskCancel {
 /// to a [`PurseSession`].
 #[derive(Debug, Clone)]
 pub struct VspSyncOutcome {
-    /// Sorted public VSP listings (empty when a custom single VSP was queried directly).
+    /// Sorted public VSP listings (empty when a custom or single directory VSP was queried).
     pub listings: Vec<VspListing>,
-    /// Selected active VSP listing.
+    /// Selected active VSP listing (always resolved with a non-empty Ed25519 `pub_key`).
     pub chosen: VspListing,
     /// Whether this fetch targeted an explicit user-entered custom VSP URL.
     pub is_custom: bool,
+    /// Whether this fetch resolved a user-clicked directory VSP that should be pinned.
+    pub pin_selected: bool,
 }
 
 /// Owned, `Send`-safe VSP discovery request prepared from a [`PurseSession`]
@@ -258,12 +263,15 @@ pub struct PreparedVspSync {
     auto_vsp: bool,
     preferred_vsp_url: Option<String>,
     custom_url: Option<String>,
+    selected_listing: Option<VspListing>,
     fetch_directory: bool,
     dial: Option<DialFn>,
 }
 
 impl PreparedVspSync {
-    /// Fetches public Decred VSP listings or a specific custom VSP endpoint.
+    /// Fetches public Decred VSP listings or a specific custom/selected VSP endpoint,
+    /// resolving the chosen VSP's authoritative Ed25519 `pub_key` via `/api/v3/vspinfo`
+    /// when the public registry omits it.
     ///
     /// # Errors
     /// Returns an error if the VSP directory and pinned endpoint are unreachable
@@ -275,6 +283,17 @@ impl PreparedVspSync {
                 listings: Vec::new(),
                 chosen,
                 is_custom: true,
+                pin_selected: false,
+            });
+        }
+
+        if let Some(selected) = self.selected_listing {
+            let chosen = resolve_vsp_listing_pubkey(&selected, self.dial.as_ref())?;
+            return Ok(VspSyncOutcome {
+                listings: Vec::new(),
+                chosen,
+                is_custom: false,
+                pin_selected: true,
             });
         }
 
@@ -294,6 +313,7 @@ impl PreparedVspSync {
                 listings: vec![chosen.clone()],
                 chosen,
                 is_custom: false,
+                pin_selected: false,
             });
         }
 
@@ -311,6 +331,7 @@ impl PreparedVspSync {
                         listings: vec![custom.clone()],
                         chosen: custom,
                         is_custom: false,
+                        pin_selected: false,
                     });
                 }
                 return Err(reg_err);
@@ -325,11 +346,18 @@ impl PreparedVspSync {
                 .trim_end_matches('/')
                 .trim_start_matches("https://")
                 .trim_start_matches("http://");
-            if let Some(found) = listings.iter().find(|v| {
+            if let Some(pos) = listings.iter().position(|v| {
                 v.url.eq_ignore_ascii_case(pinned.trim_end_matches('/'))
                     || v.host.eq_ignore_ascii_case(pinned_clean)
             }) {
-                found.clone()
+                let resolved = resolve_vsp_listing_pubkey(&listings[pos], self.dial.as_ref())
+                    .map_err(|err| {
+                        format!(
+                            "Pinned VSP {pinned} is unreachable or invalid ({err}) — check network/Tor settings or switch to Auto-VSP"
+                        )
+                    })?;
+                listings[pos] = resolved.clone();
+                resolved
             } else if let Ok(custom) = fetch_vsp_info(pinned, self.dial.as_ref()) {
                 listings.push(custom.clone());
                 custom
@@ -339,15 +367,50 @@ impl PreparedVspSync {
                 ));
             }
         } else {
-            select_best_vsp(&listings)
-                .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
-                .clone()
+            let candidates: Vec<VspListing> = rank_vsp_candidates(&listings)
+                .into_iter()
+                .take(6)
+                .cloned()
+                .collect();
+            if candidates.is_empty() {
+                return Err("No healthy open VSPs found in registry".to_string());
+            }
+            let mut resolved_choice = None;
+            let mut last_err = None;
+            for cand in candidates {
+                match resolve_vsp_listing_pubkey(&cand, self.dial.as_ref()) {
+                    Ok(resolved) => {
+                        if let Some(slot) = listings
+                            .iter_mut()
+                            .find(|v| v.host.eq_ignore_ascii_case(&resolved.host))
+                        {
+                            *slot = resolved.clone();
+                        }
+                        resolved_choice = Some(resolved);
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(format!("{}: {err}", cand.host));
+                    }
+                }
+            }
+            match resolved_choice {
+                Some(v) => v,
+                None => {
+                    return Err(format!(
+                        "Loaded {} VSPs from directory, but none responded to /api/v3/vspinfo ({})",
+                        listings.len(),
+                        last_err.unwrap_or_else(|| "unreachable".to_string())
+                    ));
+                }
+            }
         };
 
         Ok(VspSyncOutcome {
             listings,
             chosen,
             is_custom: false,
+            pin_selected: false,
         })
     }
 }
@@ -4225,6 +4288,12 @@ impl PurseSession {
         self.active_vsp_client.is_some()
     }
 
+    /// Returns whether public VSP directory listings have been loaded for this session.
+    #[must_use]
+    pub fn has_discovered_vsps(&self) -> bool {
+        !self.discovered_vsps.is_empty()
+    }
+
     /// Returns whether Auto-Staking is enabled in wallet preferences.
     #[must_use]
     pub fn is_auto_staking_enabled(&self) -> bool {
@@ -4273,7 +4342,36 @@ impl PurseSession {
             auto_vsp: self.auto_vsp,
             preferred_vsp_url: self.entry.preferred_vsp_url.clone(),
             custom_url: None,
+            selected_listing: None,
             fetch_directory,
+            dial,
+        })
+    }
+
+    /// Prepares a `Send`-safe background `/api/v3/vspinfo` lookup for a user-selected
+    /// VSP from the loaded directory whose `pub_key` has not yet been fetched.
+    ///
+    /// # Errors
+    /// Returns an error if the index is out of range, the VSP is closed, or the
+    /// configured dialer cannot be initialized.
+    pub fn prepare_select_vsp(&self, index: usize) -> Result<PreparedVspSync, String> {
+        let Some(listing) = self.discovered_vsps.get(index).cloned() else {
+            return Err("Selected VSP not found — refresh the VSP directory".to_string());
+        };
+        if !listing.accepting_tickets {
+            return Err(format!(
+                "VSP {} is currently closed to new tickets",
+                listing.host
+            ));
+        }
+        let dial = self.active_dial_fn()?;
+        Ok(PreparedVspSync {
+            network: self.entry.network.dir_name().to_string(),
+            auto_vsp: false,
+            preferred_vsp_url: Some(listing.url.clone()),
+            custom_url: None,
+            selected_listing: Some(listing),
+            fetch_directory: false,
             dial,
         })
     }
@@ -4293,6 +4391,7 @@ impl PurseSession {
             auto_vsp: false,
             preferred_vsp_url: None,
             custom_url: Some(trimmed.to_string()),
+            selected_listing: None,
             fetch_directory: false,
             dial,
         })
@@ -4325,7 +4424,7 @@ impl PurseSession {
         let fee = chosen.fee_percent;
         let uptime = chosen.uptime * 100.0;
 
-        if outcome.is_custom {
+        if outcome.is_custom || outcome.pin_selected {
             self.activate_vsp_listing(chosen.clone())?;
             self.auto_vsp = false;
             self.entry.preferred_vsp_url = Some(chosen.url.clone());
@@ -4341,10 +4440,12 @@ impl PurseSession {
             self.persist_meta()?;
             self.invalidate_snapshot();
             let ticket_sync = self.prepare_vsp_ticket_sync();
-            return Ok((
-                format!("Configured VSP {host} ({fee:.1}% fee)"),
-                ticket_sync,
-            ));
+            let msg = if outcome.pin_selected {
+                format!("Selected VSP {host} ({fee:.1}% fee · {uptime:.2}% uptime)")
+            } else {
+                format!("Configured VSP {host} ({fee:.1}% fee)")
+            };
+            return Ok((msg, ticket_sync));
         }
 
         if !outcome.listings.is_empty() {
@@ -4364,8 +4465,9 @@ impl PurseSession {
         Ok((msg, ticket_sync))
     }
 
-    /// Selects a specific VSP locally and returns a background ticket-sync job
-    /// so the GUI thread does not block on VSP HTTP calls.
+    /// Selects a specific VSP locally when its `pub_key` is already cached, or
+    /// returns `Ok(None)` when the caller should run [`Self::prepare_select_vsp`]
+    /// off the GUI thread to fetch `/api/v3/vspinfo`.
     ///
     /// # Errors
     /// Returns an error if the index is out of range, the VSP is closed, or
@@ -4373,7 +4475,7 @@ impl PurseSession {
     pub fn select_vsp_local(
         &mut self,
         index: usize,
-    ) -> Result<(String, Option<PreparedVspTicketSync>), String> {
+    ) -> Result<Option<(String, Option<PreparedVspTicketSync>)>, String> {
         let Some(listing) = self.discovered_vsps.get(index).cloned() else {
             return Err("Selected VSP not found — refresh the VSP directory".to_string());
         };
@@ -4382,6 +4484,9 @@ impl PurseSession {
                 "VSP {} is currently closed to new tickets",
                 listing.host
             ));
+        }
+        if listing.pub_key.trim().is_empty() {
+            return Ok(None);
         }
         let host = listing.host.clone();
         let fee = listing.fee_percent;
@@ -4392,30 +4497,36 @@ impl PurseSession {
         self.persist_meta()?;
         self.invalidate_snapshot();
         let ticket_sync = self.prepare_vsp_ticket_sync();
-        Ok((
+        Ok(Some((
             format!("Selected VSP {host} ({fee:.1}% fee · {uptime:.2}% uptime)"),
             ticket_sync,
-        ))
+        )))
     }
 
-    /// Re-enables Auto-VSP locally if listings are already loaded, or returns
-    /// `Ok(None)` when the caller should run [`Self::prepare_vsp_sync`] off-thread.
+    /// Re-enables Auto-VSP locally if listings are already loaded with a cached
+    /// `pub_key` on the best provider, or returns `Ok(None)` when the caller
+    /// should run [`Self::prepare_vsp_sync`] off-thread.
     ///
     /// # Errors
     /// Returns an error if selection, activation, or metadata persistence fails.
     pub fn enable_auto_vsp_local(
         &mut self,
     ) -> Result<Option<(String, Option<PreparedVspTicketSync>)>, String> {
-        if self.discovered_vsps.is_empty() {
+        let best_opt = select_best_vsp(&self.discovered_vsps).cloned();
+        let Some(best) = best_opt else {
+            self.auto_vsp = true;
+            self.entry.preferred_vsp_url = None;
+            self.persist_meta()?;
+            self.invalidate_snapshot();
+            return Ok(None);
+        };
+        if best.pub_key.trim().is_empty() {
             self.auto_vsp = true;
             self.entry.preferred_vsp_url = None;
             self.persist_meta()?;
             self.invalidate_snapshot();
             return Ok(None);
         }
-        let best = select_best_vsp(&self.discovered_vsps)
-            .ok_or_else(|| "No healthy open VSPs found in registry".to_string())?
-            .clone();
         self.activate_vsp_listing(best.clone())?;
         self.auto_vsp = true;
         self.entry.preferred_vsp_url = None;
@@ -4460,7 +4571,13 @@ impl PurseSession {
     /// Returns an error if the index is out of range, the VSP is closed, or
     /// client registration fails.
     pub fn select_vsp(&mut self, index: usize) -> Result<String, String> {
-        let (msg, ticket_sync) = self.select_vsp_local(index)?;
+        let (msg, ticket_sync) = match self.select_vsp_local(index)? {
+            Some(ready) => ready,
+            None => {
+                let outcome = self.prepare_select_vsp(index)?.execute()?;
+                self.apply_vsp_sync(outcome)?
+            }
+        };
         if let Some(sync_job) = ticket_sync {
             let _ = sync_job.execute();
         }
@@ -12870,6 +12987,7 @@ mod tests {
                 listings: vec![listing.clone()],
                 chosen: listing,
                 is_custom: false,
+                pin_selected: false,
             })
             .unwrap();
         assert!(msg.contains("testnet-vsp.example.org"));
@@ -13102,6 +13220,7 @@ mod tests {
                 listings: vec![listing.clone()],
                 chosen: listing,
                 is_custom: false,
+                pin_selected: false,
             })
             .unwrap();
         let initial_policy = session
@@ -13228,6 +13347,7 @@ mod tests {
                 listings: vec![listing.clone()],
                 chosen: listing,
                 is_custom: false,
+                pin_selected: false,
             })
             .unwrap();
 

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -477,12 +477,41 @@ fn build_command_palette_entries(
 enum VspSyncPurpose {
     AutoRestore,
     ManualSync,
+    SelectVsp,
     EnableAutoVsp,
     CustomVsp,
     EnableAutoStaking,
 }
 
+enum VspSyncTarget {
+    Directory,
+    CustomUrl(String),
+    SelectIndex(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingUnlockAction {
+    AutoMix,
+    MixPause,
+    AutoStaking,
+}
+
+struct OpenedWalletSession {
+    session: Box<PurseSession>,
+    start_err: Option<String>,
+    initial_snap: Box<WalletSnapshot>,
+}
+
+type RetireGate = Arc<(Mutex<bool>, Condvar)>;
+type RetiringWalletMap = Arc<Mutex<HashMap<String, RetireGate>>>;
+
 enum PoliteiaBgEvent {
+    WalletOpenFinished {
+        seq: u64,
+        storage_key: String,
+        name: String,
+        result: Result<OpenedWalletSession, String>,
+    },
     SyncFinished {
         wallet_key: String,
         result: Result<Vec<PoliteiaProposal>, String>,
@@ -662,7 +691,11 @@ struct AppState {
     pending_send: Option<(SendPreview, String)>,
     pending_ticket_purchase: Option<TicketPurchasePreview>,
     pending_delete_wallet: Option<WalletEntry>,
+    pending_unlock_action: Option<(String, PendingUnlockAction)>,
     pending_payment_uri: Option<String>,
+    wallet_open_seq: u64,
+    wallet_open_in_flight: bool,
+    retiring_wallets: RetiringWalletMap,
     tx_search_query: String,
     tx_active_filter: i32,
     selected_txid: String,
@@ -731,7 +764,11 @@ impl AppState {
             pending_send: None,
             pending_ticket_purchase: None,
             pending_delete_wallet: None,
+            pending_unlock_action: None,
             pending_payment_uri,
+            wallet_open_seq: 0,
+            wallet_open_in_flight: false,
+            retiring_wallets: Arc::new(Mutex::new(HashMap::new())),
             tx_search_query: String::new(),
             tx_active_filter: 0,
             selected_txid: String::new(),
@@ -799,6 +836,18 @@ impl AppState {
 
     fn active_worker_count(&self, wallet_key: &str) -> usize {
         self.active_workers.get(wallet_key).copied().unwrap_or(0)
+    }
+
+    fn is_wallet_retiring(&self, wallet_key: &str) -> bool {
+        self.retiring_wallets
+            .lock()
+            .map(|g| g.contains_key(wallet_key))
+            .unwrap_or(false)
+    }
+
+    fn replace_backend_async(&mut self, next: ActiveBackend) {
+        let old = std::mem::replace(&mut self.backend, next);
+        retire_backend_async(&self.retiring_wallets, old);
     }
 
     fn active_live_wallet_key(&self) -> Option<String> {
@@ -1398,7 +1447,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     if let Some(snap) = s.snapshot() {
                         sync_ui(&win, &snap, &mut s);
                     }
-                    maybe_auto_restore_vsp(&ui_weak, &win, &mut s);
+                    maybe_auto_restore_vsp(&ui_weak, &win, &mut s, false);
                 }
                 if !s.pending_vote_notifications.is_empty() {
                     let newly_voted = std::mem::take(&mut s.pending_vote_notifications);
@@ -1410,8 +1459,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
                 let route = win.get_active_route();
+                let entered_staking = route == 3 && s.last_active_route != 3;
                 let entered_timestamps = route == 6 && s.last_active_route != 6;
                 s.last_active_route = route;
+                if entered_staking {
+                    maybe_auto_restore_vsp(&ui_weak, &win, &mut s, true);
+                }
                 maybe_auto_refresh_timestamps(&ui_weak, &mut s, entered_timestamps);
             }
             while let Ok(uri) = ipc_uri_rx.try_recv() {
@@ -2377,6 +2430,7 @@ fn clear_session_transient_state(s: &mut AppState, w: &MainWindow) {
     s.stop_webcam_scanner();
     s.pending_send = None;
     s.pending_ticket_purchase = None;
+    s.pending_unlock_action = None;
     s.passport_session = ActivePassportSession::None;
     s.airgap_qr_cache.clear();
     s.tx_search_query.clear();
@@ -2398,6 +2452,91 @@ fn clear_session_transient_state(s: &mut AppState, w: &MainWindow) {
     w.set_last_signature(SharedString::new());
 }
 
+/// Drops a live [`PurseSession`] off the GUI thread so SPV/StakeShuffle/Arti
+/// teardown and `wallet.redb` close never freeze window repaints, while
+/// tracking a per-wallet completion gate so reopening the same wallet waits
+/// cleanly on its worker thread instead of hitting a database lock error.
+fn retire_backend_async(retiring: &RetiringWalletMap, old_backend: ActiveBackend) {
+    let ActiveBackend::Live(live) = old_backend else {
+        return;
+    };
+    let key = live.entry().storage_key();
+    let gate: RetireGate = Arc::new((Mutex::new(false), Condvar::new()));
+    let prev_gate = retiring
+        .lock()
+        .ok()
+        .and_then(|mut map| map.insert(key.clone(), Arc::clone(&gate)));
+    let prev_fallback = prev_gate.clone();
+    let map_ref = Arc::clone(retiring);
+    let gate_done = Arc::clone(&gate);
+    let key_done = key.clone();
+    if thread::Builder::new()
+        .name("koban-wallet-retire".to_string())
+        .spawn(move || {
+            if let Some(prev) = prev_gate {
+                wait_on_retire_gate(&prev);
+            }
+            drop(live);
+            mark_retire_gate_done(&map_ref, &key_done, &gate_done);
+        })
+        .is_err()
+    {
+        if let Some(prev) = prev_fallback {
+            wait_on_retire_gate(&prev);
+        }
+        // `live` was dropped when the unspawned closure was released above.
+        mark_retire_gate_done(retiring, &key, &gate);
+    }
+}
+
+fn wait_on_retire_gate(gate: &RetireGate) {
+    let (lock, cv) = &**gate;
+    let Ok(mut done) = lock.lock() else {
+        return;
+    };
+    while !*done {
+        done = match cv.wait(done) {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    }
+}
+
+fn mark_retire_gate_done(retiring: &RetiringWalletMap, key: &str, gate: &RetireGate) {
+    let (lock, cv) = &**gate;
+    if let Ok(mut done) = lock.lock() {
+        *done = true;
+        cv.notify_all();
+    }
+    if let Ok(mut map) = retiring.lock()
+        && map.get(key).is_some_and(|cur| Arc::ptr_eq(cur, gate))
+    {
+        map.remove(key);
+    }
+}
+
+fn wait_for_retiring_wallets(
+    retiring: &RetiringWalletMap,
+    target_key: &str,
+    same_network_prefix: Option<&str>,
+) {
+    let gates: Vec<RetireGate> = retiring
+        .lock()
+        .map(|map| {
+            map.iter()
+                .filter(|(k, _)| {
+                    k.as_str() == target_key
+                        || same_network_prefix.is_some_and(|p| k.starts_with(p))
+                })
+                .map(|(_, g)| Arc::clone(g))
+                .collect()
+        })
+        .unwrap_or_default();
+    for gate in gates {
+        wait_on_retire_gate(&gate);
+    }
+}
+
 struct WalletOpenUiOptions<'a> {
     err_toast: &'a str,
     ok_toast: &'a str,
@@ -2412,7 +2551,20 @@ fn finish_live_wallet_open(
     start_err: Option<String>,
     opts: WalletOpenUiOptions<'_>,
 ) {
-    s.backend = ActiveBackend::Live(Box::new(session));
+    finish_live_wallet_open_with_snapshot(ui_weak, s, session, None, start_err, opts);
+}
+
+fn finish_live_wallet_open_with_snapshot(
+    ui_weak: &slint::Weak<MainWindow>,
+    s: &mut AppState,
+    session: PurseSession,
+    precomputed_snap: Option<WalletSnapshot>,
+    start_err: Option<String>,
+    opts: WalletOpenUiOptions<'_>,
+) {
+    s.wallet_open_seq = s.wallet_open_seq.wrapping_add(1);
+    s.wallet_open_in_flight = false;
+    s.replace_backend_async(ActiveBackend::Live(Box::new(session)));
     s.pending_seed = None;
     s.last_snapshot = None;
     s.last_synced_wallet_key = None;
@@ -2420,13 +2572,15 @@ fn finish_live_wallet_open(
         s.refresh_wallet_list();
     }
     if let Some(w) = ui_weak.upgrade() {
+        w.set_launcher_opening_index(-1);
         clear_session_transient_state(s, &w);
         sync_launcher(&w, s);
-        if let Some(snap) = s.snapshot() {
+        let snap = precomputed_snap.or_else(|| s.snapshot());
+        if let Some(snap) = snap {
             sync_ui(&w, &snap, s);
         }
         if opts.auto_restore_vsp {
-            maybe_auto_restore_vsp(ui_weak, &w, s);
+            maybe_auto_restore_vsp(ui_weak, &w, s, false);
         }
         w.set_has_active_wallet(true);
         w.set_launcher_error(SharedString::new());
@@ -2448,11 +2602,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         ui.on_open_demo(move || {
             let mut s = st.borrow_mut();
             s.clear_staking_tasks();
-            s.backend = ActiveBackend::Demo(Box::new(MockWalletEngine::new()));
+            s.wallet_open_seq = s.wallet_open_seq.wrapping_add(1);
+            s.wallet_open_in_flight = false;
+            s.replace_backend_async(ActiveBackend::Demo(Box::new(MockWalletEngine::new())));
             s.pending_seed = None;
             s.last_snapshot = None;
             s.last_synced_wallet_key = None;
             if let Some(w) = ui_weak.upgrade() {
+                w.set_launcher_opening_index(-1);
                 clear_session_transient_state(&mut s, &w);
                 sync_seed_columns(&w, &s);
                 if let Some(snap) = s.snapshot() {
@@ -2468,12 +2625,16 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Open Existing Real Wallet
+    // Open Existing Real Wallet (runs teardown, redb open, activation, and initial
+    // snapshot off the GUI thread so switching wallets never freezes the UI)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_open_wallet(move |idx| {
             let mut s = st.borrow_mut();
+            if s.wallet_open_in_flight {
+                return;
+            }
             let entry = usize::try_from(idx)
                 .ok()
                 .and_then(|i| s.wallets.get(i).cloned());
@@ -2488,32 +2649,70 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 }
                 return;
             }
+
+            s.clear_staking_tasks();
+            s.replace_backend_async(ActiveBackend::None);
+            s.last_snapshot = None;
+            s.last_synced_wallet_key = None;
+            s.wallet_open_seq = s.wallet_open_seq.wrapping_add(1);
+            let seq = s.wallet_open_seq;
+            s.wallet_open_in_flight = true;
+
+            if let Some(w) = ui_weak.upgrade() {
+                clear_session_transient_state(&mut s, &w);
+                w.set_has_active_wallet(false);
+                w.set_launcher_error(SharedString::new());
+                w.set_launcher_opening_index(idx);
+            }
+
             let notify = Some(s.spv_notify_tx.clone());
-            match PurseSession::open_existing(entry, false, notify) {
-                Ok(mut session) => {
-                    s.clear_staking_tasks();
-                    s.backend = ActiveBackend::None;
-                    let start_err = activate_live_session(&mut session, &s.settings);
-                    let name = session.entry().name.clone();
-                    let storage_key = session.entry().storage_key();
-                    s.remember_active_wallet(storage_key);
-                    finish_live_wallet_open(
-                        &ui_weak,
-                        &mut s,
-                        session,
-                        start_err,
-                        WalletOpenUiOptions {
-                            err_toast: &format!("Opened \"{name}\" — sync paused"),
-                            ok_toast: &format!("Opened \"{name}\" — sync started"),
-                            refresh_list: false,
-                            auto_restore_vsp: true,
-                        },
+            let settings = s.settings.clone();
+            let retiring = Arc::clone(&s.retiring_wallets);
+            let events = Arc::clone(&s.politeia_events);
+            let ui_cb = ui_weak.clone();
+            let name = entry.name.clone();
+            let same_network_prefix = (settings.sync_mode == SyncBackendMode::ManagedDcroxide)
+                .then(|| format!("{}/", entry.network.dir_name()));
+
+            if let Err(err) = thread::Builder::new()
+                .name("koban-wallet-open".to_string())
+                .spawn(move || {
+                    wait_for_retiring_wallets(
+                        &retiring,
+                        &target_key,
+                        same_network_prefix.as_deref(),
                     );
-                }
-                Err(err) => {
-                    if let Some(w) = ui_weak.upgrade() {
-                        w.set_launcher_error(err.into());
+                    let result = match PurseSession::open_existing(entry, false, notify) {
+                        Ok(mut session) => {
+                            let start_err = activate_live_session(&mut session, &settings);
+                            let snap = session.snapshot();
+                            Ok(OpenedWalletSession {
+                                session: Box::new(session),
+                                start_err,
+                                initial_snap: Box::new(snap),
+                            })
+                        }
+                        Err(err) => Err(err),
+                    };
+                    if let Ok(mut g) = events.lock() {
+                        g.push(PoliteiaBgEvent::WalletOpenFinished {
+                            seq,
+                            storage_key: target_key,
+                            name,
+                            result,
+                        });
                     }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(win) = ui_cb.upgrade() {
+                            win.invoke_drain_politeia_events();
+                        }
+                    });
+                })
+            {
+                s.wallet_open_in_flight = false;
+                if let Some(w) = ui_weak.upgrade() {
+                    w.set_launcher_opening_index(-1);
+                    w.set_launcher_error(format!("Failed to start wallet opener: {err}").into());
                 }
             }
         });
@@ -2601,6 +2800,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let target_key = entry.storage_key();
             let deleting_active = s.is_matching_live_wallet(&target_key);
             if s.active_worker_count(&target_key) > 0
+                || s.is_wallet_retiring(&target_key)
+                || s.wallet_open_in_flight
                 || s.staking_op_wallet.as_deref() == Some(target_key.as_str())
                 || s.vsp_sync_wallet.as_deref() == Some(target_key.as_str())
                 || s.politeia_sync_wallet.as_deref() == Some(target_key.as_str())
@@ -2826,7 +3027,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         drop(derived_seed);
                         drop(seed);
                         s.clear_staking_tasks();
-                        s.backend = ActiveBackend::None;
+                        s.replace_backend_async(ActiveBackend::None);
                         let start_err = activate_live_session(&mut session, &s.settings);
                         let wallet_name = session.entry().name.clone();
                         let storage_key = session.entry().storage_key();
@@ -2909,7 +3110,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ) {
                     Ok(mut session) => {
                         s.clear_staking_tasks();
-                        s.backend = ActiveBackend::None;
+                        s.replace_backend_async(ActiveBackend::None);
                         let start_err = activate_live_session(&mut session, &s.settings);
                         let wallet_name = session.entry().name.clone();
                         let storage_key = session.entry().storage_key();
@@ -2988,7 +3189,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ) {
                     Ok(mut session) => {
                         s.clear_staking_tasks();
-                        s.backend = ActiveBackend::None;
+                        s.replace_backend_async(ActiveBackend::None);
                         let start_err = activate_live_session(&mut session, &s.settings);
                         let wallet_name = session.entry().name.clone();
                         let storage_key = session.entry().storage_key();
@@ -3039,7 +3240,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             ) {
                 Ok(mut session) => {
                     s.clear_staking_tasks();
-                    s.backend = ActiveBackend::None;
+                    s.replace_backend_async(ActiveBackend::None);
                     let start_err = activate_live_session(&mut session, &s.settings);
                     let wallet_name = session.entry().name.clone();
                     let storage_key = session.entry().storage_key();
@@ -3267,7 +3468,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             ) {
                 Ok(mut session) => {
                     s.clear_staking_tasks();
-                    s.backend = ActiveBackend::None;
+                    s.replace_backend_async(ActiveBackend::None);
                     let start_err = activate_live_session(&mut session, &s.settings);
                     let wallet_name = session.entry().name.clone();
                     let storage_key = session.entry().storage_key();
@@ -3387,7 +3588,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             ) {
                 Ok(mut session) => {
                     s.clear_staking_tasks();
-                    s.backend = ActiveBackend::None;
+                    s.replace_backend_async(ActiveBackend::None);
                     let start_err = activate_live_session(&mut session, &s.settings);
                     let wallet_name = session.entry().name.clone();
                     let storage_key = session.entry().storage_key();
@@ -4087,12 +4288,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 }
                 ActiveBackend::Live(live) => {
                     if live.is_locked() {
+                        s.pending_unlock_action = None;
                         w.set_show_unlock_modal(true);
                     } else {
                         let msg = live.lock();
                         s.clear_staking_tasks();
                         s.pending_send = None;
                         s.pending_ticket_purchase = None;
+                        s.pending_unlock_action = None;
                         w.set_show_send_confirm(false);
                         w.set_show_ticket_confirm(false);
                         if let Some(snap) = s.snapshot() {
@@ -4103,6 +4306,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 }
                 ActiveBackend::None => {}
             }
+        });
+    }
+
+    // Clear any deferred post-unlock action if the user dismisses the unlock modal
+    {
+        let st = Rc::clone(state);
+        ui.on_unlock_modal_closed(move || {
+            st.borrow_mut().pending_unlock_action = None;
         });
     }
 
@@ -4121,14 +4332,85 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             match res {
                 Ok(msg) => {
+                    let pending_action = s.pending_unlock_action.take();
                     w.set_show_unlock_modal(false);
+
+                    // If the user triggered a locked toggle (e.g. Auto-Mix,
+                    // Mix Pause, or Auto-Staking) that prompted this unlock,
+                    // resume that exact action automatically.
+                    let mut final_toast: Result<String, String> = Ok(msg.to_string());
+                    let mut spawned_vsp_for_pending = false;
+                    let active_key = s.active_live_wallet_key();
+                    if let Some((pending_key, action)) = pending_action
+                        && active_key.as_deref() == Some(pending_key.as_str())
+                    {
+                        match action {
+                            PendingUnlockAction::AutoMix => {
+                                if let ActiveBackend::Live(live) = &mut s.backend {
+                                    match live.toggle_auto_mix() {
+                                        Ok(action_msg) => {
+                                            s.pending_ticket_purchase = None;
+                                            w.set_show_ticket_confirm(false);
+                                            final_toast = Ok(format!("{msg} · {action_msg}"));
+                                        }
+                                        Err(err) => final_toast = Err(err),
+                                    }
+                                }
+                            }
+                            PendingUnlockAction::MixPause => {
+                                if let ActiveBackend::Live(live) = &mut s.backend {
+                                    match live.toggle_mix_pause() {
+                                        Ok(action_msg) => {
+                                            s.pending_ticket_purchase = None;
+                                            w.set_show_ticket_confirm(false);
+                                            final_toast = Ok(format!("{msg} · {action_msg}"));
+                                        }
+                                        Err(err) => final_toast = Err(err),
+                                    }
+                                }
+                            }
+                            PendingUnlockAction::AutoStaking => {
+                                let needs_bg_vsp = matches!(
+                                    &s.backend,
+                                    ActiveBackend::Live(live)
+                                        if !live.is_auto_staking_enabled()
+                                            && !live.entry().watch_only
+                                            && !live.is_locked()
+                                            && live.requires_vsp()
+                                            && !live.has_active_vsp()
+                                );
+                                if needs_bg_vsp {
+                                    spawned_vsp_for_pending = true;
+                                    if let Some(snap) = s.snapshot() {
+                                        sync_ui(&w, &snap, &mut s);
+                                    }
+                                    spawn_bg_vsp_sync(
+                                        &ui_weak,
+                                        &w,
+                                        &mut s,
+                                        VspSyncPurpose::EnableAutoStaking,
+                                        VspSyncTarget::Directory,
+                                    );
+                                } else if let ActiveBackend::Live(live) = &mut s.backend {
+                                    match live.toggle_auto_staking() {
+                                        Ok(action_msg) => {
+                                            final_toast = Ok(format!("{msg} · {action_msg}"));
+                                        }
+                                        Err(err) => final_toast = Err(err),
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if let Some(snap) = s.snapshot() {
                         sync_ui(&w, &snap, &mut s);
                     }
                     // Restore saved/Auto-VSP off-thread (or sync unprocessed
                     // tickets if the VSP was already connected while locked),
                     // gating on Tor readiness so fail-closed Tor never races.
-                    if let ActiveBackend::Live(live) = &s.backend
+                    if !spawned_vsp_for_pending
+                        && let ActiveBackend::Live(live) = &s.backend
                         && live.is_tor_ready()
                     {
                         let wallet_key = live.entry().storage_key();
@@ -4139,13 +4421,18 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 &w,
                                 &mut s,
                                 VspSyncPurpose::AutoRestore,
-                                None,
+                                VspSyncTarget::Directory,
                             );
                         } else if let Some(ticket_sync) = live.prepare_vsp_ticket_sync() {
                             spawn_vsp_ticket_sync(&ui_weak, &w, &mut s, wallet_key, ticket_sync);
                         }
                     }
-                    show_toast(&w, msg, false);
+                    if !spawned_vsp_for_pending {
+                        match final_toast {
+                            Ok(text) => show_toast(&w, &text, false),
+                            Err(err) => show_toast(&w, &err, true),
+                        }
+                    }
                 }
                 Err(err) => show_toast(&w, &err, true),
             }
@@ -4856,10 +5143,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     &w,
                     &mut s,
                     VspSyncPurpose::EnableAutoStaking,
-                    None,
+                    VspSyncTarget::Directory,
                 );
                 return;
             }
+            let active_key = s.active_live_wallet_key();
             let res = match &mut s.backend {
                 ActiveBackend::Demo(mock) => Ok(mock.toggle_auto_staking().to_string()),
                 ActiveBackend::Live(live) => live.toggle_auto_staking(),
@@ -4874,6 +5162,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 Ok(msg) => show_toast(&w, &msg, false),
                 Err(err) => {
                     if err.contains("Unlock wallet") {
+                        if let Some(wk) = active_key {
+                            s.pending_unlock_action = Some((wk, PendingUnlockAction::AutoStaking));
+                        }
                         w.set_show_unlock_modal(true);
                     }
                     show_toast(&w, &err, true);
@@ -5280,7 +5571,13 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     show_toast(&w, &msg, false);
                 }
                 ActiveBackend::Live(_) => {
-                    spawn_bg_vsp_sync(&ui_weak, &w, &mut s, VspSyncPurpose::ManualSync, None);
+                    spawn_bg_vsp_sync(
+                        &ui_weak,
+                        &w,
+                        &mut s,
+                        VspSyncPurpose::ManualSync,
+                        VspSyncTarget::Directory,
+                    );
                 }
                 ActiveBackend::None => {}
             }
@@ -5315,7 +5612,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => {
                     let wallet_key = live.entry().storage_key();
                     match live.select_vsp_local(index) {
-                        Ok((msg, ticket_sync)) => {
+                        Ok(Some((msg, ticket_sync))) => {
                             s.pending_ticket_purchase = None;
                             w.set_show_ticket_confirm(false);
                             if let Some(snap) = s.snapshot() {
@@ -5325,6 +5622,17 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 spawn_vsp_ticket_sync(&ui_weak, &w, &mut s, wallet_key, job);
                             }
                             show_toast(&w, &msg, false);
+                        }
+                        Ok(None) => {
+                            s.pending_ticket_purchase = None;
+                            w.set_show_ticket_confirm(false);
+                            spawn_bg_vsp_sync(
+                                &ui_weak,
+                                &w,
+                                &mut s,
+                                VspSyncPurpose::SelectVsp,
+                                VspSyncTarget::SelectIndex(index),
+                            );
                         }
                         Err(err) => show_toast(&w, &err, true),
                     }
@@ -5376,7 +5684,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 &w,
                                 &mut s,
                                 VspSyncPurpose::EnableAutoVsp,
-                                None,
+                                VspSyncTarget::Directory,
                             );
                         }
                         Err(err) => show_toast(&w, &err, true),
@@ -5415,7 +5723,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         &w,
                         &mut s,
                         VspSyncPurpose::CustomVsp,
-                        Some(url.to_string()),
+                        VspSyncTarget::CustomUrl(url.to_string()),
                     );
                 }
                 ActiveBackend::None => {}
@@ -5432,6 +5740,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            let active_key = s.active_live_wallet_key();
             let res = match &mut s.backend {
                 ActiveBackend::Demo(mock) => Ok(mock.toggle_auto_mix().to_string()),
                 ActiveBackend::Live(live) => live.toggle_auto_mix(),
@@ -5448,6 +5757,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 Ok(msg) => show_toast(&w, &msg, false),
                 Err(err) => {
                     if err.contains("Unlock wallet") {
+                        if let Some(wk) = active_key {
+                            s.pending_unlock_action = Some((wk, PendingUnlockAction::AutoMix));
+                        }
                         w.set_show_unlock_modal(true);
                     }
                     show_toast(&w, &err, true);
@@ -5463,6 +5775,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            let active_key = s.active_live_wallet_key();
             let res = match &mut s.backend {
                 ActiveBackend::Demo(mock) => Ok(mock.toggle_mix_pause()),
                 ActiveBackend::Live(live) => live.toggle_mix_pause(),
@@ -5479,6 +5792,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 Ok(msg) => show_toast(&w, msg, false),
                 Err(err) => {
                     if err.contains("Unlock wallet") {
+                        if let Some(wk) = active_key {
+                            s.pending_unlock_action = Some((wk, PendingUnlockAction::MixPause));
+                        }
                         w.set_show_unlock_modal(true);
                     }
                     show_toast(&w, &err, true);
@@ -5506,6 +5822,45 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let mut needs_staking_status_sync = false;
             for ev in pending {
                 match ev {
+                    PoliteiaBgEvent::WalletOpenFinished {
+                        seq,
+                        storage_key,
+                        name,
+                        result,
+                    } => {
+                        if seq != s.wallet_open_seq {
+                            if let Ok(opened) = result {
+                                retire_backend_async(
+                                    &s.retiring_wallets,
+                                    ActiveBackend::Live(opened.session),
+                                );
+                            }
+                            continue;
+                        }
+                        s.wallet_open_in_flight = false;
+                        w.set_launcher_opening_index(-1);
+                        match result {
+                            Ok(opened) => {
+                                s.remember_active_wallet(storage_key);
+                                finish_live_wallet_open_with_snapshot(
+                                    &ui_weak,
+                                    &mut s,
+                                    *opened.session,
+                                    Some(*opened.initial_snap),
+                                    opened.start_err,
+                                    WalletOpenUiOptions {
+                                        err_toast: &format!("Opened \"{name}\" — sync paused"),
+                                        ok_toast: &format!("Opened \"{name}\" — sync started"),
+                                        refresh_list: false,
+                                        auto_restore_vsp: true,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                w.set_launcher_error(err.into());
+                            }
+                        }
+                    }
                     PoliteiaBgEvent::SyncFinished { wallet_key, result } => {
                         s.dec_worker(&wallet_key);
                         if s.politeia_sync_wallet.as_deref() == Some(wallet_key.as_str()) {
@@ -6094,7 +6449,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 ) {
                                     Ok(mut session) => {
                                         s.clear_staking_tasks();
-                                        s.backend = ActiveBackend::None;
+                                        s.replace_backend_async(ActiveBackend::None);
                                         let start_err =
                                             activate_live_session(&mut session, &s.settings);
                                         let storage_key = session.entry().storage_key();
@@ -8444,7 +8799,7 @@ fn spawn_bg_vsp_sync(
     w: &MainWindow,
     s: &mut AppState,
     purpose: VspSyncPurpose,
-    custom_url: Option<String>,
+    target: VspSyncTarget,
 ) {
     let ActiveBackend::Live(live) = &s.backend else {
         return;
@@ -8456,9 +8811,10 @@ fn spawn_bg_vsp_sync(
         }
         return;
     }
-    let prepared_res = match custom_url.as_deref() {
-        Some(url) => live.prepare_custom_vsp(url),
-        None => live.prepare_vsp_sync(),
+    let prepared_res = match target {
+        VspSyncTarget::Directory => live.prepare_vsp_sync(),
+        VspSyncTarget::CustomUrl(ref url) => live.prepare_custom_vsp(url),
+        VspSyncTarget::SelectIndex(idx) => live.prepare_select_vsp(idx),
     };
     let prepared = match prepared_res {
         Ok(p) => p,
@@ -8472,6 +8828,7 @@ fn spawn_bg_vsp_sync(
     let status_msg = match purpose {
         VspSyncPurpose::AutoRestore => "Restoring VSP connection...".to_string(),
         VspSyncPurpose::ManualSync => "Refreshing Decred VSP directory...".to_string(),
+        VspSyncPurpose::SelectVsp => "Connecting selected VSP...".to_string(),
         VspSyncPurpose::EnableAutoVsp => "Connecting recommended Auto-VSP...".to_string(),
         VspSyncPurpose::CustomVsp => "Connecting custom VSP endpoint...".to_string(),
         VspSyncPurpose::EnableAutoStaking => {
@@ -8612,15 +8969,23 @@ fn maybe_auto_refresh_timestamps(
     }
 }
 
-fn maybe_auto_restore_vsp(ui_weak: &slint::Weak<MainWindow>, w: &MainWindow, s: &mut AppState) {
+fn maybe_auto_restore_vsp(
+    ui_weak: &slint::Weak<MainWindow>,
+    w: &MainWindow,
+    s: &mut AppState,
+    force_retry: bool,
+) {
     let should_restore = match &s.backend {
         ActiveBackend::Live(live) => {
             let wk = live.entry().storage_key();
+            let needs_directory_or_vsp = !live.has_active_vsp() || !live.has_discovered_vsps();
+            let not_tried_yet =
+                force_retry || s.vsp_auto_restore_tried.as_deref() != Some(wk.as_str());
             if live.requires_vsp()
-                && !live.has_active_vsp()
+                && needs_directory_or_vsp
                 && live.is_tor_ready()
                 && s.vsp_sync_wallet.as_deref() != Some(wk.as_str())
-                && s.vsp_auto_restore_tried.as_deref() != Some(wk.as_str())
+                && not_tried_yet
             {
                 Some(wk)
             } else {
@@ -8631,7 +8996,13 @@ fn maybe_auto_restore_vsp(ui_weak: &slint::Weak<MainWindow>, w: &MainWindow, s: 
     };
     if let Some(wk) = should_restore {
         s.vsp_auto_restore_tried = Some(wk);
-        spawn_bg_vsp_sync(ui_weak, w, s, VspSyncPurpose::AutoRestore, None);
+        spawn_bg_vsp_sync(
+            ui_weak,
+            w,
+            s,
+            VspSyncPurpose::AutoRestore,
+            VspSyncTarget::Directory,
+        );
     }
 }
 
@@ -9311,18 +9682,22 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     );
     ui.set_auto_vsp(snap.staking.auto_vsp);
     ui.set_vsp_connected(snap.staking.active_vsp_connected);
-    let vsp_prefix = if snap.staking.auto_vsp {
-        format!("Auto-VSP ({})", snap.staking.active_vsp_host)
-    } else {
-        format!("VSP: {}", snap.staking.active_vsp_host)
-    };
-    ui.set_vsp_badge_label(
+    let vsp_badge = if snap.staking.active_vsp_connected {
+        let vsp_prefix = if snap.staking.auto_vsp {
+            format!("Auto-VSP ({})", snap.staking.active_vsp_host)
+        } else {
+            format!("VSP: {}", snap.staking.active_vsp_host)
+        };
         format!(
             "{vsp_prefix} · {} fee · {} uptime",
             snap.staking.active_vsp_fee, snap.staking.active_vsp_uptime
         )
-        .into(),
-    );
+    } else if snap.staking.auto_vsp {
+        "Auto-VSP · Click Choose VSP".to_string()
+    } else {
+        format!("VSP: {} (connecting...)", snap.staking.active_vsp_host)
+    };
+    ui.set_vsp_badge_label(vsp_badge.into());
     if prev.is_none_or(|p| p.staking.available_vsps != snap.staking.available_vsps) {
         let vsp_rows: Vec<VspRow> = snap
             .staking
@@ -10182,11 +10557,29 @@ mod tests {
                 arm_snippet.contains("activate_live_session("),
                 "{ctor} must activate via shared activate_live_session helper: {arm_snippet}"
             );
-            assert!(
-                arm_snippet.contains("remember_active_wallet("),
-                "{ctor} must persist last_wallet via remember_active_wallet: {arm_snippet}"
-            );
+            if ctor != "PurseSession::open_existing(" {
+                assert!(
+                    arm_snippet.contains("remember_active_wallet("),
+                    "{ctor} must persist last_wallet via remember_active_wallet: {arm_snippet}"
+                );
+            }
         }
+        assert!(
+            code.contains("PoliteiaBgEvent::WalletOpenFinished")
+                && code.contains("retire_backend_async(")
+                && code.contains("wait_for_retiring_wallets(")
+                && code.contains("PendingUnlockAction::AutoMix")
+                && code.contains("on_unlock_modal_closed("),
+            "main.rs must open/retire wallets off the GUI thread and resume Auto-Mix after unlock"
+        );
+        let open_fin = code
+            .rfind("PoliteiaBgEvent::WalletOpenFinished {")
+            .expect("WalletOpenFinished handler");
+        let open_fin_snippet = &code[open_fin..code.len().min(open_fin + 1200)];
+        assert!(
+            open_fin_snippet.contains("remember_active_wallet("),
+            "WalletOpenFinished must persist last_wallet via remember_active_wallet"
+        );
         assert!(
             code.contains("WalletRegistry::resolve_startup_wallet_index(")
                 && code.contains("ui.invoke_open_wallet("),

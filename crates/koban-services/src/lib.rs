@@ -49,19 +49,23 @@ pub struct VspListing {
 #[derive(Debug, Deserialize)]
 struct ApiVspEntry {
     #[serde(default)]
-    network: String,
+    network: Option<String>,
     #[serde(default)]
-    pubkey: String,
+    pubkey: Option<String>,
     #[serde(default)]
-    feepercentage: f64,
+    apiversions: Option<Vec<u32>>,
     #[serde(default)]
-    voting: u64,
+    feepercentage: Option<f64>,
     #[serde(default)]
-    voted: u64,
+    voting: Option<u64>,
     #[serde(default)]
-    missed: u64,
+    voted: Option<u64>,
     #[serde(default)]
-    closed: bool,
+    missed: Option<u64>,
+    #[serde(default)]
+    closed: Option<bool>,
+    #[serde(default)]
+    estimatednetworkproportion: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,38 +102,61 @@ pub fn parse_vsp_registry_json(
         "mainnet"
     };
 
+    // `https://api.decred.org/?c=vsp` provides directory metadata and omits
+    // `pubkey` (each VSP's authoritative Ed25519 pubkey is fetched from its
+    // `/api/v3/vspinfo` endpoint upon selection). Keep all API v3 entries for
+    // the requested network (Go serializes empty slices as `null`, so treat
+    // `None` or empty `apiversions` as unspecified rather than rejecting).
     let matching: Vec<(&String, &ApiVspEntry)> = raw
         .iter()
-        .filter(|(_, e)| e.network.eq_ignore_ascii_case(expected_net) && !e.pubkey.is_empty())
+        .filter(|(_, e)| {
+            e.network
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(expected_net))
+                && e.apiversions
+                    .as_deref()
+                    .is_none_or(|vers| vers.is_empty() || vers.contains(&3))
+        })
         .collect();
 
     let total_voting: u64 = matching
         .iter()
-        .fold(0u64, |acc, (_, e)| acc.saturating_add(e.voting))
+        .fold(0u64, |acc, (_, e)| {
+            acc.saturating_add(e.voting.unwrap_or(0))
+        })
         .max(1);
 
     let mut out = Vec::with_capacity(matching.len());
     for (host, entry) in matching {
-        let total_resolved = entry.voted.saturating_add(entry.missed);
+        let voted = entry.voted.unwrap_or(0);
+        let missed = entry.missed.unwrap_or(0);
+        let voting = entry.voting.unwrap_or(0);
+        let total_resolved = voted.saturating_add(missed);
         // Zero-history VSPs in the public directory (voted == 0 && missed == 0)
         // are unproven and should not outrank established 99%+ uptime VSPs.
         let uptime = if total_resolved == 0 {
             0.0
         } else {
-            (entry.voted as f64) / (total_resolved as f64)
+            (voted as f64) / (total_resolved as f64)
         };
         let Ok(clean_host) = normalize_registry_host(host) else {
             continue;
         };
+        let est_share = entry.estimatednetworkproportion.unwrap_or(0.0);
+        let network_share = if est_share.is_finite() && est_share > 0.0 && est_share <= 1.0 {
+            est_share
+        } else {
+            (voting as f64) / (total_voting as f64)
+        };
         out.push(VspListing {
             url: format!("https://{clean_host}"),
             host: clean_host,
-            pub_key: entry.pubkey.trim().to_string(),
-            fee_percent: entry.feepercentage,
-            network_share: (entry.voting as f64) / (total_voting as f64),
+            pub_key: entry.pubkey.as_deref().unwrap_or("").trim().to_string(),
+            fee_percent: entry.feepercentage.unwrap_or(0.0),
+            network_share,
             uptime,
-            accepting_tickets: !entry.closed,
-            voting_tickets: entry.voting,
+            accepting_tickets: !entry.closed.unwrap_or(false),
+            voting_tickets: voting,
         });
     }
     Ok(out)
@@ -242,6 +269,51 @@ pub fn fetch_vsp_info(vsp_url: &str, dial: Option<&DialFn>) -> Result<VspListing
     })
 }
 
+/// Resolves a directory [`VspListing`]'s authoritative Ed25519 `pub_key` and live
+/// status by querying `<url>/api/v3/vspinfo` when the registry omitted `pubkey`,
+/// preserving the directory's historical uptime and network-share metrics.
+///
+/// # Errors
+/// Returns an error if `/api/v3/vspinfo` cannot be reached, returns an invalid
+/// response, or reports that the VSP is closed to new tickets.
+pub fn resolve_vsp_listing_pubkey(
+    listing: &VspListing,
+    dial: Option<&DialFn>,
+) -> Result<VspListing, String> {
+    if !listing.pub_key.trim().is_empty() {
+        return Ok(listing.clone());
+    }
+    let live = fetch_vsp_info(&listing.url, dial)?;
+    if !live.accepting_tickets {
+        return Err(format!(
+            "VSP {} is currently closed to new tickets",
+            listing.host
+        ));
+    }
+    Ok(VspListing {
+        url: live.url,
+        host: live.host,
+        pub_key: live.pub_key,
+        fee_percent: live.fee_percent,
+        network_share: if listing.network_share > 0.0 {
+            listing.network_share
+        } else {
+            live.network_share
+        },
+        uptime: if listing.uptime > 0.0 {
+            listing.uptime
+        } else {
+            live.uptime
+        },
+        accepting_tickets: live.accepting_tickets,
+        voting_tickets: if live.voting_tickets > 0 {
+            live.voting_tickets
+        } else {
+            listing.voting_tickets
+        },
+    })
+}
+
 fn has_valid_vsp_metrics(v: &VspListing) -> bool {
     v.accepting_tickets
         && v.fee_percent.is_finite()
@@ -256,6 +328,31 @@ fn score_vsp(v: &VspListing) -> f64 {
     v.fee_percent * 2.0 + v.network_share * 10.0 + (1.0 - v.uptime) * 100.0
 }
 
+/// Ranks healthy open VSP candidates from best to worst across Koban's 3-tier
+/// decentralization and uptime preference tiers (strict `>=98%` uptime & `<=20%`
+/// share, then relaxed share `>=98%` uptime, then `>=90%` uptime fallback).
+#[must_use]
+pub fn rank_vsp_candidates(candidates: &[VspListing]) -> Vec<&VspListing> {
+    let mut ranked: Vec<(u8, f64, &VspListing)> = candidates
+        .iter()
+        .filter_map(|v| {
+            if !has_valid_vsp_metrics(v) || v.uptime < 0.90 {
+                return None;
+            }
+            let tier = if v.uptime >= 0.98 && v.network_share <= 0.20 {
+                0
+            } else if v.uptime >= 0.98 {
+                1
+            } else {
+                2
+            };
+            Some((tier, score_vsp(v), v))
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    ranked.into_iter().map(|(_, _, v)| v).collect()
+}
+
 /// Scores and selects the healthiest, low-fee, non-dominant VSP for Koban's
 /// zero-config Auto-Staking default.
 ///
@@ -266,24 +363,7 @@ fn score_vsp(v: &VspListing) -> f64 {
 /// testnets), and finally to `>= 90%` uptime VSPs before returning `None`.
 #[must_use]
 pub fn select_best_vsp(candidates: &[VspListing]) -> Option<&VspListing> {
-    let strict = candidates
-        .iter()
-        .filter(|v| has_valid_vsp_metrics(v) && v.uptime >= 0.98 && v.network_share <= 0.20)
-        .min_by(|a, b| score_vsp(a).total_cmp(&score_vsp(b)));
-    if strict.is_some() {
-        return strict;
-    }
-    let relaxed_share = candidates
-        .iter()
-        .filter(|v| has_valid_vsp_metrics(v) && v.uptime >= 0.98)
-        .min_by(|a, b| score_vsp(a).total_cmp(&score_vsp(b)));
-    if relaxed_share.is_some() {
-        return relaxed_share;
-    }
-    candidates
-        .iter()
-        .filter(|v| has_valid_vsp_metrics(v) && v.uptime >= 0.90)
-        .min_by(|a, b| score_vsp(a).total_cmp(&score_vsp(b)))
+    rank_vsp_candidates(candidates).into_iter().next()
 }
 
 #[cfg(test)]
@@ -406,6 +486,86 @@ mod tests {
             },
         ];
         assert!(select_best_vsp(&list).is_none());
+    }
+
+    #[test]
+    fn parses_live_shape_api_decred_vsp_registry_without_pubkey() {
+        // Real `https://api.decred.org/?c=vsp` entries omit `pubkey` and carry
+        // `apiversions` + `estimatednetworkproportion`.
+        let sample = br#"{
+            "big.decred.energy": {
+                "network": "mainnet",
+                "apiversions": [3],
+                "feepercentage": 0.32,
+                "closed": false,
+                "voting": 992,
+                "voted": 37830,
+                "missed": 9,
+                "estimatednetworkproportion": 0.0243
+            },
+            "legacy.vsp.example": {
+                "network": "mainnet",
+                "apiversions": [2],
+                "feepercentage": 0.5,
+                "closed": false,
+                "voting": 100,
+                "voted": 1000,
+                "missed": 0
+            },
+            "null-apiversions.vsp.example": {
+                "network": "mainnet",
+                "apiversions": null,
+                "feepercentage": 1.0,
+                "closed": false,
+                "voting": 50,
+                "voted": 500,
+                "missed": 0
+            },
+            "testnet-vsp.jholdstock.uk": {
+                "network": "testnet",
+                "apiversions": [3],
+                "feepercentage": 0.69,
+                "closed": false,
+                "voting": 50,
+                "voted": 200,
+                "missed": 1
+            }
+        }"#;
+        let main = parse_vsp_registry_json(sample, "mainnet").unwrap();
+        assert_eq!(main.len(), 2);
+        let big = main
+            .iter()
+            .find(|v| v.host == "big.decred.energy")
+            .expect("big.decred.energy");
+        assert!(big.pub_key.is_empty());
+        assert!((big.network_share - 0.0243).abs() < 1e-6);
+        assert!(big.uptime > 0.999);
+        assert_eq!(select_best_vsp(&main).unwrap().host, "big.decred.energy");
+
+        let test = parse_vsp_registry_json(sample, "testnet3").unwrap();
+        assert_eq!(test.len(), 1);
+        assert_eq!(test[0].host, "testnet-vsp.jholdstock.uk");
+    }
+
+    #[test]
+    #[ignore = "queries live Mainnet https://api.decred.org/?c=vsp and resolves a live VSP /api/v3/vspinfo pubkey"]
+    fn fetches_live_mainnet_vsp_directory_and_resolves_pubkey() {
+        let listings = fetch_vsp_registry("mainnet", None).expect("fetch live mainnet VSPs");
+        assert!(
+            !listings.is_empty(),
+            "live mainnet VSP directory must return at least one VSP"
+        );
+        let candidates = rank_vsp_candidates(&listings);
+        assert!(!candidates.is_empty(), "must rank at least one healthy VSP");
+        let resolved = candidates
+            .into_iter()
+            .take(5)
+            .find_map(|c| resolve_vsp_listing_pubkey(c, None).ok())
+            .expect("at least one ranked mainnet VSP must answer /api/v3/vspinfo");
+        assert!(
+            !resolved.pub_key.is_empty(),
+            "resolved VSP must have non-empty pub_key"
+        );
     }
 
     #[test]

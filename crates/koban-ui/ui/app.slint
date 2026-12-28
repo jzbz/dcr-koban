@@ -201,6 +201,7 @@ export component MainWindow inherits Window {
     // Launcher & Modal state
     in-out property <bool> show-launcher: true;
     in-out property <bool> has-active-wallet: false;
+    in property <int> launcher-opening-index: -1;
     in-out property <bool> show-unlock-modal: false;
     in-out property <string> unlock-pass-input: "";
     in-out property <bool> show-delete-wallet-modal: false;
@@ -475,6 +476,7 @@ export component MainWindow inherits Window {
     callback buy-hardware-ticket(string, string);
     callback verify-receive-on-device();
     callback submit-unlock(string);
+    callback unlock-modal-closed();
 
     // Workspace callbacks
     callback toggle-hide-balances();
@@ -578,6 +580,7 @@ export component MainWindow inherits Window {
             unlock-input.focus-input();
         } else {
             root.unlock-pass-input = "";
+            root.unlock-modal-closed();
             if !self.any-modal-open {
                 key-scope.focus();
             }
@@ -947,6 +950,7 @@ export component MainWindow inherits Window {
         verify-idx-2: root.verify-idx-2;
         status-error: root.launcher-error;
         has-active-wallet: root.has-active-wallet;
+        opening-wallet-index: root.launcher-opening-index;
         open-wallet(i) => { root.open-wallet(i); }
         request-delete-wallet(i) => { root.request-delete-wallet(i); }
         open-demo => { root.open-demo(); }

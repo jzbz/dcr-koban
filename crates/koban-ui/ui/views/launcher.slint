@@ -515,6 +515,7 @@ export component LauncherView inherits ScrollView {
     in property <int> verify-idx-2: 19;
     in property <string> status-error: "";
     in property <bool> has-active-wallet: false;
+    in property <int> opening-wallet-index: -1;
     in property <string> sync-backend-label: "SPV";
 
     callback open-wallet(int);
@@ -762,7 +763,8 @@ export component LauncherView inherits ScrollView {
                             animate background, border-color { duration: 160ms; easing: ease-out; }
 
                             w-ta := TouchArea {
-                                mouse-cursor: pointer;
+                                enabled: root.opening-wallet-index < 0;
+                                mouse-cursor: root.opening-wallet-index < 0 ? pointer : default;
                                 clicked => { root.open-wallet(idx); }
                             }
 
@@ -797,9 +799,10 @@ export component LauncherView inherits ScrollView {
                                     }
                                     KobanButton {
                                         y: 16px;
-                                        label: "Open";
+                                        label: root.opening-wallet-index == idx ? "Opening..." : "Open";
                                         variant: 0;
                                         compact: true;
+                                        enabled: root.opening-wallet-index < 0;
                                         clicked => { root.open-wallet(idx); }
                                     }
                                     Rectangle {
