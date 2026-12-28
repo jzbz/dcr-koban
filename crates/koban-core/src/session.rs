@@ -3907,6 +3907,12 @@ impl PurseSession {
         Ok(format!("External RPC endpoint configured ({trimmed})"))
     }
 
+    /// Returns whether this session currently has a fetched DCR/USD exchange rate.
+    #[must_use]
+    pub fn has_exchange_rate(&self) -> bool {
+        self.usd_cents_per_dcr > 0
+    }
+
     /// Prepares a `Send`-safe dialer for refreshing the optional DCR/USD spot price
     /// off the UI thread. Strictly disabled in Strict Privacy Mode.
     ///

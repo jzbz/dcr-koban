@@ -522,6 +522,8 @@ enum PoliteiaBgEvent {
     },
     RateFinished {
         wallet_key: String,
+        seq: u64,
+        silent: bool,
         result: Result<u64, String>,
     },
     TimestampPreviewHashed {
@@ -711,7 +713,9 @@ struct AppState {
     active_workers: HashMap<String, usize>,
     politeia_sync_wallet: Option<String>,
     politeia_vote_in_flight: bool,
-    rate_refresh_in_flight: bool,
+    rate_refresh_wallet: Option<String>,
+    rate_refresh_seq: u64,
+    last_rate_auto_refresh: Option<(String, Instant)>,
     send_in_flight: bool,
     backup_in_flight: bool,
     consolidate_in_flight: bool,
@@ -784,7 +788,9 @@ impl AppState {
             active_workers: HashMap::new(),
             politeia_sync_wallet: None,
             politeia_vote_in_flight: false,
-            rate_refresh_in_flight: false,
+            rate_refresh_wallet: None,
+            rate_refresh_seq: 0,
+            last_rate_auto_refresh: None,
             send_in_flight: false,
             backup_in_flight: false,
             consolidate_in_flight: false,
@@ -1466,6 +1472,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     maybe_auto_restore_vsp(&ui_weak, &win, &mut s, true);
                 }
                 maybe_auto_refresh_timestamps(&ui_weak, &mut s, entered_timestamps);
+                maybe_auto_refresh_rate(&ui_weak, &mut s, false);
             }
             while let Ok(uri) = ipc_uri_rx.try_recv() {
                 if let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade()) {
@@ -2575,6 +2582,7 @@ fn finish_live_wallet_open_with_snapshot(
         w.set_launcher_opening_index(-1);
         clear_session_transient_state(s, &w);
         sync_launcher(&w, s);
+        maybe_auto_refresh_rate(ui_weak, s, true);
         let snap = precomputed_snap.or_else(|| s.snapshot());
         if let Some(snap) = snap {
             sync_ui(&w, &snap, s);
@@ -5914,9 +5922,16 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             }
                         }
                     }
-                    PoliteiaBgEvent::RateFinished { wallet_key, result } => {
+                    PoliteiaBgEvent::RateFinished {
+                        wallet_key,
+                        seq,
+                        silent,
+                        result,
+                    } => {
                         s.dec_worker(&wallet_key);
-                        s.rate_refresh_in_flight = false;
+                        if seq == s.rate_refresh_seq {
+                            s.rate_refresh_wallet = None;
+                        }
                         if strict_now || !s.is_matching_live_wallet(&wallet_key) {
                             continue;
                         }
@@ -5927,9 +5942,16 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     _ => continue,
                                 };
                                 needs_sync_ui = true;
-                                show_toast(&w, &msg, false);
+                                if !silent {
+                                    show_toast(&w, &msg, false);
+                                }
                             }
-                            Err(err) => show_toast(&w, &err, true),
+                            Err(err) => {
+                                needs_sync_ui = true;
+                                if !silent {
+                                    show_toast(&w, &err, true);
+                                }
+                            }
                         }
                     }
                     PoliteiaBgEvent::TimestampPreviewHashed {
@@ -8156,6 +8178,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             if let Some(snap) = s.snapshot() {
                 s.settings.strict_privacy = snap.network.strict_privacy;
                 s.save_settings_or_toast(&w);
+                if !snap.network.strict_privacy {
+                    maybe_auto_refresh_rate(&ui_weak, &mut s, true);
+                }
                 sync_ui(&w, &snap, &mut s);
             }
             show_toast(&w, msg, false);
@@ -8176,50 +8201,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::None => {
                     show_toast(&w, "No wallet open", true);
                 }
-                ActiveBackend::Live(live) => {
-                    if s.rate_refresh_in_flight {
-                        return;
-                    }
-                    let dial = match live.prepare_exchange_rate_refresh() {
-                        Ok(d) => d,
-                        Err(err) => {
-                            show_toast(&w, &err, true);
-                            return;
-                        }
-                    };
-                    let wallet_key = live.entry().storage_key();
-                    let events = Arc::clone(&s.politeia_events);
-                    let ui_bg = ui_weak.clone();
-                    s.rate_refresh_in_flight = true;
-                    s.inc_worker(&wallet_key);
-                    let wk_spawn = wallet_key.clone();
-                    show_toast(&w, "Refreshing DCR/USD spot rate…", false);
-                    if let Err(err) = thread::Builder::new()
-                        .name("koban-rate-refresh".to_string())
-                        .spawn(move || {
-                            let result = fetch_dcr_usd_cents(dial.as_ref());
-                            if let Ok(mut g) = events.lock() {
-                                g.push(PoliteiaBgEvent::RateFinished {
-                                    wallet_key: wk_spawn,
-                                    result,
-                                });
-                            }
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(win) = ui_bg.upgrade() {
-                                    win.invoke_drain_politeia_events();
-                                }
-                            });
-                        })
-                    {
-                        s.rate_refresh_in_flight = false;
-                        s.dec_worker(&wallet_key);
-                        show_toast(
-                            &w,
-                            &format!("Failed to start rate refresh worker: {err}"),
-                            true,
-                        );
-                    }
-                }
+                ActiveBackend::Live(_) => match spawn_bg_rate_refresh(&ui_weak, &mut s, false) {
+                    Ok(true) => show_toast(&w, "Refreshing DCR/USD spot rate…", false),
+                    Ok(false) => show_toast(&w, "Rate refresh already in progress…", false),
+                    Err(err) => show_toast(&w, &err, true),
+                },
             }
         });
     }
@@ -8883,11 +8869,110 @@ fn spawn_bg_vsp_sync(
 
 const AUTO_TIMESTAMP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const TIMESTAMP_TAB_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
+const AUTO_RATE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const AUTO_RATE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 fn storage_key_matches(key: &str, network_dir: &str, slug: &str) -> bool {
     key.strip_prefix(network_dir)
         .and_then(|rest| rest.strip_prefix('/'))
         == Some(slug)
+}
+
+fn spawn_bg_rate_refresh(
+    ui_weak: &slint::Weak<MainWindow>,
+    s: &mut AppState,
+    silent: bool,
+) -> Result<bool, String> {
+    let (wallet_key, dial) = {
+        let ActiveBackend::Live(live) = &s.backend else {
+            return Err("No wallet open".to_string());
+        };
+        let entry = live.entry();
+        if s.rate_refresh_wallet
+            .as_deref()
+            .is_some_and(|wk| storage_key_matches(wk, entry.network.dir_name(), &entry.slug))
+        {
+            return Ok(false);
+        }
+        let dial = live.prepare_exchange_rate_refresh()?;
+        (entry.storage_key(), dial)
+    };
+
+    let events = Arc::clone(&s.politeia_events);
+    let ui_bg = ui_weak.clone();
+    s.rate_refresh_seq = s.rate_refresh_seq.wrapping_add(1);
+    let seq = s.rate_refresh_seq;
+    s.rate_refresh_wallet = Some(wallet_key.clone());
+    s.last_rate_auto_refresh = Some((wallet_key.clone(), Instant::now()));
+    s.inc_worker(&wallet_key);
+    let wk_spawn = wallet_key.clone();
+    if let Err(err) = thread::Builder::new()
+        .name("koban-rate-refresh".to_string())
+        .spawn(move || {
+            let result = fetch_dcr_usd_cents(dial.as_ref());
+            if let Ok(mut g) = events.lock() {
+                g.push(PoliteiaBgEvent::RateFinished {
+                    wallet_key: wk_spawn,
+                    seq,
+                    silent,
+                    result,
+                });
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = ui_bg.upgrade() {
+                    win.invoke_drain_politeia_events();
+                }
+            });
+        })
+    {
+        if seq == s.rate_refresh_seq {
+            s.rate_refresh_wallet = None;
+        }
+        s.dec_worker(&wallet_key);
+        return Err(format!("Failed to start rate refresh worker: {err}"));
+    }
+    Ok(true)
+}
+
+/// Quietly fetches and refreshes the DCR/USD spot price in the background on
+/// wallet open and on a periodic interval, honoring Strict Privacy Mode and
+/// waiting for built-in Arti Tor readiness when Tor is enabled.
+fn maybe_auto_refresh_rate(ui_weak: &slint::Weak<MainWindow>, s: &mut AppState, force: bool) {
+    let should_fetch = {
+        let ActiveBackend::Live(live) = &s.backend else {
+            return;
+        };
+        if s.settings.strict_privacy || !live.is_tor_ready() {
+            return;
+        }
+        let entry = live.entry();
+        let net_dir = entry.network.dir_name();
+        let slug = entry.slug.as_str();
+        if s.rate_refresh_wallet
+            .as_deref()
+            .is_some_and(|wk| storage_key_matches(wk, net_dir, slug))
+        {
+            return;
+        }
+        if force {
+            true
+        } else {
+            let min_interval = if live.has_exchange_rate() {
+                AUTO_RATE_REFRESH_INTERVAL
+            } else {
+                AUTO_RATE_RETRY_INTERVAL
+            };
+            match &s.last_rate_auto_refresh {
+                Some((last_wk, last_at)) if storage_key_matches(last_wk, net_dir, slug) => {
+                    last_at.elapsed() >= min_interval
+                }
+                _ => true,
+            }
+        }
+    };
+    if should_fetch {
+        let _ = spawn_bg_rate_refresh(ui_weak, s, true);
+    }
 }
 
 /// Quietly polls `dcrtime` in the background for any tracked timestamps still
@@ -9575,10 +9660,30 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     let (tot_w, tot_f) = total.format_split_precise();
     ui.set_total_whole(tot_w.into());
     ui.set_total_frac(tot_f.into());
-    if snap.usd_cents_per_dcr == 0 || snap.network.strict_privacy {
+    if snap.network.strict_privacy {
         ui.set_fiat_balance("Fiat rate hidden".into());
+    } else if snap.usd_cents_per_dcr == 0 {
+        let fetching = match &state.backend {
+            ActiveBackend::Live(live) => {
+                let entry = live.entry();
+                state.rate_refresh_wallet.as_deref().is_some_and(|wk| {
+                    storage_key_matches(wk, entry.network.dir_name(), &entry.slug)
+                })
+            }
+            _ => false,
+        };
+        ui.set_fiat_balance(
+            if fetching {
+                "Fetching USD rate…"
+            } else {
+                "USD rate unavailable"
+            }
+            .into(),
+        );
     } else {
-        ui.set_fiat_balance(total.format_usd_approx(snap.usd_cents_per_dcr).into());
+        ui.set_fiat_balance(
+            format!("~ {}", total.format_usd_approx(snap.usd_cents_per_dcr)).into(),
+        );
     }
     let (sp_w, sp_f) = snap.balances.spendable.format_split_short();
     ui.set_spendable_whole(sp_w.into());
@@ -12182,6 +12287,26 @@ mod tests {
             missing.is_empty(),
             "UI sources contain characters missing from bundled Sora-Regular.ttf (would render as [?] on Windows); use bundled SVG icons or Sora-covered characters instead:\n{}",
             missing.join("\n")
+        );
+    }
+
+    #[test]
+    fn dcrdata_price_api_and_auto_fiat_refresh_are_wired() {
+        let rates_src = include_str!("../../koban-services/src/rates.rs");
+        let main_src = include_str!("main.rs");
+        let main_code = main_src.split("#[cfg(test)]").next().unwrap_or(main_src);
+
+        assert!(
+            rates_src.contains("https://data.dcr.pw/api/v1/price")
+                && rates_src.contains("https://api.coingecko.com/api/v3/simple/price")
+                && !rates_src.contains("coinbase.com"),
+            "rates.rs must use dcrdata-rs price API as primary with CoinGecko fallback and no Coinbase endpoint"
+        );
+        assert!(
+            main_code.contains("maybe_auto_refresh_rate(ui_weak, s, true);")
+                && main_code.contains("maybe_auto_refresh_rate(&ui_weak, &mut s, false);")
+                && main_code.contains("maybe_auto_refresh_rate(&ui_weak, &mut s, true);"),
+            "main.rs must auto-refresh DCR/USD on wallet open, on the periodic timer, and when Strict Privacy Mode is turned off"
         );
     }
 }

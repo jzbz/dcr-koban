@@ -155,7 +155,7 @@ export component OverviewView inherits ScrollView {
                             unit-size: 16px;
                         }
                         if !strict-privacy : Text {
-                            text: hide-balances ? "~ $•••••• USD" : ("~ " + fiat-balance);
+                            text: hide-balances ? "~ $•••••• USD" : fiat-balance;
                             color: Theme.text-muted;
                             font-size: 14px;
                         }
