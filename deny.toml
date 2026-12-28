@@ -10,4 +10,10 @@ ignore = [
     # public-key verification of Tor directory/relay signatures. Remove once
     # upstream arti moves to rsa 0.10+.
     { id = "RUSTSEC-2023-0071", reason = "arti-client 0.49 transitive rsa 0.9.x is only used for client-side public-key verification" },
+    # Pulled in transitively by slint 1.19.1 (i-slint-backend-winit, ksni,
+    # accesskit_unix, atspi), all of which pin zbus ^5 while the fix is in
+    # zbus 6.x. Only affects local Linux session D-Bus clients (accessibility,
+    # tray, portals), not wallet keys or network traffic. Remove once slint
+    # upgrades to zbus 6+.
+    { id = "RUSTSEC-2026-0724", reason = "slint 1.19.1 transitive zbus 5.19.1 (fix only in zbus 6.x); local Linux desktop D-Bus client only" },
 ]
