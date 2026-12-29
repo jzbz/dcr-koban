@@ -12338,6 +12338,7 @@ mod tests {
 
     #[test]
     fn narrow_window_cards_and_activity_rows_stay_bounded() {
+        let app = include_str!("../../koban-ui/ui/app.slint");
         let components = include_str!("../../koban-ui/ui/components.slint");
         let overview = include_str!("../../koban-ui/ui/views/overview.slint");
         let staking = include_str!("../../koban-ui/ui/views/staking.slint");
@@ -12370,12 +12371,23 @@ mod tests {
                 && overview.matches("min-width: 0px;").count() >= 14,
             "OverviewView bento cards and Recent Activity rows must shrink, clip, and elide cleanly on narrow windows"
         );
+        let accounts_lines: Vec<&str> = accounts.lines().map(str::trim).collect();
         assert!(
             staking.matches("min-width: 0px;").count() >= 8
                 && privacy.matches("min-width: 0px;").count() >= 6
-                && accounts
-                    .contains("horizontal-stretch: 1;\n                        min-width: 0px;"),
+                && accounts_lines
+                    .windows(2)
+                    .any(|pair| pair == ["horizontal-stretch: 1;", "min-width: 0px;"]),
             "Staking, Privacy, and Accounts multi-column cards must allow shrinking on narrow windows"
+        );
+        let header_actions = app
+            .split("// Ctrl+K Quick Command Palette Pill")
+            .nth(1)
+            .and_then(|s| s.split("// Active Route Content").next())
+            .expect("header action pills section in app.slint");
+        assert!(
+            header_actions.matches("horizontal-stretch: 0;").count() >= 4,
+            "Header Quick Actions, ^K badge, hardware badge, and Lock/Unlock pills must keep horizontal-stretch: 0 so they do not stretch wider than their content"
         );
     }
 

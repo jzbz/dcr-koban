@@ -1371,10 +1371,13 @@ export component MainWindow inherits Window {
                     }
 
                     HorizontalLayout {
+                        horizontal-stretch: 0;
+                        alignment: end;
                         spacing: 8px;
 
                         // Ctrl+K Quick Command Palette Pill
                         Rectangle {
+                            horizontal-stretch: 0;
                             height: 34px;
                             y: 7px;
                             border-radius: Theme.radius-md;
@@ -1396,6 +1399,7 @@ export component MainWindow inherits Window {
                                 padding-left: 11px;
                                 padding-right: 9px;
                                 spacing: 8px;
+                                alignment: center;
                                 IconSearch {
                                     width: 14px;
                                     height: 14px;
@@ -1410,6 +1414,7 @@ export component MainWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                                 Rectangle {
+                                    horizontal-stretch: 0;
                                     height: 20px;
                                     y: 7px;
                                     border-radius: 5px;
@@ -1419,6 +1424,7 @@ export component MainWindow inherits Window {
                                     HorizontalLayout {
                                         padding-left: 6px;
                                         padding-right: 6px;
+                                        alignment: center;
                                         Text {
                                             text: "^K";
                                             color: Theme.text-muted;
@@ -1469,6 +1475,7 @@ export component MainWindow inherits Window {
 
                         // Hardware Wallet badge (when paired) OR Software Lock / Unlock toggle
                         if hardware-device-label != "" : Rectangle {
+                            horizontal-stretch: 0;
                             height: 34px; y: 7px;
                             border-radius: Theme.radius-md;
                             background: Theme.accent-gold-soft;
@@ -1480,6 +1487,7 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 padding-left: 10px; padding-right: 10px;
                                 spacing: 6px;
+                                alignment: center;
                                 IconLock { y: 8px; icon-color: Theme.accent-gold; }
                                 Text {
                                     text: hardware-device-label;
@@ -1492,6 +1500,7 @@ export component MainWindow inherits Window {
                         }
 
                         if hardware-device-label == "" : Rectangle {
+                            horizontal-stretch: 0;
                             height: 34px; y: 7px;
                             border-radius: Theme.radius-md;
                             background: wallet-locked ? Theme.accent-danger-soft
@@ -1510,6 +1519,7 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 padding-left: 10px; padding-right: 10px;
                                 spacing: 6px;
+                                alignment: center;
                                 if wallet-locked : IconLock { y: 8px; icon-color: Theme.accent-danger; }
                                 if !wallet-locked : IconUnlock { y: 8px; icon-color: Theme.accent-mint; }
                                 Text {
