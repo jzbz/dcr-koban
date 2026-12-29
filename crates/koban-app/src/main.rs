@@ -5041,6 +5041,18 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             }
         });
     }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_open_homepage(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            match webbrowser::open("https://koban.dcr.pw/") {
+                Ok(()) => show_toast(&w, "Opened koban.dcr.pw in browser", false),
+                Err(err) => show_toast(&w, &format!("Could not open browser: {err}"), true),
+            }
+        });
+    }
 
     // Real Decrediton-compatible CSV Export (off-thread)
     {
@@ -12027,9 +12039,23 @@ mod tests {
         assert!(
             settings.contains("in property <string> build-git-hash")
                 && settings.contains("\"Version 0.1.0 (\" + root.build-git-hash")
+                && settings.contains("label: \"koban.dcr.pw\";")
+                && settings.contains("root.open-homepage();")
                 && app.contains("build-git-hash: root.build-git-hash;")
-                && main_code.contains("ui.set_build_git_hash(BUILD_GIT_HASH.into())"),
-            "Settings -> About Decred Koban must display the embedded short build git hash"
+                && app.contains("open-homepage => { root.open-homepage(); }")
+                && main_code.contains("ui.set_build_git_hash(BUILD_GIT_HASH.into())")
+                && main_code.contains("webbrowser::open(\"https://koban.dcr.pw/\")"),
+            "Settings -> About Decred Koban must display the clickable koban.dcr.pw pill and embedded short build git hash"
+        );
+        let hp_pos = settings
+            .find("label: \"koban.dcr.pw\";")
+            .expect("koban.dcr.pw pill missing");
+        let build_pos = settings
+            .find("label: \"build \" + root.build-git-hash;")
+            .expect("build pill missing");
+        assert!(
+            hp_pos < build_pos,
+            "koban.dcr.pw pill must appear before the build pill"
         );
         assert!(
             main_code.contains("sess.set_agenda_vote_by_id_async")

@@ -225,6 +225,13 @@ export component KobanPill inherits Rectangle {
     in property <int> tone: 0;
     in property <bool> show-dot: false;
     in property <bool> pulse-dot: false;
+    in property <bool> show-external-icon: false;
+
+    property <color> fg-color: tone == 1 ? Theme.accent-gold
+        : tone == 2 ? Theme.accent-mint
+        : tone == 3 ? Theme.accent-cobalt
+        : tone == 4 ? Theme.accent-danger
+        : Theme.text-secondary;
 
     height: 25px;
     border-radius: Theme.radius-pill;
@@ -252,7 +259,7 @@ export component KobanPill inherits Rectangle {
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
-        spacing: 6px;
+        spacing: 5px;
         alignment: center;
 
         if show-dot : PulsingDot {
@@ -268,14 +275,17 @@ export component KobanPill inherits Rectangle {
 
         Text {
             text: root.label;
-            color: tone == 1 ? Theme.accent-gold
-                : tone == 2 ? Theme.accent-mint
-                : tone == 3 ? Theme.accent-cobalt
-                : tone == 4 ? Theme.accent-danger
-                : Theme.text-secondary;
+            color: root.fg-color;
             font-size: 11px;
             font-weight: 600;
             vertical-alignment: center;
+        }
+
+        if show-external-icon : IconArrowUpRight {
+            width: 11px;
+            height: 11px;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
         }
     }
 }

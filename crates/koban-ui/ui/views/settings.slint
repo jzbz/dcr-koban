@@ -38,6 +38,7 @@ export component SettingsView inherits ScrollView {
     callback refresh-rate();
     callback request-delete-active-wallet();
     callback copy-text(string, string);
+    callback open-homepage();
 
     changed active => {
         if !self.active {
@@ -396,25 +397,30 @@ export component SettingsView inherits ScrollView {
             HorizontalLayout {
                 padding: 22px;
                 spacing: 16px;
-                alignment: space-between;
 
                 HorizontalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
                     spacing: 16px;
                     KobanLogo { y: 4px; }
                     VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
                         spacing: 5px;
-                        Text { text: "Decred Koban"; color: Theme.text-primary; font-size: 16px; font-weight: 700; }
+                        Text { text: "Decred Koban"; color: Theme.text-primary; font-size: 16px; font-weight: 700; overflow: elide; }
                         Text {
                             text: root.build-git-hash != ""
                                 ? ("Version 0.1.0 (" + root.build-git-hash + ") · Pure Rust · Powered by dcr-purse, dcroxide & Arti")
                                 : "Version 0.1.0 · Pure Rust · Powered by dcr-purse, dcroxide & Arti";
                             color: Theme.text-secondary;
                             font-size: 12px;
+                            overflow: elide;
                         }
                         Text {
                             text: "ISC License · Copyright (c) 2026 The Decred Koban developers";
                             color: Theme.text-muted;
                             font-size: 12px;
+                            overflow: elide;
                         }
                     }
                 }
@@ -425,6 +431,15 @@ export component SettingsView inherits ScrollView {
                     HorizontalLayout {
                         spacing: 8px;
                         alignment: end;
+                        KobanPill {
+                            label: "koban.dcr.pw";
+                            tone: 3;
+                            show-external-icon: true;
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.open-homepage(); }
+                            }
+                        }
                         if root.build-git-hash != "" : KobanPill {
                             label: "build " + root.build-git-hash;
                             tone: 0;

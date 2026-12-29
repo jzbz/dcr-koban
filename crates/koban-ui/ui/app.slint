@@ -493,6 +493,7 @@ export component MainWindow inherits Window {
     callback copy-address();
     callback copy-text(string, string);
     callback open-in-explorer(string);
+    callback open-homepage();
     callback export-csv();
     callback search-changed(string);
     callback tx-filter-changed(int);
@@ -1811,6 +1812,7 @@ export component MainWindow inherits Window {
                         refresh-rate => { root.refresh-rate(); }
                         request-delete-active-wallet => { root.request-delete-active-wallet(); }
                         copy-text(t, m) => { root.copy-text(t, m); }
+                        open-homepage => { root.open-homepage(); }
                     }
                 }
             }
