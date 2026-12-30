@@ -15,8 +15,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -85,10 +85,11 @@ use purse_udb::txstore::verify_backup as verify_udb_backup;
 use purse_udb::vsp::{VSP_FEE_PROCESS_CONFIRMED, VSP_FEE_PROCESS_PAID, get_vsp_ticket};
 use purse_wallet::{
     AccountsResult, Balances, BlockIdentifier, CONSOLIDATION_MIN_CONF, Config as PurseWalletConfig,
-    GapPolicy, Input as PurseInput, MAINNET_CONSOLIDATION_MAX_TX_SIZE, OutputSelectionAlgorithm,
-    PrevScripts, ProcessRandom, PurchaseTicketsRequest, TicketStatus as PurseTicketStatus,
-    TransactionType, VspClient, VspClientConfig, VspErrorCode, VspPolicy, Wallet, outpoint_key,
-    possible_coinjoin, smallest_mix_change, verify_message as purse_verify_message,
+    GapPolicy, Input as PurseInput, MAINNET_CONSOLIDATION_MAX_TX_SIZE, NetworkBackend,
+    OutputSelectionAlgorithm, PrevScripts, ProcessRandom, PurchaseTicketsRequest, RescanProgress,
+    TicketStatus as PurseTicketStatus, TransactionType, VspClient, VspClientConfig, VspErrorCode,
+    VspPolicy, Wallet, outpoint_key, possible_coinjoin, smallest_mix_change,
+    verify_message as purse_verify_message,
 };
 use purse_wsrpc::DialFn;
 use zeroize::Zeroizing;
@@ -109,7 +110,7 @@ use crate::types::{
 };
 use crate::wallets::{
     BIRTHDAY_HEIGHT_SAFETY_BLOCKS, NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday,
-    WalletEntry, WalletRegistry, decode_restore_seed_input,
+    WalletEntry, WalletRegistry, decode_restore_seed_input, parse_birthday_input,
 };
 
 /// Live mutable sync telemetry updated by `purse-spv::Notifications`.
@@ -1743,6 +1744,8 @@ pub struct PurseSession {
     sync_mode: SyncBackendMode,
     cancel: Option<Cancel>,
     sync_thread: Option<JoinHandle<()>>,
+    recovery_rescan_thread: Option<JoinHandle<()>>,
+    rescan_in_progress: Arc<AtomicBool>,
     arti_bridge: Option<ArtiBridge>,
     managed_node: Option<ManagedNodeSupervisor>,
     mix_cancel: Option<Cancel>,
@@ -2459,6 +2462,60 @@ impl PreparedUtxoConsolidation {
     }
 }
 
+/// `Send`-safe off-thread blockchain rescan job prepared from [`PurseSession::prepare_rescan`].
+pub struct PreparedWalletRescan {
+    wallet: Arc<Wallet>,
+    backend: Arc<dyn NetworkBackend>,
+    wallet_dir: PathBuf,
+    start_height: i32,
+    start_label: String,
+    covers_birth: bool,
+    sync_state: Arc<Mutex<LiveSyncState>>,
+    snapshot_gen: Arc<AtomicU64>,
+    rescan_in_progress: Arc<AtomicBool>,
+    on_update: Option<Sender<()>>,
+    ctx: Ctx,
+}
+
+impl PreparedWalletRescan {
+    /// Reloads all wallet address filters (`watch_last: 0`) and rescans blocks
+    /// from the chosen start height through the main-chain tip off the UI thread.
+    ///
+    /// # Errors
+    /// Returns an error if another rescan is active, canceled, or a backend/store error occurs.
+    pub fn execute(self) -> Result<String, String> {
+        if self
+            .rescan_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("A blockchain rescan is already in progress".to_string());
+        }
+        let _guard = AtomicBoolResetGuard(&self.rescan_in_progress);
+        let scanned_through = run_wallet_rescan_from_height(
+            &self.ctx,
+            &self.wallet,
+            &self.backend,
+            self.start_height,
+            "Rescan",
+            &self.sync_state,
+            &self.snapshot_gen,
+            self.on_update.as_ref(),
+        )?;
+        if self.covers_birth
+            && !self.ctx.is_done()
+            && !watch_all_rescan_marker_exists(&self.wallet_dir)
+        {
+            let _ = write_watch_all_rescan_marker(&self.wallet_dir);
+        }
+        Ok(format!(
+            "Rescan from {} complete through block #{}",
+            self.start_label,
+            format_with_commas(u64::try_from(scanned_through.max(0)).unwrap_or(0))
+        ))
+    }
+}
+
 /// Submits a file path or SHA-256 hex digest to `dcrtime` and returns a tracked
 /// [`TimestampRecord`] (reusable from both [`PurseSession`] and background workers).
 ///
@@ -2678,6 +2735,7 @@ impl PurseSession {
             false,
             Atoms::from_dcr_cents(500, 0).0,
         )?;
+        write_watch_all_rescan_marker(&dir_path)?;
         rollback.commit();
         let entry = WalletEntry {
             slug,
@@ -2801,6 +2859,7 @@ impl PurseSession {
             false,
             Atoms::from_dcr_cents(500, 0).0,
         )?;
+        write_watch_all_rescan_marker(&dir_path)?;
         rollback.commit();
         let entry = WalletEntry {
             slug,
@@ -2901,6 +2960,7 @@ impl PurseSession {
             false,
             Atoms::from_dcr_cents(500, 0).0,
         )?;
+        write_watch_all_rescan_marker(&dir_path)?;
         rollback.commit();
         let entry = WalletEntry {
             slug,
@@ -2952,6 +3012,7 @@ impl PurseSession {
             .map_err(|err| format!("Invalid extended public key: {err}"))?;
 
         WalletRegistry::write_wallet_meta(&dir_path, name, true, false, false, 0)?;
+        write_watch_all_rescan_marker(&dir_path)?;
         rollback.commit();
         let entry = WalletEntry {
             slug,
@@ -3066,6 +3127,7 @@ impl PurseSession {
             transport_tag,
             None,
         )?;
+        write_watch_all_rescan_marker(&dir_path)?;
         rollback.commit();
         let entry = WalletEntry {
             slug,
@@ -3146,6 +3208,7 @@ impl PurseSession {
             Some("airgap"),
             None,
         )?;
+        write_watch_all_rescan_marker(&dir_path)?;
         rollback.commit();
         let entry = WalletEntry {
             slug,
@@ -3216,6 +3279,7 @@ impl PurseSession {
             Some("airgap"),
             None,
         )?;
+        write_watch_all_rescan_marker(&dir_path)?;
         rollback.commit();
         let entry = WalletEntry {
             slug,
@@ -3287,10 +3351,11 @@ impl PurseSession {
         }));
 
         let snapshot_gen = Arc::new(AtomicU64::new(0));
+        let rescan_in_progress = Arc::new(AtomicBool::new(false));
         let (ctx, cancel) = Ctx::background().with_cancel();
         let sync_thread = if start_spv {
             spawn_spv_thread(
-                ctx,
+                ctx.clone(),
                 entry.dir_path.clone(),
                 Arc::clone(&wallet),
                 Arc::clone(&sync_state),
@@ -3301,6 +3366,20 @@ impl PurseSession {
         } else {
             None
         };
+        let recovery_rescan_thread =
+            if start_spv && !watch_all_rescan_marker_exists(&entry.dir_path) {
+                spawn_watch_all_recovery_rescan_thread(
+                    ctx,
+                    entry.dir_path.clone(),
+                    Arc::clone(&wallet),
+                    Arc::clone(&sync_state),
+                    Arc::clone(&snapshot_gen),
+                    Arc::clone(&rescan_in_progress),
+                    on_update.clone(),
+                )
+            } else {
+                None
+            };
 
         let auto_mix_enabled = entry.auto_mix && !entry.watch_only;
         let auto_staking_enabled = entry.auto_stake && !entry.watch_only;
@@ -3318,6 +3397,8 @@ impl PurseSession {
             sync_mode: SyncBackendMode::Spv,
             cancel: Some(cancel),
             sync_thread,
+            recovery_rescan_thread,
+            rescan_in_progress,
             arti_bridge: None,
             managed_node: None,
             mix_cancel: None,
@@ -4136,6 +4217,9 @@ impl PurseSession {
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
+        if let Some(handle) = self.recovery_rescan_thread.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.sync_thread.take() {
             let _ = handle.join();
         }
@@ -4179,7 +4263,7 @@ impl PurseSession {
                     };
                 }
                 let thread = spawn_spv_thread(
-                    ctx,
+                    ctx.clone(),
                     self.entry.dir_path.clone(),
                     Arc::clone(&self.wallet),
                     Arc::clone(&self.sync_state),
@@ -4187,8 +4271,22 @@ impl PurseSession {
                     dial,
                     self.on_update.clone(),
                 );
+                let recovery = if !watch_all_rescan_marker_exists(&self.entry.dir_path) {
+                    spawn_watch_all_recovery_rescan_thread(
+                        ctx,
+                        self.entry.dir_path.clone(),
+                        Arc::clone(&self.wallet),
+                        Arc::clone(&self.sync_state),
+                        Arc::clone(&self.snapshot_gen),
+                        Arc::clone(&self.rescan_in_progress),
+                        self.on_update.clone(),
+                    )
+                } else {
+                    None
+                };
                 self.cancel = Some(cancel);
                 self.sync_thread = thread;
+                self.recovery_rescan_thread = recovery;
                 Ok(())
             }
             SyncBackendMode::ManagedDcroxide => {
@@ -4230,6 +4328,7 @@ impl PurseSession {
                 }
 
                 let cert_ctx = ctx.clone();
+                let recovery_ctx = ctx.clone();
                 let thread = spawn_rpc_sync_thread(
                     ctx,
                     Arc::clone(&self.wallet),
@@ -4264,9 +4363,23 @@ impl PurseSession {
                         }
                     },
                 );
+                let recovery = if !watch_all_rescan_marker_exists(&self.entry.dir_path) {
+                    spawn_watch_all_recovery_rescan_thread(
+                        recovery_ctx,
+                        self.entry.dir_path.clone(),
+                        Arc::clone(&self.wallet),
+                        Arc::clone(&self.sync_state),
+                        Arc::clone(&self.snapshot_gen),
+                        Arc::clone(&self.rescan_in_progress),
+                        self.on_update.clone(),
+                    )
+                } else {
+                    None
+                };
                 self.managed_node = Some(supervisor);
                 self.cancel = Some(cancel);
                 self.sync_thread = thread;
+                self.recovery_rescan_thread = recovery;
                 Ok(())
             }
             SyncBackendMode::ExternalRpc => {
@@ -4283,6 +4396,7 @@ impl PurseSession {
                     g.stage = format!("Connecting to External RPC ({rpc_addr})...");
                 }
 
+                let recovery_ctx = ctx.clone();
                 let thread = spawn_rpc_sync_thread(
                     ctx,
                     Arc::clone(&self.wallet),
@@ -4302,8 +4416,22 @@ impl PurseSession {
                         ..RpcOptions::default()
                     },
                 );
+                let recovery = if !watch_all_rescan_marker_exists(&self.entry.dir_path) {
+                    spawn_watch_all_recovery_rescan_thread(
+                        recovery_ctx,
+                        self.entry.dir_path.clone(),
+                        Arc::clone(&self.wallet),
+                        Arc::clone(&self.sync_state),
+                        Arc::clone(&self.snapshot_gen),
+                        Arc::clone(&self.rescan_in_progress),
+                        self.on_update.clone(),
+                    )
+                } else {
+                    None
+                };
                 self.cancel = Some(cancel);
                 self.sync_thread = thread;
+                self.recovery_rescan_thread = recovery;
                 Ok(())
             }
         }
@@ -8596,6 +8724,49 @@ impl PurseSession {
         Ok(msg)
     }
 
+    /// Prepares a `Send`-safe off-thread blockchain rescan starting from a user-entered
+    /// block height, calendar date (`YYYY-MM-DD`), or the wallet's saved birthday when
+    /// `from_input` is empty.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet is offline/unsynced, a rescan is already running,
+    /// or `from_input` is invalid.
+    pub fn prepare_rescan(
+        &self,
+        from_input: &str,
+    ) -> Result<(PreparedWalletRescan, StakingTaskCancel), String> {
+        let synced = self.sync_state.lock().map(|g| g.synced).unwrap_or(false);
+        let backend = self.wallet.network_backend().map_err(|_| {
+            "Wallet must be connected and synced before rescanning the blockchain".to_string()
+        })?;
+        if !synced {
+            return Err("Wait for initial chain sync to finish before rescanning".to_string());
+        }
+        if self.rescan_in_progress.load(Ordering::Acquire) {
+            return Err("A blockchain rescan is already in progress".to_string());
+        }
+        let birth_height = resolve_recovery_rescan_start_height(&self.wallet)?;
+        let (start_height, start_label) = parse_rescan_from_input(from_input, &self.wallet)?;
+        let covers_birth = start_height <= birth_height;
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        Ok((
+            PreparedWalletRescan {
+                wallet: Arc::clone(&self.wallet),
+                backend,
+                wallet_dir: self.entry.dir_path.clone(),
+                start_height,
+                start_label,
+                covers_birth,
+                sync_state: Arc::clone(&self.sync_state),
+                snapshot_gen: Arc::clone(&self.snapshot_gen),
+                rescan_in_progress: Arc::clone(&self.rescan_in_progress),
+                on_update: self.on_update.clone(),
+                ctx,
+            },
+            StakingTaskCancel(cancel),
+        ))
+    }
+
     fn load_timestamps(wallet_dir: &std::path::Path) -> Vec<TimestampRecord> {
         const MAX_TIMESTAMPS_JSON_BYTES: usize = 16 * 1024 * 1024;
         let path = wallet_dir.join("timestamps.json");
@@ -10990,7 +11161,7 @@ fn default_wallet_config() -> PurseWalletConfig {
         account_gap_limit: 10,
         relay_fee: Amount(10_000),
         allow_high_fees: false,
-        watch_last: 20,
+        watch_last: 0,
         disable_coin_type_upgrades: false,
         voting_enabled: false,
         mixing_enabled: true,
@@ -10998,6 +11169,362 @@ fn default_wallet_config() -> PurseWalletConfig {
         vsp_max_fee: Amount(VSP_MAX_FEE_ATOMS),
         mix_split_limit: 10,
     }
+}
+
+/// Per-wallet marker written after a wallet completes the one-time full-address
+/// (`watch_last: 0`) recovery rescan (or upon creating a brand-new wallet with
+/// `watch_last: 0`).
+const WATCH_ALL_RESCAN_MARKER_FILE: &str = "watch_all_rescan_v1.done";
+
+fn watch_all_rescan_marker_exists(wallet_dir: &Path) -> bool {
+    wallet_dir.join(WATCH_ALL_RESCAN_MARKER_FILE).is_file()
+}
+
+fn write_watch_all_rescan_marker(wallet_dir: &Path) -> Result<(), String> {
+    atomic_write_private(&wallet_dir.join(WATCH_ALL_RESCAN_MARKER_FILE), b"1\n")
+        .map_err(|err| format!("Failed to persist recovery rescan marker: {err}"))
+}
+
+struct AtomicBoolResetGuard<'a>(&'a AtomicBool);
+
+impl Drop for AtomicBoolResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Resolves the starting block height for the one-time full-address recovery
+/// rescan from `Wallet::birth_state()`, resolving any pending time/height
+/// birthday against stored headers first, or falling back to `0` if none is saved.
+fn resolve_recovery_rescan_start_height(wallet: &Wallet) -> Result<i32, String> {
+    let (_, tip) = wallet.main_chain_tip();
+    if tip <= 0 {
+        return Ok(0);
+    }
+    let tip_u = u32::try_from(tip).unwrap_or(0);
+    match wallet
+        .birth_state()
+        .map_err(|err| format!("Failed to read wallet birthday: {err}"))?
+    {
+        Some(mut bs) => {
+            if bs.set_from_height {
+                bs.height = bs.height.min(tip_u);
+            }
+            if bs.set_from_time || bs.set_from_height {
+                wallet
+                    .set_birth_state_and_scan(&mut bs)
+                    .map_err(|err| format!("Failed to resolve wallet birthday: {err}"))?;
+            }
+            let h = i32::try_from(bs.height).unwrap_or(0).clamp(0, tip);
+            Ok(h)
+        }
+        None => Ok(0),
+    }
+}
+
+/// Walks stored main-chain headers backward from the tip to find the first block
+/// whose timestamp precedes `target_unix` (matching `Wallet::set_birth_state_and_scan`,
+/// without modifying saved `birth_state`).
+fn resolve_height_for_timestamp(wallet: &Wallet, target_unix: i64) -> Result<i32, String> {
+    let (tip_hash, tip_height) = wallet.main_chain_tip();
+    if tip_height <= 0 {
+        return Ok(0);
+    }
+    let mut h = wallet
+        .block_header(&tip_hash)
+        .map_err(|err| format!("Failed to read chain tip header: {err}"))?;
+    loop {
+        if h.height == 0 || i64::from(h.timestamp) < target_unix {
+            return Ok(i32::try_from(h.height).unwrap_or(0));
+        }
+        h = wallet
+            .block_header(&h.prev_block)
+            .map_err(|err| format!("Failed to walk block headers for date lookup: {err}"))?;
+    }
+}
+
+/// Parses a user-entered rescan start point: empty (saved wallet birthday or 0),
+/// exact block height (`950000`, `950,000`, `#950000`), or UTC calendar date (`YYYY-MM-DD`).
+fn parse_rescan_from_input(raw: &str, wallet: &Wallet) -> Result<(i32, String), String> {
+    let trimmed = raw.trim();
+    let (_, tip) = wallet.main_chain_tip();
+    let tip_nonneg = tip.max(0);
+    if trimmed.is_empty() {
+        let has_birth = wallet.birth_state().ok().flatten().is_some();
+        let h = resolve_recovery_rescan_start_height(wallet)?;
+        let label = if has_birth {
+            format!(
+                "wallet birthday (#{})",
+                format_with_commas(u64::try_from(h.max(0)).unwrap_or(0))
+            )
+        } else {
+            "genesis (#0)".to_string()
+        };
+        return Ok((h, label));
+    }
+
+    // Exact block height (no birthday safety lookback subtracted on explicit manual height).
+    let height_clean: String = trimmed
+        .strip_prefix('#')
+        .unwrap_or(trimmed)
+        .chars()
+        .filter(|&c| c != ',' && c != '_')
+        .collect();
+    if !height_clean.is_empty() && height_clean.bytes().all(|b| b.is_ascii_digit()) {
+        let raw_h = height_clean
+            .parse::<i32>()
+            .map_err(|_| "Rescan block height is out of range".to_string())?;
+        if raw_h > tip_nonneg {
+            return Err(format!(
+                "Block height #{} is ahead of synced chain tip #{}",
+                format_with_commas(u64::try_from(raw_h).unwrap_or(0)),
+                format_with_commas(u64::try_from(tip_nonneg).unwrap_or(0)),
+            ));
+        }
+        return Ok((
+            raw_h,
+            format!(
+                "block #{}",
+                format_with_commas(u64::try_from(raw_h).unwrap_or(0))
+            ),
+        ));
+    }
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    match parse_birthday_input(trimmed, now_unix)? {
+        Some(WalletBirthday::Time(safe_ts)) => {
+            let h = resolve_height_for_timestamp(wallet, safe_ts)?;
+            Ok((
+                h,
+                format!(
+                    "{trimmed} (#{})",
+                    format_with_commas(u64::try_from(h.max(0)).unwrap_or(0))
+                ),
+            ))
+        }
+        Some(WalletBirthday::Height(h)) => {
+            let hi = i32::try_from(h).unwrap_or(0).clamp(0, tip_nonneg);
+            Ok((
+                hi,
+                format!(
+                    "block #{}",
+                    format_with_commas(u64::try_from(hi).unwrap_or(0))
+                ),
+            ))
+        }
+        None => Err(
+            "Enter a block height (e.g. 950,000), a date as YYYY-MM-DD, or leave blank for wallet birthday".to_string(),
+        ),
+    }
+}
+
+/// Reloads active data filters (`watch_last: 0`) on `backend` and rescans all
+/// main-chain blocks from `start_height` through the current tip, streaming
+/// live progress into `sync_state` and bumping `snapshot_gen`.
+#[allow(clippy::too_many_arguments)]
+fn run_wallet_rescan_from_height(
+    ctx: &Ctx,
+    wallet: &Arc<Wallet>,
+    backend: &Arc<dyn NetworkBackend>,
+    start_height: i32,
+    stage_prefix: &str,
+    sync_state: &Arc<Mutex<LiveSyncState>>,
+    snapshot_gen: &Arc<AtomicU64>,
+    on_update: Option<&Sender<()>>,
+) -> Result<i32, String> {
+    let ping = || {
+        if let Some(tx) = on_update {
+            let _ = tx.try_send(());
+        }
+    };
+    let (_, tip) = wallet.main_chain_tip();
+    let clamped_start = start_height.clamp(0, tip.max(0));
+
+    if let Ok(mut g) = sync_state.lock() {
+        g.stage = format!(
+            "{stage_prefix} #{}...",
+            format_with_commas(u64::try_from(clamped_start).unwrap_or(0))
+        );
+    }
+    ping();
+
+    struct StageRestoreGuard<'a> {
+        wallet: &'a Wallet,
+        sync_state: &'a Mutex<LiveSyncState>,
+        snapshot_gen: &'a AtomicU64,
+        on_update: Option<&'a Sender<()>>,
+    }
+    impl Drop for StageRestoreGuard<'_> {
+        fn drop(&mut self) {
+            let (_, final_tip) = self.wallet.main_chain_tip();
+            let tip_u = u32::try_from(final_tip.max(0)).unwrap_or(0);
+            if let Ok(mut g) = self.sync_state.lock() {
+                g.block_height = g.block_height.max(tip_u);
+                if g.synced {
+                    g.stage = format!("Synced · #{}", format_with_commas(u64::from(tip_u)));
+                }
+            }
+            self.snapshot_gen.fetch_add(1, Ordering::AcqRel);
+            if let Some(tx) = self.on_update {
+                let _ = tx.try_send(());
+            }
+        }
+    }
+    let _restore = StageRestoreGuard {
+        wallet: wallet.as_ref(),
+        sync_state: sync_state.as_ref(),
+        snapshot_gen: snapshot_gen.as_ref(),
+        on_update,
+    };
+
+    wallet
+        .load_active_data_filters(ctx, &**backend, true)
+        .map_err(|err| format!("Failed to load wallet address filters before rescan: {err}"))?;
+
+    let (prog_tx, prog_rx) = mpsc::channel::<RescanProgress>();
+    let mut rescan_err: Option<String> = None;
+    let mut scanned_through = clamped_start;
+    thread::scope(|scope| {
+        let w = Arc::clone(wallet);
+        let b = Arc::clone(backend);
+        let c = ctx.clone();
+        scope.spawn(move || {
+            w.rescan_progress_from_height(&c, &*b, clamped_start, prog_tx);
+        });
+        while let Ok(p) = prog_rx.recv() {
+            if let Some(err) = p.err {
+                rescan_err = Some(err.to_string());
+                break;
+            }
+            scanned_through = p.scanned_through;
+            if let Ok(mut g) = sync_state.lock() {
+                g.stage = format!(
+                    "{stage_prefix} #{}",
+                    format_with_commas(u64::try_from(p.scanned_through.max(0)).unwrap_or(0))
+                );
+            }
+            snapshot_gen.fetch_add(1, Ordering::AcqRel);
+            ping();
+        }
+    });
+
+    if ctx.is_done() {
+        return Err("Rescan canceled".to_string());
+    }
+    if let Some(err) = rescan_err {
+        return Err(format!("Rescan failed: {err}"));
+    }
+    let (_, final_tip) = wallet.main_chain_tip();
+    Ok(scanned_through.max(final_tip))
+}
+
+/// Runs the one-time full-address (`watch_last: 0`) recovery rescan for an
+/// existing wallet if its completion marker has not yet been written, persisting
+/// the marker ONLY after the rescan succeeds completely without cancellation.
+///
+/// Returns `Ok(true)` if the recovery rescan executed and completed, or `Ok(false)`
+/// if it was already marked complete.
+fn run_watch_all_recovery_rescan_once(
+    ctx: &Ctx,
+    wallet_dir: &Path,
+    wallet: &Arc<Wallet>,
+    sync_state: &Arc<Mutex<LiveSyncState>>,
+    snapshot_gen: &Arc<AtomicU64>,
+    rescan_in_progress: &Arc<AtomicBool>,
+    on_update: Option<&Sender<()>>,
+) -> Result<bool, String> {
+    if watch_all_rescan_marker_exists(wallet_dir) {
+        return Ok(false);
+    }
+    if rescan_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("Another rescan is already in progress".to_string());
+    }
+    let _guard = AtomicBoolResetGuard(rescan_in_progress);
+    if watch_all_rescan_marker_exists(wallet_dir) {
+        return Ok(false);
+    }
+    let backend = wallet
+        .network_backend()
+        .map_err(|_| "Network backend is not attached yet".to_string())?;
+    let start_height = resolve_recovery_rescan_start_height(wallet)?;
+    let log = purse_logging::global().logger("WLLT");
+    log.info(&format!(
+        "Starting one-time full-address recovery rescan from block #{start_height}"
+    ));
+    let scanned_through = run_wallet_rescan_from_height(
+        ctx,
+        wallet,
+        &backend,
+        start_height,
+        "Recovery rescan",
+        sync_state,
+        snapshot_gen,
+        on_update,
+    )?;
+    if ctx.is_done() {
+        return Err("Recovery rescan canceled".to_string());
+    }
+    write_watch_all_rescan_marker(wallet_dir)?;
+    log.info(&format!(
+        "Completed one-time full-address recovery rescan through block #{scanned_through}"
+    ));
+    Ok(true)
+}
+
+fn spawn_watch_all_recovery_rescan_thread(
+    ctx: Ctx,
+    wallet_dir: PathBuf,
+    wallet: Arc<Wallet>,
+    sync_state: Arc<Mutex<LiveSyncState>>,
+    snapshot_gen: Arc<AtomicU64>,
+    rescan_in_progress: Arc<AtomicBool>,
+    on_update: Option<Sender<()>>,
+) -> Option<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("koban-watch-rescan".to_string())
+        .spawn(move || {
+            while !ctx.is_done() {
+                if watch_all_rescan_marker_exists(&wallet_dir) {
+                    return;
+                }
+                let synced = sync_state.lock().map(|g| g.synced).unwrap_or(false);
+                if !synced || wallet.network_backend().is_err() {
+                    if sleep_cancelable(&ctx, Duration::from_millis(300)) {
+                        return;
+                    }
+                    continue;
+                }
+                match run_watch_all_recovery_rescan_once(
+                    &ctx,
+                    &wallet_dir,
+                    &wallet,
+                    &sync_state,
+                    &snapshot_gen,
+                    &rescan_in_progress,
+                    on_update.as_ref(),
+                ) {
+                    Ok(_) => return,
+                    Err(err) => {
+                        if ctx.is_done() {
+                            return;
+                        }
+                        purse_logging::global().logger("WLLT").warn(&format!(
+                            "One-time recovery rescan interrupted ({err}); retrying shortly"
+                        ));
+                        if sleep_cancelable(&ctx, Duration::from_secs(5)) {
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+        .ok()
 }
 
 fn current_mix_epoch(epoch_secs: i64) -> (u64, String) {
@@ -11061,6 +11588,92 @@ fn count_eligible_mix_outputs_by_account(wallet: &Wallet, accounts: &[u32]) -> V
     per_acct
 }
 
+fn mix_idle_status_note(wallet: &Wallet, src_accts: &[u32]) -> String {
+    const OP_SSTXCHANGE_BYTE: u8 = 0xbd;
+    let min_mix = smallest_mix_change(wallet.relay_fee()).0;
+    let balances_0 = wallet.account_balances(0).unwrap_or_default();
+    let balances_2 = wallet.account_balances(2).unwrap_or_default();
+
+    let mut spendable_0 = 0i64;
+    let mut unpublished_unconfirmed = 0i64;
+    let mut spendable_2 = 0i64;
+    let mut locked_by_tickets = 0i64;
+    let mut immature_rewards = 0i64;
+    let mut total_0 = 0i64;
+
+    for &acct in src_accts {
+        if let Some(b0) = balances_0.iter().find(|b| b.account == acct) {
+            spendable_0 = spendable_0.saturating_add(b0.spendable.0);
+            unpublished_unconfirmed = unpublished_unconfirmed.saturating_add(b0.unconfirmed.0);
+            total_0 = total_0.saturating_add(b0.total.0);
+        }
+        if let Some(b2) = balances_2.iter().find(|b| b.account == acct) {
+            spendable_2 = spendable_2.saturating_add(b2.spendable.0);
+            locked_by_tickets = locked_by_tickets.saturating_add(b2.locked_by_tickets.0);
+            immature_rewards = immature_rewards
+                .saturating_add(b2.immature_stake_generation.0)
+                .saturating_add(b2.immature_coinbase_rewards.0);
+        }
+    }
+
+    // Only regular outputs at 0 or 1 confirmations contribute to
+    // `spendable_0 - spendable_2 + unpublished_unconfirmed`; funds locked in
+    // tickets or immature stake/coinbase rewards are never included here.
+    let awaiting_confs = spendable_0
+        .saturating_sub(spendable_2)
+        .max(0)
+        .saturating_add(unpublished_unconfirmed.max(0));
+    if awaiting_confs >= min_mix {
+        return "Waiting for 2 block confirmations to mix".to_string();
+    }
+    if immature_rewards > 0 {
+        return "Waiting for ticket rewards to mature before mixing".to_string();
+    }
+    if spendable_2 > 0 {
+        let held = wallet.hold_outpoints();
+        let (has_regular_dust, has_sstx_change) = wallet
+            .store()
+            .view(|rtx| {
+                let mut r = rtx;
+                let (_, tip) = wallet.tx_store().main_chain_tip(&mut r)?;
+                let mut dust = false;
+                let mut sstx_change = false;
+                for &acct in src_accts {
+                    for inp in wallet.find_eligible_outputs(&mut r, &held, acct, 2, tip)? {
+                        if inp.prev_out.pk_script.first().copied() == Some(OP_SSTXCHANGE_BYTE) {
+                            sstx_change = true;
+                        } else if inp.prev_out.value > 0 && inp.prev_out.value < min_mix {
+                            dust = true;
+                        }
+                    }
+                }
+                Ok::<(bool, bool), PurseAnyError>((dust, sstx_change))
+            })
+            .unwrap_or((false, false));
+        drop(held);
+        if has_regular_dust {
+            let min_dcr = Atoms(min_mix).format_precise();
+            return format!("Unmixed UTXOs below min CoinJoin size ({min_dcr} DCR)");
+        }
+        if !wallet.mix_pr_locked_outpoints().is_empty() {
+            return "Coins reserved in an active StakeShuffle++ pair request".to_string();
+        }
+        if locked_by_tickets > 0 {
+            return "Coins locked in tickets, nothing to mix".to_string();
+        }
+        if has_sstx_change {
+            return "Ticket change outputs awaiting spend (not mixable directly)".to_string();
+        }
+    }
+    if locked_by_tickets > 0 {
+        return "Coins locked in tickets, nothing to mix".to_string();
+    }
+    if total_0 > 0 {
+        return "Waiting for ticket change to mature".to_string();
+    }
+    "Watching unmixed & default accounts".to_string()
+}
+
 fn run_mix_driver(
     ctx: Ctx,
     wallet: Arc<Wallet>,
@@ -11098,28 +11711,10 @@ fn run_mix_driver(
         let per_acct_counts = count_eligible_mix_outputs_by_account(&wallet, &src_accts);
         let eligible_count: usize = per_acct_counts.iter().map(|(_, c)| *c).sum();
         if eligible_count == 0 {
-            let balances_0 = wallet.account_balances(0).unwrap_or_default();
-            let balances_2 = wallet.account_balances(2).unwrap_or_default();
-            let total_0: i64 = src_accts
-                .iter()
-                .filter_map(|&a| balances_0.iter().find(|b| b.account == a))
-                .map(|b| b.total.0)
-                .fold(0i64, i64::saturating_add);
-            let spendable_2: i64 = src_accts
-                .iter()
-                .filter_map(|&a| balances_2.iter().find(|b| b.account == a))
-                .map(|b| b.spendable.0)
-                .fold(0i64, i64::saturating_add);
+            let status_note = mix_idle_status_note(&wallet, &src_accts);
             if let Ok(mut g) = mix_state.lock() {
                 g.stage = MixEpochStage::Queue;
-                g.status_note = if total_0 > spendable_2 && total_0 > 0 {
-                    "Waiting for 2 block confirmations to mix".to_string()
-                } else if spendable_2 > 0 {
-                    let min_dcr = Atoms(smallest_mix_change(wallet.relay_fee()).0).format_precise();
-                    format!("Unmixed UTXOs below min CoinJoin size ({min_dcr} DCR)")
-                } else {
-                    "Watching unmixed & default accounts".to_string()
-                };
+                g.status_note = status_note;
             }
             ping();
             if sleep_cancelable(&ctx, Duration::from_secs(5)) {
@@ -14464,6 +15059,966 @@ mod tests {
         );
 
         drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_last_zero_recovers_vote_and_one_time_rescan_retries_after_interruption() {
+        use dcroxide_wire::{
+            BlockHeader, MsgBlock, MsgTx, OutPoint, TX_TREE_REGULAR, TX_TREE_STAKE, TxIn, TxOut,
+        };
+        use purse_errors::{AnyError as PError, Kind as PKind, e as purse_e};
+        use purse_store::HeaderBytes;
+        use purse_udb::txstore::{BlockMeta, TxRecord as UdbTxRecord};
+        use purse_wallet::{FilterProof, MixMessage, RescanSave};
+
+        /// Test `NetworkBackend` modeling real SPV `blockcf2` filter matching:
+        /// `load_tx_filter` records watched address payment scripts, and a block
+        /// containing an `SSGen` vote only matches if the vote's reward script
+        /// (with `OP_SSGEN` stripped, matching `blockcf2`) is currently watched.
+        struct SpvVoteFilterBackend {
+            watched_scripts: Mutex<HashSet<Vec<u8>>>,
+            block_txs: Mutex<HashMap<Hash, Vec<MsgTx>>>,
+            raw_block_txs: Mutex<HashMap<Hash, Vec<MsgTx>>>,
+            fail_rescan: AtomicBool,
+            rescan_calls: AtomicU64,
+        }
+
+        impl SpvVoteFilterBackend {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    watched_scripts: Mutex::new(HashSet::new()),
+                    block_txs: Mutex::new(HashMap::new()),
+                    raw_block_txs: Mutex::new(HashMap::new()),
+                    fail_rescan: AtomicBool::new(false),
+                    rescan_calls: AtomicU64::new(0),
+                })
+            }
+
+            fn matches_ssgen_reward(&self, vote_tx: &MsgTx) -> bool {
+                let watched = self.watched_scripts.lock().unwrap();
+                vote_tx.tx_out.iter().any(|out| {
+                    out.pk_script.first().copied() == Some(dcroxide_txscript::OP_SSGEN)
+                        && watched.contains(&out.pk_script[1..])
+                })
+            }
+        }
+
+        impl NetworkBackend for SpvVoteFilterBackend {
+            fn blocks(&self, _ctx: &Ctx, _hashes: &[Hash]) -> Result<Vec<MsgBlock>, PError> {
+                Ok(Vec::new())
+            }
+            fn cfilters_v2(
+                &self,
+                _ctx: &Ctx,
+                _hashes: &[Hash],
+            ) -> Result<Vec<FilterProof>, PError> {
+                Ok(Vec::new())
+            }
+            fn publish_transactions(&self, _ctx: &Ctx, _txs: &[MsgTx]) -> Result<(), PError> {
+                Ok(())
+            }
+            fn publish_mix_messages(&self, _ctx: &Ctx, _msgs: &[MixMessage]) -> Result<(), PError> {
+                Ok(())
+            }
+            fn load_tx_filter(
+                &self,
+                _ctx: &Ctx,
+                reload: bool,
+                addrs: &[Address],
+                _outpoints: &[OutPoint],
+            ) -> Result<(), PError> {
+                let mut watched = self.watched_scripts.lock().unwrap();
+                if reload {
+                    watched.clear();
+                }
+                for addr in addrs {
+                    let (_, script) = addr.payment_script();
+                    watched.insert(script);
+                }
+                Ok(())
+            }
+            fn rescan(
+                &self,
+                ctx: &Ctx,
+                blocks: &[Hash],
+                save: &mut RescanSave<'_>,
+            ) -> Result<(), PError> {
+                self.rescan_calls.fetch_add(1, Ordering::AcqRel);
+                if self.fail_rescan.load(Ordering::Acquire) {
+                    return Err(
+                        purse_e!(PKind::Io, "simulated peer disconnect during rescan").into(),
+                    );
+                }
+                if let Some(err) = ctx.err() {
+                    return Err(err);
+                }
+                let map = self.block_txs.lock().unwrap().clone();
+                let raw_map = self.raw_block_txs.lock().unwrap().clone();
+                for bh in blocks {
+                    if let Some(txs) = raw_map.get(bh) {
+                        save(bh, txs)?;
+                    }
+                    if let Some(txs) = map.get(bh) {
+                        let matched: Vec<MsgTx> = txs
+                            .iter()
+                            .filter(|tx| self.matches_ssgen_reward(tx))
+                            .cloned()
+                            .collect();
+                        if !matched.is_empty() {
+                            save(bh, &matched)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            fn stake_difficulty(&self, _ctx: &Ctx) -> Result<Amount, PError> {
+                Ok(Amount(200_000_000))
+            }
+            fn synced(&self, _ctx: &Ctx) -> (bool, i32) {
+                (true, 28)
+            }
+            fn wrap_context(&self, ctx: &Ctx) -> (Ctx, Cancel) {
+                ctx.with_cancel()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "koban-issue2-watch-last-zero-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Issue2 WatchLastZero",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"issue2-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            session.wallet.watch_last(),
+            0,
+            "default_wallet_config() must set watch_last = 0"
+        );
+        assert!(
+            watch_all_rescan_marker_exists(&session.entry().dir_path),
+            "newly created wallet starts with watch_last = 0 and stamps completion marker"
+        );
+        session.unlock("issue2-pass-123").unwrap();
+
+        let sdiff = 200_000_000i64;
+        let fund_addr = session
+            .wallet
+            .new_external_address(&Ctx::background(), 0, GapPolicy::Wrap)
+            .unwrap();
+        let (f_ver, f_pk) = fund_addr.payment_script();
+        let funding_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x33; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 600_010_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 600_000_000,
+                version: f_ver,
+                pk_script: f_pk,
+            }],
+            ..MsgTx::default()
+        };
+
+        let pow_bits = session.wallet.chain_params().pow_limit_bits;
+        let make_hdr = |prev: Hash, height: u32, ts: u32| BlockHeader {
+            version: 1,
+            prev_block: prev,
+            merkle_root: Hash::ZERO,
+            stake_root: Hash::ZERO,
+            vote_bits: 1,
+            final_state: [0; 6],
+            voters: 0,
+            fresh_stake: 0,
+            revocations: 0,
+            pool_size: 0,
+            bits: pow_bits,
+            sbits: sdiff,
+            height,
+            size: 0,
+            timestamp: ts,
+            nonce: 0,
+            extra_data: [0; 32],
+            stake_version: 0,
+        };
+
+        let mut prev = session.wallet.chain_params().genesis_hash;
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                for h in 1..=10u32 {
+                    let hdr = make_hdr(prev, h, 1_700_000_000 + h * 300);
+                    let bh = hdr.block_hash();
+                    let bh32 = Hash32(bh.0);
+                    let bytes = HeaderBytes(hdr.serialize());
+                    let meta = BlockMeta::from_header(&bh32, &bytes);
+                    session
+                        .wallet
+                        .tx_store()
+                        .extend_main_chain(dbtx, &bytes, &bh32, Some(&[]))?;
+                    if h == 1 {
+                        let rec = UdbTxRecord::from_msg_tx(funding_tx.clone(), 1_700_000_300)?;
+                        session
+                            .wallet
+                            .tx_store()
+                            .insert_mined_tx(dbtx, &rec, &bh32)?;
+                        session.wallet.tx_store().add_credit(
+                            dbtx,
+                            &rec,
+                            Some(&meta),
+                            0,
+                            false,
+                            0,
+                        )?;
+                    }
+                    if h == 10 {
+                        session
+                            .wallet
+                            .tx_store()
+                            .update_processed_txs_block_marker(dbtx, &bh32)?;
+                    }
+                    prev = bh;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let spv_backend = SpvVoteFilterBackend::new();
+        session
+            .wallet
+            .set_network_backend(Some(spv_backend.clone()));
+
+        // 1. Buy a real ticket (its commitment/reward address is an early internal address).
+        let (prepared, _cancel) = session.prepare_buy_tickets(1).unwrap();
+        let outcome = prepared.execute(|_| {}).unwrap();
+        assert_eq!(outcome.bought, 1);
+        session.apply_ticket_purchase(outcome);
+
+        let tk_hash_str = session.snapshot().tickets[0].full_hash.clone();
+        let tk_hash = Hash::from_str(&tk_hash_str).unwrap();
+        let reward_addr = session
+            .wallet
+            .new_vsp_ticket(tk_hash)
+            .unwrap()
+            .commitment_addr()
+            .clone();
+        let (_, reward_p2pkh) = reward_addr.payment_script();
+
+        // Mine the split + ticket at block 11 and advance through maturity (simnet = 16) to height 27.
+        let unmined_txs = session.wallet.unmined_transactions().unwrap();
+        let mut block11_hdr = make_hdr(prev, 11, 1_700_000_000 + 11 * 300);
+        block11_hdr.fresh_stake = 1;
+        let block11_hash = block11_hdr.block_hash();
+        spv_backend
+            .raw_block_txs
+            .lock()
+            .unwrap()
+            .insert(block11_hash, unmined_txs);
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                let b11_h32 = Hash32(block11_hash.0);
+                let b11_bytes = HeaderBytes(block11_hdr.serialize());
+                session.wallet.tx_store().extend_main_chain(
+                    dbtx,
+                    &b11_bytes,
+                    &b11_h32,
+                    Some(&[]),
+                )?;
+                prev = block11_hash;
+                for h in 12..=28u32 {
+                    let hdr = make_hdr(prev, h, 1_700_000_000 + h * 300);
+                    let bh = hdr.block_hash();
+                    let bh32 = Hash32(bh.0);
+                    let bytes = HeaderBytes(hdr.serialize());
+                    session
+                        .wallet
+                        .tx_store()
+                        .extend_main_chain(dbtx, &bytes, &bh32, Some(&[]))?;
+                    prev = bh;
+                }
+                Ok(())
+            })
+            .unwrap();
+        session
+            .wallet
+            .rescan_from_height(&Ctx::background(), &*spv_backend, 11)
+            .unwrap();
+        session.invalidate_snapshot();
+        assert_eq!(session.snapshot().tickets[0].status, TicketStatus::Live);
+
+        // 2. Advance the internal branch by > 40 addresses (50 change addresses),
+        //    pushing the ticket's reward address far outside the old `watch_last: 20` window.
+        for _ in 0..50 {
+            let _ = session
+                .wallet
+                .new_change_address(&Ctx::background(), 0)
+                .unwrap();
+        }
+
+        // Build the SSGen vote tx spending the ticket and paying the early commitment address.
+        let vote_reward_atoms = 10_000_000i64;
+        let mut block_ref = vec![0x6a, 0x24];
+        block_ref.extend_from_slice(&prev.0);
+        block_ref.extend_from_slice(&28u32.to_le_bytes());
+        let mut ssgen_pk = Vec::with_capacity(1 + reward_p2pkh.len());
+        ssgen_pk.push(dcroxide_txscript::OP_SSGEN);
+        ssgen_pk.extend_from_slice(&reward_p2pkh);
+        let vote_tx = MsgTx {
+            version: 1,
+            tx_in: vec![
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash::ZERO,
+                        index: u32::MAX,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: vote_reward_atoms,
+                    block_height: 0,
+                    block_index: u32::MAX,
+                    signature_script: vec![0x00, 0x00],
+                },
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: tk_hash,
+                        index: 0,
+                        tree: TX_TREE_STAKE,
+                    },
+                    sequence: u32::MAX,
+                    value_in: sdiff,
+                    block_height: 11,
+                    block_index: 0,
+                    signature_script: Vec::new(),
+                },
+            ],
+            tx_out: vec![
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: block_ref,
+                },
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: vec![0x6a, 0x02, 0x01, 0x00],
+                },
+                TxOut {
+                    value: sdiff + vote_reward_atoms,
+                    version: 0,
+                    pk_script: ssgen_pk,
+                },
+            ],
+            ..MsgTx::default()
+        };
+
+        // 3. Reopen wallet; simulate SPV startup filter load (`watch_last: 0`),
+        //    verify the vote's early reward address IS watched, connect block 28,
+        //    and assert the ticket flips to Voted.
+        let entry = session.entry().clone();
+        drop(session);
+
+        // Save a copy of the pre-vote wallet dir to test one-time recovery rescan below.
+        let recovery_dir = dir.join("recovery-copy");
+        fs::create_dir_all(&recovery_dir).unwrap();
+        fs::copy(
+            entry.dir_path.join("wallet.redb"),
+            recovery_dir.join("wallet.redb"),
+        )
+        .unwrap();
+        fs::copy(
+            entry.dir_path.join("wallet.meta"),
+            recovery_dir.join("wallet.meta"),
+        )
+        .unwrap();
+
+        let reopened = PurseSession::open_existing(entry.clone(), false, None).unwrap();
+        let backend_live = SpvVoteFilterBackend::new();
+        reopened
+            .wallet
+            .set_network_backend(Some(backend_live.clone()));
+        reopened
+            .wallet
+            .load_active_data_filters(&Ctx::background(), &*backend_live, true)
+            .unwrap();
+        assert!(
+            backend_live.matches_ssgen_reward(&vote_tx),
+            "after advancing internal branch >40 addresses and reopening, watch_last=0 must still watch the ticket reward address"
+        );
+
+        let block29_hdr = make_hdr(prev, 29, 1_700_000_000 + 29 * 300);
+        let block29_hash = block29_hdr.block_hash();
+        // Attach block 29 and deliver the vote transaction ONLY because SPV filter matched
+        // the watched early commitment address.
+        backend_live
+            .block_txs
+            .lock()
+            .unwrap()
+            .insert(block29_hash, vec![vote_tx.clone()]);
+        reopened
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                let bh32 = Hash32(block29_hash.0);
+                let bytes = HeaderBytes(block29_hdr.serialize());
+                reopened
+                    .wallet
+                    .tx_store()
+                    .extend_main_chain(dbtx, &bytes, &bh32, Some(&[]))?;
+                Ok(())
+            })
+            .unwrap();
+        reopened
+            .wallet
+            .rescan_from_height(&Ctx::background(), &*backend_live, 29)
+            .unwrap();
+        reopened.invalidate_snapshot();
+        let snap_voted = reopened.snapshot();
+        assert_eq!(
+            snap_voted.tickets[0].status,
+            TicketStatus::Voted,
+            "connecting the vote block after restart must mark the ticket Voted"
+        );
+        assert_eq!(snap_voted.staking.live_ticket_count, 0);
+        assert_eq!(snap_voted.staking.statistics.voted_tickets, 1);
+        drop(reopened);
+
+        // 4. Test one-time recovery rescan on an upgraded existing wallet (NO marker file)
+        //    that ALREADY synced block 29's header without noticing the vote, AND has a
+        //    pending time birthday to resolve first.
+        let mut recovery_entry = entry;
+        recovery_entry.dir_path = recovery_dir.clone();
+        assert!(
+            !watch_all_rescan_marker_exists(&recovery_dir),
+            "upgraded existing wallet starts without watch_all_rescan_v1.done marker"
+        );
+        let upgraded = PurseSession::open_existing(recovery_entry, false, None).unwrap();
+        // Record block 29 header WITHOUT the vote tx (simulates missed vote under old watch_last=20).
+        upgraded
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                let bh32 = Hash32(block29_hash.0);
+                let bytes = HeaderBytes(block29_hdr.serialize());
+                upgraded
+                    .wallet
+                    .tx_store()
+                    .extend_main_chain(dbtx, &bytes, &bh32, Some(&[]))?;
+                upgraded
+                    .wallet
+                    .tx_store()
+                    .update_processed_txs_block_marker(dbtx, &bh32)?;
+                Ok(())
+            })
+            .unwrap();
+        // Set a pending time birthday around block 5 to verify resolution before rescanning.
+        upgraded
+            .wallet
+            .set_birth_state(&BirthState {
+                set_from_height: false,
+                set_from_time: true,
+                hash: Hash32::default(),
+                height: 0,
+                time: 1_700_000_000 + 5 * 300,
+            })
+            .unwrap();
+        upgraded.invalidate_snapshot();
+        assert_eq!(
+            upgraded.snapshot().tickets[0].status,
+            TicketStatus::Live,
+            "ticket must still appear Live before recovery rescan"
+        );
+
+        let recovery_backend = SpvVoteFilterBackend::new();
+        recovery_backend
+            .block_txs
+            .lock()
+            .unwrap()
+            .insert(block29_hash, vec![vote_tx]);
+        upgraded
+            .wallet
+            .set_network_backend(Some(recovery_backend.clone()));
+
+        // (a) Simulate an interrupted rescan -> returns Err and MUST NOT write completion marker.
+        recovery_backend.fail_rescan.store(true, Ordering::Release);
+        let err = run_watch_all_recovery_rescan_once(
+            &Ctx::background(),
+            &recovery_dir,
+            &upgraded.wallet,
+            &upgraded.sync_state,
+            &upgraded.snapshot_gen,
+            &upgraded.rescan_in_progress,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("simulated peer disconnect"),
+            "unexpected err: {err}"
+        );
+        assert!(
+            !watch_all_rescan_marker_exists(&recovery_dir),
+            "interrupted recovery rescan must not write marker so it retries on next run"
+        );
+
+        // (b) Retry after transient error clears -> resolves time birthday, reloads filters
+        //     with watch_last=0, recovers the missed vote, and writes the marker.
+        recovery_backend.fail_rescan.store(false, Ordering::Release);
+        let ran = run_watch_all_recovery_rescan_once(
+            &Ctx::background(),
+            &recovery_dir,
+            &upgraded.wallet,
+            &upgraded.sync_state,
+            &upgraded.snapshot_gen,
+            &upgraded.rescan_in_progress,
+            None,
+        )
+        .unwrap();
+        assert!(ran, "retried recovery rescan must execute and succeed");
+        assert!(
+            watch_all_rescan_marker_exists(&recovery_dir),
+            "completed recovery rescan must persist marker"
+        );
+        let resolved_birth = upgraded.wallet.birth_state().unwrap().unwrap();
+        assert!(
+            !resolved_birth.set_from_time
+                && resolved_birth.height > 0
+                && resolved_birth.height <= 5,
+            "pending time birthday must be resolved before rescanning, got: {resolved_birth:?}"
+        );
+        upgraded.invalidate_snapshot();
+        assert_eq!(
+            upgraded.snapshot().tickets[0].status,
+            TicketStatus::Voted,
+            "one-time recovery rescan must recover the missed vote"
+        );
+
+        // (c) Subsequent invocation sees the marker and does NOT rescan again.
+        let calls_before = recovery_backend.rescan_calls.load(Ordering::Acquire);
+        let ran_again = run_watch_all_recovery_rescan_once(
+            &Ctx::background(),
+            &recovery_dir,
+            &upgraded.wallet,
+            &upgraded.sync_state,
+            &upgraded.snapshot_gen,
+            &upgraded.rescan_in_progress,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !ran_again,
+            "completed wallet must not run recovery rescan twice"
+        );
+        assert_eq!(
+            recovery_backend.rescan_calls.load(Ordering::Acquire),
+            calls_before
+        );
+
+        // 5. Verify parse_rescan_from_input handles blank (birthday), explicit height,
+        //    ahead-of-tip rejection, and YYYY-MM-DD date lookup.
+        let (h_blank, lbl_blank) = parse_rescan_from_input("", &upgraded.wallet).unwrap();
+        assert_eq!(h_blank, resolved_birth.height as i32);
+        assert!(lbl_blank.contains("wallet birthday"));
+
+        let (h_exact, lbl_exact) = parse_rescan_from_input("#10", &upgraded.wallet).unwrap();
+        assert_eq!(h_exact, 10);
+        assert_eq!(lbl_exact, "block #10");
+
+        let ahead_err = parse_rescan_from_input("999999", &upgraded.wallet).unwrap_err();
+        assert!(ahead_err.contains("ahead of synced chain tip"));
+
+        let (h_date, _) = parse_rescan_from_input("2023-11-15", &upgraded.wallet).unwrap();
+        assert!((0..=29).contains(&h_date));
+
+        drop(upgraded);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mix_idle_status_note_distinguishes_locked_tickets_from_unconfirmed_coins() {
+        use dcroxide_wire::{BlockHeader, MsgBlock, MsgTx, OutPoint, TX_TREE_REGULAR, TxIn, TxOut};
+        use purse_errors::AnyError as PError;
+        use purse_store::HeaderBytes;
+        use purse_udb::txstore::{BlockMeta, TxRecord as UdbTxRecord};
+        use purse_wallet::{FilterProof, MixMessage, RescanSave};
+
+        struct MineOnceBackend {
+            block_txs: Mutex<HashMap<Hash, Vec<MsgTx>>>,
+        }
+        impl NetworkBackend for MineOnceBackend {
+            fn blocks(&self, _ctx: &Ctx, _hashes: &[Hash]) -> Result<Vec<MsgBlock>, PError> {
+                Ok(Vec::new())
+            }
+            fn cfilters_v2(
+                &self,
+                _ctx: &Ctx,
+                _hashes: &[Hash],
+            ) -> Result<Vec<FilterProof>, PError> {
+                Ok(Vec::new())
+            }
+            fn publish_transactions(&self, _ctx: &Ctx, _txs: &[MsgTx]) -> Result<(), PError> {
+                Ok(())
+            }
+            fn publish_mix_messages(&self, _ctx: &Ctx, _msgs: &[MixMessage]) -> Result<(), PError> {
+                Ok(())
+            }
+            fn load_tx_filter(
+                &self,
+                _ctx: &Ctx,
+                _reload: bool,
+                _addrs: &[Address],
+                _outpoints: &[OutPoint],
+            ) -> Result<(), PError> {
+                Ok(())
+            }
+            fn rescan(
+                &self,
+                _ctx: &Ctx,
+                blocks: &[Hash],
+                save: &mut RescanSave<'_>,
+            ) -> Result<(), PError> {
+                let map = self.block_txs.lock().unwrap().clone();
+                for bh in blocks {
+                    if let Some(txs) = map.get(bh) {
+                        save(bh, txs)?;
+                    }
+                }
+                Ok(())
+            }
+            fn stake_difficulty(&self, _ctx: &Ctx) -> Result<Amount, PError> {
+                Ok(Amount(200_000_000))
+            }
+            fn synced(&self, _ctx: &Ctx) -> (bool, i32) {
+                (true, 9)
+            }
+            fn wrap_context(&self, ctx: &Ctx) -> (Ctx, Cancel) {
+                ctx.with_cancel()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "koban-issue2-mix-status-note-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Issue2 Mix Status",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"issue2-mix-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+        session.unlock("issue2-mix-pass-123").unwrap();
+
+        let sdiff = 200_000_000i64;
+        let fund_addr = session
+            .wallet
+            .new_external_address(&Ctx::background(), 0, GapPolicy::Wrap)
+            .unwrap();
+        let (f_ver, f_pk) = fund_addr.payment_script();
+        // Fund with exact amount for 1 ticket + split/ticket fee (leaving change below dust so
+        // no spendable change output is created and 100% of balance is locked in the ticket).
+        let funding_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x44; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 200_010_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 200_006_000,
+                version: f_ver,
+                pk_script: f_pk.clone(),
+            }],
+            ..MsgTx::default()
+        };
+
+        let pow_bits = session.wallet.chain_params().pow_limit_bits;
+        let make_hdr = |prev: Hash, height: u32| BlockHeader {
+            version: 1,
+            prev_block: prev,
+            merkle_root: Hash::ZERO,
+            stake_root: Hash::ZERO,
+            vote_bits: 1,
+            final_state: [0; 6],
+            voters: 0,
+            fresh_stake: 0,
+            revocations: 0,
+            pool_size: 0,
+            bits: pow_bits,
+            sbits: sdiff,
+            height,
+            size: 0,
+            timestamp: 1_700_000_000 + height * 10,
+            nonce: 0,
+            extra_data: [0; 32],
+            stake_version: 0,
+        };
+
+        let mut prev = session.wallet.chain_params().genesis_hash;
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                for h in 1..=5u32 {
+                    let hdr = make_hdr(prev, h);
+                    let bh = hdr.block_hash();
+                    let bh32 = Hash32(bh.0);
+                    let bytes = HeaderBytes(hdr.serialize());
+                    let meta = BlockMeta::from_header(&bh32, &bytes);
+                    session
+                        .wallet
+                        .tx_store()
+                        .extend_main_chain(dbtx, &bytes, &bh32, Some(&[]))?;
+                    if h == 1 {
+                        let rec = UdbTxRecord::from_msg_tx(funding_tx.clone(), 1_700_000_010)?;
+                        session
+                            .wallet
+                            .tx_store()
+                            .insert_mined_tx(dbtx, &rec, &bh32)?;
+                        session.wallet.tx_store().add_credit(
+                            dbtx,
+                            &rec,
+                            Some(&meta),
+                            0,
+                            false,
+                            0,
+                        )?;
+                    }
+                    if h == 5 {
+                        session
+                            .wallet
+                            .tx_store()
+                            .update_processed_txs_block_marker(dbtx, &bh32)?;
+                    }
+                    prev = bh;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let backend = Arc::new(MineOnceBackend {
+            block_txs: Mutex::new(HashMap::new()),
+        });
+        session.wallet.set_network_backend(Some(backend.clone()));
+
+        // Buy 1 ticket so all of account 0's balance is locked in tickets (and sweep/mine it).
+        let (prepared, _cancel) = session.prepare_buy_tickets(1).unwrap();
+        let outcome = prepared.execute(|_| {}).unwrap();
+        session.apply_ticket_purchase(outcome);
+
+        // Mine the split + ticket at block 6 and advance to block 8 so any change is >= 2 confs.
+        let unmined_txs = session.wallet.unmined_transactions().unwrap();
+        let hdr6 = make_hdr(prev, 6);
+        let bh6 = hdr6.block_hash();
+        backend.block_txs.lock().unwrap().insert(bh6, unmined_txs);
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                let bh6_32 = Hash32(bh6.0);
+                let bytes6 = HeaderBytes(hdr6.serialize());
+                session
+                    .wallet
+                    .tx_store()
+                    .extend_main_chain(dbtx, &bytes6, &bh6_32, Some(&[]))?;
+                prev = bh6;
+                for h in 7..=8u32 {
+                    let hdr = make_hdr(prev, h);
+                    let bh = hdr.block_hash();
+                    let bh32 = Hash32(bh.0);
+                    let bytes = HeaderBytes(hdr.serialize());
+                    session
+                        .wallet
+                        .tx_store()
+                        .extend_main_chain(dbtx, &bytes, &bh32, Some(&[]))?;
+                    prev = bh;
+                }
+                Ok(())
+            })
+            .unwrap();
+        session
+            .wallet
+            .rescan_from_height(&Ctx::background(), &*backend, 6)
+            .unwrap();
+
+        // Case A: Only unavailable funds are locked in tickets (zero regular unconfirmed coins).
+        let note_tickets = mix_idle_status_note(&session.wallet, &[0]);
+        assert!(
+            !note_tickets.to_ascii_lowercase().contains("confirmations"),
+            "mix status must not say waiting for confirmations when funds are locked in tickets; got: {note_tickets}"
+        );
+        assert_eq!(note_tickets, "Coins locked in tickets, nothing to mix");
+
+        // Case B: Mine a regular 1-conf deposit (>= min_mix) at block 9 -> MUST report
+        // waiting for 2 block confirmations.
+        let fresh_deposit = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x88; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 100_010_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 100_000_000,
+                version: f_ver,
+                pk_script: f_pk,
+            }],
+            ..MsgTx::default()
+        };
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                let hdr9 = make_hdr(prev, 9);
+                let bh9 = hdr9.block_hash();
+                let bh9_32 = Hash32(bh9.0);
+                let bytes9 = HeaderBytes(hdr9.serialize());
+                let meta9 = BlockMeta::from_header(&bh9_32, &bytes9);
+                session
+                    .wallet
+                    .tx_store()
+                    .extend_main_chain(dbtx, &bytes9, &bh9_32, Some(&[]))?;
+                let rec = UdbTxRecord::from_msg_tx(fresh_deposit, 1_700_000_090)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mined_tx(dbtx, &rec, &bh9_32)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .add_credit(dbtx, &rec, Some(&meta9), 0, false, 0)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .update_processed_txs_block_marker(dbtx, &bh9_32)?;
+                prev = bh9;
+                Ok(())
+            })
+            .unwrap();
+
+        let note_unconf = mix_idle_status_note(&session.wallet, &[0]);
+        assert_eq!(note_unconf, "Waiting for 2 block confirmations to mix");
+
+        // Case C: Mine a tiny dust output (< min_mix) and confirm it past 2 confs
+        // -> reports below min CoinJoin size (never confirmations).
+        let dust_acct = session
+            .wallet
+            .next_account(&Ctx::background(), b"dusttest")
+            .unwrap();
+        let dust_addr = session
+            .wallet
+            .new_external_address(&Ctx::background(), dust_acct, GapPolicy::Wrap)
+            .unwrap();
+        let (d_ver, d_pk) = dust_addr.payment_script();
+        let dust_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x99; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 50_000,
+                version: d_ver,
+                pk_script: d_pk,
+            }],
+            ..MsgTx::default()
+        };
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                let hdr10 = make_hdr(prev, 10);
+                let bh10 = hdr10.block_hash();
+                let bh10_32 = Hash32(bh10.0);
+                let bytes10 = HeaderBytes(hdr10.serialize());
+                let meta10 = BlockMeta::from_header(&bh10_32, &bytes10);
+                session
+                    .wallet
+                    .tx_store()
+                    .extend_main_chain(dbtx, &bytes10, &bh10_32, Some(&[]))?;
+                let rec = UdbTxRecord::from_msg_tx(dust_tx, 1_700_000_100)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mined_tx(dbtx, &rec, &bh10_32)?;
+                session.wallet.tx_store().add_credit(
+                    dbtx,
+                    &rec,
+                    Some(&meta10),
+                    0,
+                    false,
+                    dust_acct,
+                )?;
+                let hdr11 = make_hdr(bh10, 11);
+                let bh11 = hdr11.block_hash();
+                let bh11_32 = Hash32(bh11.0);
+                let bytes11 = HeaderBytes(hdr11.serialize());
+                session
+                    .wallet
+                    .tx_store()
+                    .extend_main_chain(dbtx, &bytes11, &bh11_32, Some(&[]))?;
+                session
+                    .wallet
+                    .tx_store()
+                    .update_processed_txs_block_marker(dbtx, &bh11_32)?;
+                Ok(())
+            })
+            .unwrap();
+        let note_dust = mix_idle_status_note(&session.wallet, &[dust_acct]);
+        assert!(
+            note_dust.contains("below min CoinJoin size"),
+            "expected min CoinJoin size note for confirmed dust, got: {note_dust}"
+        );
+
+        drop(session);
         let _ = fs::remove_dir_all(&dir);
     }
 }

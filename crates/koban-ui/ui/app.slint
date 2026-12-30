@@ -414,6 +414,7 @@ export component MainWindow inherits Window {
     in-out property <bool> tor-isolation: true;
     in-out property <bool> strict-privacy: false;
     in property <string> last-backup-label: "Not yet backed up";
+    in property <bool> rescan-busy: false;
     in property <string> build-git-hash: "";
     in property <string> diagnostic-logs: "Click Refresh Logs to inspect SPV, Arti Tor, or Managed dcroxide diagnostics.";
 
@@ -536,6 +537,7 @@ export component MainWindow inherits Window {
     callback export-timestamps-json();
     callback delete-timestamp(string);
     callback run-verified-backup();
+    callback rescan-wallet(string);
     callback validate-address(string);
     callback sign-message(string, string);
     callback verify-message(string, string, string);
@@ -1780,9 +1782,11 @@ export component MainWindow inherits Window {
                         height: parent.height;
                         active: !root.show-launcher && active-route == 7;
                         last-backup-label: root.last-backup-label;
+                        rescan-busy: root.rescan-busy;
                         last-signature: root.last-signature;
                         diagnostic-logs: root.diagnostic-logs;
                         run-verified-backup => { root.run-verified-backup(); }
+                        rescan-wallet(from) => { root.rescan-wallet(from); }
                         validate-address(a) => { root.validate-address(a); }
                         sign-message(a, m) => { root.sign-message(a, m); }
                         verify-message(a, m, s) => { root.verify-message(a, m, s); }

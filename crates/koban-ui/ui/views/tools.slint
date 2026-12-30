@@ -9,10 +9,12 @@ import { KobanCard, KobanButton, KobanPill, KobanInput, KobanToggle, KobanSegmen
 export component ToolsView inherits ScrollView {
     in property <bool> active: false;
     in property <string> last-backup-label: "Verified today · BLAKE-256 OK";
+    in property <bool> rescan-busy: false;
     in property <string> last-signature: "";
     in property <string> diagnostic-logs: "Click Refresh Logs to inspect SPV, Arti Tor, or Managed dcroxide diagnostics.";
 
     callback run-verified-backup();
+    callback rescan-wallet(string);
     callback validate-address(string);
     callback sign-message(string, string);
     callback verify-message(string, string, string);
@@ -28,6 +30,7 @@ export component ToolsView inherits ScrollView {
     in-out property <bool> confirm-link-addresses: false;
 
     in-out property <string> validate-input: "";
+    in-out property <string> rescan-from-input: "";
     in-out property <string> sign-addr-input: "";
     in-out property <string> sign-msg-input: "";
     in-out property <string> verify-addr-input: "";
@@ -274,6 +277,58 @@ export component ToolsView inherits ScrollView {
                                 root.confirm-link-addresses = false;
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        if root.sub-tab == 0 : KobanCard {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: space-between;
+                    Text {
+                        text: "Rescan Blockchain";
+                        color: Theme.text-primary;
+                        font-size: 15px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    KobanPill {
+                        label: root.rescan-busy ? "Rescanning..." : "Full Address Watch";
+                        tone: root.rescan-busy ? 1 : 0;
+                        show-dot: root.rescan-busy;
+                    }
+                }
+
+                Text {
+                    text: "Re-scans compact block filters across all wallet addresses to recover missed transactions, tickets, or votes. Leave blank to start from the wallet birthday (or genesis if unset), or enter a block height or YYYY-MM-DD date.";
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    KobanInput {
+                        horizontal-stretch: 1;
+                        text <=> root.rescan-from-input;
+                        monospace: true;
+                        placeholder: "Block height (e.g. 950,000), YYYY-MM-DD, or blank for birthday";
+                        accepted(v) => {
+                            if !root.rescan-busy {
+                                root.rescan-wallet(v);
+                            }
+                        }
+                    }
+                    KobanButton {
+                        label: root.rescan-busy ? "Rescanning..." : "Rescan Now";
+                        variant: 1;
+                        enabled: !root.rescan-busy;
+                        clicked => { root.rescan-wallet(root.rescan-from-input); }
                     }
                 }
             }

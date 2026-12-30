@@ -589,6 +589,11 @@ enum PoliteiaBgEvent {
         seq: u64,
         result: Result<(String, String), String>,
     },
+    WalletRescanFinished {
+        wallet_key: String,
+        seq: u64,
+        result: Result<String, String>,
+    },
     ConsolidationFinished {
         wallet_key: String,
         seq: u64,
@@ -719,6 +724,8 @@ struct AppState {
     last_rate_auto_refresh: Option<(String, Instant)>,
     send_in_flight: bool,
     backup_in_flight: bool,
+    rescan_in_flight: bool,
+    rescan_cancel: Option<StakingTaskCancel>,
     consolidate_in_flight: bool,
     hw_op_in_flight: bool,
     vsp_sync_wallet: Option<String>,
@@ -794,6 +801,8 @@ impl AppState {
             last_rate_auto_refresh: None,
             send_in_flight: false,
             backup_in_flight: false,
+            rescan_in_flight: false,
+            rescan_cancel: None,
             consolidate_in_flight: false,
             hw_op_in_flight: false,
             vsp_sync_wallet: None,
@@ -892,6 +901,10 @@ impl AppState {
         if let Some(cancel) = self.staking_cancel.take() {
             cancel.cancel();
         }
+        if let Some(cancel) = self.rescan_cancel.take() {
+            cancel.cancel();
+        }
+        self.rescan_in_flight = false;
         self.session_epoch = self.session_epoch.wrapping_add(1);
         self.staking_op_seq = self.staking_op_seq.wrapping_add(1);
         self.vsp_sync_seq = self.vsp_sync_seq.wrapping_add(1);
@@ -6436,6 +6449,33 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             Err(err) => show_toast(&w, &err, true),
                         }
                     }
+                    PoliteiaBgEvent::WalletRescanFinished {
+                        wallet_key,
+                        seq,
+                        result,
+                    } => {
+                        s.dec_worker(&wallet_key);
+                        if seq == s.session_epoch && s.is_matching_live_wallet(&wallet_key) {
+                            s.rescan_in_flight = false;
+                            s.rescan_cancel = None;
+                            w.set_rescan_busy(false);
+                        } else {
+                            continue;
+                        }
+                        match result {
+                            Ok(msg) => {
+                                if let ActiveBackend::Live(sess) = &s.backend {
+                                    sess.mark_dirty();
+                                }
+                                needs_sync_ui = true;
+                                show_toast(&w, &msg, false);
+                            }
+                            Err(err) => {
+                                needs_sync_ui = true;
+                                show_toast(&w, &err, !err.contains("canceled"));
+                            }
+                        }
+                    }
                     PoliteiaBgEvent::ConsolidationFinished {
                         wallet_key,
                         seq,
@@ -7688,6 +7728,77 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         s.backup_in_flight = false;
                         s.dec_worker(&wallet_key);
                         show_toast(&w, &format!("Failed to start backup worker: {err}"), true);
+                    }
+                }
+                ActiveBackend::None => {}
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_rescan_wallet(move |from_input| {
+            let mut s_guard = st.borrow_mut();
+            let s = &mut *s_guard;
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            match &mut s.backend {
+                ActiveBackend::Demo(mock) => match mock.rescan_wallet(from_input.as_str()) {
+                    Ok(msg) => show_toast(&w, &msg, false),
+                    Err(err) => show_toast(&w, &err, true),
+                },
+                ActiveBackend::Live(live) => {
+                    if s.rescan_in_flight {
+                        show_toast(&w, "A blockchain rescan is already in progress", false);
+                        return;
+                    }
+                    let wallet_key = live.entry().storage_key();
+                    match live.prepare_rescan(from_input.as_str()) {
+                        Ok((job, cancel)) => {
+                            s.rescan_in_flight = true;
+                            s.rescan_cancel = Some(cancel);
+                            s.inc_worker(&wallet_key);
+                            w.set_rescan_busy(true);
+                            let seq = s.session_epoch;
+                            let events = Arc::clone(&s.politeia_events);
+                            let ui_cb = ui_weak.clone();
+                            let wk_spawn = wallet_key.clone();
+                            show_toast(
+                                &w,
+                                "Blockchain rescan started — progress is shown in the sidebar sync indicator",
+                                false,
+                            );
+                            if let Err(err) = thread::Builder::new()
+                                .name("koban-manual-rescan".to_string())
+                                .spawn(move || {
+                                    let result = job.execute();
+                                    if let Ok(mut g) = events.lock() {
+                                        g.push(PoliteiaBgEvent::WalletRescanFinished {
+                                            wallet_key: wk_spawn,
+                                            seq,
+                                            result,
+                                        });
+                                    }
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if let Some(win) = ui_cb.upgrade() {
+                                            win.invoke_drain_politeia_events();
+                                        }
+                                    });
+                                })
+                            {
+                                s.rescan_in_flight = false;
+                                s.rescan_cancel = None;
+                                s.dec_worker(&wallet_key);
+                                w.set_rescan_busy(false);
+                                show_toast(
+                                    &w,
+                                    &format!("Failed to start rescan worker: {err}"),
+                                    true,
+                                );
+                            }
+                        }
+                        Err(err) => show_toast(&w, &err, true),
                     }
                 }
                 ActiveBackend::None => {}
@@ -10000,6 +10111,7 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_tor_isolation(snap.network.tor_isolation);
     ui.set_strict_privacy(snap.network.strict_privacy);
     ui.set_last_backup_label(snap.last_backup_label.clone().into());
+    ui.set_rescan_busy(state.rescan_in_flight);
 
     // Transactions models: unfiltered recent (Overview), unfiltered mixes (Privacy),
     // and Rust-filtered Activity ledger (Transactions)
@@ -11868,6 +11980,18 @@ mod tests {
                 && !main_code.contains("live.select_vsp(")
                 && !main_code.contains("live.set_custom_vsp("),
             "koban-app must never call blocking live ticket/VSP methods synchronously on the GUI thread"
+        );
+        let tools = include_str!("../../koban-ui/ui/views/tools.slint");
+        let app = include_str!("../../koban-ui/ui/app.slint");
+        assert!(
+            tools.contains("in property <bool> rescan-busy")
+                && tools.contains("callback rescan-wallet(string)")
+                && tools.contains("Rescan Blockchain")
+                && app.contains("callback rescan-wallet(string)")
+                && app.contains("rescan-wallet(from) => { root.rescan-wallet(from); }")
+                && main_code.contains("\"koban-manual-rescan\"")
+                && main_code.contains("on_rescan_wallet"),
+            "ToolsView and MainWindow must wire off-thread Rescan Blockchain action"
         );
     }
 

@@ -1703,6 +1703,23 @@ impl MockWalletEngine {
         "Atomic wallet.redb backup created and verified (BLAKE-256 OK)".to_string()
     }
 
+    /// Simulates rescanning compact block filters from a block height, date, or birthday.
+    ///
+    /// # Errors
+    /// Returns an error if the demo wallet height is unavailable.
+    pub fn rescan_wallet(&self, from_input: &str) -> Result<String, String> {
+        let trimmed = from_input.trim();
+        let from_label = if trimmed.is_empty() {
+            "wallet birthday".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        Ok(format!(
+            "Demo rescan from {from_label} complete through block #{}",
+            crate::types::format_with_commas(u64::from(self.snapshot.network.block_height))
+        ))
+    }
+
     fn seed_demo_timestamps() -> Vec<TimestampRecord> {
         // Real verified Mainnet dcrtime proofs for Demo Mode so offline JSON proof
         // export/verification works cryptographically end-to-end.
