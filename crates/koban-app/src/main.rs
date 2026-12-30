@@ -570,6 +570,7 @@ enum PoliteiaBgEvent {
     TicketFeeRetryFinished {
         wallet_key: String,
         seq: u64,
+        ticket_hash: String,
         result: Result<(String, Option<VspSyncOutcome>), String>,
     },
     VspVoteChoiceSyncFinished {
@@ -5515,6 +5516,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             let events = Arc::clone(&s.politeia_events);
                             let ui_cb = ui_weak.clone();
                             let wk_spawn = wallet_key.clone();
+                            let hash_spawn = full_hash.to_string();
                             if let Err(err) = thread::Builder::new()
                                 .name("koban-ticket-fee".to_string())
                                 .spawn(move || {
@@ -5540,6 +5542,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                         g.push(PoliteiaBgEvent::TicketFeeRetryFinished {
                                             wallet_key: wk_spawn,
                                             seq,
+                                            ticket_hash: hash_spawn,
                                             result,
                                         });
                                     }
@@ -5571,6 +5574,34 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     }
                 }
                 ActiveBackend::None => {}
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_release_unmined_ticket(move |full_hash| {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            if s.staking_op_wallet.is_some() {
+                show_toast(&w, "A staking operation is already in progress", true);
+                return;
+            }
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => mock.release_unmined_ticket(full_hash.as_str()),
+                ActiveBackend::Live(live) => live.release_unmined_ticket(full_hash.as_str()),
+                ActiveBackend::None => return,
+            };
+            if res.is_ok()
+                && let Some(snap) = s.snapshot()
+            {
+                sync_ui(&w, &snap, &mut s);
+            }
+            match res {
+                Ok(msg) => show_toast(&w, &msg, false),
+                Err(err) => show_toast(&w, &err, true),
             }
         });
     }
@@ -6254,6 +6285,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         }
                         match result {
                             Ok(outcome) => {
+                                let any_rejected = outcome.rejected > 0;
                                 let msg = match &mut s.backend {
                                     ActiveBackend::Live(sess) => {
                                         sess.apply_ticket_purchase(outcome)
@@ -6263,7 +6295,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 needs_sync_ui = true;
                                 w.set_buy_ticket_count("1".into());
                                 w.set_confirm_ticket_count_input("1".into());
-                                show_toast(&w, &msg, false);
+                                show_toast(&w, &msg, any_rejected);
                             }
                             Err(err) => {
                                 needs_sync_ui = true;
@@ -6277,6 +6309,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     PoliteiaBgEvent::TicketFeeRetryFinished {
                         wallet_key,
                         seq,
+                        ticket_hash,
                         result,
                     } => {
                         s.dec_worker(&wallet_key);
@@ -6302,6 +6335,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 show_toast(&w, &msg, false);
                             }
                             Err(err) => {
+                                if let ActiveBackend::Live(sess) = &mut s.backend {
+                                    sess.note_ticket_fee_retry_error(&ticket_hash, &err);
+                                }
                                 needs_sync_ui = true;
                                 if err.contains("Unlock wallet") {
                                     w.set_show_unlock_modal(true);
@@ -9998,33 +10034,47 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                     TicketStatus::Immature => ("Immature", 1),
                     TicketStatus::Voted => ("Voted", 2),
                     TicketStatus::Revoked => ("Revoked", 3),
+                    TicketStatus::Unmined => ("Unmined", 4),
+                    TicketStatus::NotAccepted => ("Not Accepted", 5),
+                    TicketStatus::Expired => ("Expired", 6),
                 };
-                let is_active = matches!(tk.status, TicketStatus::Live | TicketStatus::Immature);
-                let fee_action_label = if is_active && !tk.vsp_registered {
+                let is_active = matches!(
+                    tk.status,
+                    TicketStatus::Live | TicketStatus::Immature | TicketStatus::Unmined
+                );
+                let fee_action_label = if tk.can_release {
+                    "Release"
+                } else if is_active && !tk.vsp_registered {
                     "Register"
                 } else if is_active && !tk.fee_paid {
                     "Retry"
                 } else {
                     ""
                 };
-                let fee_status_label = if tk.fee_paid {
+                let fee_status_label = if tk.status == TicketStatus::Expired {
+                    "Expired"
+                } else if tk.status == TicketStatus::NotAccepted {
+                    "Rejected"
+                } else if tk.fee_paid {
                     "Paid"
                 } else if !tk.vsp_registered {
                     "No VSP"
                 } else {
                     "Unpaid"
                 };
+                let vsp_host = tk.status_detail.as_deref().unwrap_or(tk.vsp_host.as_str());
                 TicketRow {
                     short_hash: tk.short_hash.clone().into(),
                     full_hash: tk.full_hash.clone().into(),
                     status_label: status_label.into(),
                     status_code,
                     price_label: format!("{} DCR", tk.purchase_price.format_short()).into(),
-                    vsp_host: tk.vsp_host.clone().into(),
-                    vsp_warning: !tk.vsp_registered,
+                    vsp_host: vsp_host.into(),
+                    vsp_warning: tk.can_release || !tk.vsp_registered,
                     fee_paid: tk.fee_paid,
                     fee_status_label: fee_status_label.into(),
                     fee_action_label: fee_action_label.into(),
+                    release_action: tk.can_release,
                     age: tk.age.clone().into(),
                 }
             })
@@ -11785,9 +11835,11 @@ mod tests {
                 && staking.contains("in property <bool> staking-can-cancel")
                 && staking.contains("callback cancel-staking-action()")
                 && staking.contains("callback retry-ticket-fee(string)")
+                && staking.contains("callback release-unmined-ticket(string)")
+                && staking.contains("t.release-action")
                 && staking.contains("fee-btn-ta := TouchArea")
                 && staking.contains("t.vsp-warning"),
-            "StakingView must expose progress banner, cancel action, No VSP warning, and clickable Register/Retry button"
+            "StakingView must expose progress banner, cancel action, No VSP warning, clickable Register/Retry button, and unmined Release action"
         );
 
         let main_src = include_str!("main.rs");
@@ -11797,12 +11849,18 @@ mod tests {
                 && main_code.contains("\"koban-ticket-fee\"")
                 && main_code.contains("\"koban-vsp-sync\"")
                 && main_code.contains("\"koban-vsp-tickets\"")
+                && main_code.contains("on_release_unmined_ticket")
+                && main_code.contains("note_ticket_fee_retry_error")
+                && main_code.contains("\"Not Accepted\"")
+                && main_code.contains("\"Unmined\"")
+                && main_code.contains("\"Expired\"")
+                && main_code.contains("\"Release\"")
                 && main_code.contains("maybe_auto_restore_vsp")
                 && main_code.contains(".live_ticket_count")
                 && main_code.contains(".immature_ticket_count")
                 && main_code.contains(".active_fee_paid_count")
                 && main_code.contains(".active_unregistered_count"),
-            "koban-app must offload ticket buying, VSP sync, and fee retries off the UI thread and use uncapped wallet-wide ticket counts"
+            "koban-app must offload ticket buying, VSP sync, and fee retries off the UI thread, expose Unmined/Not Accepted/Expired/Release handling, and use uncapped wallet-wide ticket counts"
         );
         assert!(
             !main_code.contains("live.buy_tickets_now(")

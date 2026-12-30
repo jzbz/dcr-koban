@@ -78,7 +78,7 @@ use purse_spv::{
     WalletSpvMixingHook, spv_sync_loop,
 };
 use purse_store::{BackupInfo, BirthState, Hash32};
-use purse_ticketbuyer::{Config as TicketBuyerConfig, TB};
+use purse_ticketbuyer::{Config as TicketBuyerConfig, TB, WindowState};
 use purse_txauthor::{AuthoredTx, ChangeSource};
 use purse_udb::addrmgr::{EXTERNAL_BRANCH, IMPORTED_ADDR_ACCOUNT, INTERNAL_BRANCH};
 use purse_udb::txstore::verify_backup as verify_udb_backup;
@@ -87,7 +87,7 @@ use purse_wallet::{
     AccountsResult, Balances, BlockIdentifier, CONSOLIDATION_MIN_CONF, Config as PurseWalletConfig,
     GapPolicy, Input as PurseInput, MAINNET_CONSOLIDATION_MAX_TX_SIZE, OutputSelectionAlgorithm,
     PrevScripts, ProcessRandom, PurchaseTicketsRequest, TicketStatus as PurseTicketStatus,
-    TransactionType, VspClient, VspClientConfig, VspPolicy, Wallet, outpoint_key,
+    TransactionType, VspClient, VspClientConfig, VspErrorCode, VspPolicy, Wallet, outpoint_key,
     possible_coinjoin, smallest_mix_change, verify_message as purse_verify_message,
 };
 use purse_wsrpc::DialFn;
@@ -740,6 +740,56 @@ fn unlocked_eligible_inputs_for_wallet(
     res.map_err(|err| format!("Failed to read eligible UTXOs: {err}"))
 }
 
+fn is_cannot_broadcast_vsp_error(code: Option<VspErrorCode>, msg: &str) -> bool {
+    code == Some(VspErrorCode::CANNOT_BROADCAST_TICKET)
+        || msg
+            .to_ascii_lowercase()
+            .contains("ticket transaction could not be broadcast")
+}
+
+/// Computes a bounded stake-difficulty window expiry height for manual ticket
+/// purchases (matching `purse_ticketbuyer::WindowState`, and using the upcoming
+/// window boundary at the `W - 2` edge instead of `0` so rejected unmined
+/// tickets never linger indefinitely).
+fn manual_ticket_expiry(tip_height: i32, window_size: i32) -> i32 {
+    if tip_height <= 0 {
+        return 0;
+    }
+    let w = window_size.max(1);
+    let mut st = WindowState::default();
+    let step = st.advance(tip_height, w);
+    if step.expiry > tip_height {
+        step.expiry
+    } else {
+        step.next_interval_start.max(tip_height.saturating_add(2))
+    }
+}
+
+/// Summarizes live StakeShuffle++ pair-request outpoint locks currently active
+/// on `wallet`: `(locked_count, max_expiry_height, remaining_blocks)`.
+fn active_mix_pr_lock_summary(wallet: &Wallet) -> Option<(usize, u32, Option<u32>)> {
+    let locks = wallet.mix_pr_locked_outpoints();
+    if locks.is_empty() {
+        return None;
+    }
+    let max_expiry = locks.iter().map(|(_, exp)| *exp).max().unwrap_or(0);
+    let (_, tip) = wallet.main_chain_tip();
+    let blocks_left = u32::try_from(tip.max(0))
+        .ok()
+        .map(|tip_u| max_expiry.saturating_sub(tip_u));
+    Some((locks.len(), max_expiry, blocks_left))
+}
+
+fn format_mix_pr_expiry_phrase(max_expiry: u32, blocks_left: Option<u32>) -> String {
+    let block_str = format_with_commas(u64::from(max_expiry));
+    match blocks_left {
+        Some(0) => format!("block #{block_str} (expiring next block)"),
+        Some(1) => format!("block #{block_str} (1 block remaining)"),
+        Some(n) => format!("block #{block_str} ({n} blocks remaining)"),
+        None => format!("block #{block_str}"),
+    }
+}
+
 /// Outcome of a completed background staking ticket purchase.
 #[derive(Debug, Clone)]
 pub struct TicketPurchaseOutcome {
@@ -749,6 +799,10 @@ pub struct TicketPurchaseOutcome {
     pub resolved_vsp: Option<VspSyncOutcome>,
     /// Number of tickets purchased.
     pub bought: usize,
+    /// Number of purchased tickets reported by the VSP as not broadcastable to the network.
+    pub rejected: usize,
+    /// Rejected unmined ticket hashes and their VSP error text for session tracking.
+    rejected_tickets: Vec<(Hash, String)>,
     /// Any unregistered policy-refreshed VSP client created off-thread whose
     /// background confirmation timers must be stopped on session teardown.
     owned_vsp_client: Option<(String, u32, u32, u64, Arc<VspClient>)>,
@@ -908,13 +962,18 @@ impl PreparedTicketPurchase {
         };
         on_stage(&stage_msg);
 
+        let (_, tip) = self.wallet.main_chain_tip();
+        let expiry = manual_ticket_expiry(
+            tip,
+            self.wallet.chain_params().stake_diff_window_size as i32,
+        );
         let mut req = PurchaseTicketsRequest {
             count: i64::from(self.count),
             source_account: self.source_account,
             voting_account: self.source_account,
             change_account: self.change_account,
             min_conf: 1,
-            expiry: 0,
+            expiry,
             dont_sign_tx: false,
             mixing: self.mixing,
             mixed_account: self.source_account,
@@ -948,6 +1007,15 @@ impl PreparedTicketPurchase {
                         format!(
                             "StakeShuffle++ mix request expired before enough peers paired at this ticket price ({raw})"
                         )
+                    } else if lower.contains("insufficient balance")
+                        && let Some((_, max_exp, blocks_left)) =
+                            active_mix_pr_lock_summary(&self.wallet)
+                    {
+                        let expiry_phrase = format_mix_pr_expiry_phrase(max_exp, blocks_left);
+                        format!(
+                            "Funds in \"{}\" are reserved by a live StakeShuffle++ pair request until {expiry_phrase} — wait for it to expire or turn mixing back on to reuse those coins",
+                            self.source_account_name
+                        )
                     } else if self.mixing && self.requires_vsp && lower.contains("insufficient balance") {
                         format!(
                             "Insufficient mixed UTXOs in \"{}\" to fund both the ticket split and a separate VSP fee UTXO ({raw})",
@@ -967,13 +1035,46 @@ impl PreparedTicketPurchase {
         if bought == 0 {
             return Err("No tickets were purchased".to_string());
         }
+        let mut rejected_tickets: Vec<(Hash, String)> = Vec::new();
+        for &h in &resp.ticket_hashes {
+            let vsp_err = self
+                .vsp_client
+                .as_ref()
+                .and_then(|c| c.ticket_error(h))
+                .or_else(|| self.wallet.vsp_ticket_error(h));
+            if let Some((code, msg)) = vsp_err
+                && is_cannot_broadcast_vsp_error(code, &msg)
+            {
+                rejected_tickets.push((h, msg));
+            }
+        }
+        let rejected = rejected_tickets.len();
         let hash_preview = resp
             .ticket_hashes
             .first()
             .map(|h| truncate_middle(&h.to_string(), 8, 6))
             .unwrap_or_else(|| "pending".to_string());
         let requested = self.count as usize;
-        let message = if bought == 1 && requested == 1 {
+        let message = if rejected == bought {
+            let reason = rejected_tickets
+                .first()
+                .map(|(_, m)| m.as_str())
+                .unwrap_or("ticket transaction could not be broadcast");
+            if bought == 1 {
+                format!(
+                    "Ticket {hash_preview} was not accepted by the network (VSP reported: {reason}) — click Release in My Tickets to free its coins"
+                )
+            } else {
+                format!(
+                    "{bought} ticket(s) were not accepted by the network (VSP reported: {reason}) — click Release in My Tickets to free their coins"
+                )
+            }
+        } else if rejected > 0 {
+            let accepted = bought.saturating_sub(rejected);
+            format!(
+                "Purchased {accepted} ticket(s), but {rejected} ticket(s) were not accepted by the network — click Release in My Tickets to free rejected coins"
+            )
+        } else if bought == 1 && requested == 1 {
             format!("Purchased ticket {hash_preview}")
         } else if bought < requested {
             format!(
@@ -986,6 +1087,8 @@ impl PreparedTicketPurchase {
             message,
             resolved_vsp,
             bought,
+            rejected,
+            rejected_tickets,
             owned_vsp_client: owned_vsp_guard.take().map(|c| {
                 (
                     owned_vsp_url,
@@ -1155,7 +1258,22 @@ impl PreparedTicketFeeRetry {
                 if self.ctx.err().is_some() {
                     "VSP registration canceled".to_string()
                 } else {
-                    format!("VSP registration for {} failed: {err}", self.short_hash)
+                    let err_str = err.to_string();
+                    let recorded = client
+                        .ticket_error(self.ticket_hash)
+                        .or_else(|| self.wallet.vsp_ticket_error(self.ticket_hash));
+                    let rejected = recorded
+                        .as_ref()
+                        .is_some_and(|(code, msg)| is_cannot_broadcast_vsp_error(*code, msg))
+                        || is_cannot_broadcast_vsp_error(None, &err_str);
+                    if rejected {
+                        format!(
+                            "Ticket {} was not accepted by the network (VSP reported: ticket transaction could not be broadcast) — click Release to free its coins",
+                            self.short_hash
+                        )
+                    } else {
+                        format!("VSP registration for {} failed: {err_str}", self.short_hash)
+                    }
                 }
             })?;
 
@@ -1635,6 +1753,7 @@ pub struct PurseSession {
     active_vsp: Option<VspListing>,
     active_vsp_client: Option<Arc<VspClient>>,
     extra_vsp_clients: HashMap<(String, u32, u32, u64), Arc<VspClient>>,
+    rejected_unmined_tickets: HashMap<Hash, String>,
     dialer_epoch: u64,
     vsp_vote_sync_seq: Arc<AtomicU64>,
     vsp_vote_sync_lock: Arc<Mutex<()>>,
@@ -3209,6 +3328,7 @@ impl PurseSession {
             active_vsp: None,
             active_vsp_client: None,
             extra_vsp_clients: HashMap::new(),
+            rejected_unmined_tickets: HashMap::new(),
             dialer_epoch: 0,
             vsp_vote_sync_seq: Arc::new(AtomicU64::new(0)),
             vsp_vote_sync_lock: Arc::new(Mutex::new(())),
@@ -4880,11 +5000,20 @@ impl PurseSession {
             ))
         } else if count > max_affordable {
             if raw_spendable >= total_ticket_cost.0 && available_balance.0 < total_ticket_cost.0 {
-                Some(format!(
-                    "Funds in \"{source_account_name}\" are currently locked in an active StakeShuffle or staking round ({} DCR unlocked of {} DCR spendable)",
-                    available_balance.format_short(),
-                    Atoms(raw_spendable).format_short(),
-                ))
+                if let Some((_, max_exp, blocks_left)) = active_mix_pr_lock_summary(&self.wallet) {
+                    let expiry_phrase = format_mix_pr_expiry_phrase(max_exp, blocks_left);
+                    Some(format!(
+                        "Funds in \"{source_account_name}\" are reserved by a live StakeShuffle++ pair request until {expiry_phrase} ({} DCR available of {} DCR spendable). Wait for it to expire before buying unmixed tickets, or re-enable mixing to reuse those coins.",
+                        available_balance.format_short(),
+                        Atoms(raw_spendable).format_short(),
+                    ))
+                } else {
+                    Some(format!(
+                        "Funds in \"{source_account_name}\" are currently locked in an active StakeShuffle or staking round ({} DCR unlocked of {} DCR spendable)",
+                        available_balance.format_short(),
+                        Atoms(raw_spendable).format_short(),
+                    ))
+                }
             } else if self.auto_mix_enabled
                 && self.requires_vsp()
                 && available_balance.0 >= total_ticket_cost.0
@@ -5054,6 +5183,9 @@ impl PurseSession {
 
     /// Applies the completed outcome of a background [`PreparedTicketPurchase`].
     pub fn apply_ticket_purchase(&mut self, outcome: TicketPurchaseOutcome) -> String {
+        for (h, msg) in outcome.rejected_tickets {
+            self.rejected_unmined_tickets.insert(h, msg);
+        }
         if let Some((url, fee_acct, change_acct, epoch, owned)) = outcome.owned_vsp_client {
             if epoch == self.dialer_epoch {
                 let key = normalized_vsp_cache_key(&url, fee_acct, change_acct, epoch);
@@ -5078,6 +5210,87 @@ impl PurseSession {
             let _ = self.apply_vsp_sync(vsp_outcome);
         }
         self.invalidate_snapshot();
+    }
+
+    /// Records a failed VSP fee retry when the VSP reported that the ticket
+    /// transaction could not be broadcast, so the ticket immediately displays
+    /// as `Not Accepted` with a `Release` action.
+    pub fn note_ticket_fee_retry_error(&mut self, full_hash: &str, err_msg: &str) {
+        if is_cannot_broadcast_vsp_error(None, err_msg)
+            && let Ok(hash) = Hash::from_str(full_hash.trim())
+        {
+            self.rejected_unmined_tickets
+                .insert(hash, err_msg.to_string());
+        }
+        self.invalidate_snapshot();
+    }
+
+    /// Abandons an expired or network-rejected unmined ticket (and its orphaned
+    /// unmined regular split parent, if unused elsewhere) so its coins return to
+    /// spendable balance.
+    ///
+    /// # Errors
+    /// Returns an error if the hash is invalid, the ticket is already mined,
+    /// the unmined ticket is still live (neither expired nor network-rejected),
+    /// or abandonment fails.
+    pub fn release_unmined_ticket(&mut self, full_hash: &str) -> Result<String, String> {
+        let ticket_hash = Hash::from_str(full_hash.trim())
+            .map_err(|err| format!("Invalid ticket hash: {err}"))?;
+        let short_hash = truncate_middle(full_hash.trim(), 6, 4);
+
+        let (height, tx_expiry, tip_height) = self
+            .wallet
+            .store()
+            .view(|tx| {
+                let mut r = tx;
+                let details = self
+                    .wallet
+                    .tx_store()
+                    .tx_details(&mut r, &Hash32(ticket_hash.0))?;
+                let (_, tip) = self.wallet.tx_store().main_chain_tip(&mut r)?;
+                Ok::<(i32, u32, i32), PurseAnyError>((
+                    details.height(),
+                    details.record.msg_tx().expiry,
+                    tip,
+                ))
+            })
+            .map_err(|err| format!("Unable to load ticket {short_hash}: {err}"))?;
+
+        if height != -1 {
+            return Err(format!(
+                "Ticket {short_hash} is already mined on-chain and cannot be released"
+            ));
+        }
+
+        let is_expired =
+            tx_expiry != 0 && tip_height >= 0 && (tip_height as u32).saturating_add(1) >= tx_expiry;
+        let is_rejected = self
+            .vsp_ticket_error_for(ticket_hash)
+            .is_some_and(|(code, msg)| is_cannot_broadcast_vsp_error(code, &msg));
+        if !is_expired && !is_rejected {
+            return Err(format!(
+                "Ticket {short_hash} is still awaiting confirmation — wait for it to confirm or expire before releasing"
+            ));
+        }
+
+        let removed = self
+            .wallet
+            .abandon_ticket_and_orphan_split(&ticket_hash)
+            .map_err(|err| format!("Failed to release ticket {short_hash}: {err}"))?;
+        self.rejected_unmined_tickets.remove(&ticket_hash);
+        self.invalidate_snapshot();
+        if let Some(ref tx) = self.on_update {
+            let _ = tx.try_send(());
+        }
+        if removed.len() > 1 {
+            Ok(format!(
+                "Released unmined ticket {short_hash} and its orphaned split transaction — funds returned to spendable balance"
+            ))
+        } else {
+            Ok(format!(
+                "Released unmined ticket {short_hash} — funds returned to spendable balance"
+            ))
+        }
     }
 
     /// Prepares a `Send`-safe background VSP registration / fee retry request for
@@ -5760,20 +5973,35 @@ impl PurseSession {
 
     fn active_ticket_hashes(&self) -> Vec<Hash> {
         let start = self.active_ticket_window_start();
+        let (_, tip_height) = self.wallet.main_chain_tip();
         let mut hashes = Vec::new();
         let _ = self.wallet.get_tickets(
             Some(BlockIdentifier::from_height(start)),
             Some(BlockIdentifier::from_height(-1)),
             |summaries, _hdr| {
                 for s in summaries {
-                    if matches!(
-                        s.status,
+                    match s.status {
                         PurseTicketStatus::Live
-                            | PurseTicketStatus::Unspent
-                            | PurseTicketStatus::Immature
-                            | PurseTicketStatus::Unmined
-                    ) {
-                        hashes.push(s.ticket.hash);
+                        | PurseTicketStatus::Unspent
+                        | PurseTicketStatus::Immature => {
+                            hashes.push(s.ticket.hash);
+                        }
+                        PurseTicketStatus::Unmined => {
+                            let tx_expiry = MsgTx::from_bytes(&s.ticket.transaction)
+                                .ok()
+                                .map(|(m, _)| m.expiry)
+                                .unwrap_or(0);
+                            let is_expired = tx_expiry != 0
+                                && tip_height >= 0
+                                && (tip_height as u32).saturating_add(1) >= tx_expiry;
+                            let is_rejected = self.vsp_ticket_error_for(s.ticket.hash).is_some_and(
+                                |(code, msg)| is_cannot_broadcast_vsp_error(code, &msg),
+                            );
+                            if !is_expired && !is_rejected {
+                                hashes.push(s.ticket.hash);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Ok(false)
@@ -8016,9 +8244,17 @@ impl PurseSession {
                     );
                 }
                 if spendable > unlocked_sum && spendable >= req.0 {
+                    let locked_amt = Atoms(spendable.saturating_sub(unlocked_sum)).format_precise();
+                    if let Some((_, max_exp, blocks_left)) =
+                        active_mix_pr_lock_summary(&self.wallet)
+                    {
+                        let expiry_phrase = format_mix_pr_expiry_phrase(max_exp, blocks_left);
+                        return format!(
+                            "{locked_amt} DCR in \"{acct_name}\" is reserved by an active StakeShuffle++ pair request until {expiry_phrase} — wait for it to expire or turn mixing back on to reuse those coins"
+                        );
+                    }
                     return format!(
-                        "{} DCR in \"{acct_name}\" is locked in an active StakeShuffle round — pause mixing or wait for the round to finish",
-                        Atoms(spendable.saturating_sub(unlocked_sum)).format_precise()
+                        "{locked_amt} DCR in \"{acct_name}\" is locked in an active StakeShuffle round — pause mixing or wait for the round to finish"
                     );
                 }
                 if let Some((other_name, other_amt)) = best_other {
@@ -8037,9 +8273,15 @@ impl PurseSession {
         }
 
         if spendable > unlocked_sum && spendable > 0 {
+            let locked_amt = Atoms(spendable.saturating_sub(unlocked_sum)).format_precise();
+            if let Some((_, max_exp, blocks_left)) = active_mix_pr_lock_summary(&self.wallet) {
+                let expiry_phrase = format_mix_pr_expiry_phrase(max_exp, blocks_left);
+                return format!(
+                    "Funds in \"{acct_name}\" ({locked_amt} DCR) are reserved by an active StakeShuffle++ pair request until {expiry_phrase} — wait for it to expire or turn mixing back on to reuse those coins"
+                );
+            }
             return format!(
-                "Funds in \"{acct_name}\" ({} DCR) are locked in an active StakeShuffle round — pause mixing or wait for the round to finish",
-                Atoms(spendable.saturating_sub(unlocked_sum)).format_precise()
+                "Funds in \"{acct_name}\" ({locked_amt} DCR) are locked in an active StakeShuffle round — pause mixing or wait for the round to finish"
             );
         }
         if unconfirmed > 0 {
@@ -9053,7 +9295,7 @@ impl PurseSession {
                 .unwrap_or(Atoms::ZERO)
         };
         let next_window_in = format_next_stake_window(tip_height, &self.params);
-        let (tickets, vote_rewards, ticket_counts) = self.read_tickets_and_rewards();
+        let (tickets, vote_rewards, ticket_counts) = self.read_tickets_and_rewards(tip_height);
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -9342,8 +9584,29 @@ impl PurseSession {
             })
     }
 
+    fn vsp_ticket_error_for(&self, hash: Hash) -> Option<(Option<VspErrorCode>, String)> {
+        self.wallet
+            .vsp_ticket_error(hash)
+            .or_else(|| {
+                self.active_vsp_client
+                    .as_ref()
+                    .and_then(|c| c.ticket_error(hash))
+            })
+            .or_else(|| {
+                self.extra_vsp_clients
+                    .values()
+                    .find_map(|c| c.ticket_error(hash))
+            })
+            .or_else(|| {
+                self.rejected_unmined_tickets
+                    .get(&hash)
+                    .map(|msg| (Some(VspErrorCode::CANNOT_BROADCAST_TICKET), msg.clone()))
+            })
+    }
+
     fn read_tickets_and_rewards(
         &self,
+        tip_height: i32,
     ) -> (Vec<TicketRecord>, Vec<(i64, i64)>, WalletTicketTelemetry) {
         const MAX_DISPLAY_TICKETS: usize = 100;
         struct RawTicketRow {
@@ -9352,6 +9615,8 @@ impl PurseSession {
             price: i64,
             timestamp: i64,
             is_active: bool,
+            can_release: bool,
+            status_detail: Option<String>,
         }
         let mut candidates: Vec<RawTicketRow> = Vec::new();
         let mut historical_seen = 0usize;
@@ -9362,6 +9627,9 @@ impl PurseSession {
             Some(BlockIdentifier::from_height(0)),
             |summaries, _hdr| {
                 for s in summaries {
+                    let parsed_tx = MsgTx::from_bytes(&s.ticket.transaction)
+                        .ok()
+                        .map(|(m, _)| m);
                     let price: i64 = s
                         .ticket
                         .my_outputs
@@ -9370,17 +9638,11 @@ impl PurseSession {
                         .map(|o| o.amount.0)
                         .filter(|&v| v > 0)
                         .or_else(|| {
-                            MsgTx::from_bytes(&s.ticket.transaction)
-                                .ok()
-                                .and_then(|(m, _)| m.tx_out.first().map(|o| o.value))
+                            parsed_tx
+                                .as_ref()
+                                .and_then(|m| m.tx_out.first().map(|o| o.value))
                         })
                         .unwrap_or(0);
-                    if price > 0 {
-                        counts.all_prices_sum_atoms = counts
-                            .all_prices_sum_atoms
-                            .saturating_add(i128::from(price));
-                        counts.all_prices_count = counts.all_prices_count.saturating_add(1);
-                    }
 
                     if s.status == PurseTicketStatus::Voted
                         && let Some(ref vote_tx) = s.spender
@@ -9415,14 +9677,44 @@ impl PurseSession {
                         }
                     }
 
+                    let mut can_release = false;
+                    let mut status_detail = None;
+                    let mut counts_toward_totals = true;
                     let status = match s.status {
                         PurseTicketStatus::Live | PurseTicketStatus::Unspent => {
                             counts.live = counts.live.saturating_add(1);
                             TicketStatus::Live
                         }
-                        PurseTicketStatus::Immature | PurseTicketStatus::Unmined => {
+                        PurseTicketStatus::Immature => {
                             counts.immature = counts.immature.saturating_add(1);
                             TicketStatus::Immature
+                        }
+                        PurseTicketStatus::Unmined => {
+                            let tx_expiry = parsed_tx.as_ref().map(|m| m.expiry).unwrap_or(0);
+                            let is_unmined_expired = tx_expiry != 0
+                                && tip_height >= 0
+                                && (tip_height as u32).saturating_add(1) >= tx_expiry;
+                            let is_network_rejected =
+                                self.vsp_ticket_error_for(s.ticket.hash).is_some_and(
+                                    |(code, msg)| is_cannot_broadcast_vsp_error(code, &msg),
+                                );
+                            if is_unmined_expired {
+                                can_release = true;
+                                counts_toward_totals = false;
+                                status_detail = Some(format!(
+                                    "Expired at #{}",
+                                    format_with_commas(u64::from(tx_expiry))
+                                ));
+                                TicketStatus::Expired
+                            } else if is_network_rejected {
+                                can_release = true;
+                                counts_toward_totals = false;
+                                status_detail = Some("Not accepted by network".to_string());
+                                TicketStatus::NotAccepted
+                            } else {
+                                counts.immature = counts.immature.saturating_add(1);
+                                TicketStatus::Unmined
+                            }
                         }
                         PurseTicketStatus::Voted => {
                             counts.voted = counts.voted.saturating_add(1);
@@ -9441,10 +9733,21 @@ impl PurseSession {
                             TicketStatus::Revoked
                         }
                     };
-                    counts.total = counts.total.saturating_add(1);
-                    let is_active = matches!(status, TicketStatus::Live | TicketStatus::Immature);
+                    if counts_toward_totals {
+                        if price > 0 {
+                            counts.all_prices_sum_atoms = counts
+                                .all_prices_sum_atoms
+                                .saturating_add(i128::from(price));
+                            counts.all_prices_count = counts.all_prices_count.saturating_add(1);
+                        }
+                        counts.total = counts.total.saturating_add(1);
+                    }
+                    let is_active = matches!(
+                        status,
+                        TicketStatus::Live | TicketStatus::Immature | TicketStatus::Unmined
+                    );
 
-                    if !is_active {
+                    if !is_active && !can_release {
                         if historical_seen >= MAX_DISPLAY_TICKETS {
                             continue;
                         }
@@ -9456,6 +9759,8 @@ impl PurseSession {
                         price,
                         timestamp: s.ticket.timestamp,
                         is_active,
+                        can_release,
+                        status_detail,
                     });
                 }
                 Ok(false)
@@ -9478,7 +9783,9 @@ impl PurseSession {
                         counts.active_unregistered = counts.active_unregistered.saturating_add(1);
                     }
                 }
-                let keep = if item.is_active {
+                let keep = if item.can_release {
+                    true
+                } else if item.is_active {
                     !vsp_registered || !fee_paid || active_paid.len() < MAX_DISPLAY_TICKETS
                 } else {
                     historical.len() < MAX_DISPLAY_TICKETS
@@ -9496,9 +9803,13 @@ impl PurseSession {
                     vsp_host,
                     vsp_registered,
                     fee_paid,
+                    can_release: item.can_release,
+                    status_detail: item.status_detail,
                     age: format_unix_approx(item.timestamp),
                 };
-                if item.is_active {
+                if item.can_release {
+                    active_attention.push(rec);
+                } else if item.is_active {
                     if !vsp_registered || !fee_paid {
                         active_attention.push(rec);
                     } else if active_paid.len() < MAX_DISPLAY_TICKETS {
@@ -13830,6 +14141,329 @@ mod tests {
 
         drop(paired);
         drop(recovered);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_ticket_expiry_respects_stake_diff_windows_including_edge() {
+        assert_eq!(manual_ticket_expiry(0, 144), 0);
+        assert_eq!(manual_ticket_expiry(100, 144), 144);
+        // At W - 2 (142), WindowState skips auto-buys; manual buys still get
+        // the bounded window boundary (144) instead of 0.
+        assert_eq!(manual_ticket_expiry(142, 144), 144);
+        // At W - 1 (143), sdiff is already for the next interval [144, 288).
+        assert_eq!(manual_ticket_expiry(143, 144), 288);
+        assert_eq!(manual_ticket_expiry(144, 144), 288);
+        // Simnet window size 16.
+        assert_eq!(manual_ticket_expiry(20, 16), 32);
+        assert_eq!(manual_ticket_expiry(30, 16), 32);
+        assert_eq!(manual_ticket_expiry(31, 16), 48);
+    }
+
+    #[test]
+    fn unmined_ticket_states_release_and_pr_lock_diagnostics() {
+        use dcroxide_wire::{BlockHeader, MsgTx, OutPoint, TX_TREE_REGULAR, TxIn, TxOut};
+        use purse_store::{HeaderBytes, MixPrLock, Outpoint as StoreOutpoint};
+        use purse_udb::txstore::{BlockMeta, TxRecord as UdbTxRecord};
+
+        let dir =
+            std::env::temp_dir().join(format!("koban-issue3-ticket-states-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Issue3 Unmined Ticket States",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"issue3-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+        session.unlock("issue3-pass-123").unwrap();
+
+        let sdiff = 200_000_000i64;
+        let addr = session
+            .wallet
+            .new_external_address(&Ctx::background(), 0, GapPolicy::Wrap)
+            .unwrap();
+        let (ver, pk) = addr.payment_script();
+        let funding_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x5a; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 600_010_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 600_000_000,
+                version: ver,
+                pk_script: pk,
+            }],
+            ..MsgTx::default()
+        };
+
+        let mut prev = session.wallet.chain_params().genesis_hash;
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                for h in 1..=20u32 {
+                    let hdr = BlockHeader {
+                        version: 1,
+                        prev_block: prev,
+                        merkle_root: Hash::ZERO,
+                        stake_root: Hash::ZERO,
+                        vote_bits: 1,
+                        final_state: [0; 6],
+                        voters: 0,
+                        fresh_stake: 0,
+                        revocations: 0,
+                        pool_size: 0,
+                        bits: 0,
+                        sbits: sdiff,
+                        height: h,
+                        size: 0,
+                        timestamp: 1_700_000_000 + h * 10,
+                        nonce: 0,
+                        extra_data: [0; 32],
+                        stake_version: 0,
+                    };
+                    let bh = hdr.block_hash();
+                    let bh32 = Hash32(bh.0);
+                    let bytes = HeaderBytes(hdr.serialize());
+                    let meta = BlockMeta::from_header(&bh32, &bytes);
+                    session
+                        .wallet
+                        .tx_store()
+                        .extend_main_chain(dbtx, &bytes, &bh32, Some(&[]))?;
+                    if h == 1 {
+                        let rec = UdbTxRecord::from_msg_tx(funding_tx.clone(), 1_700_000_010)?;
+                        session
+                            .wallet
+                            .tx_store()
+                            .insert_mined_tx(dbtx, &rec, &bh32)?;
+                        session.wallet.tx_store().add_credit(
+                            dbtx,
+                            &rec,
+                            Some(&meta),
+                            0,
+                            false,
+                            0,
+                        )?;
+                    }
+                    if h == 20 {
+                        session
+                            .wallet
+                            .tx_store()
+                            .update_processed_txs_block_marker(dbtx, &bh32)?;
+                    }
+                    prev = bh;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let backend = Arc::new(purse_wallet::ScriptedBackend::new());
+        session.wallet.set_network_backend(Some(backend.clone()));
+
+        // 1. Manual ticket purchase must set bounded window-boundary expiry (32 on simnet at h=20)
+        //    and display as Unmined (never Immature) until confirmed.
+        let (prepared, _cancel) = session.prepare_buy_tickets(1).unwrap();
+        let outcome = prepared.execute(|_| {}).unwrap();
+        assert_eq!(outcome.bought, 1);
+        assert_eq!(outcome.rejected, 0);
+        session.apply_ticket_purchase(outcome);
+
+        let snap = session.snapshot();
+        assert_eq!(snap.tickets.len(), 1);
+        let tk = &snap.tickets[0];
+        assert_eq!(
+            tk.status,
+            TicketStatus::Unmined,
+            "unmined ticket must not be mislabeled as Immature"
+        );
+        assert!(!tk.can_release);
+        let tk_hash_str = tk.full_hash.clone();
+        let tk_hash = Hash::from_str(&tk_hash_str).unwrap();
+        let tx_expiry = session
+            .wallet
+            .store()
+            .view(|tx| {
+                let mut r = tx;
+                Ok::<u32, PurseAnyError>(
+                    session
+                        .wallet
+                        .tx_store()
+                        .tx_details(&mut r, &Hash32(tk_hash.0))?
+                        .record
+                        .msg_tx()
+                        .expiry,
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            tx_expiry, 24,
+            "manual ticket purchase at simnet height 20 (window size 8) must set expiry to window boundary 24"
+        );
+        assert!(
+            session.release_unmined_ticket(&tk_hash_str).is_err(),
+            "healthy awaiting-confirmation unmined ticket must refuse release"
+        );
+
+        // 2. Recording a VSP CANNOT_BROADCAST_TICKET error flips status to NotAccepted
+        //    with Release action, without polluting immature/active VSP counts.
+        session.note_ticket_fee_retry_error(
+            &tk_hash_str,
+            "Ticket was not accepted by the network (VSP reported: ticket transaction could not be broadcast)",
+        );
+        let snap_rej = session.snapshot();
+        assert_eq!(snap_rej.tickets.len(), 1);
+        assert_eq!(snap_rej.tickets[0].status, TicketStatus::NotAccepted);
+        assert!(snap_rej.tickets[0].can_release);
+        assert_eq!(
+            snap_rej.tickets[0].status_detail.as_deref(),
+            Some("Not accepted by network")
+        );
+        assert_eq!(snap_rej.staking.immature_ticket_count, 0);
+        assert_eq!(snap_rej.staking.active_unregistered_count, 0);
+
+        let release_msg = session
+            .release_unmined_ticket(&tk_hash_str)
+            .expect("releasing NotAccepted unmined ticket must succeed");
+        assert!(
+            release_msg.contains("orphaned split"),
+            "expected orphaned split mention in release toast, got: {release_msg}"
+        );
+        let snap_after_release = session.snapshot();
+        assert!(snap_after_release.tickets.is_empty());
+        assert_eq!(snap_after_release.balances.spendable, Atoms(600_000_000));
+
+        // 3. Buy a second ticket (expiry 24), advance chain to height 23 (tip + 1 == 24),
+        //    verify Expired status + Release button, and release it.
+        let (prepared2, _cancel2) = session.prepare_buy_tickets(1).unwrap();
+        let outcome2 = prepared2.execute(|_| {}).unwrap();
+        session.apply_ticket_purchase(outcome2);
+        let tk2_hash_str = session.snapshot().tickets[0].full_hash.clone();
+
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                for h in 21..=23u32 {
+                    let hdr = BlockHeader {
+                        version: 1,
+                        prev_block: prev,
+                        merkle_root: Hash::ZERO,
+                        stake_root: Hash::ZERO,
+                        vote_bits: 1,
+                        final_state: [0; 6],
+                        voters: 0,
+                        fresh_stake: 0,
+                        revocations: 0,
+                        pool_size: 0,
+                        bits: 0,
+                        sbits: sdiff,
+                        height: h,
+                        size: 0,
+                        timestamp: 1_700_000_000 + h * 10,
+                        nonce: 0,
+                        extra_data: [0; 32],
+                        stake_version: 0,
+                    };
+                    let bh = hdr.block_hash();
+                    let bh32 = Hash32(bh.0);
+                    let bytes = HeaderBytes(hdr.serialize());
+                    session
+                        .wallet
+                        .tx_store()
+                        .extend_main_chain(dbtx, &bytes, &bh32, Some(&[]))?;
+                    if h == 23 {
+                        session
+                            .wallet
+                            .tx_store()
+                            .update_processed_txs_block_marker(dbtx, &bh32)?;
+                    }
+                    prev = bh;
+                }
+                Ok(())
+            })
+            .unwrap();
+        session.invalidate_snapshot();
+
+        let snap_exp = session.snapshot();
+        assert_eq!(snap_exp.tickets.len(), 1);
+        assert_eq!(snap_exp.tickets[0].status, TicketStatus::Expired);
+        assert!(snap_exp.tickets[0].can_release);
+        assert_eq!(
+            snap_exp.tickets[0].status_detail.as_deref(),
+            Some("Expired at #24")
+        );
+        session
+            .release_unmined_ticket(&tk2_hash_str)
+            .expect("releasing Expired unmined ticket must succeed");
+        assert!(session.snapshot().tickets.is_empty());
+
+        // 4. Persist a live StakeShuffle++ PR lock on the funding UTXO with mixing off:
+        //    both preview_buy_tickets and prepare_send_dcr_from_account must explain the
+        //    live PR reservation and its expiry block.
+        let funding_op = OutPoint {
+            hash: funding_tx.tx_hash(),
+            index: 0,
+            tree: TX_TREE_REGULAR,
+        };
+        session
+            .wallet
+            .store()
+            .update(|wtx| {
+                wtx.set_mix_pr_locks(&[MixPrLock {
+                    outpoint: StoreOutpoint {
+                        hash: Hash32(funding_op.hash.0),
+                        index: funding_op.index,
+                    },
+                    expiry: 50,
+                }])
+            })
+            .unwrap();
+        let entry = session.entry().clone();
+        drop(session);
+
+        let mut reopened = PurseSession::open_existing(entry, false, None).unwrap();
+        reopened.wallet.set_network_backend(Some(backend));
+        reopened.unlock("issue3-pass-123").unwrap();
+
+        let preview = reopened.preview_buy_tickets(1).unwrap();
+        let val_err = preview
+            .validation_error
+            .expect("PR-locked UTXO must block unmixed ticket preview with explanation");
+        assert!(
+            val_err.contains("StakeShuffle++ pair request") && val_err.contains("#50"),
+            "expected PR-lock expiry explanation in ticket preview, got: {val_err}"
+        );
+
+        let recip = reopened
+            .wallet
+            .new_external_address(&Ctx::background(), 0, GapPolicy::Wrap)
+            .unwrap()
+            .to_string();
+        let send_err = reopened
+            .prepare_send_dcr_from_account(&recip, "1.0", "", Some(0), None)
+            .err()
+            .expect("PR-locked UTXO must fail send with PR-lock explanation");
+        assert!(
+            send_err.contains("StakeShuffle++ pair request") && send_err.contains("#50"),
+            "expected PR-lock expiry explanation in send error, got: {send_err}"
+        );
+
+        drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }
 }

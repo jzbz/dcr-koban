@@ -406,9 +406,15 @@ pub enum TicketStatus {
     Live,
     /// Ticket is mined and maturing (256 blocks on mainnet).
     Immature,
+    /// Ticket was broadcast and is awaiting confirmation in a block.
+    Unmined,
+    /// Unmined ticket was rejected by the network (VSP reported cannot broadcast).
+    NotAccepted,
+    /// Unmined ticket passed its consensus expiry height without being mined.
+    Expired,
     /// Ticket was selected and voted.
     Voted,
-    /// Ticket missed or expired and was revoked.
+    /// Ticket missed or expired on-chain and was revoked.
     Revoked,
 }
 
@@ -429,6 +435,11 @@ pub struct TicketRecord {
     pub vsp_registered: bool,
     /// Whether VSP fee payment is confirmed.
     pub fee_paid: bool,
+    /// Whether this unmined ticket can be abandoned/released back to spendable funds
+    /// (true for expired or network-rejected unmined tickets).
+    pub can_release: bool,
+    /// Optional short status explanation (e.g. `"Not accepted by network"` or `"Expired at #1,234,567"`).
+    pub status_detail: Option<String>,
     /// Human-readable age (e.g. `"4d"`).
     pub age: String,
 }

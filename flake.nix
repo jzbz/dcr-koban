@@ -56,7 +56,7 @@
             outputHashes = {
               "dcr-rs-0.6.3" = "sha256-2iF+24bAGBayCYwbJ8PB28W04R9jMF+oLF7/Y2QAAfs=";
               "dcroxide-base58-0.1.0" = "sha256-sYCRakUP/4o8XZDM/oMg4dC7N28s9Rq6oNULtJAQW8U=";
-              "purse-chain-0.1.0" = "sha256-co6QH+IOC5UBTWCBCci6dOfnORZgGEzv5A2pAEuOSec=";
+              "purse-chain-0.1.0" = "sha256-4VT5zAm0KxAwAFq5vAWZ6MlSHUp8vXDvyDHRPa/+Jco=";
             };
           };
 

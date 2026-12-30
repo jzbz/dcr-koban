@@ -382,6 +382,8 @@ impl MockWalletEngine {
                     vsp_host: "dcrvsp.com".to_string(),
                     vsp_registered: true,
                     fee_paid: true,
+                    can_release: false,
+                    status_detail: None,
                     age: "4d".to_string(),
                 },
                 TicketRecord {
@@ -393,6 +395,8 @@ impl MockWalletEngine {
                     vsp_host: "stakey.net".to_string(),
                     vsp_registered: true,
                     fee_paid: true,
+                    can_release: false,
+                    status_detail: None,
                     age: "12d".to_string(),
                 },
                 TicketRecord {
@@ -404,6 +408,8 @@ impl MockWalletEngine {
                     vsp_host: "dcrvsp.com".to_string(),
                     vsp_registered: true,
                     fee_paid: true,
+                    can_release: false,
+                    status_detail: None,
                     age: "1d".to_string(),
                 },
                 TicketRecord {
@@ -415,6 +421,8 @@ impl MockWalletEngine {
                     vsp_host: "dcrpool.io".to_string(),
                     vsp_registered: true,
                     fee_paid: true,
+                    can_release: false,
+                    status_detail: None,
                     age: "28d".to_string(),
                 },
                 TicketRecord {
@@ -426,6 +434,8 @@ impl MockWalletEngine {
                     vsp_host: "stakey.net".to_string(),
                     vsp_registered: true,
                     fee_paid: true,
+                    can_release: false,
+                    status_detail: None,
                     age: "35d".to_string(),
                 },
             ],
@@ -1175,6 +1185,8 @@ impl MockWalletEngine {
                     vsp_host: self.snapshot.staking.active_vsp_host.clone(),
                     vsp_registered: true,
                     fee_paid: true,
+                    can_release: false,
+                    status_detail: None,
                     age: "Just now".to_string(),
                 },
             );
@@ -1277,6 +1289,43 @@ impl MockWalletEngine {
         }
         Ok(format!(
             "Registered ticket {short} with {active_vsp} (fee paid)"
+        ))
+    }
+
+    /// Simulates abandoning an expired or network-rejected unmined ticket.
+    ///
+    /// # Errors
+    /// Returns an error if the ticket is not found or is not releasable.
+    pub fn release_unmined_ticket(&mut self, full_hash: &str) -> Result<String, String> {
+        let Some(pos) = self
+            .snapshot
+            .tickets
+            .iter()
+            .position(|t| t.full_hash.eq_ignore_ascii_case(full_hash))
+        else {
+            return Err("Ticket not found in wallet".to_string());
+        };
+        if !self.snapshot.tickets[pos].can_release {
+            return Err(
+                "Only expired or network-rejected unmined tickets can be released".to_string(),
+            );
+        }
+        let removed = self.snapshot.tickets.remove(pos);
+        self.snapshot.balances.spendable.0 = self
+            .snapshot
+            .balances
+            .spendable
+            .0
+            .saturating_add(removed.purchase_price.0);
+        self.snapshot.balances.staked.0 = self
+            .snapshot
+            .balances
+            .staked
+            .0
+            .saturating_sub(removed.purchase_price.0);
+        Ok(format!(
+            "Released unmined ticket {} — funds returned to spendable balance",
+            removed.short_hash
         ))
     }
 

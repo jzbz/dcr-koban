@@ -48,6 +48,7 @@ export component StakingView inherits ScrollView {
     callback set-custom-vsp(string);
     callback cancel-staking-action();
     callback retry-ticket-fee(string);
+    callback release-unmined-ticket(string);
 
     property <int> ticket-filter: 0; // 0=All, 1=Live, 2=Immature, 3=Voted, 4=Revoked, 5=Statistics
     property <bool> show-vsp-picker: false;
@@ -1222,10 +1223,10 @@ export component StakingView inherits ScrollView {
                 if root.ticket-filter != 5 : Rectangle {
                     height: 20px;
                     property <length> w: self.width - 24px;
-                    Text { x: 12px; width: parent.w * 0.14; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-                    Text { x: 12px + parent.w * 0.14; width: parent.w * 0.21; height: parent.height; text: "Ticket Hash"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-                    Text { x: 12px + parent.w * 0.35; width: parent.w * 0.19; height: parent.height; text: "Purchase Price"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-                    Text { x: 12px + parent.w * 0.54; width: parent.w * 0.20; height: parent.height; text: "VSP"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px; width: parent.w * 0.16; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.16; width: parent.w * 0.18; height: parent.height; text: "Ticket Hash"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.34; width: parent.w * 0.18; height: parent.height; text: "Purchase Price"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.52; width: parent.w * 0.22; height: parent.height; text: "VSP"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.74; width: parent.w * 0.14; height: parent.height; text: "Fee Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.88; width: parent.w * 0.12; height: parent.height; text: "Age"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
                 }
@@ -1277,9 +1278,9 @@ export component StakingView inherits ScrollView {
                         property <bool> visible-row:
                             ticket-filter == 0
                             || (ticket-filter == 1 && t.status-code == 0)
-                            || (ticket-filter == 2 && t.status-code == 1)
+                            || (ticket-filter == 2 && (t.status-code == 1 || t.status-code == 4))
                             || (ticket-filter == 3 && t.status-code == 2)
-                            || (ticket-filter == 4 && t.status-code == 3);
+                            || (ticket-filter == 4 && (t.status-code == 3 || t.status-code == 5 || t.status-code == 6));
                         visible: self.visible-row;
                         clip: true;
 
@@ -1297,7 +1298,7 @@ export component StakingView inherits ScrollView {
                             Rectangle {
                                 x: 12px;
                                 y: 0px;
-                                width: parent.w * 0.14 - 6px;
+                                width: parent.w * 0.16 - 6px;
                                 height: parent.height;
 
                                 KobanPill {
@@ -1307,13 +1308,14 @@ export component StakingView inherits ScrollView {
                                     tone: t.status-code == 0 ? 1
                                         : t.status-code == 1 ? 3
                                         : t.status-code == 2 ? 2
+                                        : t.status-code == 4 ? 0
                                         : 4;
                                 }
                             }
                             Text {
-                                x: 12px + parent.w * 0.14;
+                                x: 12px + parent.w * 0.16;
                                 y: 0px;
-                                width: parent.w * 0.21 - 8px;
+                                width: parent.w * 0.18 - 8px;
                                 height: parent.height;
                                 text: t.short-hash;
                                 color: Theme.text-primary;
@@ -1323,9 +1325,9 @@ export component StakingView inherits ScrollView {
                                 vertical-alignment: center;
                             }
                             Text {
-                                x: 12px + parent.w * 0.35;
+                                x: 12px + parent.w * 0.34;
                                 y: 0px;
-                                width: parent.w * 0.19 - 8px;
+                                width: parent.w * 0.18 - 8px;
                                 height: parent.height;
                                 text: t.price-label;
                                 color: Theme.text-primary;
@@ -1334,9 +1336,9 @@ export component StakingView inherits ScrollView {
                                 vertical-alignment: center;
                             }
                             Text {
-                                x: 12px + parent.w * 0.54;
+                                x: 12px + parent.w * 0.52;
                                 y: 0px;
-                                width: parent.w * 0.20 - 8px;
+                                width: parent.w * 0.22 - 8px;
                                 height: parent.height;
                                 text: t.vsp-host;
                                 color: t.vsp-warning ? Theme.accent-danger : Theme.text-secondary;
@@ -1382,7 +1384,13 @@ export component StakingView inherits ScrollView {
                                 fee-btn-ta := TouchArea {
                                     enabled: !root.staking-busy;
                                     mouse-cursor: root.staking-busy ? default : pointer;
-                                    clicked => { root.retry-ticket-fee(t.full-hash); }
+                                    clicked => {
+                                        if t.release-action {
+                                            root.release-unmined-ticket(t.full-hash);
+                                        } else {
+                                            root.retry-ticket-fee(t.full-hash);
+                                        }
+                                    }
                                 }
 
                                 Text {

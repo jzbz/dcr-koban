@@ -26,7 +26,7 @@ export struct TicketRow {
     short-hash: string,
     full-hash: string,
     status-label: string,
-    /// 0 = Live, 1 = Immature, 2 = Voted, 3 = Revoked
+    /// 0 = Live, 1 = Immature, 2 = Voted, 3 = Revoked, 4 = Unmined, 5 = NotAccepted, 6 = Expired
     status-code: int,
     price-label: string,
     vsp-host: string,
@@ -34,6 +34,8 @@ export struct TicketRow {
     fee-paid: bool,
     fee-status-label: string,
     fee-action-label: string,
+    /// True when clicking the row button invokes `release-unmined-ticket` instead of `retry-ticket-fee`.
+    release-action: bool,
     age: string,
 }
 
