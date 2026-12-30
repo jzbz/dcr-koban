@@ -433,7 +433,7 @@ export component OverviewView inherits ScrollView {
             }
         }
 
-        // Bottom 2-column grid: Recent Activity (58%) + Staking Rewards Chart (42%)
+        // Bottom 2-column grid: Recent Activity (50%) + Staking Rewards Chart (50%)
         HorizontalLayout {
             spacing: 16px;
 
@@ -603,8 +603,8 @@ export component OverviewView inherits ScrollView {
             // Staking Rewards Card with Sliding Frosted-Gold Capsule (#7) & Interactive Hover Crosshair (#9B)
             KobanCard {
                 horizontal-stretch: 0;
-                preferred-width: clamp(root.visible-width * 0.41, 276px, 470px);
-                max-width: clamp(root.visible-width * 0.41, 276px, 470px);
+                preferred-width: max(276px, (root.visible-width - 72px) * 0.50);
+                max-width: max(276px, (root.visible-width - 72px) * 0.50);
 
                 VerticalLayout {
                     padding: 20px;

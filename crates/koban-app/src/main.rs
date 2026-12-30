@@ -12368,8 +12368,9 @@ mod tests {
             overview.contains("row-box := Rectangle")
                 && overview.contains("clip: true;")
                 && overview.contains("max-width: max(90px, row-box.width * 0.48);")
+                && overview.contains("max(276px, (root.visible-width - 72px) * 0.50)")
                 && overview.matches("min-width: 0px;").count() >= 14,
-            "OverviewView bento cards and Recent Activity rows must shrink, clip, and elide cleanly on narrow windows"
+            "OverviewView bento cards and Recent Activity rows must shrink, clip, elide, and scale 50/50 cleanly across narrow and wide windows"
         );
         let accounts_lines: Vec<&str> = accounts.lines().map(str::trim).collect();
         assert!(
@@ -12466,6 +12467,7 @@ mod tests {
         for (w, h, fname) in [
             (960u32, 700u32, "overview_960x700.png"),
             (1080u32, 700u32, "overview_1080x700.png"),
+            (1600u32, 900u32, "overview_1600x900.png"),
         ] {
             sw_window.set_size(slint::PhysicalSize::new(w, h));
             let mut pixels = vec![
