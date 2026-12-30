@@ -1073,7 +1073,7 @@ export component StakingView inherits ScrollView {
                                         y: 0px;
                                         width: parent.width * parent.p-voted;
                                         height: parent.height;
-                                        background: Theme.bar-mint;
+                                        background: Theme.ticket-voted;
                                     }
                                     Rectangle {
                                         x: parent.width * parent.p-voted;
@@ -1087,14 +1087,14 @@ export component StakingView inherits ScrollView {
                                         y: 0px;
                                         width: parent.width * parent.p-imm;
                                         height: parent.height;
-                                        background: Theme.bar-cobalt;
+                                        background: Theme.ticket-immature;
                                     }
                                     Rectangle {
                                         x: parent.width * (parent.p-voted + parent.p-live + parent.p-imm);
                                         y: 0px;
                                         width: parent.width * parent.p-rev;
                                         height: parent.height;
-                                        background: Theme.bar-danger;
+                                        background: Theme.ticket-revoked;
                                     }
                                 }
 
@@ -1105,7 +1105,7 @@ export component StakingView inherits ScrollView {
 
                                     HorizontalLayout {
                                         spacing: 5px;
-                                        SmoothCircle { width: 7px; height: 7px; y: (parent.height - self.height) / 2; fill-color: Theme.accent-mint; }
+                                        SmoothCircle { width: 7px; height: 7px; y: (parent.height - self.height) / 2; fill-color: Theme.ticket-voted; }
                                         Text {
                                             text: "Voted " + (hide-balances ? "••" : root.staking-stats.voted-tickets-label);
                                             color: Theme.text-secondary;
@@ -1125,7 +1125,7 @@ export component StakingView inherits ScrollView {
                                     }
                                     HorizontalLayout {
                                         spacing: 5px;
-                                        SmoothCircle { width: 7px; height: 7px; y: (parent.height - self.height) / 2; fill-color: Theme.accent-cobalt; }
+                                        SmoothCircle { width: 7px; height: 7px; y: (parent.height - self.height) / 2; fill-color: Theme.ticket-immature; }
                                         Text {
                                             text: "Imm " + (hide-balances ? "••" : root.staking-stats.immature-tickets-label);
                                             color: Theme.text-secondary;
@@ -1135,7 +1135,7 @@ export component StakingView inherits ScrollView {
                                     }
                                     HorizontalLayout {
                                         spacing: 5px;
-                                        SmoothCircle { width: 7px; height: 7px; y: (parent.height - self.height) / 2; fill-color: Theme.accent-danger; }
+                                        SmoothCircle { width: 7px; height: 7px; y: (parent.height - self.height) / 2; fill-color: Theme.ticket-revoked; }
                                         Text {
                                             text: "Rev " + (hide-balances ? "••" : root.staking-stats.revoked-tickets-label);
                                             color: Theme.text-secondary;
@@ -1223,9 +1223,9 @@ export component StakingView inherits ScrollView {
                 if root.ticket-filter != 5 : Rectangle {
                     height: 20px;
                     property <length> w: self.width - 24px;
-                    Text { x: 12px; width: parent.w * 0.16; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-                    Text { x: 12px + parent.w * 0.16; width: parent.w * 0.18; height: parent.height; text: "Ticket Hash"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-                    Text { x: 12px + parent.w * 0.34; width: parent.w * 0.18; height: parent.height; text: "Purchase Price"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px; width: parent.w * 0.19; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.19; width: parent.w * 0.16; height: parent.height; text: "Ticket Hash"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.35; width: parent.w * 0.17; height: parent.height; text: "Purchase Price"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.52; width: parent.w * 0.22; height: parent.height; text: "VSP"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.74; width: parent.w * 0.14; height: parent.height; text: "Fee Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.88; width: parent.w * 0.12; height: parent.height; text: "Age"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
@@ -1280,7 +1280,7 @@ export component StakingView inherits ScrollView {
                             || (ticket-filter == 1 && t.status-code == 0)
                             || (ticket-filter == 2 && (t.status-code == 1 || t.status-code == 4))
                             || (ticket-filter == 3 && t.status-code == 2)
-                            || (ticket-filter == 4 && (t.status-code == 3 || t.status-code == 5 || t.status-code == 6));
+                            || (ticket-filter == 4 && (t.status-code == 3 || t.status-code == 5 || t.status-code == 6 || t.status-code == 7));
                         visible: self.visible-row;
                         clip: true;
 
@@ -1298,24 +1298,32 @@ export component StakingView inherits ScrollView {
                             Rectangle {
                                 x: 12px;
                                 y: 0px;
-                                width: parent.w * 0.16 - 6px;
+                                width: parent.w * 0.19 - 6px;
                                 height: parent.height;
+                                clip: true;
 
                                 KobanPill {
                                     x: 0px;
                                     y: (parent.height - self.height) / 2;
                                     label: t.status-label;
                                     tone: t.status-code == 0 ? 1
-                                        : t.status-code == 1 ? 3
-                                        : t.status-code == 2 ? 2
+                                        : t.status-code == 1 ? 5
+                                        : t.status-code == 2 ? 8
+                                        : t.status-code == 3 ? 7
                                         : t.status-code == 4 ? 0
+                                        : t.status-code == 7 ? 6
+                                        : 4;
+                                    leading-icon: t.status-code == 0 ? 1
+                                        : (t.status-code == 1 || t.status-code == 4) ? 2
+                                        : t.status-code == 2 ? 3
+                                        : t.status-code == 3 ? 5
                                         : 4;
                                 }
                             }
                             Text {
-                                x: 12px + parent.w * 0.16;
+                                x: 12px + parent.w * 0.19;
                                 y: 0px;
-                                width: parent.w * 0.18 - 8px;
+                                width: parent.w * 0.16 - 8px;
                                 height: parent.height;
                                 text: t.short-hash;
                                 color: Theme.text-primary;
@@ -1325,9 +1333,9 @@ export component StakingView inherits ScrollView {
                                 vertical-alignment: center;
                             }
                             Text {
-                                x: 12px + parent.w * 0.34;
+                                x: 12px + parent.w * 0.35;
                                 y: 0px;
-                                width: parent.w * 0.18 - 8px;
+                                width: parent.w * 0.17 - 8px;
                                 height: parent.height;
                                 text: t.price-label;
                                 color: Theme.text-primary;

@@ -6,6 +6,7 @@ import { Theme } from "tokens.slint";
 import {
     SmoothCircle, IconPaste, IconChevronUp, IconChevronDown,
     IconArrowLeft, IconArrowRight, IconArrowUpRight,
+    IconTicket, IconTicketImmature, IconTicketVoted, IconTicketMissed, IconTicketRevoked,
 } from "icons.slint";
 
 /// Frosted glass card container with soft ambient elevation, specular top sheen,
@@ -218,19 +219,25 @@ export component PulsingDot inherits Rectangle {
     }
 }
 
-/// Compact frosted pill status badge (neutral, gold, mint, cobalt, or danger).
+/// Compact frosted pill status badge (neutral, gold, mint, cobalt, danger, or semantic ticket states).
 export component KobanPill inherits Rectangle {
     in property <string> label;
-    /// 0 = Neutral, 1 = Gold, 2 = Mint, 3 = Cobalt, 4 = Danger
+    /// 0 = Neutral, 1 = Gold, 2 = Mint, 3 = Cobalt, 4 = Danger, 5 = Ticket Immature, 6 = Ticket Missed, 7 = Ticket Revoked, 8 = Ticket Voted
     in property <int> tone: 0;
     in property <bool> show-dot: false;
     in property <bool> pulse-dot: false;
     in property <bool> show-external-icon: false;
+    /// Optional leading ticket icon: 0 = none, 1 = Live/Ticket, 2 = Immature, 3 = Voted, 4 = Missed, 5 = Revoked
+    in property <int> leading-icon: 0;
 
     property <color> fg-color: tone == 1 ? Theme.accent-gold
         : tone == 2 ? Theme.accent-mint
         : tone == 3 ? Theme.accent-cobalt
         : tone == 4 ? Theme.accent-danger
+        : tone == 5 ? Theme.ticket-immature
+        : tone == 6 ? Theme.ticket-missed
+        : tone == 7 ? Theme.ticket-revoked
+        : tone == 8 ? Theme.ticket-voted
         : Theme.text-secondary;
 
     horizontal-stretch: 0;
@@ -240,12 +247,20 @@ export component KobanPill inherits Rectangle {
         : tone == 2 ? Theme.accent-mint-soft
         : tone == 3 ? Theme.accent-cobalt-soft
         : tone == 4 ? Theme.accent-danger-soft
+        : tone == 5 ? Theme.ticket-immature-soft
+        : tone == 6 ? Theme.ticket-missed-soft
+        : tone == 7 ? Theme.ticket-revoked-soft
+        : tone == 8 ? Theme.ticket-voted-soft
         : Theme.bg-elevated;
     border-width: 1px;
     border-color: tone == 1 ? Theme.border-gold
         : tone == 2 ? Theme.border-mint
         : tone == 3 ? Theme.border-cobalt
         : tone == 4 ? Theme.border-danger
+        : tone == 5 ? Theme.ticket-immature-border
+        : tone == 6 ? Theme.ticket-missed-border
+        : tone == 7 ? Theme.ticket-revoked-border
+        : tone == 8 ? Theme.ticket-voted-border
         : Theme.border-subtle;
     animate background, border-color { duration: 200ms; easing: ease-out; }
 
@@ -270,8 +285,43 @@ export component KobanPill inherits Rectangle {
                 : tone == 2 ? Theme.accent-mint
                 : tone == 3 ? Theme.accent-cobalt
                 : tone == 4 ? Theme.accent-danger
+                : tone == 5 ? Theme.ticket-immature
+                : tone == 6 ? Theme.ticket-missed
+                : tone == 7 ? Theme.ticket-revoked
+                : tone == 8 ? Theme.ticket-voted
                 : Theme.text-muted;
             pulsing: root.pulse-dot;
+        }
+
+        if leading-icon == 1 : IconTicket {
+            width: 13px;
+            height: 13px;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if leading-icon == 2 : IconTicketImmature {
+            width: 13px;
+            height: 13px;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if leading-icon == 3 : IconTicketVoted {
+            width: 13px;
+            height: 13px;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if leading-icon == 4 : IconTicketMissed {
+            width: 13px;
+            height: 13px;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if leading-icon == 5 : IconTicketRevoked {
+            width: 13px;
+            height: 13px;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
         }
 
         Text {

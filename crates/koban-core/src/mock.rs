@@ -310,6 +310,7 @@ impl MockWalletEngine {
                     block_height: Some(1_126_394),
                     address: "Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x".to_string(),
                     counterparty: "Dsf8k2...9mP4x".to_string(),
+                    ticket_immature: false,
                 },
                 TxRecord {
                     txid: "3b71e4c92a5d8f0b1c4e7a2d9f6b3c8e5a1d4f7b9c2e6a8d0f3b5c7e1a4d0219"
@@ -325,6 +326,7 @@ impl MockWalletEngine {
                     block_height: Some(1_126_346),
                     address: "DsVote7mK4pR9vN2xW6yB8cT1hJ5kP3qL9a".to_string(),
                     counterparty: "Block #1,126,346".to_string(),
+                    ticket_immature: false,
                 },
                 TxRecord {
                     txid: "7c19b5e24f8a0d3c6e9b2f5a8d1c4e7b0a3d6f9c2e5b8a1d4f7c0e3b6a9e52a1"
@@ -340,6 +342,7 @@ impl MockWalletEngine {
                     block_height: Some(1_126_190),
                     address: "DsMix9k2Q4mL8pR7vN3xW6yB2cT5hJ8kP1x".to_string(),
                     counterparty: "4 outputs · 18 peers".to_string(),
+                    ticket_immature: false,
                 },
                 TxRecord {
                     txid: "5e80a3d69b2f5c8e1a4d7b0f3c6e9a2d5b8f1c4e7a0d3b6f9c2e5a8d1b4f1b94"
@@ -355,6 +358,7 @@ impl MockWalletEngine {
                     block_height: Some(1_126_096),
                     address: String::new(),
                     counterparty: "VSP: dcrvsp.com".to_string(),
+                    ticket_immature: false,
                 },
                 TxRecord {
                     txid: "2d48c9f15a7e3b0d6f2c8a4e9b1d5f7c3a6e0b8d4f2c9a5e1b7d3f6c8a2e90c4"
@@ -370,6 +374,7 @@ impl MockWalletEngine {
                     block_height: Some(1_125_868),
                     address: "Dsk9v4M2pT8wL5nR3cX7fJ6bQ1yH4mK3aQ8z".to_string(),
                     counterparty: "Dsk9v4...3aQ8z".to_string(),
+                    ticket_immature: false,
                 },
             ],
             tickets: vec![
@@ -847,6 +852,7 @@ impl MockWalletEngine {
                 block_height: None,
                 address: recipient.to_string(),
                 counterparty,
+                ticket_immature: false,
             },
         );
         if op_return.is_some() {
@@ -1232,6 +1238,7 @@ impl MockWalletEngine {
                     block_height: None,
                     address: String::new(),
                     counterparty: format!("VSP: {}", self.snapshot.staking.active_vsp_host),
+                    ticket_immature: true,
                 },
             );
         }

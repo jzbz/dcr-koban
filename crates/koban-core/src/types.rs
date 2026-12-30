@@ -364,6 +364,8 @@ pub enum TxKind {
     TicketPurchase,
     /// Staking ticket vote reward (`SSGen`).
     TicketVote,
+    /// Staking ticket revocation (`SSRtx`).
+    TicketRevocation,
     /// StakeShuffle CoinJoin privacy mix.
     CoinJoinMix,
     /// Internal account-to-account transfer.
@@ -397,6 +399,8 @@ pub struct TxRecord {
     pub address: String,
     /// Optional recipient or source summary.
     pub counterparty: String,
+    /// True when `kind == TxKind::TicketPurchase` and the ticket is currently maturing (immature/unmined).
+    pub ticket_immature: bool,
 }
 
 /// Lifecycle status of a staking ticket.
@@ -414,6 +418,8 @@ pub enum TicketStatus {
     Expired,
     /// Ticket was selected and voted.
     Voted,
+    /// Ticket was called to vote on-chain but missed its vote (awaiting revocation).
+    Missed,
     /// Ticket missed or expired on-chain and was revoked.
     Revoked,
 }
@@ -1805,6 +1811,7 @@ pub fn format_transactions_csv(transactions: &[TxRecord]) -> String {
             TxKind::Sent => "sent",
             TxKind::TicketPurchase => "ticket_purchase",
             TxKind::TicketVote => "ticket_vote",
+            TxKind::TicketRevocation => "ticket_revocation",
             TxKind::CoinJoinMix => "coinjoin_mix",
             TxKind::SelfTransfer => "self_transfer",
         };
@@ -2560,6 +2567,7 @@ mod tests {
                 block_height: Some(100),
                 address: "Ds...1".to_string(),
                 counterparty: "Ds...1".to_string(),
+                ticket_immature: false,
             },
             TxRecord {
                 txid: "def456".to_string(),
@@ -2574,6 +2582,7 @@ mod tests {
                 block_height: None,
                 address: "Ds...2".to_string(),
                 counterparty: "Ds...2".to_string(),
+                ticket_immature: false,
             },
         ]);
         assert!(

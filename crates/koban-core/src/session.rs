@@ -1568,6 +1568,13 @@ struct WalletTicketTelemetry {
     vote_durations_secs: Vec<u64>,
 }
 
+struct TicketsReadResult {
+    tickets: Vec<TicketRecord>,
+    vote_rewards: Vec<(i64, i64)>,
+    counts: WalletTicketTelemetry,
+    immature_tickets: HashSet<Hash>,
+}
+
 /// Owned, `Send`-safe Politeia proposal sync request prepared from a
 /// [`PurseSession`] so network I/O can execute off the GUI thread.
 pub struct PreparedPoliteiaSync {
@@ -9448,8 +9455,6 @@ impl PurseSession {
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "Syncing address...".to_string());
 
-        let transactions = self.read_recent_transactions(tip_height, &acct_names, Some(100));
-
         let block_height = sync
             .block_height
             .max(u32::try_from(tip_height.max(0)).unwrap_or(0));
@@ -9466,7 +9471,18 @@ impl PurseSession {
                 .unwrap_or(Atoms::ZERO)
         };
         let next_window_in = format_next_stake_window(tip_height, &self.params);
-        let (tickets, vote_rewards, ticket_counts) = self.read_tickets_and_rewards(tip_height);
+        let TicketsReadResult {
+            tickets,
+            vote_rewards,
+            counts: ticket_counts,
+            immature_tickets,
+        } = self.read_tickets_and_rewards(tip_height);
+        let transactions = self.read_recent_transactions(
+            tip_height,
+            &acct_names,
+            Some(&immature_tickets),
+            Some(100),
+        );
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -9775,10 +9791,7 @@ impl PurseSession {
             })
     }
 
-    fn read_tickets_and_rewards(
-        &self,
-        tip_height: i32,
-    ) -> (Vec<TicketRecord>, Vec<(i64, i64)>, WalletTicketTelemetry) {
+    fn read_tickets_and_rewards(&self, tip_height: i32) -> TicketsReadResult {
         const MAX_DISPLAY_TICKETS: usize = 100;
         struct RawTicketRow {
             hash: Hash,
@@ -9793,6 +9806,7 @@ impl PurseSession {
         let mut historical_seen = 0usize;
         let mut vote_rewards = Vec::new();
         let mut counts = WalletTicketTelemetry::default();
+        let mut immature_tickets: HashSet<Hash> = HashSet::new();
         let _ = self.wallet.get_tickets(
             Some(BlockIdentifier::from_height(-1)),
             Some(BlockIdentifier::from_height(0)),
@@ -9858,6 +9872,7 @@ impl PurseSession {
                         }
                         PurseTicketStatus::Immature => {
                             counts.immature = counts.immature.saturating_add(1);
+                            immature_tickets.insert(s.ticket.hash);
                             TicketStatus::Immature
                         }
                         PurseTicketStatus::Unmined => {
@@ -9884,6 +9899,7 @@ impl PurseSession {
                                 TicketStatus::NotAccepted
                             } else {
                                 counts.immature = counts.immature.saturating_add(1);
+                                immature_tickets.insert(s.ticket.hash);
                                 TicketStatus::Unmined
                             }
                         }
@@ -9893,7 +9909,7 @@ impl PurseSession {
                         }
                         PurseTicketStatus::Missed => {
                             counts.missed = counts.missed.saturating_add(1);
-                            TicketStatus::Revoked
+                            TicketStatus::Missed
                         }
                         PurseTicketStatus::Expired => {
                             counts.expired = counts.expired.saturating_add(1);
@@ -9998,7 +10014,12 @@ impl PurseSession {
         out.extend(active_paid.into_iter().take(remaining));
         let remaining = MAX_DISPLAY_TICKETS.saturating_sub(out.len());
         out.extend(historical.into_iter().take(remaining));
-        (out, vote_rewards, counts)
+        TicketsReadResult {
+            tickets: out,
+            vote_rewards,
+            counts,
+            immature_tickets,
+        }
     }
 
     fn default_receive_account(&self) -> u32 {
@@ -10312,6 +10333,7 @@ impl PurseSession {
         &self,
         tip_height: i32,
         acct_names: &std::collections::HashMap<u32, String>,
+        immature_tickets: Option<&HashSet<Hash>>,
         limit: Option<usize>,
     ) -> Vec<TxRecord> {
         read_recent_transactions_from_wallet(
@@ -10319,6 +10341,7 @@ impl PurseSession {
             &self.params,
             tip_height,
             acct_names,
+            immature_tickets,
             limit,
         )
     }
@@ -10349,7 +10372,7 @@ fn export_history_csv_from_wallet(
         })
         .unwrap_or_default();
     let all_txs =
-        read_recent_transactions_from_wallet(wallet, params, tip_height, &acct_names, None);
+        read_recent_transactions_from_wallet(wallet, params, tip_height, &acct_names, None, None);
     let csv = format_transactions_csv(&all_txs);
     write_private_unique_export(
         exports_dir,
@@ -10713,6 +10736,7 @@ fn read_recent_transactions_from_wallet(
     params: &Params,
     tip_height: i32,
     acct_names: &std::collections::HashMap<u32, String>,
+    immature_tickets: Option<&HashSet<Hash>>,
     limit: Option<usize>,
 ) -> Vec<TxRecord> {
     let mut out = Vec::new();
@@ -10744,10 +10768,12 @@ fn read_recent_transactions_from_wallet(
                 let total_in: i64 = tx.my_inputs.iter().map(|i| i.previous_amount.0).sum();
                 let total_out: i64 = tx.my_outputs.iter().map(|o| o.amount.0).sum();
                 let net = total_out.saturating_sub(total_in);
-                // Parse full MsgTx bytes only when needed (Regular, TicketPurchase, or Vote with net <= 0).
+                // Parse full MsgTx bytes only when needed (Regular, TicketPurchase, Revocation, or Vote with net <= 0).
                 let needs_parsed_tx = matches!(
                     tx.tx_type,
-                    TransactionType::Regular | TransactionType::TicketPurchase
+                    TransactionType::Regular
+                        | TransactionType::TicketPurchase
+                        | TransactionType::Revocation
                 ) || (tx.tx_type == TransactionType::Vote && net <= 0);
                 let parsed_tx = if needs_parsed_tx {
                     MsgTx::from_bytes(&tx.transaction)
@@ -10809,7 +10835,7 @@ fn read_recent_transactions_from_wallet(
                         let kind = match tx.tx_type {
                             TransactionType::TicketPurchase => TxKind::TicketPurchase,
                             TransactionType::Vote => TxKind::TicketVote,
-                            TransactionType::Revocation => TxKind::SelfTransfer,
+                            TransactionType::Revocation => TxKind::TicketRevocation,
                             TransactionType::Regular | TransactionType::Coinbase => {
                                 if total_in == 0 {
                                     TxKind::Received
@@ -10901,6 +10927,7 @@ fn read_recent_transactions_from_wallet(
                             TxKind::Received
                             | TxKind::SelfTransfer
                             | TxKind::TicketVote
+                            | TxKind::TicketRevocation
                             | TxKind::CoinJoinMix => {
                                 for o in tx.my_outputs.iter().filter(|o| !o.internal) {
                                     if let Some(a) =
@@ -10915,6 +10942,25 @@ fn read_recent_transactions_from_wallet(
                                             decode_my_out_addr(o.address.as_ref(), &o.output_script)
                                         {
                                             push_unique(&mut seen_addrs, &mut first_addr, a);
+                                        }
+                                    }
+                                }
+                                if seen_addrs.is_empty()
+                                    && kind == TxKind::TicketRevocation
+                                    && let Some(ref msg) = parsed_tx
+                                {
+                                    for tx_out in &msg.tx_out {
+                                        let (_, extracted) = extract_addrs(
+                                            tx_out.version,
+                                            &tx_out.pk_script,
+                                            params,
+                                        );
+                                        for a in extracted {
+                                            push_unique(
+                                                &mut seen_addrs,
+                                                &mut first_addr,
+                                                a.to_string(),
+                                            );
                                         }
                                     }
                                 }
@@ -10960,6 +11006,27 @@ fn read_recent_transactions_from_wallet(
                                     Atoms(subsidy.max(net))
                                 }
                             }
+                            // An SSRtx revocation spends the missed/expired ticket's OP_SSTX
+                            // output (counted in `my_inputs`) and returns the ticket principal
+                            // minus the revocation fee in `my_outputs`, so `total_out - total_in`
+                            // is only `-revocation_fee` (`-0.0000 DCR`). Report the returned
+                            // principal (`+total_out`) while keeping `fee` for the revocation fee.
+                            TxKind::TicketRevocation => {
+                                let returned = if total_out > 0 {
+                                    Some(total_out)
+                                } else {
+                                    parsed_tx
+                                        .as_ref()
+                                        .map(|msg| {
+                                            msg.tx_out
+                                                .iter()
+                                                .map(|o| o.value.max(0))
+                                                .fold(0i64, i64::saturating_add)
+                                        })
+                                        .filter(|&v| v > 0)
+                                };
+                                returned.map_or(Atoms(net), Atoms)
+                            }
                             _ => Atoms(net),
                         };
                         (kind, amount_atoms, primary_addr, cp)
@@ -10984,6 +11051,15 @@ fn read_recent_transactions_from_wallet(
                 let txid = tx.hash.to_string();
                 let short_txid = truncate_middle(&txid, 6, 4);
                 let tx_timestamp = block_timestamp.unwrap_or(tx.timestamp);
+                let ticket_immature = if kind == TxKind::TicketPurchase {
+                    if let Some(immature) = immature_tickets {
+                        immature.contains(&tx.hash)
+                    } else {
+                        confirmations <= u32::from(params.ticket_maturity).saturating_add(1)
+                    }
+                } else {
+                    false
+                };
                 out.push(TxRecord {
                     txid,
                     short_txid,
@@ -10997,6 +11073,7 @@ fn read_recent_transactions_from_wallet(
                     block_height,
                     address,
                     counterparty,
+                    ticket_immature,
                 });
             }
             Ok(limit.is_some_and(|max| out.len() >= max))
@@ -16016,6 +16093,390 @@ mod tests {
         assert!(
             note_dust.contains("below min CoinJoin size"),
             "expected min CoinJoin size note for confirmed dust, got: {note_dust}"
+        );
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ticket_immature_missed_and_revocation_txs_are_classified_accurately() {
+        use dcroxide_wire::{
+            BlockHeader, MsgBlock, MsgTx, OutPoint, TX_TREE_REGULAR, TX_TREE_STAKE, TxIn, TxOut,
+        };
+        use purse_errors::AnyError as PError;
+        use purse_store::HeaderBytes;
+        use purse_udb::txstore::{BlockMeta, TxRecord as UdbTxRecord};
+        use purse_wallet::{FilterProof, MixMessage, RescanSave};
+
+        const OP_SSRTX: u8 = 0xbc;
+
+        struct ScriptedBlocksBackend {
+            block_txs: Mutex<HashMap<Hash, Vec<MsgTx>>>,
+        }
+        impl NetworkBackend for ScriptedBlocksBackend {
+            fn blocks(&self, _ctx: &Ctx, _hashes: &[Hash]) -> Result<Vec<MsgBlock>, PError> {
+                Ok(Vec::new())
+            }
+            fn cfilters_v2(
+                &self,
+                _ctx: &Ctx,
+                _hashes: &[Hash],
+            ) -> Result<Vec<FilterProof>, PError> {
+                Ok(Vec::new())
+            }
+            fn publish_transactions(&self, _ctx: &Ctx, _txs: &[MsgTx]) -> Result<(), PError> {
+                Ok(())
+            }
+            fn publish_mix_messages(&self, _ctx: &Ctx, _msgs: &[MixMessage]) -> Result<(), PError> {
+                Ok(())
+            }
+            fn load_tx_filter(
+                &self,
+                _ctx: &Ctx,
+                _reload: bool,
+                _addrs: &[Address],
+                _outpoints: &[OutPoint],
+            ) -> Result<(), PError> {
+                Ok(())
+            }
+            fn rescan(
+                &self,
+                _ctx: &Ctx,
+                blocks: &[Hash],
+                save: &mut RescanSave<'_>,
+            ) -> Result<(), PError> {
+                let map = self.block_txs.lock().unwrap().clone();
+                for bh in blocks {
+                    if let Some(txs) = map.get(bh) {
+                        save(bh, txs)?;
+                    }
+                }
+                Ok(())
+            }
+            fn stake_difficulty(&self, _ctx: &Ctx) -> Result<Amount, PError> {
+                Ok(Amount(200_000_000))
+            }
+            fn synced(&self, _ctx: &Ctx) -> (bool, i32) {
+                (true, 24)
+            }
+            fn wrap_context(&self, ctx: &Ctx) -> (Ctx, Cancel) {
+                ctx.with_cancel()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "koban-issue4-ticket-lifecycle-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Issue4 Ticket Lifecycle",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"issue4-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+        session.unlock("issue4-pass-123").unwrap();
+
+        let sdiff = 200_000_000i64;
+        let fund_addr = session
+            .wallet
+            .new_external_address(&Ctx::background(), 0, GapPolicy::Wrap)
+            .unwrap();
+        let (f_ver, f_pk) = fund_addr.payment_script();
+        let funding_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x55; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 500_010_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 500_000_000,
+                version: f_ver,
+                pk_script: f_pk.clone(),
+            }],
+            ..MsgTx::default()
+        };
+
+        let pow_bits = session.wallet.chain_params().pow_limit_bits;
+        let make_hdr = |prev: Hash, height: u32| BlockHeader {
+            version: 1,
+            prev_block: prev,
+            merkle_root: Hash::ZERO,
+            stake_root: Hash::ZERO,
+            vote_bits: 1,
+            final_state: [0; 6],
+            voters: 0,
+            fresh_stake: 0,
+            revocations: 0,
+            pool_size: 0,
+            bits: pow_bits,
+            sbits: sdiff,
+            height,
+            size: 0,
+            timestamp: 1_700_000_000 + height * 10,
+            nonce: 0,
+            extra_data: [0; 32],
+            stake_version: 0,
+        };
+
+        let mut prev = session.wallet.chain_params().genesis_hash;
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                for h in 1..=5u32 {
+                    let hdr = make_hdr(prev, h);
+                    let bh = hdr.block_hash();
+                    let bh32 = Hash32(bh.0);
+                    let bytes = HeaderBytes(hdr.serialize());
+                    let meta = BlockMeta::from_header(&bh32, &bytes);
+                    session
+                        .wallet
+                        .tx_store()
+                        .extend_main_chain(dbtx, &bytes, &bh32, Some(&[]))?;
+                    if h == 1 {
+                        let rec = UdbTxRecord::from_msg_tx(funding_tx.clone(), 1_700_000_010)?;
+                        session
+                            .wallet
+                            .tx_store()
+                            .insert_mined_tx(dbtx, &rec, &bh32)?;
+                        session.wallet.tx_store().add_credit(
+                            dbtx,
+                            &rec,
+                            Some(&meta),
+                            0,
+                            false,
+                            0,
+                        )?;
+                    }
+                    if h == 5 {
+                        session
+                            .wallet
+                            .tx_store()
+                            .update_processed_txs_block_marker(dbtx, &bh32)?;
+                    }
+                    prev = bh;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let backend = Arc::new(ScriptedBlocksBackend {
+            block_txs: Mutex::new(HashMap::new()),
+        });
+        session.wallet.set_network_backend(Some(backend.clone()));
+
+        // 1. Buy 1 ticket -> unmined, ticket_immature must be true.
+        let (prepared, _cancel) = session.prepare_buy_tickets(1).unwrap();
+        let outcome = prepared.execute(|_| {}).unwrap();
+        session.apply_ticket_purchase(outcome);
+
+        let snap_unmined = session.snapshot();
+        assert_eq!(snap_unmined.tickets.len(), 1);
+        assert_eq!(snap_unmined.tickets[0].status, TicketStatus::Unmined);
+        let ticket_txid = snap_unmined.tickets[0].full_hash.clone();
+        let tx_unmined = snap_unmined
+            .transactions
+            .iter()
+            .find(|t| t.txid == ticket_txid)
+            .expect("ticket purchase tx present while unmined");
+        assert_eq!(tx_unmined.kind, TxKind::TicketPurchase);
+        assert!(
+            tx_unmined.ticket_immature,
+            "unmined ticket purchase should display as immature"
+        );
+
+        // 2. Mine the split + ticket at block 6 and advance to block 8 (< maturity 16).
+        let unmined_txs = session.wallet.unmined_transactions().unwrap();
+        let ticket_hash = unmined_txs
+            .iter()
+            .find(|tx| tx.tx_hash().to_string() == ticket_txid)
+            .expect("ticket MsgTx in unmined pool")
+            .tx_hash();
+        let hdr6 = make_hdr(prev, 6);
+        let bh6 = hdr6.block_hash();
+        backend.block_txs.lock().unwrap().insert(bh6, unmined_txs);
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                let bh6_32 = Hash32(bh6.0);
+                let bytes6 = HeaderBytes(hdr6.serialize());
+                session
+                    .wallet
+                    .tx_store()
+                    .extend_main_chain(dbtx, &bytes6, &bh6_32, Some(&[]))?;
+                prev = bh6;
+                for h in 7..=8u32 {
+                    let hdr = make_hdr(prev, h);
+                    let bh = hdr.block_hash();
+                    let bh32 = Hash32(bh.0);
+                    let bytes = HeaderBytes(hdr.serialize());
+                    session
+                        .wallet
+                        .tx_store()
+                        .extend_main_chain(dbtx, &bytes, &bh32, Some(&[]))?;
+                    prev = bh;
+                }
+                Ok(())
+            })
+            .unwrap();
+        session
+            .wallet
+            .rescan_from_height(&Ctx::background(), &*backend, 6)
+            .unwrap();
+
+        let snap_imm = session.snapshot();
+        assert_eq!(snap_imm.tickets[0].status, TicketStatus::Immature);
+        let tx_imm = snap_imm
+            .transactions
+            .iter()
+            .find(|t| t.txid == ticket_txid)
+            .expect("ticket purchase tx present while immature");
+        assert!(
+            tx_imm.ticket_immature,
+            "mined immature ticket purchase must set ticket_immature = true"
+        );
+
+        // 3. Advance past simnet ticket maturity (6 + 17 = 23) -> Live, ticket_immature flips false.
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                for h in 9..=23u32 {
+                    let hdr = make_hdr(prev, h);
+                    let bh = hdr.block_hash();
+                    let bh32 = Hash32(bh.0);
+                    let bytes = HeaderBytes(hdr.serialize());
+                    session
+                        .wallet
+                        .tx_store()
+                        .extend_main_chain(dbtx, &bytes, &bh32, Some(&[]))?;
+                    if h == 23 {
+                        session
+                            .wallet
+                            .tx_store()
+                            .update_processed_txs_block_marker(dbtx, &bh32)?;
+                    }
+                    prev = bh;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let snap_live = session.snapshot();
+        assert_eq!(snap_live.tickets[0].status, TicketStatus::Live);
+        let tx_live = snap_live
+            .transactions
+            .iter()
+            .find(|t| t.txid == ticket_txid)
+            .expect("ticket purchase tx present once live");
+        assert!(
+            !tx_live.ticket_immature,
+            "matured live ticket purchase must flip ticket_immature = false"
+        );
+
+        // 4. Mine an SSRtx revocation at block 24 (before expiry -> missed ticket revoked).
+        let rev_fee = 29_900i64;
+        let rev_out_val = sdiff - rev_fee;
+        let mut ssrtx_script = Vec::with_capacity(1 + f_pk.len());
+        ssrtx_script.push(OP_SSRTX);
+        ssrtx_script.extend_from_slice(&f_pk);
+        let rev_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: ticket_hash,
+                    index: 0,
+                    tree: TX_TREE_STAKE,
+                },
+                sequence: u32::MAX,
+                value_in: sdiff,
+                block_height: 6,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: rev_out_val,
+                version: f_ver,
+                pk_script: ssrtx_script,
+            }],
+            ..MsgTx::default()
+        };
+        let rev_txid = rev_tx.tx_hash().to_string();
+
+        let hdr24 = make_hdr(prev, 24);
+        let bh24 = hdr24.block_hash();
+        backend.block_txs.lock().unwrap().insert(bh24, vec![rev_tx]);
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                let bh24_32 = Hash32(bh24.0);
+                let bytes24 = HeaderBytes(hdr24.serialize());
+                session
+                    .wallet
+                    .tx_store()
+                    .extend_main_chain(dbtx, &bytes24, &bh24_32, Some(&[]))?;
+                Ok(())
+            })
+            .unwrap();
+        session
+            .wallet
+            .rescan_from_height(&Ctx::background(), &*backend, 24)
+            .unwrap();
+
+        let snap_rev = session.snapshot();
+        assert_eq!(
+            snap_rev.tickets[0].status,
+            TicketStatus::Missed,
+            "missed ticket spent by SSRtx before expiry must report TicketStatus::Missed"
+        );
+        let tx_purchase_after = snap_rev
+            .transactions
+            .iter()
+            .find(|t| t.txid == ticket_txid)
+            .expect("ticket purchase tx still present");
+        assert!(
+            !tx_purchase_after.ticket_immature,
+            "revoked ticket purchase must not report immature"
+        );
+        let tx_rev = snap_rev
+            .transactions
+            .iter()
+            .find(|t| t.txid == rev_txid)
+            .expect("SSRtx revocation present in recent transactions");
+        assert_eq!(
+            tx_rev.kind,
+            TxKind::TicketRevocation,
+            "SSRtx revocation must be classified as TxKind::TicketRevocation, not SelfTransfer"
+        );
+        assert_eq!(
+            tx_rev.amount,
+            Atoms(rev_out_val),
+            "SSRtx revocation must report returned ticket principal rather than -revocation_fee"
+        );
+        assert!(
+            !tx_rev.address.is_empty(),
+            "SSRtx revocation should expose its refund address"
         );
 
         drop(session);

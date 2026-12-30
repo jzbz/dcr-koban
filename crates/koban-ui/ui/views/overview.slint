@@ -5,7 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TxRow, ChartHoverPoint, RewardChartSeries } from "../types.slint";
-import { IconReceived, IconSent, IconShuffle, IconTicket, IconArrowRight, IconCheck, KobanWatermark, SmoothCircle } from "../icons.slint";
+import { IconReceived, IconSent, IconShuffle, IconTicket, IconTicketVoted, IconTicketImmature, IconTicketRevoked, IconArrowRight, IconCheck, KobanWatermark, SmoothCircle } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, AllocationBar, KobanRingGauge, KobanSegmentedBar, SplitBalanceText } from "../components.slint";
 
 component BalanceLegendItem inherits HorizontalLayout {
@@ -534,8 +534,11 @@ export component OverviewView inherits ScrollView {
                                                 height: parent.height;
                                                 fill-color: tx.kind-code == 0 ? Theme.accent-mint-soft
                                                     : tx.kind-code == 1 ? Theme.accent-danger-soft
-                                                    : tx.kind-code == 3 ? Theme.accent-gold-soft
+                                                    : tx.kind-code == 2 ? Theme.accent-gold-soft
+                                                    : tx.kind-code == 3 ? Theme.ticket-voted-soft
                                                     : tx.kind-code == 4 ? Theme.accent-mint-soft
+                                                    : tx.kind-code == 6 ? Theme.ticket-revoked-soft
+                                                    : tx.kind-code == 7 ? Theme.ticket-immature-soft
                                                     : Theme.bg-elevated;
                                             }
 
@@ -547,13 +550,25 @@ export component OverviewView inherits ScrollView {
                                                 x: 8px; y: 8px; width: 18px; height: 18px;
                                                 icon-color: Theme.accent-danger;
                                             }
-                                            if tx.kind-code == 2 || tx.kind-code == 3 : IconTicket {
+                                            if tx.kind-code == 2 : IconTicket {
                                                 x: 8px; y: 8px; width: 18px; height: 18px;
-                                                icon-color: tx.kind-code == 3 ? Theme.accent-gold : Theme.text-secondary;
+                                                icon-color: Theme.accent-gold;
+                                            }
+                                            if tx.kind-code == 3 : IconTicketVoted {
+                                                x: 8px; y: 8px; width: 18px; height: 18px;
+                                                icon-color: Theme.ticket-voted;
                                             }
                                             if tx.kind-code == 4 || tx.kind-code == 5 : IconShuffle {
                                                 x: 8px; y: 8px; width: 18px; height: 18px;
-                                                icon-color: Theme.accent-mint;
+                                                icon-color: tx.kind-code == 4 ? Theme.accent-mint : Theme.text-secondary;
+                                            }
+                                            if tx.kind-code == 6 : IconTicketRevoked {
+                                                x: 8px; y: 8px; width: 18px; height: 18px;
+                                                icon-color: Theme.ticket-revoked;
+                                            }
+                                            if tx.kind-code == 7 : IconTicketImmature {
+                                                x: 8px; y: 8px; width: 18px; height: 18px;
+                                                icon-color: Theme.ticket-immature;
                                             }
                                         }
 
@@ -585,7 +600,9 @@ export component OverviewView inherits ScrollView {
                                         text: hide-balances ? "••••" : tx.amount-label;
                                         color: tx.kind-code == 0 || tx.kind-code == 4 ? Theme.accent-mint
                                             : tx.kind-code == 1 ? Theme.accent-danger
-                                            : tx.kind-code == 3 ? Theme.accent-gold
+                                            : tx.kind-code == 3 ? Theme.ticket-voted
+                                            : tx.kind-code == 6 ? Theme.ticket-revoked
+                                            : tx.kind-code == 7 ? Theme.ticket-immature
                                             : Theme.text-primary;
                                         font-size: 13px;
                                         font-weight: 600;

@@ -6,7 +6,7 @@ export struct TxRow {
     txid: string,
     short-txid: string,
     kind-label: string,
-    /// 0 = Received, 1 = Sent, 2 = TicketPurchase, 3 = TicketVote, 4 = CoinJoinMix, 5 = Self
+    /// 0 = Received, 1 = Sent, 2 = TicketPurchase, 3 = TicketVote, 4 = CoinJoinMix, 5 = Self, 6 = TicketRevocation, 7 = TicketImmature
     kind-code: int,
     amount-label: string,
     fee-label: string,
@@ -26,7 +26,7 @@ export struct TicketRow {
     short-hash: string,
     full-hash: string,
     status-label: string,
-    /// 0 = Live, 1 = Immature, 2 = Voted, 3 = Revoked, 4 = Unmined, 5 = NotAccepted, 6 = Expired
+    /// 0 = Live, 1 = Immature, 2 = Voted, 3 = Revoked, 4 = Unmined, 5 = NotAccepted, 6 = Expired, 7 = Missed
     status-code: int,
     price-label: string,
     vsp-host: string,

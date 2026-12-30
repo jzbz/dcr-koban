@@ -9409,10 +9409,14 @@ fn tx_record_to_row(t: &TxRecord) -> TxRow {
     let (kind_label, kind_code, address_label) = match t.kind {
         TxKind::Received => ("Received", 0, "Received On Address"),
         TxKind::Sent => ("Sent", 1, "Sent To (Recipient Address)"),
+        TxKind::TicketPurchase if t.ticket_immature => {
+            ("Ticket Immature", 7, "Ticket Voting Address")
+        }
         TxKind::TicketPurchase => ("Ticket Purchased", 2, "Ticket Voting Address"),
         TxKind::TicketVote => ("Ticket Vote", 3, "Vote Reward Address"),
         TxKind::CoinJoinMix => ("StakeShuffle Mix", 4, "Mixed Output Address"),
         TxKind::SelfTransfer => ("Internal Transfer", 5, "Destination Address"),
+        TxKind::TicketRevocation => ("Ticket Revoked", 6, "Revocation Refund Address"),
     };
     let amount_label = match t.kind {
         TxKind::CoinJoinMix => format!("CoinJoin · {} DCR", t.amount.format_short()),
@@ -9480,7 +9484,10 @@ fn sync_transactions_model(ui: &MainWindow, snap: &WalletSnapshot, state: &AppSt
             let matches_filter = match filter {
                 1 => t.kind == TxKind::Sent,
                 2 => t.kind == TxKind::Received,
-                3 => matches!(t.kind, TxKind::TicketPurchase | TxKind::TicketVote),
+                3 => matches!(
+                    t.kind,
+                    TxKind::TicketPurchase | TxKind::TicketVote | TxKind::TicketRevocation
+                ),
                 4 => t.kind == TxKind::CoinJoinMix,
                 _ => true,
             };
@@ -10149,6 +10156,7 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                     TicketStatus::Unmined => ("Unmined", 4),
                     TicketStatus::NotAccepted => ("Not Accepted", 5),
                     TicketStatus::Expired => ("Expired", 6),
+                    TicketStatus::Missed => ("Missed", 7),
                 };
                 let is_active = matches!(
                     tk.status,
@@ -12113,6 +12121,7 @@ mod tests {
             block_height: Some(2_075_000),
             address: String::new(),
             counterparty: String::new(),
+            ticket_immature: false,
         };
 
         let mut tracked = None;
@@ -12571,6 +12580,116 @@ mod tests {
         assert!(
             header_actions.matches("horizontal-stretch: 0;").count() >= 4,
             "Header Quick Actions, ^K badge, hardware badge, and Lock/Unlock pills must keep horizontal-stretch: 0 so they do not stretch wider than their content"
+        );
+    }
+
+    #[test]
+    fn ticket_lifecycle_icons_colors_and_revocation_rows_are_wired() {
+        let mk_tx =
+            |kind: super::TxKind, amount_atoms: i64, ticket_immature: bool| super::TxRecord {
+                txid: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+                    .to_string(),
+                short_txid: "abcdef...6789".to_string(),
+                kind,
+                amount: koban_core::Atoms(amount_atoms),
+                fee: koban_core::Atoms(29_900),
+                timestamp: "Just now".to_string(),
+                timestamp_unix: 1_798_000_000,
+                account: "mixed".to_string(),
+                confirmations: 1,
+                block_height: Some(2_075_000),
+                address: "Tsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x".to_string(),
+                counterparty: "Tsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x".to_string(),
+                ticket_immature,
+            };
+
+        let imm_row =
+            super::tx_record_to_row(&mk_tx(super::TxKind::TicketPurchase, -22_435_000_000, true));
+        assert_eq!(imm_row.kind_label.as_str(), "Ticket Immature");
+        assert_eq!(imm_row.kind_code, 7);
+        assert_eq!(imm_row.address_label.as_str(), "Ticket Voting Address");
+
+        let live_row = super::tx_record_to_row(&mk_tx(
+            super::TxKind::TicketPurchase,
+            -22_435_000_000,
+            false,
+        ));
+        assert_eq!(live_row.kind_label.as_str(), "Ticket Purchased");
+        assert_eq!(live_row.kind_code, 2);
+
+        let vote_row =
+            super::tx_record_to_row(&mk_tx(super::TxKind::TicketVote, 14_250_000, false));
+        assert_eq!(vote_row.kind_label.as_str(), "Ticket Vote");
+        assert_eq!(vote_row.kind_code, 3);
+        assert!(vote_row.amount_label.as_str().starts_with('+'));
+
+        let rev_row = super::tx_record_to_row(&mk_tx(
+            super::TxKind::TicketRevocation,
+            22_434_970_100,
+            false,
+        ));
+        assert_eq!(rev_row.kind_label.as_str(), "Ticket Revoked");
+        assert_eq!(rev_row.kind_code, 6);
+        assert_eq!(rev_row.address_label.as_str(), "Revocation Refund Address");
+        assert!(rev_row.amount_label.as_str().starts_with('+'));
+
+        let icons = include_str!("../../koban-ui/ui/icons.slint");
+        let tokens = include_str!("../../koban-ui/ui/tokens.slint");
+        let components = include_str!("../../koban-ui/ui/components.slint");
+        let overview = include_str!("../../koban-ui/ui/views/overview.slint");
+        let transactions = include_str!("../../koban-ui/ui/views/transactions.slint");
+        let staking = include_str!("../../koban-ui/ui/views/staking.slint");
+        let main_src = include_str!("main.rs");
+        let main_code = main_src.split("#[cfg(test)]").next().unwrap_or(main_src);
+
+        assert!(
+            icons.contains("export component IconTicketVoted")
+                && icons.contains("export component IconTicketImmature")
+                && icons.contains("export component IconTicketMissed")
+                && icons.contains("export component IconTicketRevoked"),
+            "icons.slint must export all four ticket lifecycle Lucide icons"
+        );
+        assert!(
+            tokens.contains("out property <color> ticket-voted:")
+                && tokens.contains("out property <color> ticket-immature:")
+                && tokens.contains("out property <color> ticket-missed:")
+                && tokens.contains("out property <color> ticket-revoked:"),
+            "tokens.slint must define dedicated semantic ticket-lifecycle color tokens"
+        );
+        assert!(
+            components.contains("in property <int> leading-icon: 0;")
+                && components.contains("if leading-icon == 3 : IconTicketVoted")
+                && components.contains("if leading-icon == 4 : IconTicketMissed")
+                && components.contains("if leading-icon == 5 : IconTicketRevoked"),
+            "KobanPill must support leading ticket lifecycle icons"
+        );
+        assert!(
+            overview.contains("IconTicketVoted")
+                && overview.contains("IconTicketImmature")
+                && overview.contains("IconTicketRevoked")
+                && overview.contains("tx.kind-code == 3 ? Theme.ticket-voted")
+                && overview.contains("tx.kind-code == 6 ? Theme.ticket-revoked")
+                && overview.contains("tx.kind-code == 7 ? Theme.ticket-immature"),
+            "OverviewView must render dedicated icons and colors for voted, immature, and revoked tickets"
+        );
+        assert!(
+            transactions.contains("IconTicketVoted")
+                && transactions.contains("IconTicketImmature")
+                && transactions.contains("IconTicketRevoked")
+                && transactions.contains("tx.kind-code == 3 ? Theme.ticket-voted")
+                && transactions.contains("tx.kind-code == 6 ? Theme.ticket-revoked")
+                && transactions.contains("tx.kind-code == 7 ? Theme.ticket-immature"),
+            "TransactionsView must render dedicated icons and colors for voted, immature, and revoked tickets"
+        );
+        assert!(
+            staking.contains("t.status-code == 7")
+                && staking.contains("leading-icon:")
+                && staking.contains("Theme.ticket-voted")
+                && staking.contains("Theme.ticket-immature")
+                && staking.contains("Theme.ticket-revoked")
+                && main_code.contains("TxKind::TicketRevocation")
+                && main_code.contains("TicketStatus::Missed => (\"Missed\", 7)"),
+            "StakingView and main.rs must wire Missed status, pill icons, and Staking filter inclusion for revocations"
         );
     }
 

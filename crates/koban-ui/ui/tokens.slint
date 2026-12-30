@@ -88,6 +88,23 @@ export global Theme {
     out property <color> accent-amber:       light-mode ? #C58F28   : (decred-blue ? #4D8FFF   : (decred-modern ? #FFCE5A   : (stealth-mode ? #D6B25E   : #E6BA61)));
     out property <color> accent-amber-soft:  light-mode ? #C58F281A : (decred-blue ? #2970FF2B : (decred-modern ? #FFCE5A24 : (stealth-mode ? #D6B25E1F : #E6BA611F)));
 
+    // Dedicated semantic ticket-lifecycle colors (distinct across all 5 themes, including Stealth & Light)
+    out property <color> ticket-voted:         light-mode ? #128A63   : (stealth-mode ? #2CC996   : #2ED6A1);
+    out property <color> ticket-voted-soft:    light-mode ? #128A631A : (stealth-mode ? #2CC9961F : #2ED6A122);
+    out property <color> ticket-voted-border:  light-mode ? #128A6355 : (stealth-mode ? #2CC99652 : #2ED6A15C);
+
+    out property <color> ticket-immature:        light-mode ? #0B74B8   : #70CBFF;
+    out property <color> ticket-immature-soft:   light-mode ? #0B74B818 : #70CBFF22;
+    out property <color> ticket-immature-border: light-mode ? #0B74B852 : #70CBFF5C;
+
+    out property <color> ticket-missed:        light-mode ? #5D6B7A   : #A9B5C1;
+    out property <color> ticket-missed-soft:   light-mode ? #5D6B7A18 : #A9B5C11F;
+    out property <color> ticket-missed-border: light-mode ? #5D6B7A4D : #A9B5C152;
+
+    out property <color> ticket-revoked:        light-mode ? #D94E2A   : #FD704A;
+    out property <color> ticket-revoked-soft:   light-mode ? #D94E2A1A : #FD704A22;
+    out property <color> ticket-revoked-border: light-mode ? #D94E2A55 : #FD704A5C;
+
     // Chart area & ambient backdrop glows
     out property <color> chart-fill-top:    light-mode ? #C58F282E : (decred-blue ? #2970FF42 : (decred-modern ? #2970FF45 : (stealth-mode ? #E4E6EB2E : #E6BA6138)));
     out property <color> chart-fill-bottom: light-mode ? #C58F2803 : (decred-blue ? #2970FF04 : (decred-modern ? #2970FF04 : (stealth-mode ? #E4E6EB03 : #E6BA6103)));
