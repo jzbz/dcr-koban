@@ -7670,6 +7670,11 @@ impl PurseSession {
             }
         };
         let (reward_h160, reward_is_p2sh) = extract_address_hash160(&reward_addr)?;
+        let reward_derivation = if reward_is_p2sh {
+            None
+        } else {
+            self.resolve_address_derivation(&reward_addr).ok()
+        };
 
         let change_xpub = self
             .wallet
@@ -7739,6 +7744,7 @@ impl PurseSession {
             &voting_addr.to_string(),
             &reward_h160,
             reward_is_p2sh,
+            reward_derivation.as_ref(),
             &change_h160,
             &change_addr.to_string(),
             &change_derivation,

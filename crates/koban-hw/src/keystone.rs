@@ -708,7 +708,10 @@ pub fn build_keystone_sign_tx_package(
 ///
 /// - Output `0`: `OP_SSTX` (`0xba`) voting output (`P2PKH` or `P2SH`) carrying `ticket_price`.
 /// - Odd outputs `2*i + 1`: zero-value `OP_RETURN` commitment assigning input
-///   `i`'s contribution (`input_i - change_i`) to `reward_hash160`.
+///   `i`'s contribution (`input_i - change_i`) to `reward_hash160`. When
+///   `reward_derivation` is supplied for a wallet-owned P2PKH reward address,
+///   it is attached so `dcr-rs` `0.7+` signers cryptographically prove reward
+///   ownership on-device (`reward_is_own = true`).
 /// - Even outputs `2*i + 2`: `OP_SSTXCHANGE` (`0xbd`) P2PKH change output back
 ///   to `change_hash160` with `change_derivation` attached for trustless
 ///   on-device change verification.
@@ -723,6 +726,7 @@ pub fn build_sstx_ticket_outputs(
     voting_address_str: &str,
     reward_hash160: &[u8; 20],
     reward_is_p2sh: bool,
+    reward_derivation: Option<&DerivationPath>,
     change_hash160: &[u8; 20],
     change_address_str: &str,
     change_derivation: &DerivationPath,
@@ -809,7 +813,11 @@ pub fn build_sstx_ticket_outputs(
             script_pk: commit_script,
             script_version: 0,
             address: None,
-            change_derivation: None,
+            change_derivation: if reward_is_p2sh {
+                None
+            } else {
+                reward_derivation.cloned()
+            },
             op_return_data: None,
         });
         outputs.push(crate::HardwareTxOutput {
@@ -2241,6 +2249,7 @@ mod tests {
         let vote_h = [0x11u8; 20];
         let rew_h = [0x22u8; 20];
         let chg_h = [0x33u8; 20];
+        let rew_path = DerivationPath::bip44_address(HardwareNetwork::Mainnet, 0, 0, 5);
         let chg_path = DerivationPath::bip44_address(HardwareNetwork::Mainnet, 0, 1, 0);
 
         // Surplus second input (first input already covers price + fee) must fail.
@@ -2251,6 +2260,7 @@ mod tests {
                 "DsVote",
                 &rew_h,
                 false,
+                Some(&rew_path),
                 &chg_h,
                 "DsChg",
                 &chg_path,
@@ -2268,6 +2278,7 @@ mod tests {
             "DsVote",
             &rew_h,
             false,
+            Some(&rew_path),
             &chg_h,
             "DsChg",
             &chg_path,
@@ -2277,6 +2288,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outs.len(), 3);
+        assert_eq!(outs[1].change_derivation.as_ref(), Some(&rew_path));
         assert_eq!(outs[2].amount, 0);
         let commit = dcr_rs::address::parse_sstx_commitment(&outs[1].script_pk).unwrap();
         assert_eq!(commit.amount, 100_010_500);
