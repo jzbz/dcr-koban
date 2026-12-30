@@ -154,11 +154,13 @@ export component KobanButton inherits Rectangle {
         }
 
         Text {
+            min-width: 0px;
             text: root.label;
             color: root.fg-color;
             font-size: compact ? 12px : 13px;
             font-weight: variant == 0 ? 600 : 500;
             vertical-alignment: center;
+            overflow: elide;
         }
 
         if root.trailing-icon == 1 : IconChevronUp {
@@ -781,18 +783,25 @@ export component KobanSegmentedBar inherits Rectangle {
     in-out property <int> active-index: 0;
     in property <length> item-width: 112px;
     in property <bool> compact: false;
+    /// When true, shrinks smoothly below `count * item-width + 6px` to fit narrow cards without overflowing.
+    in property <bool> shrinkable: false;
     callback selected(int);
 
     property <int> count: max(1, root.options.length);
     property <int> clamped-idx: clamp(root.active-index, 0, max(0, root.options.length - 1));
+    property <length> ideal-width: self.count * root.item-width + 6px;
     property <length> cell-w: max(24px, (self.width - 6px) / self.count);
 
-    width: self.count * root.item-width + 6px;
+    min-width: root.shrinkable ? 0px : self.ideal-width;
+    preferred-width: self.ideal-width;
+    max-width: self.ideal-width;
+    horizontal-stretch: 0;
     height: compact ? 30px : 34px;
     border-radius: Theme.radius-pill;
     background: Theme.glass-track;
     border-width: 1px;
     border-color: Theme.glass-track-border;
+    clip: true;
 
     // Sliding frosted-gold pill thumb
     Rectangle {
@@ -836,7 +845,9 @@ export component KobanSegmentedBar inherits Rectangle {
         }
 
         Text {
-            width: parent.width;
+            x: 5px;
+            y: 0px;
+            width: max(0px, parent.width - 10px);
             height: parent.height;
             text: opt;
             color: idx == root.clamped-idx ? Theme.text-on-gold : Theme.text-secondary;

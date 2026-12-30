@@ -11428,12 +11428,15 @@ mod tests {
     #[test]
     fn utxo_optimizer_privacy_modes_are_wired() {
         let tools = include_str!("../../koban-ui/ui/views/tools.slint");
+        let components = include_str!("../../koban-ui/ui/components.slint");
         assert!(
             tools.contains("Mixed Protected")
                 && tools.contains("consolidation-mode")
                 && tools.contains("confirm-link-addresses")
-                && tools.contains("callback optimize-utxos(int)"),
-            "ToolsView must expose privacy-safe UTXO consolidation modes and CIOH toggle"
+                && tools.contains("callback optimize-utxos(int)")
+                && tools.contains("shrinkable: true;")
+                && components.contains("in property <bool> shrinkable: false;"),
+            "ToolsView must expose privacy-safe UTXO consolidation modes, CIOH toggle, and shrinkable segmented bars"
         );
         let app = include_str!("../../koban-ui/ui/app.slint");
         assert!(
@@ -12700,12 +12703,19 @@ mod tests {
         use slint::platform::{Platform, WindowAdapter};
         use std::rc::Rc;
 
+        let clock_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         struct HeadlessPlatform {
             window: Rc<MinimalSoftwareWindow>,
+            clock_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
         }
         impl Platform for HeadlessPlatform {
             fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
                 Ok(Rc::clone(&self.window) as Rc<dyn WindowAdapter>)
+            }
+            fn duration_since_start(&self) -> std::time::Duration {
+                std::time::Duration::from_millis(
+                    self.clock_ms.load(std::sync::atomic::Ordering::Relaxed),
+                )
             }
         }
 
@@ -12719,6 +12729,7 @@ mod tests {
         let sw_window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(HeadlessPlatform {
             window: Rc::clone(&sw_window),
+            clock_ms: std::sync::Arc::clone(&clock_ms),
         }))
         .expect("install headless software platform");
 
@@ -12784,6 +12795,31 @@ mod tests {
             }
             let png = super::encode_rgba8_png(w, h, &rgba).expect("encode png");
             super::fs::write(out_dir.join(fname), png).expect("write narrow preview png");
+        }
+
+        // Also capture Tools -> Maintenance & Backup (UTXO Optimizer) at narrow & wide widths.
+        ui.set_active_route(7);
+        slint::platform::update_timers_and_animations();
+        clock_ms.store(1000, std::sync::atomic::Ordering::Relaxed);
+        slint::platform::update_timers_and_animations();
+        for (w, h, fname) in [
+            (960u32, 820u32, "tools_960x820.png"),
+            (1400u32, 860u32, "tools_1400x860.png"),
+        ] {
+            sw_window.set_size(slint::PhysicalSize::new(w, h));
+            let mut pixels = vec![
+                slint::platform::software_renderer::PremultipliedRgbaColor::default();
+                (w * h) as usize
+            ];
+            sw_window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, w as usize);
+            });
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for p in pixels {
+                rgba.extend_from_slice(&[p.red, p.green, p.blue, p.alpha]);
+            }
+            let png = super::encode_rgba8_png(w, h, &rgba).expect("encode png");
+            super::fs::write(out_dir.join(fname), png).expect("write tools preview png");
         }
     }
 }

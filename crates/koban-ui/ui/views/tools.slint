@@ -71,17 +71,21 @@ export component ToolsView inherits ScrollView {
 
         // Sub-Tab Switcher Bar
         HorizontalLayout {
-            alignment: start;
-
             KobanSegmentedBar {
                 options: ["Maintenance & Backup", "Message Signing", "Diagnostics & Logs"];
                 active-index <=> root.sub-tab;
                 item-width: 172px;
+                shrinkable: true;
                 selected(idx) => {
                     if idx == 2 {
                         root.refresh-logs();
                     }
                 }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                background: transparent;
             }
         }
 
@@ -96,12 +100,21 @@ export component ToolsView inherits ScrollView {
 
                 VerticalLayout {
                     horizontal-stretch: 1;
+                    min-width: 0px;
                     spacing: 6px;
                     alignment: center;
                     HorizontalLayout {
                         spacing: 10px;
                         alignment: start;
-                        Text { text: "Live Verified Database Backup"; color: Theme.text-primary; font-size: 16px; font-weight: 700; vertical-alignment: center; }
+                        Text {
+                            min-width: 0px;
+                            text: "Live Verified Database Backup";
+                            color: Theme.text-primary;
+                            font-size: 16px;
+                            font-weight: 700;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
                         KobanPill { label: root.last-backup-label; tone: 2; show-dot: true; }
                     }
                     Text {
@@ -126,16 +139,24 @@ export component ToolsView inherits ScrollView {
         if root.sub-tab == 0 : HorizontalLayout {
             spacing: 16px;
 
-            // Left column: Validate Address & Change Private Passphrase
+            // Left column: Validate Address & Rescan Blockchain
             KobanCard {
                 horizontal-stretch: 1;
+                min-width: 0px;
                 VerticalLayout {
                     padding: 20px;
                     spacing: 14px;
 
                     VerticalLayout {
+                        min-width: 0px;
                         spacing: 8px;
-                        Text { text: "Validate Address"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                        Text {
+                            text: "Validate Address";
+                            color: Theme.text-primary;
+                            font-size: 15px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
                         Text {
                             text: "Check Decred address checksum, active network match, and wallet ownership.";
                             color: Theme.text-secondary;
@@ -146,6 +167,7 @@ export component ToolsView inherits ScrollView {
                             spacing: 8px;
                             KobanInput {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 text <=> root.validate-input;
                                 monospace: true;
                                 placeholder: "Ds... / Ts... / Ss...";
@@ -162,104 +184,198 @@ export component ToolsView inherits ScrollView {
                     Rectangle { height: 1px; background: Theme.border-subtle; }
 
                     VerticalLayout {
+                        min-width: 0px;
                         spacing: 8px;
-                        Text { text: "Change Private Passphrase"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: "Rescan Blockchain";
+                                color: Theme.text-primary;
+                                font-size: 15px;
+                                font-weight: 600;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            KobanPill {
+                                label: root.rescan-busy ? "Rescanning..." : "Full Watch";
+                                tone: root.rescan-busy ? 1 : 0;
+                                show-dot: root.rescan-busy;
+                            }
+                        }
                         Text {
-                            text: "Re-encrypts private keys in wallet.redb with scrypt; passphrase inputs clear on submit or tab change and wallet memory buffers are zeroized after re-encryption.";
+                            text: "Re-scan compact block filters across all wallet addresses from a block height, YYYY-MM-DD date, or blank for wallet birthday.";
                             color: Theme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;
                         }
-                        KobanInput { text <=> root.old-pass-input; placeholder: "Current passphrase"; password: true; }
                         HorizontalLayout {
                             spacing: 8px;
-                            KobanInput { horizontal-stretch: 1; text <=> root.new-pass-input; placeholder: "New passphrase"; password: true; }
-                            KobanInput { horizontal-stretch: 1; text <=> root.confirm-pass-input; placeholder: "Confirm new"; password: true; }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            KobanButton {
+                            KobanInput {
                                 horizontal-stretch: 1;
-                                label: "Update Passphrase";
-                                variant: 1;
-                                clicked => {
-                                    root.change-passphrase(root.old-pass-input, root.new-pass-input, root.confirm-pass-input);
-                                    root.clear-passphrase-inputs();
+                                min-width: 0px;
+                                text <=> root.rescan-from-input;
+                                monospace: true;
+                                placeholder: "Height, YYYY-MM-DD, or blank";
+                                accepted(v) => {
+                                    if !root.rescan-busy {
+                                        root.rescan-wallet(v);
+                                    }
                                 }
                             }
-                            if root.old-pass-input != "" || root.new-pass-input != "" || root.confirm-pass-input != "" : KobanButton {
-                                label: "Clear";
-                                variant: 2;
-                                clicked => { root.clear-passphrase-inputs(); }
+                            KobanButton {
+                                label: root.rescan-busy ? "Rescanning..." : "Rescan";
+                                variant: 1;
+                                enabled: !root.rescan-busy;
+                                clicked => { root.rescan-wallet(root.rescan-from-input); }
                             }
                         }
                     }
                 }
             }
 
-            // Right column: Privacy-Aware UTXO Optimizer
+            // Right column: Change Private Passphrase
             KobanCard {
                 horizontal-stretch: 1;
+                min-width: 0px;
                 VerticalLayout {
                     padding: 20px;
-                    spacing: 14px;
+                    spacing: 12px;
                     alignment: space-between;
 
                     VerticalLayout {
-                        spacing: 12px;
-                        HorizontalLayout {
-                            spacing: 10px;
-                            alignment: space-between;
-                            Text {
-                                text: "UTXO Optimizer";
-                                color: Theme.text-primary;
-                                font-size: 15px;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-                            KobanPill {
-                                label: "Mixed Protected";
-                                tone: 2;
-                                show-dot: true;
-                            }
-                        }
-
-                        KobanSegmentedBar {
-                            options: ["Same-Address", "Unmixable Dust", "All Non-Mixed"];
-                            active-index <=> root.consolidation-mode;
-                            item-width: 122px;
-                            compact: true;
-                            selected => {
-                                root.confirm-link-addresses = false;
-                            }
-                        }
-
+                        min-width: 0px;
+                        spacing: 10px;
                         Text {
-                            text: root.consolidation-mode == 0
-                                ? "Merges only confirmed UTXOs sharing the exact same receive address in non-mixed accounts — zero new on-chain address linkage. Mixed StakeShuffle denominations are never touched."
-                                : (root.consolidation-mode == 1
-                                    ? "Warning: Sweeps sub-denomination dust (< 0.00265 DCR) across distinct non-mixed deposit addresses into one output so it can enter StakeShuffle, publicly linking those addresses via Common-Input-Ownership. Mixed outputs are never touched."
-                                    : "Warning: Sweeps up to 50 UTXOs across distinct addresses in an unmixed/default account, publicly linking those deposit addresses via Common-Input-Ownership. Mixed coins remain excluded.");
-                            color: root.consolidation-mode >= 1 ? Theme.accent-gold : Theme.text-secondary;
+                            text: "Change Private Passphrase";
+                            color: Theme.text-primary;
+                            font-size: 15px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: "Re-encrypts private keys in wallet.redb with scrypt; passphrase inputs clear on submit or tab change and wallet memory buffers are zeroized after re-encryption.";
+                            color: Theme.text-secondary;
                             font-size: 12px;
                             wrap: word-wrap;
                         }
+                        KobanInput {
+                            min-width: 0px;
+                            text <=> root.old-pass-input;
+                            placeholder: "Current passphrase";
+                            password: true;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            KobanInput { horizontal-stretch: 1; min-width: 0px; text <=> root.new-pass-input; placeholder: "New passphrase"; password: true; }
+                            KobanInput { horizontal-stretch: 1; min-width: 0px; text <=> root.confirm-pass-input; placeholder: "Confirm new"; password: true; }
+                        }
+                    }
 
-                        if root.consolidation-mode >= 1 : HorizontalLayout {
-                            spacing: 10px;
-                            alignment: start;
-                            KobanToggle {
-                                checked <=> root.confirm-link-addresses;
-                                accent: 0;
-                            }
-                            Text {
-                                text: "Allow linking non-mixed addresses on-chain";
-                                color: Theme.text-primary;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                                wrap: word-wrap;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        KobanButton {
+                            horizontal-stretch: 1;
+                            label: "Update Passphrase";
+                            variant: 1;
+                            clicked => {
+                                root.change-passphrase(root.old-pass-input, root.new-pass-input, root.confirm-pass-input);
+                                root.clear-passphrase-inputs();
                             }
                         }
+                        if root.old-pass-input != "" || root.new-pass-input != "" || root.confirm-pass-input != "" : KobanButton {
+                            label: "Clear";
+                            variant: 2;
+                            clicked => { root.clear-passphrase-inputs(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Full-width Privacy-Aware UTXO Optimizer (prevents segmented mode bar & action button clipping at narrow widths)
+        if root.sub-tab == 0 : KobanCard {
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: "UTXO Optimizer";
+                        color: Theme.text-primary;
+                        font-size: 15px;
+                        font-weight: 600;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    KobanPill {
+                        label: "Mixed Protected";
+                        tone: 2;
+                        show-dot: true;
+                    }
+                }
+
+                HorizontalLayout {
+                    KobanSegmentedBar {
+                        options: ["Same-Address", "Unmixable Dust", "All Non-Mixed"];
+                        active-index <=> root.consolidation-mode;
+                        item-width: 136px;
+                        compact: true;
+                        shrinkable: true;
+                        selected => {
+                            root.confirm-link-addresses = false;
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        background: transparent;
+                    }
+                }
+
+                Text {
+                    text: root.consolidation-mode == 0
+                        ? "Merges only confirmed UTXOs sharing the exact same receive address in non-mixed accounts — zero new on-chain address linkage. Mixed StakeShuffle denominations are never touched."
+                        : (root.consolidation-mode == 1
+                            ? "Warning: Sweeps sub-denomination dust (< 0.00265 DCR) across distinct non-mixed deposit addresses into one output so it can enter StakeShuffle, publicly linking those addresses via Common-Input-Ownership. Mixed outputs are never touched."
+                            : "Warning: Sweeps up to 50 UTXOs across distinct addresses in an unmixed/default account, publicly linking those deposit addresses via Common-Input-Ownership. Mixed coins remain excluded.");
+                    color: root.consolidation-mode >= 1 ? Theme.accent-gold : Theme.text-secondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 14px;
+
+                    if root.consolidation-mode >= 1 : HorizontalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 10px;
+                        alignment: start;
+                        KobanToggle {
+                            y: (parent.height - self.height) / 2;
+                            checked <=> root.confirm-link-addresses;
+                            accent: 0;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: "Allow linking non-mixed addresses on-chain";
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.consolidation-mode == 0 : Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        background: transparent;
                     }
 
                     KobanButton {
@@ -277,58 +393,6 @@ export component ToolsView inherits ScrollView {
                                 root.confirm-link-addresses = false;
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        if root.sub-tab == 0 : KobanCard {
-            VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
-
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: space-between;
-                    Text {
-                        text: "Rescan Blockchain";
-                        color: Theme.text-primary;
-                        font-size: 15px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-                    KobanPill {
-                        label: root.rescan-busy ? "Rescanning..." : "Full Address Watch";
-                        tone: root.rescan-busy ? 1 : 0;
-                        show-dot: root.rescan-busy;
-                    }
-                }
-
-                Text {
-                    text: "Re-scans compact block filters across all wallet addresses to recover missed transactions, tickets, or votes. Leave blank to start from the wallet birthday (or genesis if unset), or enter a block height or YYYY-MM-DD date.";
-                    color: Theme.text-secondary;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    KobanInput {
-                        horizontal-stretch: 1;
-                        text <=> root.rescan-from-input;
-                        monospace: true;
-                        placeholder: "Block height (e.g. 950,000), YYYY-MM-DD, or blank for birthday";
-                        accepted(v) => {
-                            if !root.rescan-busy {
-                                root.rescan-wallet(v);
-                            }
-                        }
-                    }
-                    KobanButton {
-                        label: root.rescan-busy ? "Rescanning..." : "Rescan Now";
-                        variant: 1;
-                        enabled: !root.rescan-busy;
-                        clicked => { root.rescan-wallet(root.rescan-from-input); }
                     }
                 }
             }

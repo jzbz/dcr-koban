@@ -81,12 +81,17 @@ export component SettingsView inherits ScrollView {
                 }
 
                 HorizontalLayout {
-                    alignment: start;
                     KobanSegmentedBar {
                         options: ["Obsidian & Gold", "Washi & Ink", "Decred Modern", "Decred Blue", "Stealth"];
                         active-index: Theme.theme-mode;
                         item-width: 136px;
+                        shrinkable: true;
                         selected(idx) => { root.set-theme-mode(idx); }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        background: transparent;
                     }
                 }
             }
@@ -120,12 +125,17 @@ export component SettingsView inherits ScrollView {
                 }
 
                 HorizontalLayout {
-                    alignment: start;
                     KobanSegmentedBar {
                         options: ["SPV (Default)", "Managed dcroxide", "External RPC"];
                         active-index: root.sync-mode;
                         item-width: 156px;
+                        shrinkable: true;
                         selected(idx) => { root.set-sync-mode(idx); }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        background: transparent;
                     }
                 }
 
@@ -205,12 +215,17 @@ export component SettingsView inherits ScrollView {
                 }
 
                 HorizontalLayout {
-                    alignment: start;
                     KobanSegmentedBar {
                         options: ["Direct", "Built-in Tor (Arti)", "External SOCKS5"];
                         active-index: root.tor-mode;
                         item-width: 156px;
+                        shrinkable: true;
                         selected(idx) => { root.set-tor-mode(idx); }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        background: transparent;
                     }
                 }
 
