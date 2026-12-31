@@ -4,7 +4,7 @@
 
 import { Theme } from "tokens.slint";
 import {
-    SmoothCircle, IconPaste, IconChevronUp, IconChevronDown,
+    SmoothCircle, IconPaste, IconCopy, IconCheck, IconChevronUp, IconChevronDown,
     IconArrowLeft, IconArrowRight, IconArrowUpRight,
     IconTicket, IconTicketImmature, IconTicketVoted, IconTicketMissed, IconTicketRevoked,
 } from "icons.slint";
@@ -970,6 +970,276 @@ export component KpiCard inherits KobanCard {
             color: highlight-mint ? Theme.accent-mint : Theme.text-muted;
             font-size: 12px;
             overflow: elide;
+        }
+    }
+}
+
+/// Click-to-copy monospace field with hover affordance, trailing copy icon,
+/// and transient mint checkmark + "Copied" confirmation badge.
+export component CopyableField inherits Rectangle {
+    in property <string> label: "";
+    in property <string> value: "";
+    in property <bool> copyable: true;
+    in property <bool> compact: false;
+    in property <bool> multiline: false;
+    in property <bool> input-surface: false;
+    in property <bool> gold-accent: false;
+    in property <bool> mint-accent: false;
+    in property <color> value-color: Theme.text-primary;
+    in property <length> value-font-size: 12px;
+    callback clicked();
+
+    property <bool> copied-flag: false;
+    property <string> copied-snapshot: "";
+    property <bool> can-copy: root.copyable && root.value != "";
+    property <bool> show-copied: root.copied-flag && root.copied-snapshot == root.value;
+
+    min-width: 0px;
+    vertical-stretch: 0;
+    border-radius: root.input-surface ? Theme.radius-md : Theme.radius-sm;
+    background: root.show-copied
+        ? Theme.accent-mint-soft
+        : (root.can-copy && ta.has-hover
+            ? Theme.bg-hover
+            : (root.input-surface ? Theme.bg-input : Theme.bg-elevated));
+    border-width: 1px;
+    border-color: root.show-copied
+        ? Theme.border-mint
+        : (root.can-copy && ta.has-hover
+            ? Theme.border-gold
+            : (root.mint-accent
+                ? Theme.border-mint
+                : (root.gold-accent
+                    ? Theme.border-gold
+                    : (root.input-surface ? Theme.border-strong : Theme.border-subtle))));
+    animate background, border-color { duration: 150ms; }
+
+    copy-reset-timer := Timer {
+        interval: 1600ms;
+        running: root.copied-flag;
+        triggered => {
+            root.copied-flag = false;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.can-copy;
+        mouse-cursor: root.can-copy ? pointer : default;
+        clicked => {
+            if root.can-copy {
+                root.copied-snapshot = root.value;
+                root.copied-flag = true;
+                copy-reset-timer.restart();
+                root.clicked();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.compact ? 12px : 14px;
+        padding-right: root.compact ? 8px : 10px;
+        padding-top: root.compact ? 7px : 9px;
+        padding-bottom: root.compact ? 7px : 9px;
+        spacing: 10px;
+        alignment: space-between;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            spacing: 3px;
+            alignment: center;
+
+            if root.label != "" : Text {
+                text: root.label;
+                color: Theme.text-muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+
+            if !root.multiline : Text {
+                text: root.value;
+                color: root.show-copied ? Theme.accent-mint : root.value-color;
+                font-family: Theme.font-mono;
+                font-size: root.value-font-size;
+                font-weight: 500;
+                overflow: elide;
+                vertical-alignment: center;
+                animate color { duration: 150ms; }
+            }
+
+            if root.multiline : Text {
+                text: root.value;
+                color: root.show-copied ? Theme.accent-mint : root.value-color;
+                font-family: Theme.font-mono;
+                font-size: root.value-font-size;
+                font-weight: 500;
+                wrap: char-wrap;
+                animate color { duration: 150ms; }
+            }
+        }
+
+        if root.can-copy : VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+
+            if !root.show-copied : Rectangle {
+                width: root.compact ? 24px : 28px;
+                height: root.compact ? 24px : 28px;
+                border-radius: Theme.radius-sm;
+                background: ta.has-hover ? Theme.glass-track : transparent;
+                animate background { duration: 150ms; }
+
+                IconCopy {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: root.compact ? 13px : 14px;
+                    height: root.compact ? 13px : 14px;
+                    icon-color: ta.has-hover ? Theme.text-primary : Theme.text-muted;
+                }
+            }
+
+            if root.show-copied : Rectangle {
+                height: root.compact ? 24px : 26px;
+                border-radius: Theme.radius-sm;
+                background: Theme.accent-mint-soft;
+                border-width: 1px;
+                border-color: Theme.border-mint;
+
+                HorizontalLayout {
+                    padding-left: 7px;
+                    padding-right: 8px;
+                    spacing: 4px;
+                    alignment: center;
+
+                    VerticalLayout {
+                        alignment: center;
+                        IconCheck {
+                            width: 12px;
+                            height: 12px;
+                            icon-color: Theme.accent-mint;
+                        }
+                    }
+                    Text {
+                        text: "Copied";
+                        color: Theme.accent-mint;
+                        font-size: 11px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compact inline click-to-copy metadata cell (used for TxID, Ticket Hash,
+/// SHA-256 digest, and Merkle Root columns in detail drawers).
+export component CopyableMeta inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> copyable: true;
+    in property <color> value-color: Theme.text-primary;
+    callback clicked();
+
+    property <bool> copied-flag: false;
+    property <string> copied-snapshot: "";
+    property <bool> can-copy: root.copyable && root.value != "";
+    property <bool> show-copied: root.copied-flag && root.copied-snapshot == root.value;
+
+    min-width: 0px;
+    vertical-stretch: 0;
+    border-radius: Theme.radius-sm;
+    border-width: 1px;
+    background: root.show-copied
+        ? Theme.accent-mint-soft
+        : (root.can-copy && ta.has-hover ? Theme.bg-hover : transparent);
+    border-color: root.show-copied
+        ? Theme.border-mint
+        : (root.can-copy && ta.has-hover ? Theme.border-subtle : transparent);
+    animate background, border-color { duration: 150ms; }
+
+    copy-reset-timer := Timer {
+        interval: 1600ms;
+        running: root.copied-flag;
+        triggered => {
+            root.copied-flag = false;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.can-copy;
+        mouse-cursor: root.can-copy ? pointer : default;
+        clicked => {
+            if root.can-copy {
+                root.copied-snapshot = root.value;
+                root.copied-flag = true;
+                copy-reset-timer.restart();
+                root.clicked();
+            }
+        }
+    }
+
+    VerticalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        padding-top: 3px;
+        padding-bottom: 3px;
+        spacing: 3px;
+        alignment: center;
+
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: space-between;
+
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.label;
+                color: Theme.text-muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+
+            if root.show-copied : Text {
+                horizontal-stretch: 0;
+                text: "Copied";
+                color: Theme.accent-mint;
+                font-size: 10px;
+                font-weight: 600;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: space-between;
+
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.value;
+                color: root.show-copied ? Theme.accent-mint : root.value-color;
+                font-family: Theme.font-mono;
+                font-size: 11px;
+                overflow: elide;
+                vertical-alignment: center;
+                animate color { duration: 150ms; }
+            }
+
+            if root.can-copy : VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+
+                if !root.show-copied : IconCopy {
+                    width: 13px;
+                    height: 13px;
+                    icon-color: ta.has-hover ? Theme.text-primary : Theme.text-muted;
+                }
+                if root.show-copied : IconCheck {
+                    width: 13px;
+                    height: 13px;
+                    icon-color: Theme.accent-mint;
+                }
+            }
         }
     }
 }

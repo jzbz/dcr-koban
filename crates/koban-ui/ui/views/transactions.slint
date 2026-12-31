@@ -6,7 +6,7 @@ import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TxRow, AccountRow } from "../types.slint";
 import { KobanLogo, SmoothCircle, IconChevronUp, IconChevronDown, IconArrowRight, IconReceived, IconSent, IconShuffle, IconTicket, IconTicketVoted, IconTicketImmature, IconTicketRevoked } from "../icons.slint";
-import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip, KobanSegmentedBar } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip, KobanSegmentedBar, CopyableField, CopyableMeta } from "../components.slint";
 
 export component TransactionsView inherits Rectangle {
     background: transparent;
@@ -77,6 +77,7 @@ export component TransactionsView inherits Rectangle {
 
         // Top Segmented Mode Bar (Activity · Send DCR · Receive DCR) + Contextual Controls
         HorizontalLayout {
+            vertical-stretch: 0;
             alignment: space-between;
             spacing: 14px;
 
@@ -475,25 +476,11 @@ export component TransactionsView inherits Rectangle {
                     VerticalLayout {
                         spacing: 6px;
                         Text { text: "Receive Address"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
-                        Rectangle {
-                            height: 38px;
-                            border-radius: Theme.radius-md;
-                            background: Theme.bg-input;
-                            border-width: 1px;
-                            border-color: Theme.border-strong;
-
-                            HorizontalLayout {
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                Text {
-                                    text: root.receive-address;
-                                    color: Theme.text-primary;
-                                    font-family: Theme.font-mono;
-                                    font-size: 12px;
-                                    overflow: elide;
-                                    vertical-alignment: center;
-                                }
-                            }
+                        CopyableField {
+                            value: root.receive-address;
+                            compact: true;
+                            input-surface: true;
+                            clicked => { root.copy-address(); }
                         }
                     }
 
@@ -526,27 +513,20 @@ export component TransactionsView inherits Rectangle {
                         }
                     }
 
-                    // Live Generated decred: Payment URI Preview Pill
-                    Rectangle {
-                        height: 36px;
-                        border-radius: Theme.radius-md;
-                        background: Theme.bg-elevated;
-                        border-width: 1px;
-                        border-color: root.request-amount-input != "" ? Theme.border-gold : Theme.border-subtle;
-
-                        HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            Text {
-                                text: root.receive-payment-uri != ""
-                                    ? root.receive-payment-uri
-                                    : ("decred:" + root.receive-address);
-                                color: Theme.accent-gold;
-                                font-family: Theme.font-mono;
-                                font-size: 11px;
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
+                    // Live Generated decred: Payment URI Preview (click to copy)
+                    CopyableField {
+                        value: root.receive-payment-uri != ""
+                            ? root.receive-payment-uri
+                            : ("decred:" + root.receive-address);
+                        compact: true;
+                        value-color: Theme.accent-gold;
+                        value-font-size: 11px;
+                        gold-accent: root.request-amount-input != "";
+                        clicked => {
+                            root.copy-text(
+                                root.receive-payment-uri != "" ? root.receive-payment-uri : ("decred:" + root.receive-address),
+                                "Payment URI copied to clipboard"
+                            );
                         }
                     }
 
@@ -554,30 +534,13 @@ export component TransactionsView inherits Rectangle {
                         spacing: 8px;
                         KobanButton {
                             horizontal-stretch: 1;
-                            label: "Copy Payment URI";
-                            variant: 0;
-                            compact: true;
-                            clicked => {
-                                root.copy-text(
-                                    root.receive-payment-uri != "" ? root.receive-payment-uri : ("decred:" + root.receive-address),
-                                    "Payment URI copied to clipboard"
-                                );
-                            }
-                        }
-                        KobanButton {
-                            horizontal-stretch: 1;
-                            label: "Copy Address";
-                            variant: 1;
-                            compact: true;
-                            clicked => { root.copy-address(); }
-                        }
-                        KobanButton {
                             label: "Save QR…";
-                            variant: 1;
+                            variant: 0;
                             compact: true;
                             clicked => { root.save-receive-qr(); }
                         }
                         KobanButton {
+                            horizontal-stretch: 1;
                             label: "New Address";
                             variant: 1;
                             compact: true;
@@ -599,6 +562,7 @@ export component TransactionsView inherits Rectangle {
 
         // ==================== MODE 0: FULL-HEIGHT BREATHING ACTIVITY LEDGER ====================
         if root.sub-mode == 0 && root.selected-tx-index >= 0 && root.selected-tx-index < root.transactions.length : KobanCard {
+            vertical-stretch: 0;
             property <TxRow> tx: root.transactions[root.selected-tx-index];
             gold-accent: true;
 
@@ -629,20 +593,22 @@ export component TransactionsView inherits Rectangle {
                 }
 
                 Rectangle {
-                    height: 38px;
+                    vertical-stretch: 0;
+                    height: 44px;
                     property <length> w: self.width;
 
-                    VerticalLayout {
+                    CopyableMeta {
                         x: 0px;
                         y: 0px;
                         width: parent.w * 0.46;
-                        spacing: 4px;
-                        Text { text: "Transaction Hash (TxID)"; color: Theme.text-muted; font-size: 11px; }
-                        Text { text: tx.txid; color: Theme.text-primary; font-family: Theme.font-mono; font-size: 11px; overflow: elide; }
+                        height: parent.height;
+                        label: "Transaction Hash (TxID)";
+                        value: tx.txid;
+                        clicked => { root.copy-text(tx.txid, "Transaction hash copied to clipboard"); }
                     }
                     VerticalLayout {
                         x: parent.w * 0.48;
-                        y: 0px;
+                        y: 4px;
                         width: parent.w * 0.27;
                         spacing: 4px;
                         Text { text: "Amount / Fee"; color: Theme.text-muted; font-size: 11px; }
@@ -662,7 +628,7 @@ export component TransactionsView inherits Rectangle {
                     }
                     VerticalLayout {
                         x: parent.w * 0.77;
-                        y: 0px;
+                        y: 4px;
                         width: parent.w * 0.23;
                         spacing: 4px;
                         Text { text: "Block / Account"; color: Theme.text-muted; font-size: 11px; }
@@ -670,99 +636,20 @@ export component TransactionsView inherits Rectangle {
                     }
                 }
 
-                if tx.linked-ticket-hash != "" : Rectangle {
-                    border-radius: Theme.radius-sm;
-                    background: Theme.bg-elevated;
-                    border-width: 1px;
-                    border-color: Theme.border-subtle;
-
-                    HorizontalLayout {
-                        padding-left: 14px;
-                        padding-right: 10px;
-                        padding-top: 9px;
-                        padding-bottom: 9px;
-                        spacing: 12px;
-                        alignment: space-between;
-
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                            spacing: 3px;
-                            alignment: center;
-                            Text {
-                                text: "Linked Staking Ticket (" + tx.counterparty + ")";
-                                color: Theme.text-muted;
-                                font-size: 11px;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: tx.linked-ticket-hash;
-                                color: Theme.text-primary;
-                                font-family: Theme.font-mono;
-                                font-size: 12px;
-                                font-weight: 500;
-                                overflow: elide;
-                            }
-                        }
-
-                        VerticalLayout {
-                            alignment: center;
-                            KobanButton {
-                                label: "Copy Ticket";
-                                variant: 1;
-                                compact: true;
-                                clicked => { root.copy-text(tx.linked-ticket-hash, "Ticket hash copied to clipboard"); }
-                            }
-                        }
-                    }
+                if tx.linked-ticket-hash != "" : CopyableField {
+                    label: "Linked Staking Ticket (" + tx.counterparty + ")";
+                    value: tx.linked-ticket-hash;
+                    clicked => { root.copy-text(tx.linked-ticket-hash, "Ticket hash copied to clipboard"); }
                 }
 
-                if tx.address-display != "" : Rectangle {
-                    border-radius: Theme.radius-sm;
-                    background: Theme.bg-elevated;
-                    border-width: 1px;
-                    border-color: Theme.border-subtle;
-
-                    HorizontalLayout {
-                        padding-left: 14px;
-                        padding-right: 10px;
-                        padding-top: 9px;
-                        padding-bottom: 9px;
-                        spacing: 12px;
-                        alignment: space-between;
-
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 3px;
-                            alignment: center;
-                            Text {
-                                text: tx.address-label;
-                                color: Theme.text-muted;
-                                font-size: 11px;
-                            }
-                            Text {
-                                text: tx.address-display;
-                                color: Theme.text-primary;
-                                font-family: Theme.font-mono;
-                                font-size: 12px;
-                                font-weight: 500;
-                                overflow: elide;
-                            }
-                        }
-
-                        if tx.address != "" : VerticalLayout {
-                            alignment: center;
-                            KobanButton {
-                                label: "Copy Address";
-                                variant: 1;
-                                compact: true;
-                                clicked => { root.copy-text(tx.address, "Address copied to clipboard"); }
-                            }
-                        }
-                    }
+                if tx.address-display != "" : CopyableField {
+                    label: tx.address-label;
+                    value: tx.address-display;
+                    copyable: tx.address != "";
+                    clicked => { root.copy-text(tx.address, "Address copied to clipboard"); }
                 }
 
-                HorizontalLayout {
+                if !root.strict-privacy || !tx.confirmed : HorizontalLayout {
                     spacing: 10px;
                     alignment: end;
                     if !root.strict-privacy : KobanButton {
@@ -771,12 +658,6 @@ export component TransactionsView inherits Rectangle {
                         variant: 1;
                         compact: true;
                         clicked => { root.open-in-explorer(tx.txid); }
-                    }
-                    KobanButton {
-                        label: "Copy TxID";
-                        variant: 1;
-                        compact: true;
-                        clicked => { root.copy-text(tx.txid, "Transaction hash copied to clipboard"); }
                     }
                     if !tx.confirmed : KobanButton {
                         label: "Abandon Unconfirmed Tx";

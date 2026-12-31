@@ -5,7 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TimestampRow } from "../types.slint";
-import { KobanCard, KobanButton, KobanPill, KobanInput, KobanSegmentedBar } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput, KobanSegmentedBar, CopyableField, CopyableMeta } from "../components.slint";
 import { SmoothCircle, IconCheck, IconClose } from "../icons.slint";
 
 export component DcrtimeView inherits ScrollView {
@@ -194,28 +194,16 @@ export component DcrtimeView inherits ScrollView {
                                 }
                             }
 
-                            if root.timestamp-preview-digest != "" : HorizontalLayout {
-                                spacing: 8px;
-                                alignment: space-between;
-                                Text {
-                                    text: root.timestamp-preview-digest;
-                                    color: Theme.accent-mint;
-                                    font-family: Theme.font-mono;
-                                    font-size: 11px;
-                                    overflow: elide;
-                                    horizontal-stretch: 1;
-                                    vertical-alignment: center;
-                                }
-                                KobanButton {
-                                    label: "Copy";
-                                    variant: 1;
-                                    compact: true;
-                                    clicked => {
-                                        root.copy-text(
-                                            root.timestamp-preview-digest,
-                                            "SHA-256 digest copied to clipboard"
-                                        );
-                                    }
+                            if root.timestamp-preview-digest != "" : CopyableField {
+                                value: root.timestamp-preview-digest;
+                                compact: true;
+                                value-color: Theme.accent-mint;
+                                value-font-size: 11px;
+                                clicked => {
+                                    root.copy-text(
+                                        root.timestamp-preview-digest,
+                                        "SHA-256 digest copied to clipboard"
+                                    );
                                 }
                             }
                         }
@@ -376,27 +364,36 @@ export component DcrtimeView inherits ScrollView {
                                 }
                             }
 
-                            HorizontalLayout {
-                                spacing: 12px;
-                                alignment: space-between;
-                                Text {
-                                    text: "SHA-256: " + root.verify-result.short-digest;
-                                    color: Theme.text-secondary;
-                                    font-family: Theme.font-mono;
-                                    font-size: 11px;
-                                    overflow: elide;
-                                    vertical-alignment: center;
-                                }
-                                Text {
-                                    text: root.verify-result.chain-time;
-                                    color: Theme.text-primary;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
+                            CopyableField {
+                                label: "SHA-256 Digest · " + root.verify-result.chain-time;
+                                value: root.verify-result.digest;
+                                compact: true;
+                                value-color: Theme.text-secondary;
+                                value-font-size: 11px;
+                                clicked => {
+                                    root.copy-text(
+                                        root.verify-result.digest,
+                                        "SHA-256 digest copied to clipboard"
+                                    );
                                 }
                             }
 
-                            HorizontalLayout {
+                            if root.verify-result.txid != "" : CopyableField {
+                                label: "Anchor Transaction (TxID)";
+                                value: root.verify-result.txid;
+                                compact: true;
+                                value-font-size: 11px;
+                                clicked => {
+                                    root.copy-text(
+                                        root.verify-result.txid,
+                                        "Anchor transaction hash copied to clipboard"
+                                    );
+                                }
+                            }
+
+                            if (root.verify-result.status-code == 2 && !root.strict-privacy)
+                                || (root.verify-result.txid != "" && !root.strict-privacy)
+                                || root.verify-result.proof-json != "" : HorizontalLayout {
                                 spacing: 8px;
                                 alignment: end;
 
@@ -415,17 +412,6 @@ export component DcrtimeView inherits ScrollView {
                                     variant: 1;
                                     compact: true;
                                     clicked => { root.open-in-explorer(root.verify-result.txid); }
-                                }
-                                if root.verify-result.txid != "" : KobanButton {
-                                    label: "Copy TxID";
-                                    variant: 1;
-                                    compact: true;
-                                    clicked => {
-                                        root.copy-text(
-                                            root.verify-result.txid,
-                                            "Anchor transaction hash copied to clipboard"
-                                        );
-                                    }
                                 }
                                 if root.verify-result.proof-json != "" : KobanButton {
                                     label: "Export Proof";
@@ -447,6 +433,7 @@ export component DcrtimeView inherits ScrollView {
 
         // Expandable Proof Detail Drawer (when a ledger row is selected)
         if selected-timestamp-index >= 0 && selected-timestamp-index < timestamps.length : KobanCard {
+            vertical-stretch: 0;
             gold-accent: true;
             property <TimestampRow> rec: timestamps[selected-timestamp-index];
 
@@ -499,20 +486,22 @@ export component DcrtimeView inherits ScrollView {
 
                 // Detail Metadata Grid
                 Rectangle {
+                    vertical-stretch: 0;
                     height: 44px;
                     property <length> w: self.width;
 
-                    VerticalLayout {
+                    CopyableMeta {
                         x: 0px;
                         y: 0px;
                         width: parent.w * 0.48 - 10px;
-                        spacing: 4px;
-                        Text { text: "SHA-256 Digest"; color: Theme.text-muted; font-size: 11px; }
-                        Text { text: rec.digest; color: Theme.text-primary; font-family: Theme.font-mono; font-size: 11px; overflow: elide; }
+                        height: parent.height;
+                        label: "SHA-256 Digest";
+                        value: rec.digest;
+                        clicked => { root.copy-text(rec.digest, "SHA-256 digest copied to clipboard"); }
                     }
                     VerticalLayout {
                         x: parent.w * 0.48;
-                        y: 0px;
+                        y: 4px;
                         width: parent.w * 0.26 - 10px;
                         spacing: 4px;
                         Text { text: "Server Receipt"; color: Theme.text-muted; font-size: 11px; }
@@ -520,7 +509,7 @@ export component DcrtimeView inherits ScrollView {
                     }
                     VerticalLayout {
                         x: parent.w * 0.74;
-                        y: 0px;
+                        y: 4px;
                         width: parent.w * 0.26;
                         spacing: 4px;
                         Text { text: "Chain Anchor"; color: Theme.text-muted; font-size: 11px; }
@@ -535,36 +524,31 @@ export component DcrtimeView inherits ScrollView {
                 }
 
                 Rectangle {
+                    vertical-stretch: 0;
                     height: 44px;
                     property <length> w: self.width;
 
-                    VerticalLayout {
+                    CopyableMeta {
                         x: 0px;
                         y: 0px;
                         width: parent.w * 0.50 - 10px;
-                        spacing: 4px;
-                        Text { text: "Merkle Root (OP_RETURN)"; color: Theme.text-muted; font-size: 11px; }
-                        Text {
-                            text: rec.merkle-root != "" ? rec.merkle-root : "Pending hourly Merkle tree flush";
-                            color: Theme.text-secondary;
-                            font-family: Theme.font-mono;
-                            font-size: 11px;
-                            overflow: elide;
-                        }
+                        height: parent.height;
+                        label: "Merkle Root (OP_RETURN)";
+                        value: rec.merkle-root != "" ? rec.merkle-root : "Pending hourly Merkle tree flush";
+                        value-color: Theme.text-secondary;
+                        copyable: rec.merkle-root != "";
+                        clicked => { root.copy-text(rec.merkle-root, "Merkle root copied to clipboard"); }
                     }
-                    VerticalLayout {
+                    CopyableMeta {
                         x: parent.w * 0.50;
                         y: 0px;
                         width: parent.w * 0.50;
-                        spacing: 4px;
-                        Text { text: "Decred Anchor Transaction"; color: Theme.text-muted; font-size: 11px; }
-                        Text {
-                            text: rec.txid != "" ? rec.txid : "Not yet broadcast";
-                            color: Theme.text-secondary;
-                            font-family: Theme.font-mono;
-                            font-size: 11px;
-                            overflow: elide;
-                        }
+                        height: parent.height;
+                        label: "Decred Anchor Transaction";
+                        value: rec.txid != "" ? rec.txid : "Not yet broadcast";
+                        value-color: Theme.text-secondary;
+                        copyable: rec.txid != "";
+                        clicked => { root.copy-text(rec.txid, "Anchor transaction hash copied to clipboard"); }
                     }
                 }
 
@@ -589,18 +573,6 @@ export component DcrtimeView inherits ScrollView {
                             variant: 1;
                             compact: true;
                             clicked => { root.open-in-explorer(rec.txid); }
-                        }
-                        KobanButton {
-                            label: "Copy Hash";
-                            variant: 1;
-                            compact: true;
-                            clicked => { root.copy-text(rec.digest, "SHA-256 digest copied to clipboard"); }
-                        }
-                        if rec.txid != "" : KobanButton {
-                            label: "Copy TxID";
-                            variant: 1;
-                            compact: true;
-                            clicked => { root.copy-text(rec.txid, "Anchor transaction hash copied to clipboard"); }
                         }
                         if rec.proof-json != "" : KobanButton {
                             label: "Copy Proof JSON";

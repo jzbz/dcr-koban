@@ -2042,7 +2042,7 @@ fn submit_passport_signed_bytes(
                 w.set_last_signature(sig_b64.into());
                 show_toast(
                     w,
-                    "Passport Prime message signature verified — click Copy Signature to share",
+                    "Passport Prime message signature verified — click the signature to copy",
                     false,
                 );
             }
@@ -2123,7 +2123,7 @@ fn submit_passport_signed_bytes(
                     w.set_last_signature(sig_b64.into());
                     show_toast(
                         w,
-                        "Keystone 3 Pro message signature verified — click Copy Signature to share",
+                        "Keystone 3 Pro message signature verified — click the signature to copy",
                         false,
                     );
                 }
@@ -6741,7 +6741,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 w.set_last_signature(sig.into());
                                 show_toast(
                                     &w,
-                                    "Message signed on hardware wallet — click Copy Signature to share",
+                                    "Message signed on hardware wallet — click the signature to copy",
                                     false,
                                 );
                             }
@@ -8056,7 +8056,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Live(live) => match live.sign_message(addr.as_str(), msg.as_str()) {
                     Ok(sig) => {
                         w.set_last_signature(sig.into());
-                        show_toast(&w, "Message signed — click Copy Signature to share", false);
+                        show_toast(&w, "Message signed — click the signature to copy", false);
                     }
                     Err(err) => {
                         if err.contains("Unlock wallet") {
@@ -8074,7 +8074,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         );
                     } else {
                         w.set_last_signature("H8DemoSignatureBase64PreviewForDecredKoban==".into());
-                        show_toast(&w, "Message signed — click Copy Signature to share", false);
+                        show_toast(&w, "Message signed — click the signature to copy", false);
                     }
                 }
                 ActiveBackend::None => {}
@@ -11891,18 +11891,41 @@ mod tests {
         assert!(
             txs.contains("options: [\"Activity\", \"Send DCR\", \"Receive DCR\"]")
                 && txs.contains("request-amount-changed")
-                && txs.contains("Copy Payment URI")
+                && txs.contains("Payment URI copied to clipboard")
                 && txs.contains("Save QR…")
                 && txs.contains("callback save-receive-qr()")
                 && txs.contains("tx.address-display")
                 && txs.contains("tx.address-label")
-                && txs.contains("label: \"Copy Address\"")
+                && txs.contains("CopyableField")
+                && txs.contains("CopyableMeta")
                 && txs.contains("tx.kind-code == 1 ? Theme.accent-danger")
                 && txs.contains(
                     "Theme.stealth-mode ? #7A808E : (Theme.blue-brand ? #3B82FF : #EAC065)"
                 )
                 && txs.contains("KobanLogo"),
-            "TransactionsView must wire Activity/Send/Receive modes, Save QR…, themed QR medallions, and request URI builder"
+            "TransactionsView must wire Activity/Send/Receive modes, click-to-copy fields, Save QR…, themed QR medallions, and request URI builder"
+        );
+        let staking_slint = include_str!("../../koban-ui/ui/views/staking.slint");
+        let dcrtime_slint = include_str!("../../koban-ui/ui/views/dcrtime.slint");
+        let tools_slint = include_str!("../../koban-ui/ui/views/tools.slint");
+        assert!(
+            components.contains("export component CopyableField")
+                && components.contains("export component CopyableMeta")
+                && components.contains("vertical-stretch: 0;")
+                && components.contains("IconCopy")
+                && components.contains("IconCheck")
+                && staking_slint.contains("CopyableField")
+                && staking_slint.contains("CopyableMeta")
+                && dcrtime_slint.contains("CopyableField")
+                && dcrtime_slint.contains("CopyableMeta")
+                && tools_slint.contains("CopyableField")
+                && !txs.contains("label: \"Copy Address\"")
+                && !txs.contains("label: \"Copy TxID\"")
+                && !staking_slint.contains("label: \"Copy Ticket Hash\"")
+                && !staking_slint.contains("label: \"Copy Fee TxID\"")
+                && !dcrtime_slint.contains("label: \"Copy TxID\"")
+                && !tools_slint.contains("label: \"Copy Signature\""),
+            "All detail drawers, Receive DCR, Timestamps, and Tools must use CopyableField/CopyableMeta instead of redundant Copy buttons"
         );
         let icons_slint = include_str!("../../koban-ui/ui/icons.slint");
         assert!(
@@ -13419,5 +13442,45 @@ mod tests {
             let png = super::encode_rgba8_png(w, h, &rgba).expect("encode png");
             super::fs::write(out_dir.join(fname), png).expect("write route preview png");
         }
+
+        // Also capture Transaction Detail drawer, Receive DCR, and Staking Ticket drawer at desktop width.
+        let render_snap = |fname: &str, w: u32, h: u32, tick: &mut u64| {
+            slint::platform::update_timers_and_animations();
+            *tick += 1000;
+            clock_ms.store(*tick, std::sync::atomic::Ordering::Relaxed);
+            slint::platform::update_timers_and_animations();
+            sw_window.set_size(slint::PhysicalSize::new(w, h));
+            let mut pixels = vec![
+                slint::platform::software_renderer::PremultipliedRgbaColor::default();
+                (w * h) as usize
+            ];
+            sw_window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, w as usize);
+            });
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for p in pixels {
+                rgba.extend_from_slice(&[p.red, p.green, p.blue, p.alpha]);
+            }
+            let png = super::encode_rgba8_png(w, h, &rgba).expect("encode png");
+            super::fs::write(out_dir.join(fname), png).expect("write detail preview png");
+        };
+
+        ui.set_active_route(1);
+        ui.set_tx_sub_mode(0);
+        ui.set_selected_tx_index(0);
+        render_snap("tx_detail_drawer_1400x820.png", 1400, 820, &mut tick_ms);
+
+        ui.set_selected_tx_index(-1);
+        ui.set_tx_sub_mode(2);
+        render_snap("receive_dcr_1400x820.png", 1400, 820, &mut tick_ms);
+
+        ui.set_active_route(3);
+        ui.set_selected_ticket_index(0);
+        render_snap(
+            "staking_ticket_drawer_1400x820.png",
+            1400,
+            820,
+            &mut tick_ms,
+        );
     }
 }
