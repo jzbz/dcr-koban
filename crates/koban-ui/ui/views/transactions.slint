@@ -81,12 +81,19 @@ export component TransactionsView inherits ScrollView {
                 options: ["Activity", "Send DCR", "Receive DCR"];
                 active-index <=> root.sub-mode;
                 item-width: 118px;
+                shrinkable: true;
             }
 
             if root.sub-mode == 0 : HorizontalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: end;
                 spacing: 8px;
                 KobanInput {
-                    width: 256px;
+                    preferred-width: 240px;
+                    min-width: 120px;
+                    max-width: 260px;
+                    horizontal-stretch: 1;
                     height: 34px;
                     text <=> root.search-query;
                     placeholder: "Search txid, address, or account...";
@@ -717,15 +724,24 @@ export component TransactionsView inherits ScrollView {
 
                 HorizontalLayout {
                     spacing: 12px;
-                    alignment: space-between;
 
-                    Text { text: "Transaction History"; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: "Transaction History";
+                        color: Theme.text-primary;
+                        font-size: 16px;
+                        font-weight: 600;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
 
                     KobanSegmentedBar {
                         options: ["All", "Sent", "Received", "Staking", "Mixes"];
                         active-index <=> root.active-filter;
                         item-width: 74px;
                         compact: true;
+                        shrinkable: true;
                         selected(idx) => { root.filter-changed(idx); }
                     }
                 }

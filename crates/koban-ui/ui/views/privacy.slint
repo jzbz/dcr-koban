@@ -193,13 +193,13 @@ export component PrivacyView inherits ScrollView {
                 Rectangle { height: 1px; background: Theme.border-subtle; }
 
                 HorizontalLayout {
-                    spacing: 24px;
+                    spacing: 16px;
 
                     // Left: Radial Progress Ring + Split-Decimal Mixed/Unmixed figures
                     HorizontalLayout {
                         horizontal-stretch: 46;
-                        min-width: 0px;
-                        spacing: 20px;
+                        min-width: 274px;
+                        spacing: 14px;
                         alignment: start;
 
                         KobanRingGauge {
@@ -227,15 +227,18 @@ export component PrivacyView inherits ScrollView {
                         }
 
                         VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
                             alignment: center;
                             spacing: 14px;
 
                             VerticalLayout {
+                                min-width: 0px;
                                 spacing: 3px;
                                 HorizontalLayout {
                                     spacing: 7px;
                                     SmoothCircle { width: 8px; height: 8px; y: 4px; fill-color: Theme.accent-mint; }
-                                    Text { text: "Mixed"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                    Text { horizontal-stretch: 1; min-width: 0px; text: "Mixed"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; overflow: elide; }
                                 }
                                 SplitBalanceText {
                                     whole-part: root.mixed-whole;
@@ -243,19 +246,20 @@ export component PrivacyView inherits ScrollView {
                                     unit: "DCR";
                                     masked: root.hide-balances;
                                     masked-label: "••••";
-                                    whole-size: 19px;
-                                    frac-size: 14px;
-                                    unit-size: 12px;
+                                    whole-size: 18px;
+                                    frac-size: 13px;
+                                    unit-size: 11px;
                                     unit-color: Theme.accent-mint;
                                 }
                             }
 
                             VerticalLayout {
+                                min-width: 0px;
                                 spacing: 3px;
                                 HorizontalLayout {
                                     spacing: 7px;
                                     SmoothCircle { width: 8px; height: 8px; y: 4px; fill-color: Theme.accent-gold; }
-                                    Text { text: "Unmixed Queue"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                                    Text { horizontal-stretch: 1; min-width: 0px; text: "Unmixed Queue"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; overflow: elide; }
                                 }
                                 SplitBalanceText {
                                     whole-part: root.unmixed-whole;
@@ -263,9 +267,9 @@ export component PrivacyView inherits ScrollView {
                                     unit: "DCR";
                                     masked: root.hide-balances;
                                     masked-label: "••••";
-                                    whole-size: 19px;
-                                    frac-size: 14px;
-                                    unit-size: 12px;
+                                    whole-size: 18px;
+                                    frac-size: 13px;
+                                    unit-size: 11px;
                                 }
                             }
                         }

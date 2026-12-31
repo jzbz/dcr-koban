@@ -609,22 +609,37 @@ export component StakingView inherits ScrollView {
                 spacing: 14px;
 
                 HorizontalLayout {
-                    alignment: space-between;
                     spacing: 12px;
 
                     HorizontalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
                         spacing: 10px;
-                        Text { text: "My Tickets"; color: Theme.text-primary; font-size: 16px; font-weight: 600; vertical-alignment: center; }
+                        Text {
+                            min-width: 0px;
+                            text: "My Tickets";
+                            color: Theme.text-primary;
+                            font-size: 16px;
+                            font-weight: 600;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
                         if root.ticket-filter == 5 && root.staking-stats.has-tickets : Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
                             text: "All-time wallet totals";
                             color: Theme.text-muted;
                             font-size: 12px;
+                            overflow: elide;
                             vertical-alignment: center;
                         }
                         if root.ticket-filter != 5 && root.ticket-list-note != "" && !hide-balances : Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
                             text: root.ticket-list-note;
                             color: Theme.text-muted;
                             font-size: 12px;
+                            overflow: elide;
                             vertical-alignment: center;
                         }
                     }
@@ -634,6 +649,7 @@ export component StakingView inherits ScrollView {
                         active-index <=> root.ticket-filter;
                         item-width: 82px;
                         compact: true;
+                        shrinkable: true;
                     }
                 }
 

@@ -52,6 +52,7 @@ export component GovernanceView inherits ScrollView {
                     options: ["Politeia Proposals", "Consensus Agendas", "Treasury Spends"];
                     active-index <=> root.sub-tab;
                     item-width: 158px;
+                    shrinkable: true;
                 }
                 KobanButton {
                     label: root.politeia-syncing ? "Syncing..." : "Sync Politeia";
@@ -92,10 +93,12 @@ export component GovernanceView inherits ScrollView {
             spacing: 16px;
             alignment: stretch;
 
-            // Master List (40%, min 256px so narrow windows still fit master + detail cleanly)
+            // Master List (scales smoothly from 292px on narrow windows up to 400px on wide monitors)
             VerticalLayout {
-                horizontal-stretch: 40;
-                min-width: 256px;
+                horizontal-stretch: 0;
+                min-width: 292px;
+                preferred-width: max(292px, min(400px, (root.visible-width - 72px) * 0.36));
+                max-width: 400px;
                 spacing: 12px;
                 alignment: start;
 
@@ -110,14 +113,15 @@ export component GovernanceView inherits ScrollView {
                     }
 
                     VerticalLayout {
-                        padding: 16px;
+                        padding: 14px;
                         spacing: 10px;
 
                         HorizontalLayout {
-                            alignment: space-between;
                             spacing: 12px;
 
                             HorizontalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
                                 spacing: 6px;
                                 alignment: start;
                                 if p.status-code == 0 && p.user-vote == 0 : SmoothCircle {
@@ -133,6 +137,8 @@ export component GovernanceView inherits ScrollView {
                                     icon-color: Theme.accent-mint;
                                 }
                                 Text {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
                                     text: p.status-code == 0 && p.user-vote == 0
                                         ? "Action Needed"
                                         : (p.user-vote == 1 ? "Voted Yes"
@@ -142,6 +148,7 @@ export component GovernanceView inherits ScrollView {
                                         : ((p.user-vote > 0 || p.status-code == 1) ? Theme.accent-mint : Theme.text-muted);
                                     font-size: 11px;
                                     font-weight: 600;
+                                    overflow: elide;
                                     vertical-alignment: center;
                                 }
                             }
@@ -149,6 +156,7 @@ export component GovernanceView inherits ScrollView {
                             KobanPill {
                                 label: p.time-label;
                                 tone: p.status-code == 0 ? 1 : (p.status-code == 1 ? 2 : 0);
+                                shrinkable: true;
                             }
                         }
 
@@ -164,6 +172,7 @@ export component GovernanceView inherits ScrollView {
                             spacing: 10px;
                             KobanProgressBar {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 y: 4px;
                                 bar-height: 6px;
                                 progress: p.yes-pct;
@@ -192,8 +201,8 @@ export component GovernanceView inherits ScrollView {
                 KobanCard {
                     vertical-stretch: 0;
                     VerticalLayout {
-                        padding: 24px;
-                        spacing: 18px;
+                        padding: 22px;
+                        spacing: 16px;
                         alignment: start;
 
                         HorizontalLayout {
@@ -204,21 +213,22 @@ export component GovernanceView inherits ScrollView {
                                 tone: p.status-code == 0 ? 2 : 0;
                             }
                             KobanPill { label: "Budget: " + p.budget; tone: 0; }
-                            KobanPill { label: "Token: " + p.token; tone: 0; }
+                            Rectangle { horizontal-stretch: 1; min-width: 0px; background: transparent; }
                         }
 
                         Text {
                             text: p.title;
                             color: Theme.text-primary;
-                            font-size: 22px;
+                            font-size: 20px;
                             font-weight: 700;
                             wrap: word-wrap;
                         }
 
                         Text {
-                            text: "Submitted by " + p.author;
+                            text: "Submitted by " + p.author + " · Token " + p.token;
                             color: Theme.text-muted;
                             font-size: 12px;
+                            overflow: elide;
                         }
 
                         Text {
@@ -245,9 +255,24 @@ export component GovernanceView inherits ScrollView {
                                     spacing: 6px;
                                     alignment: start;
                                     HorizontalLayout {
-                                        alignment: space-between;
-                                        Text { text: "Approval Threshold"; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
-                                        Text { text: p.yes-label + " · " + p.no-label; color: Theme.text-secondary; font-size: 12px; }
+                                        spacing: 8px;
+                                        Text {
+                                            text: "Approval Threshold";
+                                            color: Theme.text-primary;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: p.yes-label + " · " + p.no-label;
+                                            color: Theme.text-secondary;
+                                            font-size: 12px;
+                                            horizontal-alignment: right;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
                                     }
                                     KobanProgressBar {
                                         bar-height: 9px;
@@ -261,9 +286,24 @@ export component GovernanceView inherits ScrollView {
                                     spacing: 6px;
                                     alignment: start;
                                     HorizontalLayout {
-                                        alignment: space-between;
-                                        Text { text: "Voter Participation"; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
-                                        Text { text: p.quorum-label; color: Theme.text-secondary; font-size: 12px; }
+                                        spacing: 8px;
+                                        Text {
+                                            text: "Voter Participation";
+                                            color: Theme.text-primary;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: p.quorum-label;
+                                            color: Theme.text-secondary;
+                                            font-size: 12px;
+                                            horizontal-alignment: right;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
                                     }
                                     KobanProgressBar {
                                         bar-height: 9px;
@@ -277,11 +317,9 @@ export component GovernanceView inherits ScrollView {
                         Rectangle { height: 1px; background: Theme.border-subtle; }
 
                         // Cast Vote Footer
-                        HorizontalLayout {
-                            alignment: space-between;
-                            spacing: 12px;
+                        VerticalLayout {
+                            spacing: 10px;
                             HorizontalLayout {
-                                horizontal-stretch: 1;
                                 spacing: 6px;
                                 alignment: start;
                                 if p.status-code == 0 && p.user-vote > 0 : IconCheck {
@@ -292,6 +330,7 @@ export component GovernanceView inherits ScrollView {
                                 }
                                 Text {
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
                                     text: p.status-code != 0
                                         ? ("Status: " + p.status-label)
                                         : (p.user-vote == 1
@@ -308,16 +347,19 @@ export component GovernanceView inherits ScrollView {
                             }
 
                             if p.status-code == 0 : HorizontalLayout {
-                                spacing: 10px;
+                                alignment: end;
+                                spacing: 8px;
                                 KobanButton {
                                     label: "Vote No";
                                     variant: 3;
+                                    compact: true;
                                     enabled: !root.strict-privacy;
                                     clicked => { root.vote-proposal(p.token, 2); }
                                 }
                                 KobanButton {
                                     label: "Vote Yes (" + tickets-text + " Tickets)";
                                     variant: 0;
+                                    compact: true;
                                     enabled: !root.strict-privacy;
                                     clicked => { root.vote-proposal(p.token, 1); }
                                 }
@@ -349,13 +391,15 @@ export component GovernanceView inherits ScrollView {
 
                     VerticalLayout {
                         horizontal-stretch: 1;
+                        min-width: 0px;
                         spacing: 6px;
                         HorizontalLayout {
                             spacing: 8px;
                             KobanPill { label: a.id; tone: 1; }
                             KobanPill { label: a.status; tone: 2; }
+                            Rectangle { horizontal-stretch: 1; min-width: 0px; background: transparent; }
                         }
-                        Text { text: a.title; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
+                        Text { text: a.title; color: Theme.text-primary; font-size: 16px; font-weight: 600; wrap: word-wrap; }
                         Text { text: a.description; color: Theme.text-secondary; font-size: 13px; wrap: word-wrap; }
                     }
 
@@ -366,6 +410,7 @@ export component GovernanceView inherits ScrollView {
                             active-index: a.choice;
                             item-width: 78px;
                             compact: true;
+                            shrinkable: true;
                             selected(c) => { root.vote-agenda(a.id, c); }
                         }
                     }
@@ -394,14 +439,16 @@ export component GovernanceView inherits ScrollView {
 
                     VerticalLayout {
                         horizontal-stretch: 1;
+                        min-width: 0px;
                         spacing: 6px;
                         HorizontalLayout {
                             spacing: 8px;
                             KobanPill { label: ts.hash; tone: 0; }
                             KobanPill { label: ts.expires-in; tone: 1; }
+                            Rectangle { horizontal-stretch: 1; min-width: 0px; background: transparent; }
                         }
-                        Text { text: ts.label; color: Theme.text-primary; font-size: 16px; font-weight: 600; }
-                        Text { text: "Requested spend: " + ts.amount-label; color: Theme.text-secondary; font-size: 13px; }
+                        Text { text: ts.label; color: Theme.text-primary; font-size: 16px; font-weight: 600; wrap: word-wrap; }
+                        Text { text: "Requested spend: " + ts.amount-label; color: Theme.text-secondary; font-size: 13px; overflow: elide; }
                     }
 
                     VerticalLayout {
@@ -411,6 +458,7 @@ export component GovernanceView inherits ScrollView {
                             active-index: ts.choice;
                             item-width: 82px;
                             compact: true;
+                            shrinkable: true;
                             selected(c) => { root.vote-tspend(ts.full-hash, c); }
                         }
                     }

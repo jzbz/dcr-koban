@@ -69,6 +69,8 @@ export component DcrtimeView inherits ScrollView {
                 alignment: space-between;
 
                 HorizontalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
                     spacing: 8px;
                     alignment: start;
 
@@ -88,11 +90,13 @@ export component DcrtimeView inherits ScrollView {
                         y: (parent.height - self.height) / 2;
                         label: "Local SHA-256 Only · 0 DCR Fee · Hourly Anchor";
                         tone: 0;
+                        shrinkable: true;
                     }
                     if root.strict-privacy : KobanPill {
                         y: (parent.height - self.height) / 2;
                         label: "Strict Privacy · Offline Proof Only";
                         tone: 3;
+                        shrinkable: true;
                     }
                 }
 
@@ -141,6 +145,7 @@ export component DcrtimeView inherits ScrollView {
                         spacing: 8px;
                         KobanInput {
                             horizontal-stretch: 1;
+                            min-width: 0px;
                             text <=> root.timestamp-input;
                             placeholder: "File path or 64-char SHA-256 hex digest...";
                             edited(v) => { root.timestamp-input-changed(v); }
@@ -218,15 +223,18 @@ export component DcrtimeView inherits ScrollView {
 
                     HorizontalLayout {
                         spacing: 10px;
-                        alignment: space-between;
 
                         Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
                             text: "Only the 32-byte SHA-256 digest is sent.";
                             color: Theme.text-muted;
                             font-size: 11px;
+                            wrap: word-wrap;
                             vertical-alignment: center;
                         }
                         KobanButton {
+                            y: (parent.height - self.height) / 2;
                             label: "Timestamp on Decred";
                             variant: 0;
                             compact: true;
@@ -266,6 +274,7 @@ export component DcrtimeView inherits ScrollView {
                         spacing: 8px;
                         KobanInput {
                             horizontal-stretch: 1;
+                            min-width: 0px;
                             text <=> root.verify-input;
                             placeholder: "File path, SHA-256 digest, or proof JSON...";
                             accepted(v) => { root.submit-verify(v); }
@@ -280,15 +289,18 @@ export component DcrtimeView inherits ScrollView {
 
                     HorizontalLayout {
                         spacing: 10px;
-                        alignment: space-between;
 
                         Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
                             text: "Merkle paths are verified locally in Rust.";
                             color: Theme.text-muted;
                             font-size: 11px;
+                            wrap: word-wrap;
                             vertical-alignment: center;
                         }
                         KobanButton {
+                            y: (parent.height - self.height) / 2;
                             label: "Verify Timestamp";
                             variant: 1;
                             compact: true;
@@ -621,9 +633,10 @@ export component DcrtimeView inherits ScrollView {
 
                 HorizontalLayout {
                     spacing: 12px;
-                    alignment: space-between;
 
                     VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
                         spacing: 2px;
                         alignment: center;
 
@@ -632,12 +645,14 @@ export component DcrtimeView inherits ScrollView {
                             color: Theme.text-primary;
                             font-size: 16px;
                             font-weight: 600;
+                            overflow: elide;
                         }
 
                         Text {
                             text: timestamps.length + (timestamps.length == 1 ? " tracked item" : " tracked items");
                             color: Theme.text-muted;
                             font-size: 12px;
+                            overflow: elide;
                         }
                     }
 
@@ -651,6 +666,7 @@ export component DcrtimeView inherits ScrollView {
                             active-index <=> root.active-filter;
                             item-width: 78px;
                             compact: true;
+                            shrinkable: true;
                         }
 
                         KobanButton {

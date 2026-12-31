@@ -39,8 +39,9 @@ export component AccountsView inherits ScrollView {
 
                 VerticalLayout {
                     horizontal-stretch: 1;
+                    min-width: 0px;
                     spacing: 2px;
-                    Text { text: "BIP0044 Wallet Accounts"; color: Theme.text-primary; font-size: 15px; font-weight: 600; }
+                    Text { text: "BIP0044 Wallet Accounts"; color: Theme.text-primary; font-size: 15px; font-weight: 600; overflow: elide; }
                     Text {
                         text: "Koban manages mixed and unmixed accounts automatically; add, rename, or export extended public keys anytime.";
                         color: Theme.text-secondary;
@@ -52,7 +53,8 @@ export component AccountsView inherits ScrollView {
                 HorizontalLayout {
                     spacing: 8px;
                     KobanInput {
-                        width: 210px;
+                        preferred-width: 200px;
+                        min-width: 130px;
                         height: 36px;
                         text <=> root.new-account-name;
                         placeholder: "New account name...";

@@ -313,8 +313,9 @@ export component SettingsView inherits ScrollView {
                     spacing: 16px;
                     VerticalLayout {
                         horizontal-stretch: 1;
+                        min-width: 0px;
                         spacing: 2px;
-                        Text { text: "External Block Explorer"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
+                        Text { text: "External Block Explorer"; color: Theme.text-primary; font-size: 14px; font-weight: 600; overflow: elide; }
                         Text { text: "Used for transaction and timestamp anchor links (disabled automatically in Strict Privacy Mode)."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
                     }
                     VerticalLayout {
@@ -324,6 +325,7 @@ export component SettingsView inherits ScrollView {
                             active-index: root.block-explorer;
                             item-width: 154px;
                             compact: true;
+                            shrinkable: true;
                             selected(idx) => { root.set-block-explorer(idx); }
                         }
                     }

@@ -87,6 +87,8 @@ export component KobanButton inherits Rectangle {
     in property <int> variant: 1;
     in property <bool> compact: false;
     in property <bool> enabled: true;
+    /// When true, allows the button label to elide inside narrow containers instead of enforcing its full text width.
+    in property <bool> shrinkable: false;
     /// Optional leading vector icon: 0 = none, 1 = arrow-left
     in property <int> leading-icon: 0;
     /// Optional trailing vector icon: 0 = none, 1 = chevron-up, 2 = chevron-down, 3 = arrow-right, 4 = arrow-up-right
@@ -154,13 +156,12 @@ export component KobanButton inherits Rectangle {
         }
 
         Text {
-            min-width: 0px;
             text: root.label;
             color: root.fg-color;
             font-size: compact ? 12px : 13px;
             font-weight: variant == 0 ? 600 : 500;
             vertical-alignment: center;
-            overflow: elide;
+            overflow: root.shrinkable ? TextOverflow.elide : TextOverflow.clip;
         }
 
         if root.trailing-icon == 1 : IconChevronUp {
@@ -229,6 +230,8 @@ export component KobanPill inherits Rectangle {
     in property <bool> show-dot: false;
     in property <bool> pulse-dot: false;
     in property <bool> show-external-icon: false;
+    /// When true, allows the pill label to elide inside narrow containers instead of overflowing its parent.
+    in property <bool> shrinkable: false;
     /// Optional leading ticket icon: 0 = none, 1 = Live/Ticket, 2 = Immature, 3 = Voted, 4 = Missed, 5 = Revoked
     in property <int> leading-icon: 0;
 
@@ -245,6 +248,7 @@ export component KobanPill inherits Rectangle {
     horizontal-stretch: 0;
     height: 25px;
     border-radius: Theme.radius-pill;
+    clip: root.shrinkable;
     background: tone == 1 ? Theme.accent-gold-soft
         : tone == 2 ? Theme.accent-mint-soft
         : tone == 3 ? Theme.accent-cobalt-soft
@@ -331,6 +335,7 @@ export component KobanPill inherits Rectangle {
             color: root.fg-color;
             font-size: 11px;
             font-weight: 600;
+            overflow: root.shrinkable ? TextOverflow.elide : TextOverflow.clip;
             vertical-alignment: center;
         }
 

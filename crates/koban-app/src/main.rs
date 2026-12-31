@@ -12584,6 +12584,16 @@ mod tests {
             header_actions.matches("horizontal-stretch: 0;").count() >= 4,
             "Header Quick Actions, ^K badge, hardware badge, and Lock/Unlock pills must keep horizontal-stretch: 0 so they do not stretch wider than their content"
         );
+        let gov = include_str!("../../koban-ui/ui/views/governance.slint");
+        let dcrtime = include_str!("../../koban-ui/ui/views/dcrtime.slint");
+        assert!(
+            components.contains("in property <bool> shrinkable: false;")
+                && gov.contains("min-width: 292px;")
+                && gov.contains("shrinkable: true;")
+                && dcrtime.contains("shrinkable: true;")
+                && dcrtime.contains("Only the 32-byte SHA-256 digest is sent."),
+            "GovernanceView and DcrtimeView must keep narrow-window shrinkable pills/bars and bounded card footers"
+        );
     }
 
     #[test]
@@ -12797,15 +12807,24 @@ mod tests {
             super::fs::write(out_dir.join(fname), png).expect("write narrow preview png");
         }
 
-        // Also capture Tools -> Maintenance & Backup (UTXO Optimizer) at narrow & wide widths.
-        ui.set_active_route(7);
-        slint::platform::update_timers_and_animations();
-        clock_ms.store(1000, std::sync::atomic::Ordering::Relaxed);
-        slint::platform::update_timers_and_animations();
-        for (w, h, fname) in [
-            (960u32, 820u32, "tools_960x820.png"),
-            (1400u32, 860u32, "tools_1400x860.png"),
+        // Also capture every route at narrow 960px width to audit overflow across views.
+        let mut tick_ms = 1000u64;
+        for (route, w, h, fname) in [
+            (1, 960u32, 760u32, "transactions_960x760.png"),
+            (2, 960u32, 760u32, "privacy_960x760.png"),
+            (3, 960u32, 820u32, "staking_960x820.png"),
+            (4, 960u32, 820u32, "governance_960x820.png"),
+            (5, 960u32, 760u32, "accounts_960x760.png"),
+            (6, 960u32, 820u32, "dcrtime_960x820.png"),
+            (7, 960u32, 820u32, "tools_960x820.png"),
+            (8, 960u32, 860u32, "settings_960x860.png"),
+            (4, 1400u32, 860u32, "governance_1400x860.png"),
         ] {
+            ui.set_active_route(route);
+            slint::platform::update_timers_and_animations();
+            tick_ms += 1000;
+            clock_ms.store(tick_ms, std::sync::atomic::Ordering::Relaxed);
+            slint::platform::update_timers_and_animations();
             sw_window.set_size(slint::PhysicalSize::new(w, h));
             let mut pixels = vec![
                 slint::platform::software_renderer::PremultipliedRgbaColor::default();
@@ -12819,7 +12838,7 @@ mod tests {
                 rgba.extend_from_slice(&[p.red, p.green, p.blue, p.alpha]);
             }
             let png = super::encode_rgba8_png(w, h, &rgba).expect("encode png");
-            super::fs::write(out_dir.join(fname), png).expect("write tools preview png");
+            super::fs::write(out_dir.join(fname), png).expect("write route preview png");
         }
     }
 }
