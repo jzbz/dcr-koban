@@ -9420,7 +9420,10 @@ fn tx_record_to_row(t: &TxRecord) -> TxRow {
     };
     let amount_label = match t.kind {
         TxKind::CoinJoinMix => format!("CoinJoin · {} DCR", t.amount.format_short()),
+        TxKind::SelfTransfer => format!("{} DCR", t.amount.format_precise()),
+        _ if t.amount.0 > 0 && t.amount.0 < 10_000 => format!("+{} DCR", t.amount.format_precise()),
         _ if t.amount.0 > 0 => format!("+{} DCR", t.amount.format_ledger()),
+        _ if t.amount.0 < 0 && t.amount.0 > -10_000 => format!("{} DCR", t.amount.format_precise()),
         _ => format!("{} DCR", t.amount.format_ledger()),
     };
     let status_label = if t.confirmations == 0 {
@@ -12646,6 +12649,11 @@ mod tests {
         assert_eq!(rev_row.address_label.as_str(), "Revocation Refund Address");
         assert!(rev_row.amount_label.as_str().starts_with('+'));
 
+        let self_row = super::tx_record_to_row(&mk_tx(super::TxKind::SelfTransfer, -2_530, false));
+        assert_eq!(self_row.kind_label.as_str(), "Internal Transfer");
+        assert_eq!(self_row.kind_code, 5);
+        assert_eq!(self_row.amount_label.as_str(), "-0.0000253 DCR");
+
         let icons = include_str!("../../koban-ui/ui/icons.slint");
         let tokens = include_str!("../../koban-ui/ui/tokens.slint");
         let components = include_str!("../../koban-ui/ui/components.slint");
@@ -12680,10 +12688,11 @@ mod tests {
             overview.contains("IconTicketVoted")
                 && overview.contains("IconTicketImmature")
                 && overview.contains("IconTicketRevoked")
+                && overview.contains("\"Pending · \"")
                 && overview.contains("tx.kind-code == 3 ? Theme.ticket-voted")
                 && overview.contains("tx.kind-code == 6 ? Theme.ticket-revoked")
                 && overview.contains("tx.kind-code == 7 ? Theme.ticket-immature"),
-            "OverviewView must render dedicated icons and colors for voted, immature, and revoked tickets"
+            "OverviewView must render dedicated icons, pending indicator, and colors for voted, immature, and revoked tickets"
         );
         assert!(
             transactions.contains("IconTicketVoted")

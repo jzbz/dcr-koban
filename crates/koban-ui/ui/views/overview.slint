@@ -585,8 +585,10 @@ export component OverviewView inherits ScrollView {
                                                 overflow: elide;
                                             }
                                             Text {
-                                                text: tx.timestamp + " · " + tx.short-txid;
-                                                color: Theme.text-muted;
+                                                text: tx.confirmed
+                                                    ? (tx.timestamp + " · " + tx.short-txid)
+                                                    : ("Pending · " + tx.timestamp + " · " + tx.short-txid);
+                                                color: tx.confirmed ? Theme.text-muted : Theme.accent-gold;
                                                 font-size: 11px;
                                                 overflow: elide;
                                             }

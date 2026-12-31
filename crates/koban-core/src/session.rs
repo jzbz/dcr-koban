@@ -10731,6 +10731,65 @@ fn consolidate_utxos_on_wallet(
     }
 }
 
+fn merge_recent_transactions(
+    mut unmined: Vec<TxRecord>,
+    mined: Vec<TxRecord>,
+    limit: Option<usize>,
+) -> Vec<TxRecord> {
+    const STALE_UNMINED_GRACE_SECS: i64 = 2 * 3600;
+    unmined.sort_by(|a, b| {
+        b.timestamp_unix
+            .cmp(&a.timestamp_unix)
+            .then_with(|| a.txid.cmp(&b.txid))
+    });
+    let latest_mined_ts = mined.first().map_or(0, |t| t.timestamp_unix);
+    let mut fresh = Vec::new();
+    let mut stale = Vec::new();
+    for tx in unmined {
+        if tx.timestamp_unix <= 0
+            || latest_mined_ts <= 0
+            || tx.timestamp_unix.saturating_add(STALE_UNMINED_GRACE_SECS) >= latest_mined_ts
+        {
+            fresh.push(tx);
+        } else {
+            stale.push(tx);
+        }
+    }
+    let total_len = fresh.len() + mined.len() + stale.len();
+    let mut out = Vec::with_capacity(limit.map_or(total_len, |max| max.min(total_len)));
+    out.extend(fresh);
+    let mut mined_iter = mined.into_iter().peekable();
+    let mut stale_iter = stale.into_iter().peekable();
+    while let (Some(m), Some(s)) = (mined_iter.peek(), stale_iter.peek()) {
+        if limit.is_some_and(|max| out.len() >= max) {
+            break;
+        }
+        if s.timestamp_unix > m.timestamp_unix {
+            if let Some(tx) = stale_iter.next() {
+                out.push(tx);
+            }
+        } else if let Some(tx) = mined_iter.next() {
+            out.push(tx);
+        }
+    }
+    for tx in mined_iter {
+        if limit.is_some_and(|max| out.len() >= max) {
+            break;
+        }
+        out.push(tx);
+    }
+    for tx in stale_iter {
+        if limit.is_some_and(|max| out.len() >= max) {
+            break;
+        }
+        out.push(tx);
+    }
+    if let Some(max) = limit {
+        out.truncate(max);
+    }
+    out
+}
+
 fn read_recent_transactions_from_wallet(
     wallet: &Wallet,
     params: &Params,
@@ -10739,12 +10798,14 @@ fn read_recent_transactions_from_wallet(
     immature_tickets: Option<&HashSet<Hash>>,
     limit: Option<usize>,
 ) -> Vec<TxRecord> {
-    let mut out = Vec::new();
+    let mut unmined = Vec::new();
+    let mut mined = Vec::new();
     let _ = wallet.get_transactions(
         Some(BlockIdentifier::from_height(-1)),
         Some(BlockIdentifier::from_height(0)),
         |block| {
             let block_height = block.header.as_ref().map(|h| h.height);
+            let is_unmined = block_height.is_none();
             let block_timestamp = block
                 .header
                 .as_ref()
@@ -10762,7 +10823,7 @@ fn read_recent_transactions_from_wallet(
             });
 
             for tx in block.transactions {
-                if limit.is_some_and(|max| out.len() >= max) {
+                if !is_unmined && limit.is_some_and(|max| mined.len() >= max) {
                     break;
                 }
                 let total_in: i64 = tx.my_inputs.iter().map(|i| i.previous_amount.0).sum();
@@ -10839,6 +10900,19 @@ fn read_recent_transactions_from_wallet(
                             TransactionType::Regular | TransactionType::Coinbase => {
                                 if total_in == 0 {
                                     TxKind::Received
+                                } else if !tx.my_outputs.is_empty()
+                                    && parsed_tx.as_ref().is_some_and(|msg| {
+                                        !msg.tx_out.is_empty()
+                                            && msg.tx_out.iter().enumerate().all(|(idx, o)| {
+                                                o.value <= 0
+                                                    || tx
+                                                        .my_outputs
+                                                        .iter()
+                                                        .any(|mine| (mine.index as usize) == idx)
+                                            })
+                                    })
+                                {
+                                    TxKind::SelfTransfer
                                 } else if net < 0 {
                                     TxKind::Sent
                                 } else {
@@ -11060,7 +11134,7 @@ fn read_recent_transactions_from_wallet(
                 } else {
                     false
                 };
-                out.push(TxRecord {
+                let record = TxRecord {
                     txid,
                     short_txid,
                     kind,
@@ -11074,12 +11148,17 @@ fn read_recent_transactions_from_wallet(
                     address,
                     counterparty,
                     ticket_immature,
-                });
+                };
+                if is_unmined {
+                    unmined.push(record);
+                } else {
+                    mined.push(record);
+                }
             }
-            Ok(limit.is_some_and(|max| out.len() >= max))
+            Ok(!is_unmined && limit.is_some_and(|max| mined.len() >= max))
         },
     );
-    out
+    merge_recent_transactions(unmined, mined, limit)
 }
 
 impl Drop for PurseSession {
@@ -16477,6 +16556,395 @@ mod tests {
         assert!(
             !tx_rev.address.is_empty(),
             "SSRtx revocation should expose its refund address"
+        );
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unmined_txs_sort_newest_first_stale_demoted_and_splits_are_self_transfers() {
+        use dcroxide_wire::{BlockHeader, MsgTx, OutPoint, TX_TREE_REGULAR, TxIn, TxOut};
+        use purse_store::HeaderBytes;
+        use purse_udb::txstore::{BlockMeta, TxRecord as UdbTxRecord};
+
+        let dir = std::env::temp_dir().join(format!(
+            "koban-recent-unmined-self-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "Recent Activity Order",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"recent-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+        session.unlock("recent-pass-123").unwrap();
+
+        let my_addr_a = session
+            .wallet
+            .new_external_address(&Ctx::background(), 0, GapPolicy::Wrap)
+            .unwrap();
+        let my_addr_b = session
+            .wallet
+            .new_external_address(&Ctx::background(), 0, GapPolicy::Wrap)
+            .unwrap();
+        let (ver_a, pk_a) = my_addr_a.payment_script();
+        let (ver_b, pk_b) = my_addr_b.payment_script();
+        // Distinct non-wallet P2PKH script for an external recipient send.
+        let ext_pk = vec![
+            0x76, 0xa9, 0x14, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x88, 0xac,
+        ];
+
+        let now_ts = 1_798_600_000i64;
+        let stale_ts = now_ts - 8 * 86_400; // 8 days ago
+        let mined_recent_ts = now_ts - 1800; // 30 minutes ago
+        let unmined_older_ts = now_ts - 360; // 6 minutes ago
+        let unmined_mid_ts = now_ts - 180; // 3 minutes ago
+        let unmined_newest_ts = now_ts - 5; // Just now
+
+        let funding_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x11; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 500_010_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 200_000_000,
+                    version: ver_a,
+                    pk_script: pk_a.clone(),
+                },
+                TxOut {
+                    value: 200_000_000,
+                    version: ver_a,
+                    pk_script: pk_a.clone(),
+                },
+            ],
+            ..MsgTx::default()
+        };
+        let funding_hash = funding_tx.tx_hash();
+
+        // Self-transfer / split tx: spends wallet funding outpoint 0, ALL outputs back to wallet, net = -2530 atoms.
+        let split_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: funding_hash,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 200_000_000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 150_000_000,
+                    version: ver_b,
+                    pk_script: pk_b.clone(),
+                },
+                TxOut {
+                    value: 49_997_470,
+                    version: ver_a,
+                    pk_script: pk_a.clone(),
+                },
+            ],
+            ..MsgTx::default()
+        };
+        let split_txid = split_tx.tx_hash().to_string();
+
+        // Genuine external send: spends wallet funding outpoint 1, sends 100 DCR to external script + change to wallet.
+        let ext_send_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: funding_hash,
+                    index: 1,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 200_000_000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 100_000_000,
+                    version: 0,
+                    pk_script: ext_pk,
+                },
+                TxOut {
+                    value: 99_997_470,
+                    version: ver_a,
+                    pk_script: pk_a.clone(),
+                },
+            ],
+            ..MsgTx::default()
+        };
+        let ext_send_txid = ext_send_tx.tx_hash().to_string();
+
+        // Stale unmined receive from 8 days ago (must NOT crowd ahead of recent mined activity).
+        let stale_rx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x22; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 8_186_910_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 8_186_910_000,
+                version: ver_a,
+                pk_script: pk_a.clone(),
+            }],
+            ..MsgTx::default()
+        };
+        let stale_rx_txid = stale_rx.tx_hash().to_string();
+
+        // Recent mined receive (30m ago).
+        let mined_rx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x33; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 50_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 50_000_000,
+                version: ver_a,
+                pk_script: pk_a.clone(),
+            }],
+            ..MsgTx::default()
+        };
+        let mined_rx_txid = mined_rx.tx_hash().to_string();
+
+        // Extra fresh unmined receive (3m ago).
+        let fresh_rx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x44; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 10_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 10_000_000,
+                version: ver_a,
+                pk_script: pk_a.clone(),
+            }],
+            ..MsgTx::default()
+        };
+        let fresh_rx_txid = fresh_rx.tx_hash().to_string();
+
+        let pow_bits = session.wallet.chain_params().pow_limit_bits;
+        let make_hdr = |prev: Hash, height: u32, ts: u32| BlockHeader {
+            version: 1,
+            prev_block: prev,
+            merkle_root: Hash::ZERO,
+            stake_root: Hash::ZERO,
+            vote_bits: 1,
+            final_state: [0; 6],
+            voters: 0,
+            fresh_stake: 0,
+            revocations: 0,
+            pool_size: 0,
+            bits: pow_bits,
+            sbits: 200_000_000,
+            height,
+            size: 0,
+            timestamp: ts,
+            nonce: height,
+            extra_data: [0; 32],
+            stake_version: 0,
+        };
+
+        let mut prev = session.wallet.chain_params().genesis_hash;
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                // Block 1 (10 days ago): funding tx.
+                let hdr1 = make_hdr(prev, 1, (now_ts - 10 * 86_400) as u32);
+                let bh1 = hdr1.block_hash();
+                let bh1_32 = Hash32(bh1.0);
+                let bytes1 = HeaderBytes(hdr1.serialize());
+                let meta1 = BlockMeta::from_header(&bh1_32, &bytes1);
+                session
+                    .wallet
+                    .tx_store()
+                    .extend_main_chain(dbtx, &bytes1, &bh1_32, Some(&[]))?;
+                let rec_fund = UdbTxRecord::from_msg_tx(funding_tx, now_ts - 10 * 86_400)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mined_tx(dbtx, &rec_fund, &bh1_32)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .add_credit(dbtx, &rec_fund, Some(&meta1), 0, false, 0)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .add_credit(dbtx, &rec_fund, Some(&meta1), 1, false, 0)?;
+                prev = bh1;
+
+                // Block 2 (30 minutes ago): recent mined receive.
+                let hdr2 = make_hdr(prev, 2, mined_recent_ts as u32);
+                let bh2 = hdr2.block_hash();
+                let bh2_32 = Hash32(bh2.0);
+                let bytes2 = HeaderBytes(hdr2.serialize());
+                let meta2 = BlockMeta::from_header(&bh2_32, &bytes2);
+                session
+                    .wallet
+                    .tx_store()
+                    .extend_main_chain(dbtx, &bytes2, &bh2_32, Some(&[]))?;
+                let rec_mined_rx = UdbTxRecord::from_msg_tx(mined_rx, mined_recent_ts)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mined_tx(dbtx, &rec_mined_rx, &bh2_32)?;
+                session.wallet.tx_store().add_credit(
+                    dbtx,
+                    &rec_mined_rx,
+                    Some(&meta2),
+                    0,
+                    false,
+                    0,
+                )?;
+                session
+                    .wallet
+                    .tx_store()
+                    .update_processed_txs_block_marker(dbtx, &bh2_32)?;
+
+                // Insert 4 unmined transactions with distinct timestamps:
+                // - split_tx (Just now, -2530 atoms, all outputs mine -> SelfTransfer)
+                // - fresh_rx (3m ago -> Received)
+                // - ext_send_tx (6m ago -> Sent)
+                // - stale_rx (8d ago -> Received, demoted chronologically below mined_rx)
+                let rec_split = UdbTxRecord::from_msg_tx(split_tx, unmined_newest_ts)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mem_pool_tx(dbtx, &rec_split)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .add_credit(dbtx, &rec_split, None, 0, false, 0)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .add_credit(dbtx, &rec_split, None, 1, false, 0)?;
+
+                let rec_fresh = UdbTxRecord::from_msg_tx(fresh_rx, unmined_mid_ts)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mem_pool_tx(dbtx, &rec_fresh)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .add_credit(dbtx, &rec_fresh, None, 0, false, 0)?;
+
+                let rec_ext = UdbTxRecord::from_msg_tx(ext_send_tx, unmined_older_ts)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mem_pool_tx(dbtx, &rec_ext)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .add_credit(dbtx, &rec_ext, None, 1, false, 0)?;
+
+                let rec_stale = UdbTxRecord::from_msg_tx(stale_rx, stale_ts)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mem_pool_tx(dbtx, &rec_stale)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .add_credit(dbtx, &rec_stale, None, 0, false, 0)?;
+
+                Ok(())
+            })
+            .unwrap();
+
+        let snap = session.snapshot();
+        let ids: Vec<&str> = snap.transactions.iter().map(|t| t.txid.as_str()).collect();
+        assert_eq!(
+            &ids[..5],
+            &[
+                split_txid.as_str(),
+                fresh_rx_txid.as_str(),
+                ext_send_txid.as_str(),
+                mined_rx_txid.as_str(),
+                stale_rx_txid.as_str(),
+            ],
+            "fresh unmined txs must sort newest-first ahead of mined txs, and stale 8d unmined txs must sit chronologically after recent mined txs; got {ids:?}"
+        );
+
+        let split_rec = snap
+            .transactions
+            .iter()
+            .find(|t| t.txid == split_txid)
+            .unwrap();
+        assert_eq!(
+            split_rec.kind,
+            TxKind::SelfTransfer,
+            "all-outputs-mine split/self-transfer must classify as SelfTransfer, not Sent"
+        );
+        assert_eq!(split_rec.amount, Atoms(-2_530));
+
+        let ext_rec = snap
+            .transactions
+            .iter()
+            .find(|t| t.txid == ext_send_txid)
+            .unwrap();
+        assert_eq!(
+            ext_rec.kind,
+            TxKind::Sent,
+            "regular tx with an external recipient output must remain TxKind::Sent"
         );
 
         drop(session);
