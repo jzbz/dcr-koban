@@ -1308,8 +1308,8 @@ impl OpReturnInputMode {
     }
 }
 
-/// Maximum number of tickets permitted in a single manual purchase request.
-pub const MAX_MANUAL_TICKET_COUNT: u32 = 100;
+/// Maximum number of tickets permitted in a single unmixed manual purchase request.
+pub const MAX_MANUAL_TICKET_COUNT: u32 = 1_000;
 
 /// Maximum number of tickets permitted in a single StakeShuffle mixed purchase
 /// request (`dcroxide_mixing::MAX_MCOUNT` / `dcrd/mixing.MaxMcount`).

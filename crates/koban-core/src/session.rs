@@ -5507,6 +5507,31 @@ impl PurseSession {
         Ok(self.apply_ticket_purchase(outcome))
     }
 
+    fn ticket_buyer_config(&self, account: u32, change_account: u32) -> TicketBuyerConfig {
+        TicketBuyerConfig {
+            buy_tickets: true,
+            account,
+            voting_account: account,
+            maintain: Amount(self.liquid_reserve.0),
+            // Unlimited per-pass ticket count; `queue_window_capacity: true`
+            // queues as many tickets into the mempool as funds, UTXOs, and the
+            // remaining stake-difficulty window allow while honoring `maintain`
+            // across concurrent mixed workers.
+            limit: 0,
+            queue_window_capacity: true,
+            mixing: self.auto_mix_enabled,
+            mixed_account: account,
+            mixed_account_branch: INTERNAL_BRANCH,
+            ticket_split_account: account,
+            change_account,
+            // `koban-mix-driver` owns continuous `unmixed` + `default` StakeShuffle
+            // mixing and respects `mix_paused`; keeping `mix_change` false avoids
+            // competing `MixAccount` outpoint locks on every block.
+            mix_change: false,
+            vsp: self.active_vsp_client.clone(),
+        }
+    }
+
     fn start_ticket_buyer(&mut self) -> Result<(), String> {
         if self.tb_cancel.is_some() {
             return Ok(());
@@ -5529,23 +5554,7 @@ impl PurseSession {
             (acct, chg)
         };
         self.refresh_active_vsp_policy_for_accounts(account, change_account)?;
-        let cfg = TicketBuyerConfig {
-            buy_tickets: true,
-            account,
-            voting_account: account,
-            maintain: Amount(self.liquid_reserve.0),
-            limit: 1,
-            mixing: self.auto_mix_enabled,
-            mixed_account: account,
-            mixed_account_branch: INTERNAL_BRANCH,
-            ticket_split_account: account,
-            change_account,
-            // `koban-mix-driver` owns continuous `unmixed` + `default` StakeShuffle
-            // mixing and respects `mix_paused`; keeping `mix_change` false avoids
-            // competing `MixAccount` outpoint locks on every block.
-            mix_change: false,
-            vsp: self.active_vsp_client.clone(),
-        };
+        let cfg = self.ticket_buyer_config(account, change_account);
         let (tb_ctx, tb_cancel) = Ctx::background().with_cancel();
         let tkby_log = purse_logging::global().logger("TKBY");
         let tb = TB::new(Arc::clone(&self.wallet), cfg).with_logger(Some(tkby_log));
@@ -14073,6 +14082,52 @@ mod tests {
         assert!(reopened.snapshot().staking.active_vsp_connected);
 
         drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ticket_buyer_config_queues_window_capacity_in_unmixed_and_mixed_modes() {
+        let dir = std::env::temp_dir().join(format!("koban-tb-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "TB Window Capacity",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"tb-cfg-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+        session.liquid_reserve = Atoms(50 * 100_000_000);
+
+        // Unmixed auto-staking: unlimited per-pass count, window-capacity queueing, reserve preserved.
+        session.auto_mix_enabled = false;
+        let unmixed_cfg = session.ticket_buyer_config(0, 0);
+        assert!(unmixed_cfg.buy_tickets);
+        assert_eq!(unmixed_cfg.limit, 0);
+        assert!(unmixed_cfg.queue_window_capacity);
+        assert!(!unmixed_cfg.mixing);
+        assert_eq!(unmixed_cfg.maintain, Amount(50 * 100_000_000));
+        assert!(!unmixed_cfg.mix_change);
+
+        // Mixed auto-staking: same unlimited window-capacity queueing with StakeShuffle++ enabled.
+        session.auto_mix_enabled = true;
+        let mixed_cfg = session.ticket_buyer_config(1, 2);
+        assert!(mixed_cfg.buy_tickets);
+        assert_eq!(mixed_cfg.limit, 0);
+        assert!(mixed_cfg.queue_window_capacity);
+        assert!(mixed_cfg.mixing);
+        assert_eq!(mixed_cfg.account, 1);
+        assert_eq!(mixed_cfg.mixed_account, 1);
+        assert_eq!(mixed_cfg.ticket_split_account, 1);
+        assert_eq!(mixed_cfg.change_account, 2);
+        assert_eq!(mixed_cfg.maintain, Amount(50 * 100_000_000));
+        assert!(!mixed_cfg.mix_change);
+
+        drop(session);
         let _ = fs::remove_dir_all(&dir);
     }
 
