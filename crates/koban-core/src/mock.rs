@@ -660,6 +660,12 @@ impl MockWalletEngine {
         &self.snapshot
     }
 
+    /// Returns all transactions in the demo wallet (matching `PurseSession::all_transactions`).
+    #[must_use]
+    pub fn all_transactions(&self) -> std::sync::Arc<Vec<TxRecord>> {
+        std::sync::Arc::new(self.snapshot.transactions.clone())
+    }
+
     /// Toggles the active theme between Obsidian & Koban Gold and Washi & Ink.
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.snapshot.theme = theme;

@@ -38,14 +38,14 @@ use koban_core::{
     WalletRegistry, WalletSnapshot, WebcamScanUpdate, build_receive_payment_uri,
     decode_qr_strings_from_image_bytes, detect_passport_airlock_dir, discover_devices,
     enumerate_devices, execute_dcrtime_submit, execute_dcrtime_verify, fetch_dcr_usd_cents,
-    format_byte_size, format_op_return_input_status, format_timestamps_csv, format_timestamps_json,
-    format_transactions_csv, format_vote_duration_compact, format_vote_duration_long,
-    format_with_commas, matches_wallet_delete_confirmation, normalize_sha256_hex, open_device,
-    parse_birthday_input, parse_decred_uri, parse_formatted_seed_backup,
-    parse_keystone_accounts_input, parse_passport_account_input, parse_ticket_count,
-    random_token_hex_64, resolve_target_digest, resolve_uri_op_return, scan_qr_from_webcam,
-    short_hex_id, try_read_proof_json_input, unescape_file_uri, verify_digests_chunked,
-    write_private_file,
+    format_byte_size, format_op_return_input_status, format_relative_timestamp,
+    format_timestamps_csv, format_timestamps_json, format_transactions_csv,
+    format_vote_duration_compact, format_vote_duration_long, format_with_commas,
+    matches_wallet_delete_confirmation, normalize_sha256_hex, open_device, parse_birthday_input,
+    parse_decred_uri, parse_formatted_seed_backup, parse_keystone_accounts_input,
+    parse_passport_account_input, parse_ticket_count, random_token_hex_64, resolve_target_digest,
+    resolve_uri_op_return, scan_qr_from_webcam, short_hex_id, try_read_proof_json_input,
+    unescape_file_uri, verify_digests_chunked, write_private_file,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
@@ -54,10 +54,11 @@ use koban_ui::{
 };
 use qrcode::{Color as QrColor, EcLevel, QrCode};
 use slint::{
-    ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel,
+    ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel,
 };
 
 const TOAST_DURATION: Duration = Duration::from_millis(4000);
+const TX_PAGE_SIZE: usize = 50;
 const BUILD_GIT_HASH: &str = env!("KOBAN_GIT_HASH");
 
 enum ActiveBackend {
@@ -707,7 +708,16 @@ struct AppState {
     tx_search_query: String,
     tx_active_filter: i32,
     tx_show_vsp_fees: bool,
+    tx_display_limit: usize,
+    tx_full_history_loaded: bool,
     selected_txid: String,
+    ticket_active_filter: i32,
+    models_bound: bool,
+    tx_model: Rc<VecModel<TxRow>>,
+    recent_tx_model: Rc<VecModel<TxRow>>,
+    mix_tx_model: Rc<VecModel<TxRow>>,
+    ticket_model: Rc<VecModel<TicketRow>>,
+    vsp_fee_model: Rc<VecModel<VspFeeRow>>,
     receive_request_amount: String,
     last_qr_key: Option<(String, ThemeMode)>,
     airgap_qr_cache: HashMap<(String, i32), Image>,
@@ -785,7 +795,16 @@ impl AppState {
             tx_search_query: String::new(),
             tx_active_filter: 0,
             tx_show_vsp_fees: false,
+            tx_display_limit: TX_PAGE_SIZE,
+            tx_full_history_loaded: false,
             selected_txid: String::new(),
+            ticket_active_filter: 0,
+            models_bound: false,
+            tx_model: Rc::new(VecModel::default()),
+            recent_tx_model: Rc::new(VecModel::default()),
+            mix_tx_model: Rc::new(VecModel::default()),
+            ticket_model: Rc::new(VecModel::default()),
+            vsp_fee_model: Rc::new(VecModel::default()),
             receive_request_amount: String::new(),
             last_qr_key: None,
             airgap_qr_cache: HashMap::new(),
@@ -954,6 +973,25 @@ impl AppState {
             ActiveBackend::None => None,
             ActiveBackend::Demo(mock) => Some(mock.snapshot().clone()),
             ActiveBackend::Live(live) => Some(live.snapshot()),
+        }
+    }
+
+    fn all_transactions(&self) -> Option<Arc<Vec<TxRecord>>> {
+        match &self.backend {
+            ActiveBackend::None => None,
+            ActiveBackend::Demo(mock) => Some(mock.all_transactions()),
+            ActiveBackend::Live(live) => Some(live.all_transactions()),
+        }
+    }
+
+    fn ensure_list_models_bound(&mut self, ui: &MainWindow) {
+        if !self.models_bound {
+            ui.set_transactions(ModelRc::from(Rc::clone(&self.tx_model)));
+            ui.set_recent_txs(ModelRc::from(Rc::clone(&self.recent_tx_model)));
+            ui.set_mix_transactions(ModelRc::from(Rc::clone(&self.mix_tx_model)));
+            ui.set_tickets(ModelRc::from(Rc::clone(&self.ticket_model)));
+            ui.set_vsp_fees(ModelRc::from(Rc::clone(&self.vsp_fee_model)));
+            self.models_bound = true;
         }
     }
 }
@@ -2459,7 +2497,10 @@ fn clear_session_transient_state(s: &mut AppState, w: &MainWindow) {
     s.tx_search_query.clear();
     s.tx_active_filter = 0;
     s.tx_show_vsp_fees = false;
+    s.tx_display_limit = TX_PAGE_SIZE;
+    s.tx_full_history_loaded = false;
     s.selected_txid.clear();
+    s.ticket_active_filter = 0;
     s.last_liquid_reserve_synced = None;
     clear_send_composer_inputs(w);
     w.set_show_webcam_scanner(false);
@@ -2472,8 +2513,11 @@ fn clear_session_transient_state(s: &mut AppState, w: &MainWindow) {
     w.set_send_source_account(-1);
     w.set_tx_active_filter(0);
     w.set_tx_show_vsp_fees(false);
+    w.set_tx_list_note(SharedString::new());
+    w.set_tx_has_more(false);
     w.set_selected_tx_index(-1);
     w.set_selected_txid(SharedString::new());
+    w.set_ticket_active_filter(0);
     w.set_selected_ticket_index(-1);
     w.set_selected_vsp_fee_index(-1);
     w.set_last_signature(SharedString::new());
@@ -4881,22 +4925,19 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Live History Search, Filter & Stable Selection
+    // Live History Search, Filter, Scroll Paging & Stable Selection
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_search_changed(move |query| {
             let mut s = st.borrow_mut();
             s.tx_search_query = query.to_string();
-            if let Some(w) = ui_weak.upgrade() {
-                if s.last_snapshot.is_none()
-                    && let Some(snap) = s.snapshot()
-                {
-                    s.last_snapshot = Some(snap);
-                }
-                if let Some(ref snap) = s.last_snapshot {
-                    sync_transactions_model(&w, snap, &s);
-                }
+            s.tx_display_limit = TX_PAGE_SIZE;
+            if let Some(w) = ui_weak.upgrade()
+                && let Some(snap) = s.last_snapshot.take().or_else(|| s.snapshot())
+            {
+                sync_transactions_model(&w, &snap, &mut s);
+                s.last_snapshot = Some(snap);
             }
         });
     }
@@ -4906,15 +4947,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         ui.on_tx_filter_changed(move |filter_code| {
             let mut s = st.borrow_mut();
             s.tx_active_filter = filter_code;
-            if let Some(w) = ui_weak.upgrade() {
-                if s.last_snapshot.is_none()
-                    && let Some(snap) = s.snapshot()
-                {
-                    s.last_snapshot = Some(snap);
-                }
-                if let Some(ref snap) = s.last_snapshot {
-                    sync_transactions_model(&w, snap, &s);
-                }
+            s.tx_display_limit = TX_PAGE_SIZE;
+            if let Some(w) = ui_weak.upgrade()
+                && let Some(snap) = s.last_snapshot.take().or_else(|| s.snapshot())
+            {
+                sync_transactions_model(&w, &snap, &mut s);
+                s.last_snapshot = Some(snap);
             }
         });
     }
@@ -4924,16 +4962,28 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         ui.on_toggle_show_vsp_fees(move || {
             let mut s = st.borrow_mut();
             s.tx_show_vsp_fees = !s.tx_show_vsp_fees;
+            s.tx_display_limit = TX_PAGE_SIZE;
             if let Some(w) = ui_weak.upgrade() {
                 w.set_tx_show_vsp_fees(s.tx_show_vsp_fees);
-                if s.last_snapshot.is_none()
-                    && let Some(snap) = s.snapshot()
-                {
+                if let Some(snap) = s.last_snapshot.take().or_else(|| s.snapshot()) {
+                    sync_transactions_model(&w, &snap, &mut s);
                     s.last_snapshot = Some(snap);
                 }
-                if let Some(ref snap) = s.last_snapshot {
-                    sync_transactions_model(&w, snap, &s);
-                }
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_load_more_txs(move || {
+            let mut s = st.borrow_mut();
+            s.tx_display_limit = s.tx_display_limit.saturating_add(TX_PAGE_SIZE);
+            s.tx_full_history_loaded = true;
+            if let Some(w) = ui_weak.upgrade()
+                && let Some(snap) = s.last_snapshot.take().or_else(|| s.snapshot())
+            {
+                sync_transactions_model(&w, &snap, &mut s);
+                s.last_snapshot = Some(snap);
             }
         });
     }
@@ -4941,6 +4991,20 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let st = Rc::clone(state);
         ui.on_tx_selected(move |txid| {
             st.borrow_mut().selected_txid = txid.to_string();
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_ticket_filter_changed(move |filter_code| {
+            let mut s = st.borrow_mut();
+            s.ticket_active_filter = filter_code;
+            if let Some(w) = ui_weak.upgrade()
+                && let Some(snap) = s.last_snapshot.take().or_else(|| s.snapshot())
+            {
+                sync_tickets_model(&w, &snap, &mut s);
+                s.last_snapshot = Some(snap);
+            }
         });
     }
 
@@ -9479,7 +9543,47 @@ fn tx_matches_activity_filter(
                 .is_some_and(|h| h.to_ascii_lowercase().contains(query_lower)))
 }
 
+fn sync_vec_model_in_place<T: PartialEq + Clone + 'static>(model: &VecModel<T>, desired: Vec<T>) {
+    let old_len = model.row_count();
+    let new_len = desired.len();
+    let common = old_len.min(new_len);
+    let mut iter = desired.into_iter();
+    for idx in 0..common {
+        let item = iter.next().expect("common <= desired.len()");
+        if model.row_data(idx).as_ref() != Some(&item) {
+            model.set_row_data(idx, item);
+        }
+    }
+    for item in iter {
+        model.push(item);
+    }
+    for idx in (new_len..old_len).rev() {
+        model.remove(idx);
+    }
+}
+
+fn ticket_matches_filter(status: TicketStatus, filter: i32) -> bool {
+    match filter {
+        0 => true,
+        1 => status == TicketStatus::Live,
+        2 => matches!(status, TicketStatus::Immature | TicketStatus::Unmined),
+        3 => status == TicketStatus::Voted,
+        4 => matches!(
+            status,
+            TicketStatus::Revoked
+                | TicketStatus::NotAccepted
+                | TicketStatus::Expired
+                | TicketStatus::Missed
+        ),
+        _ => true,
+    }
+}
+
 fn tx_record_to_row(t: &TxRecord) -> TxRow {
+    tx_record_to_row_with_ts(t, false)
+}
+
+fn tx_record_to_row_with_ts(t: &TxRecord, refresh_live_timestamp: bool) -> TxRow {
     let (kind_label, kind_code, address_label) = match t.kind {
         TxKind::Received => ("Received", 0, "Received On Address"),
         TxKind::Sent => ("Sent", 1, "Sent To (Recipient Address)"),
@@ -9532,6 +9636,11 @@ fn tx_record_to_row(t: &TxRecord) -> TxRow {
     } else {
         short_hash_display(&linked_ticket_hash)
     };
+    let timestamp = if refresh_live_timestamp && t.timestamp_unix > 0 {
+        format_relative_timestamp(t.timestamp_unix)
+    } else {
+        t.timestamp.clone()
+    };
     TxRow {
         txid: t.txid.clone().into(),
         short_txid: t.short_txid.clone().into(),
@@ -9539,7 +9648,7 @@ fn tx_record_to_row(t: &TxRecord) -> TxRow {
         kind_code,
         amount_label: amount_label.into(),
         fee_label: format!("{} DCR", t.fee.format_precise()).into(),
-        timestamp: t.timestamp.clone().into(),
+        timestamp: timestamp.into(),
         account: t.account.clone().into(),
         status_label: status_label.into(),
         confirmed: t.confirmations > 0,
@@ -9560,16 +9669,66 @@ fn tx_record_to_row(t: &TxRecord) -> TxRow {
     }
 }
 
-fn sync_transactions_model(ui: &MainWindow, snap: &WalletSnapshot, state: &AppState) {
+fn sync_transactions_model(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
+    state.ensure_list_models_bound(ui);
     let q = state.tx_search_query.trim().to_ascii_lowercase();
     let filter = state.tx_active_filter;
     let show_vsp_fees = state.tx_show_vsp_fees;
-    let tx_rows: Vec<TxRow> = snap
+    let limit = state.tx_display_limit.max(TX_PAGE_SIZE);
+    let needs_full_history = !q.is_empty()
+        || filter != 0
+        || show_vsp_fees
+        || state.tx_full_history_loaded
+        || limit > TX_PAGE_SIZE;
+
+    let full_arc = if needs_full_history {
+        state.tx_full_history_loaded = true;
+        state.all_transactions()
+    } else {
+        None
+    };
+    let source: &[TxRecord] = match full_arc.as_deref() {
+        Some(all) => all.as_slice(),
+        None => snap.transactions.as_slice(),
+    };
+    let refresh_ts = full_arc.is_some() && matches!(state.backend, ActiveBackend::Live(_));
+
+    let mut total_matching = 0usize;
+    let mut tx_rows = Vec::with_capacity(limit.min(source.len()));
+    for t in source {
+        if tx_matches_activity_filter(t, filter, show_vsp_fees, &q) {
+            total_matching += 1;
+            if tx_rows.len() < limit {
+                tx_rows.push(tx_record_to_row_with_ts(t, refresh_ts));
+            }
+        }
+    }
+
+    let snap_regular_count = snap
         .transactions
         .iter()
-        .filter(|t| tx_matches_activity_filter(t, filter, show_vsp_fees, &q))
-        .map(tx_record_to_row)
-        .collect();
+        .filter(|t| t.kind != TxKind::VspFee)
+        .count();
+    let shown = tx_rows.len();
+    let has_more = if full_arc.is_some() {
+        total_matching > shown
+    } else {
+        total_matching > shown || snap_regular_count >= 100
+    };
+    let tx_list_note = if full_arc.is_some() && total_matching > shown {
+        format!(
+            "Showing {} of {}",
+            format_with_commas(shown as u64),
+            format_with_commas(total_matching as u64)
+        )
+    } else if full_arc.is_none() && has_more {
+        format!("Showing {} newest", format_with_commas(shown as u64))
+    } else if total_matching > 0 && (!q.is_empty() || filter != 0 || show_vsp_fees) {
+        format!("{} matching", format_with_commas(total_matching as u64))
+    } else {
+        String::new()
+    };
+
     let sel_txid = ui.get_selected_txid();
     let sel_idx = if sel_txid.is_empty() {
         -1
@@ -9580,8 +9739,88 @@ fn sync_transactions_model(ui: &MainWindow, snap: &WalletSnapshot, state: &AppSt
             .and_then(|i| i32::try_from(i).ok())
             .unwrap_or(-1)
     };
-    ui.set_transactions(ModelRc::new(VecModel::from(tx_rows)));
+    sync_vec_model_in_place(&state.tx_model, tx_rows);
+    ui.set_tx_list_note(tx_list_note.into());
+    ui.set_tx_has_more(has_more);
     ui.set_selected_tx_index(sel_idx);
+}
+
+fn sync_tickets_model(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
+    state.ensure_list_models_bound(ui);
+    let filter = state.ticket_active_filter;
+    if filter >= 5 {
+        return;
+    }
+    let ticket_rows: Vec<TicketRow> = snap
+        .tickets
+        .iter()
+        .filter(|tk| ticket_matches_filter(tk.status, filter))
+        .map(|tk| {
+            let (status_label, status_code) = match tk.status {
+                TicketStatus::Live => ("Live", 0),
+                TicketStatus::Immature => ("Immature", 1),
+                TicketStatus::Voted => ("Voted", 2),
+                TicketStatus::Revoked => ("Revoked", 3),
+                TicketStatus::Unmined => ("Unmined", 4),
+                TicketStatus::NotAccepted => ("Not Accepted", 5),
+                TicketStatus::Expired => ("Expired", 6),
+                TicketStatus::Missed => ("Missed", 7),
+            };
+            let is_active = matches!(
+                tk.status,
+                TicketStatus::Live | TicketStatus::Immature | TicketStatus::Unmined
+            );
+            let fee_action_label = if tk.can_release {
+                "Release"
+            } else if is_active && !tk.vsp_registered {
+                "Register"
+            } else if is_active && !tk.fee_paid {
+                "Retry"
+            } else {
+                ""
+            };
+            let fee_status_label = if tk.status == TicketStatus::Expired {
+                "Expired"
+            } else if tk.status == TicketStatus::NotAccepted {
+                "Rejected"
+            } else if tk.fee_paid {
+                "Paid"
+            } else if !tk.vsp_registered {
+                "No VSP"
+            } else {
+                "Unpaid"
+            };
+            let vsp_host = tk.status_detail.as_deref().unwrap_or(tk.vsp_host.as_str());
+            let fee_txid = tk.fee_txid.clone().unwrap_or_default();
+            let short_fee_txid = if fee_txid.is_empty() {
+                String::new()
+            } else {
+                short_hash_display(&fee_txid)
+            };
+            let fee_amount_label = tk.fee_amount.map(format_fee_atoms_dcr).unwrap_or_default();
+            TicketRow {
+                short_hash: tk.short_hash.clone().into(),
+                full_hash: tk.full_hash.clone().into(),
+                status_label: status_label.into(),
+                status_code,
+                price_label: format!("{} DCR", tk.purchase_price.format_short()).into(),
+                vsp_host: vsp_host.into(),
+                vsp_warning: tk.can_release || !tk.vsp_registered,
+                fee_paid: tk.fee_paid,
+                fee_status_label: fee_status_label.into(),
+                fee_action_label: fee_action_label.into(),
+                release_action: tk.can_release,
+                fee_txid: fee_txid.into(),
+                short_fee_txid: short_fee_txid.into(),
+                fee_amount_label: fee_amount_label.into(),
+                age: tk.age.clone().into(),
+            }
+        })
+        .collect();
+    if ui.get_selected_ticket_index() >= ticket_rows.len() as i32 {
+        ui.set_selected_ticket_index(-1);
+    }
+    sync_vec_model_in_place(&state.ticket_model, ticket_rows);
 }
 
 fn sync_selected_send_account(ui: &MainWindow, snap: &WalletSnapshot) {
@@ -9830,6 +10069,7 @@ fn build_staking_stats_data(stats: &StakingStatistics, est_apy: &str) -> Staking
 }
 
 fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
+    state.ensure_list_models_bound(ui);
     let vote_wallet_key = match &state.backend {
         ActiveBackend::Live(sess) => Some(sess.entry().storage_key()),
         ActiveBackend::Demo(_) => Some("demo".to_string()),
@@ -10212,14 +10452,22 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_rescan_busy(state.rescan_in_flight);
 
     // Transactions models: unfiltered recent (Overview, excluding VSP fee micro-txs),
-    // unfiltered mixes (Privacy), and Rust-filtered Activity ledger (Transactions)
-    if prev.is_none_or(|p| p.transactions != snap.transactions) {
-        let vsp_fee_in_history = snap
-            .transactions
-            .iter()
-            .filter(|t| t.kind == TxKind::VspFee)
-            .count();
-        ui.set_vsp_fee_count(i32::try_from(vsp_fee_in_history).unwrap_or(i32::MAX));
+    // unfiltered mixes (Privacy), and Rust-filtered Activity ledger (Transactions),
+    // patched in-place on persistent `Rc<VecModel<_>>` instances.
+    if prev.is_none_or(|p| {
+        p.transactions != snap.transactions
+            || p.staking.total_vsp_fee_count != snap.staking.total_vsp_fee_count
+    }) {
+        let vsp_fee_count = snap.staking.total_vsp_fee_count.max(
+            u32::try_from(
+                snap.transactions
+                    .iter()
+                    .filter(|t| t.kind == TxKind::VspFee)
+                    .count(),
+            )
+            .unwrap_or(u32::MAX),
+        );
+        ui.set_vsp_fee_count(i32::try_from(vsp_fee_count).unwrap_or(i32::MAX));
 
         let recent_rows: Vec<TxRow> = snap
             .transactions
@@ -10228,7 +10476,7 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
             .take(4)
             .map(tx_record_to_row)
             .collect();
-        ui.set_recent_txs(ModelRc::new(VecModel::from(recent_rows)));
+        sync_vec_model_in_place(&state.recent_tx_model, recent_rows);
 
         let mix_rows: Vec<TxRow> = snap
             .transactions
@@ -10236,7 +10484,7 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
             .filter(|t| t.kind == TxKind::CoinJoinMix)
             .map(tx_record_to_row)
             .collect();
-        ui.set_mix_transactions(ModelRc::new(VecModel::from(mix_rows)));
+        sync_vec_model_in_place(&state.mix_tx_model, mix_rows);
 
         sync_transactions_model(ui, snap, state);
     }
@@ -10324,80 +10572,12 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         if ui.get_selected_vsp_fee_index() >= vsp_fee_rows.len() as i32 {
             ui.set_selected_vsp_fee_index(-1);
         }
-        ui.set_vsp_fees(ModelRc::new(VecModel::from(vsp_fee_rows)));
+        sync_vec_model_in_place(&state.vsp_fee_model, vsp_fee_rows);
     }
 
-    // Tickets model
+    // Tickets model (filtered in Rust and patched in-place for Staking's ListView)
     if prev.is_none_or(|p| p.tickets != snap.tickets) {
-        let ticket_rows: Vec<TicketRow> = snap
-            .tickets
-            .iter()
-            .map(|tk| {
-                let (status_label, status_code) = match tk.status {
-                    TicketStatus::Live => ("Live", 0),
-                    TicketStatus::Immature => ("Immature", 1),
-                    TicketStatus::Voted => ("Voted", 2),
-                    TicketStatus::Revoked => ("Revoked", 3),
-                    TicketStatus::Unmined => ("Unmined", 4),
-                    TicketStatus::NotAccepted => ("Not Accepted", 5),
-                    TicketStatus::Expired => ("Expired", 6),
-                    TicketStatus::Missed => ("Missed", 7),
-                };
-                let is_active = matches!(
-                    tk.status,
-                    TicketStatus::Live | TicketStatus::Immature | TicketStatus::Unmined
-                );
-                let fee_action_label = if tk.can_release {
-                    "Release"
-                } else if is_active && !tk.vsp_registered {
-                    "Register"
-                } else if is_active && !tk.fee_paid {
-                    "Retry"
-                } else {
-                    ""
-                };
-                let fee_status_label = if tk.status == TicketStatus::Expired {
-                    "Expired"
-                } else if tk.status == TicketStatus::NotAccepted {
-                    "Rejected"
-                } else if tk.fee_paid {
-                    "Paid"
-                } else if !tk.vsp_registered {
-                    "No VSP"
-                } else {
-                    "Unpaid"
-                };
-                let vsp_host = tk.status_detail.as_deref().unwrap_or(tk.vsp_host.as_str());
-                let fee_txid = tk.fee_txid.clone().unwrap_or_default();
-                let short_fee_txid = if fee_txid.is_empty() {
-                    String::new()
-                } else {
-                    short_hash_display(&fee_txid)
-                };
-                let fee_amount_label = tk.fee_amount.map(format_fee_atoms_dcr).unwrap_or_default();
-                TicketRow {
-                    short_hash: tk.short_hash.clone().into(),
-                    full_hash: tk.full_hash.clone().into(),
-                    status_label: status_label.into(),
-                    status_code,
-                    price_label: format!("{} DCR", tk.purchase_price.format_short()).into(),
-                    vsp_host: vsp_host.into(),
-                    vsp_warning: tk.can_release || !tk.vsp_registered,
-                    fee_paid: tk.fee_paid,
-                    fee_status_label: fee_status_label.into(),
-                    fee_action_label: fee_action_label.into(),
-                    release_action: tk.can_release,
-                    fee_txid: fee_txid.into(),
-                    short_fee_txid: short_fee_txid.into(),
-                    fee_amount_label: fee_amount_label.into(),
-                    age: tk.age.clone().into(),
-                }
-            })
-            .collect();
-        if ui.get_selected_ticket_index() >= ticket_rows.len() as i32 {
-            ui.set_selected_ticket_index(-1);
-        }
-        ui.set_tickets(ModelRc::new(VecModel::from(ticket_rows)));
+        sync_tickets_model(ui, snap, state);
     }
 
     // Governance Proposals model
@@ -13037,6 +13217,72 @@ mod tests {
                 "{name} must wrap its table-cell KobanPill inside a start/end-aligned HorizontalLayout"
             );
         }
+    }
+
+    #[test]
+    fn transactions_and_staking_use_virtualized_listview_paging_and_in_place_model_diff() {
+        use slint::{Model, VecModel};
+
+        let model: VecModel<i32> = VecModel::from(vec![10, 20, 30]);
+        super::sync_vec_model_in_place(&model, vec![10, 25, 30, 40, 50]);
+        assert_eq!(model.row_count(), 5);
+        assert_eq!(model.row_data(0), Some(10));
+        assert_eq!(model.row_data(1), Some(25));
+        assert_eq!(model.row_data(4), Some(50));
+
+        super::sync_vec_model_in_place(&model, vec![10, 25]);
+        assert_eq!(model.row_count(), 2);
+        assert_eq!(model.row_data(0), Some(10));
+        assert_eq!(model.row_data(1), Some(25));
+
+        assert!(super::ticket_matches_filter(super::TicketStatus::Live, 0));
+        assert!(super::ticket_matches_filter(super::TicketStatus::Live, 1));
+        assert!(!super::ticket_matches_filter(
+            super::TicketStatus::Immature,
+            1
+        ));
+        assert!(super::ticket_matches_filter(
+            super::TicketStatus::Immature,
+            2
+        ));
+        assert!(super::ticket_matches_filter(
+            super::TicketStatus::Unmined,
+            2
+        ));
+        assert!(super::ticket_matches_filter(super::TicketStatus::Voted, 3));
+        assert!(super::ticket_matches_filter(super::TicketStatus::Missed, 4));
+        assert!(super::ticket_matches_filter(
+            super::TicketStatus::Revoked,
+            4
+        ));
+
+        let transactions = include_str!("../../koban-ui/ui/views/transactions.slint");
+        let staking = include_str!("../../koban-ui/ui/views/staking.slint");
+        let main_src = include_str!("main.rs");
+        let main_code = main_src.split("#[cfg(test)]").next().unwrap_or(main_src);
+
+        assert!(
+            transactions.contains("import { ListView, ScrollView }")
+                && transactions.contains("tx-list := ListView")
+                && transactions.contains("root.load-more-txs()")
+                && transactions.contains("vertical-stretch: 1;"),
+            "TransactionsView must virtualize rows with ListView and trigger scroll paging"
+        );
+        assert!(
+            staking.contains("import { ListView, ScrollView }")
+                && staking.contains("height: min(500px, max(50px, tickets.length * 50px));")
+                && staking.contains("height: min(500px, max(48px, vsp-fees.length * 48px));")
+                && staking.contains("root.ticket-filter-changed("),
+            "StakingView must virtualize My Tickets and Fees tables in bounded ListViews"
+        );
+        assert!(
+            main_code.contains("const TX_PAGE_SIZE: usize = 50;")
+                && main_code.contains("on_load_more_txs")
+                && main_code.contains("on_ticket_filter_changed")
+                && main_code.contains("sync_vec_model_in_place(&state.tx_model")
+                && main_code.contains("sync_vec_model_in_place(&state.ticket_model"),
+            "main.rs must paginate by 50 rows, patch persistent VecModels in-place, and filter Staking tickets in Rust"
+        );
     }
 
     #[test]

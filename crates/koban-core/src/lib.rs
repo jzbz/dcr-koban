@@ -60,7 +60,7 @@ pub use session::{
     PreparedVspTicketSync, PreparedVspVoteChoiceSync, PreparedWalletRescan, PurseSession,
     StakingTaskCancel, TicketPurchaseOutcome, TimestampRefreshSummary, VspSyncOutcome,
     VspVoteChoiceSyncOutcome, estimate_staking_apy, execute_dcrtime_submit, execute_dcrtime_verify,
-    init_persistent_logging, log_file_path, verify_digests_chunked,
+    format_relative_timestamp, init_persistent_logging, log_file_path, verify_digests_chunked,
 };
 pub use settings::{AppSettings, random_token_hex_64, write_private_file};
 pub use types::{

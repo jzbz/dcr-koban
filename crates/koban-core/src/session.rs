@@ -1796,6 +1796,7 @@ pub struct PurseSession {
     last_backup_label: String,
     snapshot_gen: Arc<AtomicU64>,
     snapshot_cache: Mutex<Option<CachedSnapshot>>,
+    full_tx_cache: Mutex<Option<CachedFullTxHistory>>,
 }
 
 /// `Send`-safe off-thread software send transaction job bound to previewed fee.
@@ -2645,6 +2646,16 @@ struct CachedSnapshot {
     snapshot: WalletSnapshot,
 }
 
+struct CachedFullTxHistory {
+    generation: u64,
+    tip_hash: Hash,
+    tip_height: i32,
+    unmined_fingerprint: (usize, u64),
+    vsp_fee_fingerprint: (usize, u64),
+    acct_fingerprint: u64,
+    txs: Arc<Vec<TxRecord>>,
+}
+
 /// RAII rollback guard that unloads and removes a newly created wallet directory
 /// if any post-create step (SLIP-0044 upgrade, birthday, metadata) fails.
 struct NewWalletRollback {
@@ -3449,12 +3460,16 @@ impl PurseSession {
             last_backup_label: "Not yet backed up".to_string(),
             snapshot_gen,
             snapshot_cache: Mutex::new(None),
+            full_tx_cache: Mutex::new(None),
         }
     }
 
     fn invalidate_snapshot(&self) {
         self.snapshot_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut g) = self.snapshot_cache.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.full_tx_cache.lock() {
             *g = None;
         }
     }
@@ -9335,6 +9350,106 @@ impl PurseSession {
         )
     }
 
+    /// Returns the complete wallet transaction history (newest-first, including
+    /// all regular and VSP fee transactions), cached in memory across calls
+    /// while the main-chain tip, mempool hashes, VSP fee index, account names,
+    /// and session generation remain unchanged.
+    #[must_use]
+    pub fn all_transactions(&self) -> Arc<Vec<TxRecord>> {
+        let generation = self.snapshot_gen.load(Ordering::Acquire);
+        let (tip_hash, tip_height) = self.wallet.main_chain_tip();
+        let acct_names: HashMap<u32, String> = self
+            .wallet
+            .accounts()
+            .map(|ar| {
+                ar.accounts
+                    .into_iter()
+                    .map(|a| {
+                        (
+                            a.properties.account_number,
+                            String::from_utf8_lossy(&a.properties.account_name).into_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let acct_fingerprint = fingerprint_account_names(&acct_names);
+        let (unmined_fingerprint, vsp_fee_fingerprint) = read_tx_history_fingerprints(&self.wallet);
+
+        if let Ok(cache) = self.full_tx_cache.lock()
+            && let Some(ref c) = *cache
+            && c.generation == generation
+            && c.tip_hash == tip_hash
+            && c.tip_height == tip_height
+            && c.unmined_fingerprint == unmined_fingerprint
+            && c.vsp_fee_fingerprint == vsp_fee_fingerprint
+            && c.acct_fingerprint == acct_fingerprint
+        {
+            return Arc::clone(&c.txs);
+        }
+
+        let vsp_fee_index = read_vsp_fee_index(&self.wallet);
+        let immature_tickets = self.read_immature_ticket_hashes(tip_height);
+        let txs = Arc::new(self.read_recent_transactions(
+            tip_height,
+            &acct_names,
+            Some(&immature_tickets),
+            &vsp_fee_index.by_fee_hash,
+            None,
+        ));
+        if let Ok(mut cache) = self.full_tx_cache.lock() {
+            *cache = Some(CachedFullTxHistory {
+                generation,
+                tip_hash,
+                tip_height,
+                unmined_fingerprint,
+                vsp_fee_fingerprint,
+                acct_fingerprint,
+                txs: Arc::clone(&txs),
+            });
+        }
+        txs
+    }
+
+    fn read_immature_ticket_hashes(&self, tip_height: i32) -> HashSet<Hash> {
+        let mut immature = HashSet::new();
+        let maturity_floor = tip_height
+            .saturating_sub(i32::from(self.params.ticket_maturity).saturating_add(2))
+            .max(0);
+        let _ = self.wallet.get_tickets(
+            Some(BlockIdentifier::from_height(-1)),
+            Some(BlockIdentifier::from_height(maturity_floor)),
+            |summaries, _hdr| {
+                for s in summaries {
+                    match s.status {
+                        PurseTicketStatus::Immature => {
+                            immature.insert(s.ticket.hash);
+                        }
+                        PurseTicketStatus::Unmined => {
+                            let parsed_tx = MsgTx::from_bytes(&s.ticket.transaction)
+                                .ok()
+                                .map(|(m, _)| m);
+                            let tx_expiry = parsed_tx.as_ref().map(|m| m.expiry).unwrap_or(0);
+                            let is_unmined_expired = tx_expiry != 0
+                                && tip_height >= 0
+                                && (tip_height as u32).saturating_add(1) >= tx_expiry;
+                            let is_network_rejected =
+                                self.vsp_ticket_error_for(s.ticket.hash).is_some_and(
+                                    |(code, msg)| is_cannot_broadcast_vsp_error(code, &msg),
+                                );
+                            if !is_unmined_expired && !is_network_rejected {
+                                immature.insert(s.ticket.hash);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(false)
+            },
+        );
+        immature
+    }
+
     /// Reads a fresh, consistent [`WalletSnapshot`] directly from `wallet.redb`
     /// and live SPV sync telemetry, reusing a short-lived cache when neither
     /// session state nor live chain/sync telemetry changed.
@@ -10416,6 +10531,64 @@ struct VspFeeIndex {
     debit_by_fee_hash: HashMap<Hash, Atoms>,
     /// Wallet-wide cumulative debit across all recorded VSP fee transactions.
     total_vsp_fees_paid: Atoms,
+}
+
+fn fingerprint_hash_slice(hashes: &[Hash32]) -> (usize, u64) {
+    let mut xor_acc = 0u64;
+    let mut sum_acc = 0u64;
+    for h in hashes {
+        let lo = u64::from_le_bytes([
+            h.0[0], h.0[1], h.0[2], h.0[3], h.0[4], h.0[5], h.0[6], h.0[7],
+        ]);
+        let hi = u64::from_le_bytes([
+            h.0[8], h.0[9], h.0[10], h.0[11], h.0[12], h.0[13], h.0[14], h.0[15],
+        ]);
+        xor_acc ^= lo.rotate_left(7) ^ hi;
+        sum_acc = sum_acc.wrapping_add(lo.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hi);
+    }
+    (hashes.len(), xor_acc ^ sum_acc)
+}
+
+fn fingerprint_account_names(acct_names: &HashMap<u32, String>) -> u64 {
+    let mut acc = 0u64;
+    for (&idx, name) in acct_names {
+        let mut h = u64::from(idx).wrapping_mul(0x517c_c1b7_2722_0a95);
+        for &b in name.as_bytes() {
+            h = h.rotate_left(5) ^ u64::from(b);
+            h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        acc ^= h;
+    }
+    acc
+}
+
+fn read_tx_history_fingerprints(wallet: &Wallet) -> ((usize, u64), (usize, u64)) {
+    let mut unmined_fp = (0usize, 0u64);
+    let mut vsp_fp = (0usize, 0u64);
+    let _ = wallet.store().view(|tx| {
+        let mut r = tx;
+        if let Ok(hashes) = wallet.tx_store().unmined_tx_hashes(&mut r) {
+            unmined_fp = fingerprint_hash_slice(&hashes);
+        }
+        let mut vsp_hashes = Vec::new();
+        for status in [
+            VSP_FEE_PROCESS_STARTED,
+            VSP_FEE_PROCESS_PAID,
+            VSP_FEE_PROCESS_ERRORED,
+            VSP_FEE_PROCESS_CONFIRMED,
+        ] {
+            if let Ok(entries) = get_vsp_tickets_by_fee_status(&mut r, i64::from(status)) {
+                for (_, rec) in entries {
+                    if rec.fee_hash != Hash32([0; 32]) {
+                        vsp_hashes.push(rec.fee_hash);
+                    }
+                }
+            }
+        }
+        vsp_fp = fingerprint_hash_slice(&vsp_hashes);
+        Ok::<(), PurseAnyError>(())
+    });
+    (unmined_fp, vsp_fp)
 }
 
 fn read_vsp_fee_index(wallet: &Wallet) -> VspFeeIndex {
@@ -12499,6 +12672,13 @@ fn is_dust_p2pkh_like(amount: i64, script_len: usize, relay_fee_per_kb: Amount) 
         return true;
     }
     amount.saturating_mul(1000) / divisor < relay_fee_per_kb.0
+}
+
+/// Formats a UNIX timestamp (seconds) into a concise human-readable relative
+/// age label (e.g. `"Just now"`, `"4m ago"`, `"2h ago"`, `"8d ago"`).
+#[must_use]
+pub fn format_relative_timestamp(unix_secs: i64) -> String {
+    format_unix_approx(unix_secs)
 }
 
 fn format_unix_approx(unix_secs: i64) -> String {
@@ -17572,6 +17752,151 @@ mod tests {
             )),
             "CSV export must preserve VSP fee transactions under type vsp_fee, got:\n{csv}"
         );
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_transactions_returns_full_history_and_reuses_cache_until_chain_changes() {
+        use dcroxide_wire::{BlockHeader, MsgTx, OutPoint, TX_TREE_REGULAR, TxIn, TxOut};
+        use purse_store::HeaderBytes;
+        use purse_udb::txstore::TxRecord as UdbTxRecord;
+
+        let dir = std::env::temp_dir().join(format!("koban-full-tx-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let session = PurseSession::create_new(
+            &registry,
+            "Full Tx Cache Test",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"pass1234",
+            false,
+            None,
+        )
+        .unwrap();
+
+        let (mut prev_hash, _) = session.wallet.main_chain_tip();
+        session
+            .wallet
+            .store()
+            .update(|wtx| {
+                for height in 1..=120u32 {
+                    let hdr = BlockHeader {
+                        version: 1,
+                        prev_block: prev_hash,
+                        merkle_root: Hash::ZERO,
+                        stake_root: Hash::ZERO,
+                        vote_bits: 1,
+                        final_state: [0u8; 6],
+                        voters: 0,
+                        fresh_stake: 0,
+                        revocations: 0,
+                        pool_size: 0,
+                        bits: 0x207f_ffff,
+                        sbits: 0,
+                        height,
+                        size: 180,
+                        timestamp: 1_700_000_000 + height * 60,
+                        nonce: height,
+                        extra_data: [0u8; 32],
+                        stake_version: 0,
+                    };
+                    let bh = hdr.block_hash();
+                    let raw = HeaderBytes(hdr.serialize());
+                    session
+                        .wallet
+                        .tx_store()
+                        .extend_main_chain(wtx, &raw, &Hash32(bh.0), Some(&[]))
+                        .unwrap();
+
+                    let msg = MsgTx {
+                        version: 1,
+                        tx_in: vec![TxIn {
+                            value_in: 1_000_000,
+                            block_height: height,
+                            block_index: 0,
+                            previous_out_point: OutPoint {
+                                hash: Hash::from([height as u8; 32]),
+                                index: height,
+                                tree: TX_TREE_REGULAR,
+                            },
+                            sequence: u32::MAX,
+                            signature_script: Vec::new(),
+                        }],
+                        tx_out: vec![TxOut {
+                            value: 900_000,
+                            version: 0,
+                            pk_script: vec![0x51],
+                        }],
+                        lock_time: height,
+                        expiry: 0,
+                        ..MsgTx::default()
+                    };
+                    let rec = UdbTxRecord::from_msg_tx(msg, 1_700_000_000 + i64::from(height) * 60)
+                        .unwrap();
+                    session
+                        .wallet
+                        .tx_store()
+                        .insert_mined_tx(wtx, &rec, &Hash32(bh.0))
+                        .unwrap();
+                    prev_hash = bh;
+                }
+                Ok::<(), purse_store::Error>(())
+            })
+            .unwrap();
+
+        assert_eq!(session.snapshot().transactions.len(), 100);
+        let full_1 = session.all_transactions();
+        assert_eq!(full_1.len(), 120);
+        assert_eq!(full_1[0].block_height, Some(120));
+        assert_eq!(full_1[119].block_height, Some(1));
+
+        // Second call with unchanged tip/mempool must return the exact cached Arc allocation.
+        let full_2 = session.all_transactions();
+        assert!(
+            Arc::ptr_eq(&full_1, &full_2),
+            "all_transactions must reuse cached Arc when chain tip and mempool are unchanged"
+        );
+
+        // Inserting a new unmined tx invalidates the cache via unmined_fingerprint.
+        let unmined_msg = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                value_in: 1_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                previous_out_point: OutPoint {
+                    hash: Hash::from([0xee; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 900_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            ..MsgTx::default()
+        };
+        let unmined_txid = unmined_msg.tx_hash().to_string();
+        session
+            .wallet
+            .store()
+            .update(|wtx| {
+                let rec = UdbTxRecord::from_msg_tx(unmined_msg, 1_700_000_000 + 121 * 60).unwrap();
+                session.wallet.tx_store().insert_mem_pool_tx(wtx, &rec)
+            })
+            .unwrap();
+
+        let full_3 = session.all_transactions();
+        assert!(!Arc::ptr_eq(&full_1, &full_3));
+        assert_eq!(full_3.len(), 121);
+        assert_eq!(full_3[0].txid, unmined_txid);
 
         drop(session);
         let _ = fs::remove_dir_all(&dir);

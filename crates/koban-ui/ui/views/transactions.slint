@@ -2,13 +2,14 @@
 // Use of this source code is governed by an ISC license that can be found in
 // the LICENSE file.
 
-import { ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TxRow, AccountRow } from "../types.slint";
 import { KobanLogo, SmoothCircle, IconChevronUp, IconChevronDown, IconArrowRight, IconReceived, IconSent, IconShuffle, IconTicket, IconTicketVoted, IconTicketImmature, IconTicketRevoked } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip, KobanSegmentedBar } from "../components.slint";
 
-export component TransactionsView inherits ScrollView {
+export component TransactionsView inherits Rectangle {
+    background: transparent;
     /// Focused sub-mode: 0 = Activity, 1 = Send DCR, 2 = Receive DCR
     in-out property <int> sub-mode: 0;
 
@@ -31,6 +32,8 @@ export component TransactionsView inherits ScrollView {
     in property <string> hardware-device: "";
     in-out property <bool> show-vsp-fees: false;
     in property <int> vsp-fee-count: 0;
+    in property <string> tx-list-note: "";
+    in property <bool> tx-has-more: false;
     in property <[TxRow]> transactions;
 
     callback preview-send(string, string, string);
@@ -48,6 +51,7 @@ export component TransactionsView inherits ScrollView {
     callback search-changed(string);
     callback filter-changed(int);
     callback toggle-show-vsp-fees();
+    callback load-more-txs();
     callback select-tx(string);
     callback abandon-tx(string);
 
@@ -64,16 +68,12 @@ export component TransactionsView inherits ScrollView {
     in-out property <string> selected-txid: "";
     property <bool> show-advanced: false;
 
-    horizontal-scrollbar-policy: always-off;
-    content-width: self.visible-width;
-
     VerticalLayout {
         padding-left: 28px;
         padding-right: 28px;
         padding-top: 12px;
         padding-bottom: 24px;
         spacing: 18px;
-        alignment: start;
 
         // Top Segmented Mode Bar (Activity · Send DCR · Receive DCR) + Contextual Controls
         HorizontalLayout {
@@ -132,8 +132,18 @@ export component TransactionsView inherits ScrollView {
         }
 
         // ==================== MODE 1: FOCUSED SEND DCR COMPOSER ====================
-        if root.sub-mode == 1 : KobanCard {
-            gold-accent: true;
+        if root.sub-mode == 1 : ScrollView {
+            vertical-stretch: 1;
+            min-height: 0px;
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+
+            VerticalLayout {
+                alignment: start;
+                padding-bottom: 12px;
+
+                KobanCard {
+                    gold-accent: true;
 
             VerticalLayout {
                 padding: 24px;
@@ -357,11 +367,23 @@ export component TransactionsView inherits ScrollView {
                     }
                 }
             }
+                }
+            }
         }
 
         // ==================== MODE 2: BRANDED KOBAN QR MEDALLION & REQUEST URI BUILDER (#9A) ====================
-        if root.sub-mode == 2 : KobanCard {
-            gold-accent: true;
+        if root.sub-mode == 2 : ScrollView {
+            vertical-stretch: 1;
+            min-height: 0px;
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+
+            VerticalLayout {
+                alignment: start;
+                padding-bottom: 12px;
+
+                KobanCard {
+                    gold-accent: true;
 
             HorizontalLayout {
                 padding: 26px;
@@ -571,6 +593,8 @@ export component TransactionsView inherits ScrollView {
                     }
                 }
             }
+                }
+            }
         }
 
         // ==================== MODE 0: FULL-HEIGHT BREATHING ACTIVITY LEDGER ====================
@@ -769,22 +793,39 @@ export component TransactionsView inherits ScrollView {
         }
 
         if root.sub-mode == 0 : KobanCard {
+            vertical-stretch: 1;
+            min-height: 220px;
+
             VerticalLayout {
                 padding: 20px;
-                spacing: 14px;
+                spacing: 12px;
 
                 HorizontalLayout {
                     spacing: 10px;
 
-                    Text {
+                    HorizontalLayout {
                         horizontal-stretch: 1;
                         min-width: 0px;
-                        text: "Transaction History";
-                        color: Theme.text-primary;
-                        font-size: 16px;
-                        font-weight: 600;
-                        overflow: elide;
-                        vertical-alignment: center;
+                        spacing: 10px;
+
+                        Text {
+                            min-width: 0px;
+                            text: "Transaction History";
+                            color: Theme.text-primary;
+                            font-size: 16px;
+                            font-weight: 600;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        if root.tx-list-note != "" : Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: root.tx-list-note;
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
                     }
 
                     if root.vsp-fee-count > 0 : FilterChip {
@@ -818,7 +859,8 @@ export component TransactionsView inherits ScrollView {
                 Rectangle { height: 1px; background: Theme.border-subtle; }
 
                 if transactions.length == 0 : Rectangle {
-                    height: 92px;
+                    vertical-stretch: 1;
+                    min-height: 92px;
                     Text {
                         text: root.active-filter == 0 && root.search-query == ""
                             ? "No transactions recorded yet."
@@ -830,8 +872,18 @@ export component TransactionsView inherits ScrollView {
                     }
                 }
 
-                if transactions.length > 0 : VerticalLayout {
-                    spacing: 0px;
+                if transactions.length > 0 : tx-list := ListView {
+                    vertical-stretch: 1;
+                    min-height: 0px;
+                    horizontal-scrollbar-policy: always-off;
+                    scrolled => {
+                        if root.tx-has-more
+                            && self.content-height > 0px
+                            && (-self.content-y + self.visible-height) >= (self.content-height - 220px)
+                        {
+                            root.load-more-txs();
+                        }
+                    }
 
                     for tx[idx] in transactions : Rectangle {
                         height: 54px;
@@ -1026,6 +1078,28 @@ export component TransactionsView inherits ScrollView {
                                 vertical-alignment: center;
                             }
                         }
+                    }
+                }
+
+                if root.tx-has-more : HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.tx-list-note != ""
+                            ? (root.tx-list-note + " · Scroll to load more")
+                            : "Scroll to load more transactions";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    KobanButton {
+                        label: "Load More";
+                        variant: 2;
+                        compact: true;
+                        clicked => { root.load-more-txs(); }
                     }
                 }
             }

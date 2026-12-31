@@ -386,6 +386,7 @@ export component MainWindow inherits Window {
     in property <bool> staking-can-cancel: false;
     in property <string> ticket-list-note: "";
     in property <string> vsp-fee-list-note: "";
+    in-out property <int> ticket-active-filter: 0;
     in-out property <int> selected-ticket-index: -1;
     in-out property <int> selected-vsp-fee-index: -1;
     in property <StakingStatsData> staking-stats;
@@ -394,6 +395,8 @@ export component MainWindow inherits Window {
     in-out property <int> tx-active-filter: 0;
     in-out property <bool> tx-show-vsp-fees: false;
     in property <int> vsp-fee-count: 0;
+    in property <string> tx-list-note: "";
+    in property <bool> tx-has-more: false;
     in-out property <int> selected-tx-index: -1;
     in-out property <string> selected-txid: "";
     in property <string> receive-address: "";
@@ -506,7 +509,9 @@ export component MainWindow inherits Window {
     callback search-changed(string);
     callback tx-filter-changed(int);
     callback toggle-show-vsp-fees();
+    callback load-more-txs();
     callback tx-selected(string);
+    callback ticket-filter-changed(int);
     callback abandon-tx(string);
     callback toggle-auto-staking();
     callback apply-liquid-reserve(string);
@@ -1622,6 +1627,8 @@ export component MainWindow inherits Window {
                         active-filter <=> root.tx-active-filter;
                         show-vsp-fees <=> root.tx-show-vsp-fees;
                         vsp-fee-count: root.vsp-fee-count;
+                        tx-list-note: root.tx-list-note;
+                        tx-has-more: root.tx-has-more;
                         selected-tx-index <=> root.selected-tx-index;
                         selected-txid <=> root.selected-txid;
                         recipient-input <=> root.send-recipient-input;
@@ -1646,6 +1653,7 @@ export component MainWindow inherits Window {
                         search-changed(q) => { root.search-changed(q); }
                         filter-changed(f) => { root.tx-filter-changed(f); }
                         toggle-show-vsp-fees => { root.toggle-show-vsp-fees(); }
+                        load-more-txs => { root.load-more-txs(); }
                         select-tx(id) => { root.tx-selected(id); }
                         abandon-tx(txid) => { root.abandon-tx(txid); }
                     }
@@ -1712,6 +1720,7 @@ export component MainWindow inherits Window {
                         tickets: root.tickets;
                         vsp-fees: root.vsp-fees;
                         staking-stats: root.staking-stats;
+                        ticket-filter <=> root.ticket-active-filter;
                         selected-ticket-index <=> root.selected-ticket-index;
                         selected-vsp-fee-index <=> root.selected-vsp-fee-index;
                         toggle-auto-staking => { root.toggle-auto-staking(); }
@@ -1728,6 +1737,7 @@ export component MainWindow inherits Window {
                         release-unmined-ticket(h) => { root.release-unmined-ticket(h); }
                         copy-text(t, m) => { root.copy-text(t, m); }
                         open-in-explorer(txid) => { root.open-in-explorer(txid); }
+                        ticket-filter-changed(f) => { root.ticket-filter-changed(f); }
                     }
                 }
 
