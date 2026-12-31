@@ -2,14 +2,15 @@
 // Use of this source code is governed by an ISC license that can be found in
 // the LICENSE file.
 
-//! Hardware wallet transports and signers (**Trezor** and **Ledger**) for
-//! Decred Koban (**M8**).
+//! Hardware wallet transports and signers (**Trezor**, **Ledger**, **Passport Prime**,
+//! and **Keystone 3 Pro**) for Decred Koban (**M8**).
 //!
 //! Supported hardware families:
-//! - **Trezor** (Model One, Model T, Safe 3, Safe 5) over Trezor Bridge HTTP
-//!   (`127.0.0.1:21325`) and direct USB HID using a pure-Rust protobuf wire
-//!   codec implementing Decred `GetPublicKey`, `GetAddress`, `SignTx`
-//!   (`TxRequest`/`TxAck` with `expiry`, `decred_tree`, and
+//! - **Trezor** (Model One, Model T) over direct pure-Rust USB (`nusb`,
+//!   WebUSB vendor interface `0x1209:0x53c1`), legacy USB HID (`0x534c:0x0001`),
+//!   and optional Trezor Bridge HTTP (`127.0.0.1:21325`) using a pure-Rust
+//!   protobuf wire codec implementing Decred `GetPublicKey`, `GetAddress`,
+//!   `SignTx` (`TxRequest`/`TxAck` with `expiry`, `decred_tree`, and
 //!   `decred_script_version`), and `SignMessage`.
 //! - **Ledger** (Nano S, Nano S Plus, Nano X, Stax, Flex) over USB HID
 //!   (64-byte channel `0x0101` framing) and optional Speculos TCP emulator
@@ -42,7 +43,7 @@ pub const HARDENED: u32 = 0x8000_0000;
 /// Supported hardware wallet vendor family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HardwareVendor {
-    /// SatoshiLabs Trezor (Model One, Model T, Safe 3, Safe 5).
+    /// SatoshiLabs Trezor (Model One, Model T).
     Trezor,
     /// Ledger (Nano S, Nano S Plus, Nano X, Stax, Flex).
     Ledger,
@@ -98,6 +99,8 @@ impl HardwareVendor {
 pub enum HardwareTransportKind {
     /// Trezor Bridge loopback HTTP (`127.0.0.1:21325`).
     TrezorBridge,
+    /// Direct pure-Rust USB (`nusb` vendor/WebUSB interface, e.g. Trezor `0x1209:0x53c1`).
+    DirectUsb,
     /// Direct USB HID (`/dev/hidraw*`, macOS IOKit, Windows HID).
     UsbHid,
     /// Keystone 3 Pro USB EAPDU (vendor interface `0xFF`, VID `0x1209` / PID `0x3001`).
@@ -116,6 +119,7 @@ impl HardwareTransportKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::TrezorBridge => "Trezor Bridge",
+            Self::DirectUsb => "Direct USB",
             Self::UsbHid => "USB HID",
             Self::KeystoneUsb => "Keystone USB",
             Self::SpeculosTcp => "Speculos TCP",
@@ -249,7 +253,7 @@ pub struct HardwareDeviceInfo {
     pub vendor: HardwareVendor,
     /// Active transport channel.
     pub transport: HardwareTransportKind,
-    /// Device model label (e.g. `"Trezor Safe 3"`, `"Ledger Nano X"`).
+    /// Device model label (e.g. `"Trezor Model T"`, `"Ledger Nano X"`).
     pub model: String,
     /// User-configured device label (or transport hint).
     pub label: String,
@@ -400,8 +404,8 @@ pub trait HardwareSigner: Send + Sync {
 
 /// Enumerates all connected **Keystone 3 Pro** (USB EAPDU), **Ledger**
 /// (USB HID + optional `KOBAN_LEDGER_SPECULOS` emulator), and **Trezor**
-/// (Bridge + USB HID) hardware wallets, probing device features/versions for
-/// display in the Launcher scanner.
+/// (Direct USB + legacy USB HID + optional Bridge) hardware wallets, probing
+/// device features/versions for display in the Launcher scanner.
 #[must_use]
 pub fn enumerate_devices() -> Vec<HardwareDeviceInfo> {
     let api = hidapi::HidApi::new().ok();

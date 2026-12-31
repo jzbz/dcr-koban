@@ -46,10 +46,10 @@ impl MockHardwareSigner {
         }
     }
 
-    /// Creates a default test device emulating a Trezor Safe 3.
+    /// Creates a default test device emulating a Trezor Model T.
     #[must_use]
     pub fn new_test_device() -> Self {
-        Self::new("Trezor Safe 3 (Virtual)", "Test Vault", [0x5A; 32])
+        Self::new("Trezor Model T (Virtual)", "Test Vault", [0x5A; 32])
     }
 
     fn derive_key(

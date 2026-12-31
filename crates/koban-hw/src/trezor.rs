@@ -3,11 +3,13 @@
 // the LICENSE file.
 
 //! Pure-Rust **Trezor** hardware wallet transport and Decred wire protocol
-//! (Model One, Model T, Safe 3, Safe 5).
+//! (Model One, Model T).
 //!
 //! Supports:
-//! - **Trezor Bridge** loopback HTTP (`http://127.0.0.1:21325`)
-//! - **Direct USB HID** (`0x534c:0x0001` Model One, `0x1209:0x53c1` Model T / Safe 3 / Safe 5)
+//! - **Direct USB (`nusb`)** (`0x1209:0x53c1` Model One fw ≥ 1.7 and Model T,
+//!   vendor interface `0xFF`, no Trezor Bridge required)
+//! - **Legacy USB HID (`hidapi`)** (`0x534c:0x0001` Model One fw < 1.7)
+//! - **Trezor Bridge** loopback HTTP fallback (`http://127.0.0.1:21325`)
 //!
 //! Implements a compact, zero-`unsafe` Protobuf wire encoder/decoder for the
 //! Decred Trezor message subset (`Initialize`/`Features`, `GetPublicKey`/`PublicKey`,
@@ -19,6 +21,9 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::time::{Duration, Instant};
 
+use nusb::MaybeFuture as _;
+use nusb::descriptors::TransferType;
+use nusb::transfer::{Buffer, Bulk, Direction, In, Interrupt, Out, TransferError};
 use serde::Deserialize;
 
 use crate::{
@@ -37,6 +42,11 @@ const BRIDGE_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 const MAX_TREZOR_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_TREZOR_BRIDGE_HTTP_BYTES: usize = 2 * 1024 * 1024;
+const TREZOR_PACKET_SIZE: usize = 64;
+const TREZOR_V2_INTERFACE: u8 = 0;
+const TREZOR_USB_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const TREZOR_USB_FIRST_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const TREZOR_USB_CONT_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Trezor USB Vendor/Product IDs.
 const TREZOR_ONE_VID: u16 = 0x534c;
@@ -89,9 +99,11 @@ struct BridgeSession {
     session: String,
 }
 
-/// Enumerates connected Trezor devices via direct USB HID first and also
-/// checks Trezor Bridge (if running) as a secondary transport, probing Bridge
-/// features for display in the Launcher scanner.
+/// Enumerates connected Trezor devices via direct pure-Rust USB (`nusb`) and
+/// legacy USB HID first, probing firmware features for display in the Launcher
+/// scanner. Falls back to Trezor Bridge (if running) when no direct USB device
+/// is found or when a direct USB device could not be opened (for example, if
+/// Trezor Suite or Bridge is currently holding the USB interface).
 #[must_use]
 pub fn enumerate_trezor_devices() -> Vec<HardwareDeviceInfo> {
     let api = hidapi::HidApi::new().ok();
@@ -101,15 +113,33 @@ pub fn enumerate_trezor_devices() -> Vec<HardwareDeviceInfo> {
 pub(crate) fn enumerate_trezor_devices_with_api(
     api: Option<&hidapi::HidApi>,
 ) -> Vec<HardwareDeviceInfo> {
-    let mut found = enumerate_hid_devices(api);
-    found.extend(enumerate_bridge_devices_inner(true));
+    let (webusb_devices, all_webusb_probed) = enumerate_webusb_devices(true);
+    let has_webusb = !webusb_devices.is_empty();
+    let hid_devices = enumerate_hid_devices(api, has_webusb);
+
+    if has_webusb && all_webusb_probed {
+        let mut found = webusb_devices;
+        found.extend(hid_devices);
+        return found;
+    }
+
+    let bridge_devices = enumerate_bridge_devices_inner(true);
+    if has_webusb && !all_webusb_probed && !bridge_devices.is_empty() {
+        let mut found = bridge_devices;
+        found.extend(hid_devices);
+        return found;
+    }
+
+    let mut found = webusb_devices;
+    found.extend(hid_devices);
+    found.extend(bridge_devices);
     found
 }
 
 /// Discovers connected Trezor devices without opening active sessions or
-/// querying firmware features: checks USB HID descriptors first and only
-/// queries Trezor Bridge `/enumerate` (JSON metadata only) when no USB HID
-/// Trezor is found.
+/// querying firmware features: checks direct USB (`nusb`) and legacy USB HID
+/// descriptors first and only queries Trezor Bridge `/enumerate` (JSON
+/// metadata only) when no direct USB Trezor is found.
 #[must_use]
 pub fn discover_trezor_devices() -> Vec<HardwareDeviceInfo> {
     let api = hidapi::HidApi::new().ok();
@@ -119,7 +149,9 @@ pub fn discover_trezor_devices() -> Vec<HardwareDeviceInfo> {
 pub(crate) fn discover_trezor_devices_with_api(
     api: Option<&hidapi::HidApi>,
 ) -> Vec<HardwareDeviceInfo> {
-    let found = enumerate_hid_devices(api);
+    let (mut found, _) = enumerate_webusb_devices(false);
+    let has_webusb = !found.is_empty();
+    found.extend(enumerate_hid_devices(api, has_webusb));
     if !found.is_empty() {
         return found;
     }
@@ -185,7 +217,55 @@ fn enumerate_bridge_devices_inner(probe_features: bool) -> Vec<HardwareDeviceInf
         .collect()
 }
 
-fn enumerate_hid_devices(api: Option<&hidapi::HidApi>) -> Vec<HardwareDeviceInfo> {
+fn enumerate_webusb_devices(probe_features: bool) -> (Vec<HardwareDeviceInfo>, bool) {
+    let Ok(iter) = nusb::list_devices().wait() else {
+        return (Vec::new(), true);
+    };
+    let mut out = Vec::new();
+    let mut all_probed = true;
+    for dev in iter {
+        let vid = dev.vendor_id();
+        let pid = dev.product_id();
+        if vid != TREZOR_V2_VID || pid != TREZOR_V2_PID {
+            continue;
+        }
+        let bus_id = dev.bus_id().to_string();
+        let device_address = dev.device_address();
+        let model = dev
+            .product_string()
+            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("TREZOR"))
+            .unwrap_or_else(|| model_from_vid_pid(vid, pid))
+            .to_string();
+        let label = dev
+            .serial_number()
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(|| "Direct USB".to_string(), |s| format!("SN {s}"));
+        let mut info = HardwareDeviceInfo {
+            id: format!("usb:{bus_id}:{device_address}"),
+            vendor: HardwareVendor::Trezor,
+            transport: HardwareTransportKind::DirectUsb,
+            model,
+            label,
+            firmware_version: String::new(),
+            initialized: true,
+        };
+        if probe_features {
+            match TrezorTransport::open_webusb(&bus_id, device_address)
+                .and_then(|mut session| query_features(&mut session))
+            {
+                Ok(feat) => apply_features(&mut info, &feat),
+                Err(_) => all_probed = false,
+            }
+        }
+        out.push(info);
+    }
+    (out, all_probed)
+}
+
+fn enumerate_hid_devices(
+    api: Option<&hidapi::HidApi>,
+    skip_v2_webusb: bool,
+) -> Vec<HardwareDeviceInfo> {
     let Some(api) = api else {
         return Vec::new();
     };
@@ -193,19 +273,19 @@ fn enumerate_hid_devices(api: Option<&hidapi::HidApi>) -> Vec<HardwareDeviceInfo
     for dev in api.device_list() {
         let vid = dev.vendor_id();
         let pid = dev.product_id();
-        let is_trezor = (vid == TREZOR_ONE_VID && pid == TREZOR_ONE_PID)
-            || (vid == TREZOR_V2_VID && pid == TREZOR_V2_PID);
-        if !is_trezor {
+        let is_one_hid = vid == TREZOR_ONE_VID && pid == TREZOR_ONE_PID;
+        let is_v2 = vid == TREZOR_V2_VID && pid == TREZOR_V2_PID;
+        if !is_one_hid && !(is_v2 && !skip_v2_webusb) {
             continue;
         }
-        // Skip debuglink interface (interface 1) when present.
+        // Skip debuglink / FIDO2 interfaces (interface > 0) when present.
         if dev.interface_number() > 0 {
             continue;
         }
         let path_str = dev.path().to_string_lossy().into_owned();
         let model = dev
             .product_string()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("TREZOR"))
             .unwrap_or_else(|| model_from_vid_pid(vid, pid))
             .to_string();
         let label = dev
@@ -225,11 +305,19 @@ fn enumerate_hid_devices(api: Option<&hidapi::HidApi>) -> Vec<HardwareDeviceInfo
     out
 }
 
+fn parse_trezor_usb_id(id: &str) -> Option<(String, u8)> {
+    let rest = id.strip_prefix("usb:")?;
+    let (bus, addr_str) = rest.rsplit_once(':')?;
+    if bus.is_empty() {
+        return None;
+    }
+    let addr = addr_str.parse::<u8>().ok()?;
+    Some((bus.to_string(), addr))
+}
+
 fn model_from_vid_pid(vid: u16, pid: u16) -> &'static str {
     if vid == TREZOR_ONE_VID && pid == TREZOR_ONE_PID {
         "Trezor Model One"
-    } else if vid == TREZOR_V2_VID && pid == TREZOR_V2_PID {
-        "Trezor Model T / Safe"
     } else {
         "Trezor"
     }
@@ -238,9 +326,12 @@ fn model_from_vid_pid(vid: u16, pid: u16) -> &'static str {
 /// Opens a live [`TrezorSigner`] for the given discovered device.
 ///
 /// # Errors
-/// Returns a user-facing error if Trezor Bridge or USB HID cannot acquire the device.
+/// Returns a user-facing error if direct USB, USB HID, or Trezor Bridge cannot
+/// acquire the device.
 pub fn open_trezor(info: &HardwareDeviceInfo) -> Result<Box<dyn HardwareSigner>, String> {
-    let mut transport = if let Some(path) = info.id.strip_prefix("bridge:") {
+    let mut transport = if let Some((bus_id, addr)) = parse_trezor_usb_id(&info.id) {
+        TrezorTransport::open_webusb(&bus_id, addr)?
+    } else if let Some(path) = info.id.strip_prefix("bridge:") {
         TrezorTransport::open_bridge(path)?
     } else if let Some(path) = info.id.strip_prefix("hid:") {
         TrezorTransport::open_hid(path)?
@@ -262,7 +353,8 @@ pub fn open_trezor(info: &HardwareDeviceInfo) -> Result<Box<dyn HardwareSigner>,
     }))
 }
 
-/// Live Trezor hardware signer communicating over Trezor Bridge or USB HID.
+/// Live Trezor hardware signer communicating over Direct USB (`nusb`), USB HID,
+/// or Trezor Bridge.
 pub struct TrezorSigner {
     info: HardwareDeviceInfo,
     transport: std::sync::Mutex<TrezorTransport>,
@@ -543,7 +635,12 @@ fn apply_features(info: &mut HardwareDeviceInfo, feat: &ParsedFeatures) {
     if let Some(ref m) = feat.model
         && !m.is_empty()
     {
-        info.model = format!("Trezor {m}");
+        info.model = match m.as_str() {
+            "1" => "Trezor Model One".to_string(),
+            "T" => "Trezor Model T".to_string(),
+            other if other.starts_with("Trezor ") => other.to_string(),
+            other => format!("Trezor {other}"),
+        };
     }
     if let Some(ref l) = feat.label
         && !l.is_empty()
@@ -907,15 +1004,201 @@ fn call_handling_prompts(
 }
 
 // ---------------------------------------------------------------------------
-// Transport layer (Trezor Bridge HTTP & Direct USB HID)
+// Transport layer (Direct USB via nusb, Legacy USB HID, & Trezor Bridge HTTP)
 // ---------------------------------------------------------------------------
 
+enum TrezorUsbPipe {
+    Bulk {
+        out_ep: nusb::Endpoint<Bulk, Out>,
+        in_ep: nusb::Endpoint<Bulk, In>,
+    },
+    Interrupt {
+        out_ep: nusb::Endpoint<Interrupt, Out>,
+        in_ep: nusb::Endpoint<Interrupt, In>,
+    },
+}
+
+struct TrezorWebUsbTransport {
+    _device: nusb::Device,
+    _interface: nusb::Interface,
+    pipe: TrezorUsbPipe,
+}
+
+impl TrezorWebUsbTransport {
+    fn open(bus_id: &str, device_address: u8) -> Result<Self, String> {
+        let dev_info = nusb::list_devices()
+            .wait()
+            .map_err(|e| format!("Failed listing USB devices: {e}"))?
+            .find(|d| {
+                d.vendor_id() == TREZOR_V2_VID
+                    && d.product_id() == TREZOR_V2_PID
+                    && d.bus_id() == bus_id
+                    && d.device_address() == device_address
+            })
+            .ok_or_else(|| "Trezor disconnected — plug it in via USB and unlock it".to_string())?;
+
+        let device = dev_info.open().wait().map_err(|e| {
+            format!(
+                "Could not open Trezor over USB (if Trezor Suite or Trezor Bridge is running, close it; on Linux check udev permissions): {e}"
+            )
+        })?;
+
+        let cfg = device
+            .active_configuration()
+            .map_err(|e| format!("Failed reading Trezor USB configuration: {e}"))?;
+
+        let mut target: Option<(u8, u8, u8, TransferType)> = None;
+        for iface in cfg.interfaces() {
+            for alt in iface.alt_settings() {
+                if alt.interface_number() != TREZOR_V2_INTERFACE
+                    || alt.alternate_setting() != 0
+                    || alt.class() != 0xFF
+                {
+                    continue;
+                }
+                let mut ep_in: Option<(u8, TransferType)> = None;
+                let mut ep_out: Option<(u8, TransferType)> = None;
+                for ep in alt.endpoints() {
+                    let tt = ep.transfer_type();
+                    if !matches!(tt, TransferType::Bulk | TransferType::Interrupt) {
+                        continue;
+                    }
+                    match ep.direction() {
+                        Direction::In if ep_in.is_none() => ep_in = Some((ep.address(), tt)),
+                        Direction::Out if ep_out.is_none() => ep_out = Some((ep.address(), tt)),
+                        _ => {}
+                    }
+                }
+                if let (Some((in_addr, tt_in)), Some((out_addr, tt_out))) = (ep_in, ep_out)
+                    && tt_in == tt_out
+                {
+                    target = Some((alt.interface_number(), out_addr, in_addr, tt_in));
+                    break;
+                }
+            }
+            if target.is_some() {
+                break;
+            }
+        }
+
+        let (iface_num, out_addr, in_addr, transfer_type) = target.ok_or_else(|| {
+            "Trezor vendor USB interface not found — make sure device firmware is unlocked"
+                .to_string()
+        })?;
+
+        let interface = device
+            .detach_and_claim_interface(iface_num)
+            .wait()
+            .map_err(|e| {
+                format!(
+                    "Failed claiming Trezor USB interface #{iface_num} (close Trezor Suite or Trezor Bridge if open): {e}"
+                )
+            })?;
+
+        let pipe = match transfer_type {
+            TransferType::Bulk => {
+                let out_ep = interface
+                    .endpoint::<Bulk, Out>(out_addr)
+                    .map_err(|e| format!("Failed opening Trezor bulk OUT endpoint: {e}"))?;
+                let in_ep = interface
+                    .endpoint::<Bulk, In>(in_addr)
+                    .map_err(|e| format!("Failed opening Trezor bulk IN endpoint: {e}"))?;
+                TrezorUsbPipe::Bulk { out_ep, in_ep }
+            }
+            TransferType::Interrupt => {
+                let out_ep = interface
+                    .endpoint::<Interrupt, Out>(out_addr)
+                    .map_err(|e| format!("Failed opening Trezor interrupt OUT endpoint: {e}"))?;
+                let in_ep = interface
+                    .endpoint::<Interrupt, In>(in_addr)
+                    .map_err(|e| format!("Failed opening Trezor interrupt IN endpoint: {e}"))?;
+                TrezorUsbPipe::Interrupt { out_ep, in_ep }
+            }
+            _ => {
+                return Err("Unsupported Trezor USB endpoint transfer type".to_string());
+            }
+        };
+
+        Ok(Self {
+            _device: device,
+            _interface: interface,
+            pipe,
+        })
+    }
+
+    fn write_packet(&mut self, data: &[u8; TREZOR_PACKET_SIZE]) -> Result<(), String> {
+        let buf = Buffer::from(data.to_vec());
+        let completion = match &mut self.pipe {
+            TrezorUsbPipe::Bulk { out_ep, .. } => {
+                out_ep.transfer_blocking(buf, TREZOR_USB_WRITE_TIMEOUT)
+            }
+            TrezorUsbPipe::Interrupt { out_ep, .. } => {
+                out_ep.transfer_blocking(buf, TREZOR_USB_WRITE_TIMEOUT)
+            }
+        };
+        completion.into_result().map(|_| ()).map_err(|e| match e {
+            TransferError::Disconnected => {
+                "Trezor was disconnected during USB communication".to_string()
+            }
+            TransferError::Cancelled => "Timed out writing to Trezor over USB".to_string(),
+            other => format!("Trezor USB write failed: {other}"),
+        })
+    }
+
+    fn read_packet(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        let mut buf = Buffer::new(TREZOR_PACKET_SIZE);
+        buf.set_requested_len(TREZOR_PACKET_SIZE);
+        let completion = match &mut self.pipe {
+            TrezorUsbPipe::Bulk { in_ep, .. } => in_ep.transfer_blocking(buf, timeout),
+            TrezorUsbPipe::Interrupt { in_ep, .. } => in_ep.transfer_blocking(buf, timeout),
+        };
+        completion
+            .into_result()
+            .map(|b| b.to_vec())
+            .map_err(|e| match e {
+                TransferError::Disconnected => {
+                    "Trezor was disconnected during USB communication".to_string()
+                }
+                TransferError::Cancelled => {
+                    "Timed out waiting for Trezor response — confirm or unlock on device and retry"
+                        .to_string()
+                }
+                other => format!("Trezor USB read failed: {other}"),
+            })
+    }
+
+    fn exchange(&mut self, msg_type: u16, payload: &[u8]) -> Result<(u16, Vec<u8>), String> {
+        let packets = encode_codec_v1_packets(msg_type, payload)?;
+        for pkt in &packets {
+            self.write_packet(pkt)?;
+        }
+
+        let first = self.read_packet(TREZOR_USB_FIRST_READ_TIMEOUT)?;
+        let (r_type, r_len, mut out) = parse_codec_v1_first_packet(&first)?;
+
+        let cont_deadline = Instant::now() + TREZOR_USB_CONT_READ_TIMEOUT;
+        while out.len() < r_len {
+            let Some(rem) = cont_deadline.checked_duration_since(Instant::now()) else {
+                return Err("Trezor USB continuation transfer timed out".to_string());
+            };
+            let pkt = self.read_packet(rem)?;
+            push_codec_v1_cont_packet(&mut out, r_len, &pkt)?;
+        }
+        Ok((r_type, out))
+    }
+}
+
 enum TrezorTransport {
+    WebUsb(TrezorWebUsbTransport),
     Bridge { session_id: String },
     Hid(hidapi::HidDevice),
 }
 
 impl TrezorTransport {
+    fn open_webusb(bus_id: &str, device_address: u8) -> Result<Self, String> {
+        TrezorWebUsbTransport::open(bus_id, device_address).map(Self::WebUsb)
+    }
+
     fn open_bridge(path: &str) -> Result<Self, String> {
         let safe_path = validate_bridge_segment("device path", path)?;
         let endpoint = format!("/acquire/{safe_path}/null");
@@ -940,6 +1223,7 @@ impl TrezorTransport {
 
     fn exchange(&mut self, msg_type: u16, payload: &[u8]) -> Result<(u16, Vec<u8>), String> {
         match self {
+            Self::WebUsb(usb) => usb.exchange(msg_type, payload),
             Self::Bridge { session_id } => {
                 let mut frame = Vec::with_capacity(6 + payload.len());
                 frame.extend_from_slice(&msg_type.to_be_bytes());
@@ -986,67 +1270,106 @@ impl Drop for TrezorTransport {
     }
 }
 
+fn encode_codec_v1_packets(
+    msg_type: u16,
+    payload: &[u8],
+) -> Result<Vec<[u8; TREZOR_PACKET_SIZE]>, String> {
+    if payload.len() > MAX_TREZOR_FRAME_BYTES {
+        return Err(format!(
+            "Trezor outbound payload length {} exceeds safety limit",
+            payload.len()
+        ));
+    }
+    let len_u32 = u32::try_from(payload.len())
+        .map_err(|_| "Trezor outbound payload exceeds u32 length".to_string())?;
+    let mut wire = Vec::with_capacity(8 + payload.len());
+    wire.extend_from_slice(b"##");
+    wire.extend_from_slice(&msg_type.to_be_bytes());
+    wire.extend_from_slice(&len_u32.to_be_bytes());
+    wire.extend_from_slice(payload);
+
+    let mut packets = Vec::with_capacity(wire.len().div_ceil(TREZOR_PACKET_SIZE - 1));
+    for chunk in wire.chunks(TREZOR_PACKET_SIZE - 1) {
+        let mut pkt = [0u8; TREZOR_PACKET_SIZE];
+        pkt[0] = b'?';
+        pkt[1..1 + chunk.len()].copy_from_slice(chunk);
+        packets.push(pkt);
+    }
+    Ok(packets)
+}
+
+fn parse_codec_v1_first_packet(pkt: &[u8]) -> Result<(u16, usize, Vec<u8>), String> {
+    if pkt.len() < 9 || pkt[0] != b'?' || pkt[1] != b'#' || pkt[2] != b'#' {
+        return Err(
+            "Invalid Trezor USB response header (timed out or unexpected frame)".to_string(),
+        );
+    }
+    let r_type = u16::from_be_bytes([pkt[3], pkt[4]]);
+    let r_len = u32::from_be_bytes([pkt[5], pkt[6], pkt[7], pkt[8]]) as usize;
+    if r_len > MAX_TREZOR_FRAME_BYTES {
+        return Err(format!(
+            "Trezor USB frame length {r_len} exceeds safety limit"
+        ));
+    }
+    let mut out = Vec::with_capacity(r_len.min(4096));
+    let take_first = (pkt.len() - 9).min(r_len);
+    out.extend_from_slice(&pkt[9..9 + take_first]);
+    Ok((r_type, r_len, out))
+}
+
+fn push_codec_v1_cont_packet(
+    out: &mut Vec<u8>,
+    total_len: usize,
+    pkt: &[u8],
+) -> Result<(), String> {
+    if pkt.len() < 2 || pkt[0] != b'?' {
+        return Err("Truncated or malformed Trezor USB continuation packet".to_string());
+    }
+    let need = total_len.saturating_sub(out.len()).min(pkt.len() - 1);
+    out.extend_from_slice(&pkt[1..1 + need]);
+    Ok(())
+}
+
 fn hid_exchange(
     dev: &hidapi::HidDevice,
     msg_type: u16,
     payload: &[u8],
 ) -> Result<(u16, Vec<u8>), String> {
-    let mut wire = Vec::with_capacity(9 + payload.len());
-    wire.extend_from_slice(b"##");
-    wire.extend_from_slice(&msg_type.to_be_bytes());
-    wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    wire.extend_from_slice(payload);
+    let packets = encode_codec_v1_packets(msg_type, payload)?;
 
-    // Send 64-byte HID reports prefixed with report ID 0x00 and '?' (0x3f)
-    for chunk in wire.chunks(63) {
-        let mut pkt = [0u8; 65];
-        pkt[0] = 0x00; // HID report ID
-        pkt[1] = b'?';
-        pkt[2..2 + chunk.len()].copy_from_slice(chunk);
+    // Send 64-byte HID reports prefixed with report ID 0x00.
+    for pkt in &packets {
+        let mut hid_pkt = [0u8; TREZOR_PACKET_SIZE + 1];
+        hid_pkt[0] = 0x00; // HID report ID
+        hid_pkt[1..].copy_from_slice(pkt);
         let written = dev
-            .write(&pkt)
+            .write(&hid_pkt)
             .map_err(|e| format!("Trezor HID write failed: {e}"))?;
-        if written < 64 {
-            return Err(format!("Trezor HID short write ({written} < 64 bytes)"));
+        if written < TREZOR_PACKET_SIZE {
+            return Err(format!(
+                "Trezor HID short write ({written} < {TREZOR_PACKET_SIZE} bytes)"
+            ));
         }
     }
 
-    // Read response packets (60s timeout for physical button confirmation)
-    let mut first = [0u8; 64];
+    // Read response packets (60s timeout for physical button confirmation).
+    let mut first = [0u8; TREZOR_PACKET_SIZE];
     let n = dev
         .read_timeout(&mut first, 60_000)
         .map_err(|e| format!("Trezor HID read failed: {e}"))?;
-    if n < 9 || first[0] != b'?' || first[1] != b'#' || first[2] != b'#' {
-        return Err(
-            "Invalid Trezor HID response header (timed out or unexpected frame)".to_string(),
-        );
-    }
-    let r_type = u16::from_be_bytes([first[3], first[4]]);
-    let r_len = u32::from_be_bytes([first[5], first[6], first[7], first[8]]) as usize;
-    if r_len > MAX_TREZOR_FRAME_BYTES {
-        return Err(format!(
-            "Trezor HID frame length {r_len} exceeds safety limit"
-        ));
-    }
-    let mut out = Vec::with_capacity(r_len);
-    let take_first = (n - 9).min(r_len);
-    out.extend_from_slice(&first[9..9 + take_first]);
+    let (r_type, r_len, mut out) = parse_codec_v1_first_packet(&first[..n])?;
 
-    let cont_deadline = Instant::now() + Duration::from_secs(15);
+    let cont_deadline = Instant::now() + TREZOR_USB_CONT_READ_TIMEOUT;
     while out.len() < r_len {
         let Some(rem) = cont_deadline.checked_duration_since(Instant::now()) else {
             return Err("Trezor HID continuation transfer timed out".to_string());
         };
         let timeout_ms = i32::try_from(rem.as_millis()).unwrap_or(15_000).max(1);
-        let mut pkt = [0u8; 64];
+        let mut pkt = [0u8; TREZOR_PACKET_SIZE];
         let m = dev
             .read_timeout(&mut pkt, timeout_ms)
             .map_err(|e| format!("Trezor HID continuation read failed: {e}"))?;
-        if m < 2 || pkt[0] != b'?' {
-            return Err("Truncated Trezor HID continuation packet".to_string());
-        }
-        let need = (r_len - out.len()).min(m - 1);
-        out.extend_from_slice(&pkt[1..1 + need]);
+        push_codec_v1_cont_packet(&mut out, r_len, &pkt[..m])?;
     }
     Ok((r_type, out))
 }
@@ -1345,7 +1668,7 @@ mod tests {
         pb_write_string(&mut features_raw, 10, "Duplicate");
         pb_write_varint(&mut features_raw, 12, 0);
         pb_write_varint(&mut features_raw, 12, 1);
-        pb_write_string(&mut features_raw, 21, "Safe 5");
+        pb_write_string(&mut features_raw, 21, "T");
         pb_write_string(&mut features_raw, 21, "Ignored");
 
         let feat = parse_features(&features_raw);
@@ -1354,7 +1677,7 @@ mod tests {
         assert_eq!(feat.patch, 1);
         assert_eq!(feat.label.as_deref(), Some("Primary"));
         assert!(!feat.initialized);
-        assert_eq!(feat.model.as_deref(), Some("Safe 5"));
+        assert_eq!(feat.model.as_deref(), Some("T"));
 
         // Duplicate TxRequest fields must retain first occurrence.
         let mut det1 = Vec::new();
@@ -1579,5 +1902,95 @@ mod tests {
         assert!(validate_bridge_segment("path", "1/2").is_err());
         assert!(validate_bridge_segment("session", "1 HTTP/1.1\r\nX-Injected: 1").is_err());
         assert!(TrezorTransport::open_bridge("1\r\nHost: evil").is_err());
+    }
+
+    #[test]
+    fn codec_v1_packets_roundtrip_single_and_multiframe_boundaries() {
+        for len in [0usize, 1, 55, 56, 118, 119, 512] {
+            let payload: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+                .collect();
+            let pkts = encode_codec_v1_packets(MSG_TX_ACK, &payload).expect("encode packets");
+            assert!(!pkts.is_empty());
+            for pkt in &pkts {
+                assert_eq!(pkt[0], b'?');
+            }
+            let (r_type, r_len, mut out) =
+                parse_codec_v1_first_packet(&pkts[0]).expect("parse first packet");
+            assert_eq!(r_type, MSG_TX_ACK);
+            assert_eq!(r_len, len);
+            for pkt in &pkts[1..] {
+                push_codec_v1_cont_packet(&mut out, r_len, pkt).expect("push cont packet");
+            }
+            assert_eq!(out, payload);
+        }
+    }
+
+    #[test]
+    fn codec_v1_rejects_bad_magic_truncated_and_oversized_frames() {
+        assert!(parse_codec_v1_first_packet(&[b'?', b'#', b'#', 0, 0]).is_err());
+        assert!(parse_codec_v1_first_packet(&[0u8; 64]).is_err());
+
+        // Length exceeding MAX_TREZOR_FRAME_BYTES must be rejected.
+        let mut oversized = [0u8; 64];
+        oversized[0..3].copy_from_slice(b"?##");
+        oversized[5..9].copy_from_slice(&((MAX_TREZOR_FRAME_BYTES as u32) + 1).to_be_bytes());
+        assert!(parse_codec_v1_first_packet(&oversized).is_err());
+
+        let mut out = Vec::new();
+        assert!(push_codec_v1_cont_packet(&mut out, 10, &[0x00, 0x01]).is_err());
+        assert!(push_codec_v1_cont_packet(&mut out, 10, b"?").is_err());
+    }
+
+    #[test]
+    fn parse_trezor_usb_id_and_model_formatting() {
+        assert_eq!(
+            parse_trezor_usb_id("usb:001:5"),
+            Some(("001".to_string(), 5))
+        );
+        assert_eq!(
+            parse_trezor_usb_id("usb:0000:00:14.0:12"),
+            Some(("0000:00:14.0".to_string(), 12))
+        );
+        assert_eq!(parse_trezor_usb_id("usb::5"), None);
+        assert_eq!(parse_trezor_usb_id("usb:001:999"), None);
+        assert_eq!(parse_trezor_usb_id("hid:/dev/hidraw0"), None);
+
+        let mut one = HardwareDeviceInfo {
+            id: "usb:001:2".to_string(),
+            vendor: HardwareVendor::Trezor,
+            transport: HardwareTransportKind::DirectUsb,
+            model: "Trezor".to_string(),
+            label: String::new(),
+            firmware_version: String::new(),
+            initialized: true,
+        };
+        apply_features(
+            &mut one,
+            &ParsedFeatures {
+                major: 1,
+                minor: 12,
+                patch: 1,
+                label: Some("Cold".to_string()),
+                initialized: true,
+                model: Some("1".to_string()),
+            },
+        );
+        assert_eq!(one.model, "Trezor Model One");
+        assert_eq!(one.firmware_version, "v1.12.1");
+
+        apply_features(
+            &mut one,
+            &ParsedFeatures {
+                major: 2,
+                minor: 8,
+                patch: 0,
+                label: Some("Vault".to_string()),
+                initialized: true,
+                model: Some("T".to_string()),
+            },
+        );
+        assert_eq!(one.model, "Trezor Model T");
+        assert_eq!(one.label, "Vault");
     }
 }

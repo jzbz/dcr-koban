@@ -150,7 +150,7 @@ pub struct WalletEntry {
     pub liquid_reserve_atoms: i64,
     /// Paired hardware wallet vendor (`"trezor"`, `"ledger"`, `"passport"`, `"keystone"`, or `"mock"`), if any.
     pub hardware_vendor: Option<String>,
-    /// Paired hardware wallet model label (e.g. `"Trezor Safe 3"`, `"Keystone 3 Pro"`).
+    /// Paired hardware wallet model label (e.g. `"Trezor Model T"`, `"Keystone 3 Pro"`).
     pub hardware_model: Option<String>,
     /// BIP-44 hardware account index paired into this watch-only wallet (`0..=4`, default `0`).
     pub hardware_account: u32,

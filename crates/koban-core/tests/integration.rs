@@ -336,13 +336,13 @@ fn hardware_wallet_pairing_address_verification_and_message_signing() {
 
     assert!(sess.is_hardware_wallet());
     assert_eq!(sess.hardware_vendor(), Some("mock"));
-    assert_eq!(sess.hardware_model(), Some("Trezor Safe 3 (Virtual)"));
+    assert_eq!(sess.hardware_model(), Some("Trezor Model T (Virtual)"));
 
     let snap = sess.snapshot();
     assert!(snap.network.watch_only);
     assert_eq!(
         snap.network.hardware_device.as_deref(),
-        Some("Trezor Safe 3 (Virtual)")
+        Some("Trezor Model T (Virtual)")
     );
 
     // Hardware device must independently derive and confirm the exact same receive address.
@@ -368,7 +368,7 @@ fn hardware_wallet_pairing_address_verification_and_message_signing() {
     assert_eq!(wallets[0].hardware_vendor.as_deref(), Some("mock"));
     assert_eq!(
         wallets[0].hardware_model.as_deref(),
-        Some("Trezor Safe 3 (Virtual)")
+        Some("Trezor Model T (Virtual)")
     );
     let reopened = PurseSession::open_existing(wallets[0].clone(), false, None)
         .expect("reopen paired hardware wallet");
@@ -479,7 +479,7 @@ fn persist_meta_preserves_hardware_wallet_pairing_metadata() {
     );
     assert_eq!(
         wallets[0].hardware_model.as_deref(),
-        Some("Trezor Safe 3 (Virtual)"),
+        Some("Trezor Model T (Virtual)"),
         "persist_meta must preserve hardware_model"
     );
     let reopened = PurseSession::open_existing(wallets[0].clone(), false, None)

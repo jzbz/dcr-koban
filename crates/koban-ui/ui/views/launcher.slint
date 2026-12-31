@@ -1905,7 +1905,7 @@ export component LauncherView inherits ScrollView {
                                 }
                             }
 
-                            // 3 · Trezor (USB HID / Bridge)
+                            // 3 · Trezor (Direct USB / HID / Bridge)
                             if root.hw-vendor == 3 : VerticalLayout {
                                 spacing: 15px;
 
@@ -1923,7 +1923,7 @@ export component LauncherView inherits ScrollView {
                                             font-weight: 700;
                                         }
                                         Text {
-                                            text: "Connect your unlocked Trezor over USB HID or Trezor Bridge to export its Decred account.";
+                                            text: "Connect your unlocked Trezor Model T or Model One over USB to export its Decred account.";
                                             color: Theme.text-secondary;
                                             font-size: 12px;
                                             wrap: word-wrap;
@@ -1933,7 +1933,7 @@ export component LauncherView inherits ScrollView {
                                     VerticalLayout {
                                         alignment: center;
                                         if root.trezor-usb-devices.length == 0 : KobanPill {
-                                            label: "USB · Bridge";
+                                            label: "Direct USB";
                                             tone: 0;
                                         }
                                         if root.trezor-usb-devices.length > 0 : KobanButton {
@@ -1949,7 +1949,7 @@ export component LauncherView inherits ScrollView {
                                 if root.trezor-usb-devices.length == 0 : UsbEmptyState {
                                     vendor-kind: 3;
                                     headline: "No Trezor device detected";
-                                    detail: "Plug in your unlocked Trezor Safe, Model T, or Model One (USB HID or Bridge) and click Scan USB Devices.";
+                                    detail: "Plug in your unlocked Trezor Model T or Model One via USB (or Trezor Bridge) and click Scan USB Devices.";
                                     scanning: root.hw-scanning;
                                     scan-clicked => { root.scan-hardware(false); }
                                 }
