@@ -587,12 +587,17 @@ export component PrivacyView inherits ScrollView {
                                 y: 0px;
                                 width: parent.w * 0.18 - 8px;
                                 height: parent.height;
+                                clip: true;
 
-                                KobanPill {
-                                    x: 0px;
-                                    y: (parent.height - self.height) / 2;
-                                    label: "CoinJoin Mix";
-                                    tone: 2;
+                                HorizontalLayout {
+                                    alignment: start;
+
+                                    KobanPill {
+                                        y: (parent.height - self.height) / 2;
+                                        label: "CoinJoin Mix";
+                                        tone: 2;
+                                        shrinkable: true;
+                                    }
                                 }
                             }
                             Text {

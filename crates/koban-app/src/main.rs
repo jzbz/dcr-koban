@@ -50,7 +50,7 @@ use koban_core::{
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
     ProposalRow, RewardChartSeries, SeedWordItem, StakingStatsData, TSpendRow, Theme, TicketRow,
-    TimestampRow, TxRow, VoteTimeBucketRow, VspRow, WalletListItem,
+    TimestampRow, TxRow, VoteTimeBucketRow, VspFeeRow, VspRow, WalletListItem,
 };
 use qrcode::{Color as QrColor, EcLevel, QrCode};
 use slint::{
@@ -706,6 +706,7 @@ struct AppState {
     retiring_wallets: RetiringWalletMap,
     tx_search_query: String,
     tx_active_filter: i32,
+    tx_show_vsp_fees: bool,
     selected_txid: String,
     receive_request_amount: String,
     last_qr_key: Option<(String, ThemeMode)>,
@@ -783,6 +784,7 @@ impl AppState {
             retiring_wallets: Arc::new(Mutex::new(HashMap::new())),
             tx_search_query: String::new(),
             tx_active_filter: 0,
+            tx_show_vsp_fees: false,
             selected_txid: String::new(),
             receive_request_amount: String::new(),
             last_qr_key: None,
@@ -2456,6 +2458,7 @@ fn clear_session_transient_state(s: &mut AppState, w: &MainWindow) {
     s.airgap_qr_cache.clear();
     s.tx_search_query.clear();
     s.tx_active_filter = 0;
+    s.tx_show_vsp_fees = false;
     s.selected_txid.clear();
     s.last_liquid_reserve_synced = None;
     clear_send_composer_inputs(w);
@@ -2468,8 +2471,11 @@ fn clear_session_transient_state(s: &mut AppState, w: &MainWindow) {
     w.set_buy_ticket_count("1".into());
     w.set_send_source_account(-1);
     w.set_tx_active_filter(0);
+    w.set_tx_show_vsp_fees(false);
     w.set_selected_tx_index(-1);
     w.set_selected_txid(SharedString::new());
+    w.set_selected_ticket_index(-1);
+    w.set_selected_vsp_fee_index(-1);
     w.set_last_signature(SharedString::new());
 }
 
@@ -4901,6 +4907,25 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let mut s = st.borrow_mut();
             s.tx_active_filter = filter_code;
             if let Some(w) = ui_weak.upgrade() {
+                if s.last_snapshot.is_none()
+                    && let Some(snap) = s.snapshot()
+                {
+                    s.last_snapshot = Some(snap);
+                }
+                if let Some(ref snap) = s.last_snapshot {
+                    sync_transactions_model(&w, snap, &s);
+                }
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_toggle_show_vsp_fees(move || {
+            let mut s = st.borrow_mut();
+            s.tx_show_vsp_fees = !s.tx_show_vsp_fees;
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_tx_show_vsp_fees(s.tx_show_vsp_fees);
                 if s.last_snapshot.is_none()
                     && let Some(snap) = s.snapshot()
                 {
@@ -9405,6 +9430,55 @@ fn decode_vote_choice(code: i32) -> VoteChoice {
     }
 }
 
+fn short_hash_display(full: &str) -> String {
+    let chars: Vec<char> = full.chars().collect();
+    if chars.len() > 12 {
+        let head: String = chars[..6].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}...{tail}")
+    } else {
+        full.to_string()
+    }
+}
+
+fn format_fee_atoms_dcr(a: Atoms) -> String {
+    let abs = a.0.abs();
+    if abs > 0 && abs < 10_000 {
+        format!("{} DCR", Atoms(abs).format_precise())
+    } else {
+        format!("{} DCR", Atoms(abs).format_ledger())
+    }
+}
+
+fn tx_matches_activity_filter(
+    t: &TxRecord,
+    filter: i32,
+    show_vsp_fees: bool,
+    query_lower: &str,
+) -> bool {
+    let matches_filter = match filter {
+        1 => t.kind == TxKind::Sent,
+        2 => t.kind == TxKind::Received,
+        3 => {
+            matches!(
+                t.kind,
+                TxKind::TicketPurchase | TxKind::TicketVote | TxKind::TicketRevocation
+            ) || (t.kind == TxKind::VspFee && (show_vsp_fees || !query_lower.is_empty()))
+        }
+        4 => t.kind == TxKind::CoinJoinMix,
+        _ => t.kind != TxKind::VspFee || show_vsp_fees || !query_lower.is_empty(),
+    };
+    matches_filter
+        && (query_lower.is_empty()
+            || t.txid.to_ascii_lowercase().contains(query_lower)
+            || t.account.to_ascii_lowercase().contains(query_lower)
+            || t.address.to_ascii_lowercase().contains(query_lower)
+            || t.counterparty.to_ascii_lowercase().contains(query_lower)
+            || t.vsp_ticket_hash
+                .as_deref()
+                .is_some_and(|h| h.to_ascii_lowercase().contains(query_lower)))
+}
+
 fn tx_record_to_row(t: &TxRecord) -> TxRow {
     let (kind_label, kind_code, address_label) = match t.kind {
         TxKind::Received => ("Received", 0, "Received On Address"),
@@ -9417,10 +9491,11 @@ fn tx_record_to_row(t: &TxRecord) -> TxRow {
         TxKind::CoinJoinMix => ("StakeShuffle Mix", 4, "Mixed Output Address"),
         TxKind::SelfTransfer => ("Internal Transfer", 5, "Destination Address"),
         TxKind::TicketRevocation => ("Ticket Revoked", 6, "Revocation Refund Address"),
+        TxKind::VspFee => ("VSP Fee", 8, "VSP Fee Address"),
     };
     let amount_label = match t.kind {
         TxKind::CoinJoinMix => format!("CoinJoin · {} DCR", t.amount.format_short()),
-        TxKind::SelfTransfer => format!("{} DCR", t.amount.format_precise()),
+        TxKind::SelfTransfer | TxKind::VspFee => format!("{} DCR", t.amount.format_precise()),
         _ if t.amount.0 > 0 && t.amount.0 < 10_000 => format!("+{} DCR", t.amount.format_precise()),
         _ if t.amount.0 > 0 => format!("+{} DCR", t.amount.format_ledger()),
         _ if t.amount.0 < 0 && t.amount.0 > -10_000 => format!("{} DCR", t.amount.format_precise()),
@@ -9451,6 +9526,12 @@ fn tx_record_to_row(t: &TxRecord) -> TxRow {
     } else {
         t.address.clone()
     };
+    let linked_ticket_hash = t.vsp_ticket_hash.clone().unwrap_or_default();
+    let short_linked_ticket = if linked_ticket_hash.is_empty() {
+        String::new()
+    } else {
+        short_hash_display(&linked_ticket_hash)
+    };
     TxRow {
         txid: t.txid.clone().into(),
         short_txid: t.short_txid.clone().into(),
@@ -9474,33 +9555,19 @@ fn tx_record_to_row(t: &TxRecord) -> TxRow {
         address_label: address_label.into(),
         address_display: address_display.into(),
         counterparty: t.counterparty.clone().into(),
+        linked_ticket_hash: linked_ticket_hash.into(),
+        short_linked_ticket: short_linked_ticket.into(),
     }
 }
 
 fn sync_transactions_model(ui: &MainWindow, snap: &WalletSnapshot, state: &AppState) {
     let q = state.tx_search_query.trim().to_ascii_lowercase();
     let filter = state.tx_active_filter;
+    let show_vsp_fees = state.tx_show_vsp_fees;
     let tx_rows: Vec<TxRow> = snap
         .transactions
         .iter()
-        .filter(|t| {
-            let matches_filter = match filter {
-                1 => t.kind == TxKind::Sent,
-                2 => t.kind == TxKind::Received,
-                3 => matches!(
-                    t.kind,
-                    TxKind::TicketPurchase | TxKind::TicketVote | TxKind::TicketRevocation
-                ),
-                4 => t.kind == TxKind::CoinJoinMix,
-                _ => true,
-            };
-            matches_filter
-                && (q.is_empty()
-                    || t.txid.to_ascii_lowercase().contains(&q)
-                    || t.account.to_ascii_lowercase().contains(&q)
-                    || t.address.to_ascii_lowercase().contains(&q)
-                    || t.counterparty.to_ascii_lowercase().contains(&q))
-        })
+        .filter(|t| tx_matches_activity_filter(t, filter, show_vsp_fees, &q))
         .map(tx_record_to_row)
         .collect();
     let sel_txid = ui.get_selected_txid();
@@ -9718,6 +9785,12 @@ fn build_staking_stats_data(stats: &StakingStatistics, est_apy: &str) -> Staking
         })
         .collect();
 
+    let total_vsp_fees_label = if stats.total_vsp_fees_paid.0 > 0 {
+        format_fee_atoms_dcr(stats.total_vsp_fees_paid)
+    } else {
+        "0.00 DCR".to_string()
+    };
+
     StakingStatsData {
         has_tickets: stats.total_tickets > 0,
         has_timed_votes: stats.timed_votes > 0,
@@ -9730,6 +9803,7 @@ fn build_staking_stats_data(stats: &StakingStatistics, est_apy: &str) -> Staking
         vote_success_label: vote_success_label.into(),
         vote_success_tone,
         lifetime_rewards_label: lifetime_rewards_label.into(),
+        total_vsp_fees_label: total_vsp_fees_label.into(),
         avg_reward_label: avg_reward_label.into(),
         rewards_30d_label: rewards_30d_label.into(),
         rewards_1y_label: rewards_1y_label.into(),
@@ -9940,10 +10014,9 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     );
 
     // Staking (using true wallet-wide uncapped ticket counts)
-    let active_ticket_count = snap
-        .staking
-        .live_ticket_count
-        .saturating_add(snap.staking.immature_ticket_count);
+    let live_ticket_count = snap.staking.live_ticket_count;
+    let immature_ticket_count = snap.staking.immature_ticket_count;
+    let active_ticket_count = live_ticket_count.saturating_add(immature_ticket_count);
     let fee_paid_count = snap.staking.active_fee_paid_count;
     let unregistered_count = snap.staking.active_unregistered_count;
     ui.set_auto_staking_enabled(snap.staking.auto_staking_enabled);
@@ -9990,14 +10063,29 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
             .collect();
         ui.set_vsps(ModelRc::new(VecModel::from(vsp_rows)));
     }
+    let live_count_label = format_with_commas(u64::from(live_ticket_count));
     let active_count_label = format_with_commas(u64::from(active_ticket_count));
-    ui.set_live_tickets_label(active_count_label.clone().into());
-    ui.set_eligible_votes_label(
-        format_with_commas(u64::from(snap.staking.live_ticket_count)).into(),
-    );
-    ui.set_staked_locked_label(
-        format!("{} DCR locked", snap.balances.staked.format_short()).into(),
-    );
+    ui.set_live_tickets_label(live_count_label.clone().into());
+    ui.set_immature_tickets_note(if immature_ticket_count > 0 {
+        format!(
+            "{} immature · ",
+            format_with_commas(u64::from(immature_ticket_count))
+        )
+        .into()
+    } else {
+        SharedString::new()
+    });
+    ui.set_eligible_votes_label(live_count_label.into());
+    ui.set_staked_locked_label(if immature_ticket_count > 0 {
+        format!(
+            "+{} immature · {} DCR locked",
+            format_with_commas(u64::from(immature_ticket_count)),
+            snap.balances.staked.format_short()
+        )
+        .into()
+    } else {
+        format!("{} DCR locked", snap.balances.staked.format_short()).into()
+    });
     ui.set_ticket_price_label(
         format!("{} DCR", snap.staking.current_ticket_price.format_short()).into(),
     );
@@ -10052,14 +10140,14 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     let has_fee_warning = active_ticket_count > 0 && fee_paid_count < active_ticket_count;
     ui.set_vsp_fee_warning(has_fee_warning);
     let vsp_fee_subtitle = if active_ticket_count == 0 {
-        "No live tickets".to_string()
+        "No active tickets".to_string()
     } else if unregistered_count > 0 {
         format!(
             "{} missing VSP — click Register below",
             format_with_commas(u64::from(unregistered_count))
         )
     } else if fee_paid_count == active_ticket_count {
-        format!("All {active_count_label} live tickets fee-paid")
+        format!("All {active_count_label} active tickets fee-paid")
     } else {
         format!(
             "{} of {active_count_label} awaiting VSP fee",
@@ -10123,12 +10211,20 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_last_backup_label(snap.last_backup_label.clone().into());
     ui.set_rescan_busy(state.rescan_in_flight);
 
-    // Transactions models: unfiltered recent (Overview), unfiltered mixes (Privacy),
-    // and Rust-filtered Activity ledger (Transactions)
+    // Transactions models: unfiltered recent (Overview, excluding VSP fee micro-txs),
+    // unfiltered mixes (Privacy), and Rust-filtered Activity ledger (Transactions)
     if prev.is_none_or(|p| p.transactions != snap.transactions) {
+        let vsp_fee_in_history = snap
+            .transactions
+            .iter()
+            .filter(|t| t.kind == TxKind::VspFee)
+            .count();
+        ui.set_vsp_fee_count(i32::try_from(vsp_fee_in_history).unwrap_or(i32::MAX));
+
         let recent_rows: Vec<TxRow> = snap
             .transactions
             .iter()
+            .filter(|t| t.kind != TxKind::VspFee)
             .take(4)
             .map(tx_record_to_row)
             .collect();
@@ -10143,6 +10239,92 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         ui.set_mix_transactions(ModelRc::new(VecModel::from(mix_rows)));
 
         sync_transactions_model(ui, snap, state);
+    }
+
+    // VSP Fees ledger model (Staking -> Fees tab)
+    if prev.is_none_or(|p| {
+        p.staking.vsp_fees != snap.staking.vsp_fees
+            || p.staking.total_vsp_fee_count != snap.staking.total_vsp_fee_count
+            || p.staking.statistics.total_vsp_fees_paid
+                != snap.staking.statistics.total_vsp_fees_paid
+    }) {
+        let total_vsp_fees = snap.staking.total_vsp_fee_count as usize;
+        let shown_vsp_fees = snap.staking.vsp_fees.len();
+        let paid_str = if snap.staking.statistics.total_vsp_fees_paid.0 > 0 {
+            format_fee_atoms_dcr(snap.staking.statistics.total_vsp_fees_paid)
+        } else {
+            String::new()
+        };
+        let vsp_fee_list_note = if total_vsp_fees > shown_vsp_fees {
+            if paid_str.is_empty() {
+                format!(
+                    "Showing {} of {} VSP fees",
+                    format_with_commas(shown_vsp_fees as u64),
+                    format_with_commas(total_vsp_fees as u64)
+                )
+            } else {
+                format!(
+                    "Showing {} of {} VSP fees · {paid_str} total",
+                    format_with_commas(shown_vsp_fees as u64),
+                    format_with_commas(total_vsp_fees as u64)
+                )
+            }
+        } else if shown_vsp_fees > 0 {
+            let noun = if shown_vsp_fees == 1 {
+                "VSP fee"
+            } else {
+                "VSP fees"
+            };
+            if paid_str.is_empty() {
+                format!("{} {noun}", format_with_commas(shown_vsp_fees as u64))
+            } else {
+                format!(
+                    "{} {noun} · {paid_str} total",
+                    format_with_commas(shown_vsp_fees as u64)
+                )
+            }
+        } else {
+            String::new()
+        };
+        ui.set_vsp_fee_list_note(vsp_fee_list_note.into());
+
+        let vsp_fee_rows: Vec<VspFeeRow> = snap
+            .staking
+            .vsp_fees
+            .iter()
+            .map(|vf| {
+                let status_label = if vf.confirmations == 0 {
+                    "Pending".to_string()
+                } else {
+                    format!("{} confs", format_with_commas(u64::from(vf.confirmations)))
+                };
+                VspFeeRow {
+                    fee_txid: vf.fee_txid.clone().into(),
+                    short_fee_txid: vf.short_fee_txid.clone().into(),
+                    ticket_hash: vf.ticket_hash.clone().into(),
+                    short_ticket_hash: vf.short_ticket_hash.clone().into(),
+                    vsp_host: vf.vsp_host.clone().into(),
+                    amount_label: format_fee_atoms_dcr(vf.amount).into(),
+                    mining_fee_label: format!("{} DCR", vf.mining_fee.format_precise()).into(),
+                    status_label: status_label.into(),
+                    confirmed: vf.confirmations > 0,
+                    block_label: vf
+                        .block_height
+                        .map_or_else(
+                            || "Unmined".to_string(),
+                            |h| format!("Block #{}", format_with_commas(u64::from(h))),
+                        )
+                        .into(),
+                    age: vf.age.clone().into(),
+                    fee_address: vf.fee_address.clone().into(),
+                    account: vf.account.clone().into(),
+                }
+            })
+            .collect();
+        if ui.get_selected_vsp_fee_index() >= vsp_fee_rows.len() as i32 {
+            ui.set_selected_vsp_fee_index(-1);
+        }
+        ui.set_vsp_fees(ModelRc::new(VecModel::from(vsp_fee_rows)));
     }
 
     // Tickets model
@@ -10186,6 +10368,13 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                     "Unpaid"
                 };
                 let vsp_host = tk.status_detail.as_deref().unwrap_or(tk.vsp_host.as_str());
+                let fee_txid = tk.fee_txid.clone().unwrap_or_default();
+                let short_fee_txid = if fee_txid.is_empty() {
+                    String::new()
+                } else {
+                    short_hash_display(&fee_txid)
+                };
+                let fee_amount_label = tk.fee_amount.map(format_fee_atoms_dcr).unwrap_or_default();
                 TicketRow {
                     short_hash: tk.short_hash.clone().into(),
                     full_hash: tk.full_hash.clone().into(),
@@ -10198,10 +10387,16 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                     fee_status_label: fee_status_label.into(),
                     fee_action_label: fee_action_label.into(),
                     release_action: tk.can_release,
+                    fee_txid: fee_txid.into(),
+                    short_fee_txid: short_fee_txid.into(),
+                    fee_amount_label: fee_amount_label.into(),
                     age: tk.age.clone().into(),
                 }
             })
             .collect();
+        if ui.get_selected_ticket_index() >= ticket_rows.len() as i32 {
+            ui.set_selected_ticket_index(-1);
+        }
         ui.set_tickets(ModelRc::new(VecModel::from(ticket_rows)));
     }
 
@@ -12128,6 +12323,7 @@ mod tests {
             address: String::new(),
             counterparty: String::new(),
             ticket_immature: false,
+            vsp_ticket_hash: None,
         };
 
         let mut tracked = None;
@@ -12289,17 +12485,19 @@ mod tests {
 
         assert!(
             staking.contains(
-                "options: [\"All\", \"Live\", \"Immature\", \"Voted\", \"Revoked\", \"Statistics\"];"
+                "options: [\"All\", \"Live\", \"Immature\", \"Voted\", \"Revoked\", \"Fees\", \"Stats\"];"
             ) && staking.contains("in property <StakingStatsData> staking-stats;")
                 && staking.contains("if root.ticket-filter == 5")
-                && staking.contains("if root.ticket-filter != 5")
+                && staking.contains("if root.ticket-filter == 6")
+                && staking.contains("if root.ticket-filter < 5")
                 && staking.contains("Vote Time Distribution")
                 && staking.contains("Ticket Lifecycle")
+                && staking.contains("Total VSP Fees Paid")
                 && staking.contains("hide-balances ? \"+•••• DCR\" : root.staking-stats.lifetime-rewards-label")
                 && app.contains("in property <StakingStatsData> staking-stats;")
                 && app.contains("staking-stats: root.staking-stats;")
                 && main_code.contains("ui.set_staking_stats(build_staking_stats_data("),
-            "StakingView, MainWindow, and main.rs must wire the Statistics tab next to Revoked with privacy masking"
+            "StakingView, MainWindow, and main.rs must wire the Fees & Stats tabs with privacy masking"
         );
 
         let empty =
@@ -12617,6 +12815,9 @@ mod tests {
                 address: "Tsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x".to_string(),
                 counterparty: "Tsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x".to_string(),
                 ticket_immature,
+                vsp_ticket_hash: (kind == super::TxKind::VspFee).then(|| {
+                    "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff".to_string()
+                }),
             };
 
         let imm_row =
@@ -12713,6 +12914,129 @@ mod tests {
                 && main_code.contains("TicketStatus::Missed => (\"Missed\", 7)"),
             "StakingView and main.rs must wire Missed status, pill icons, and Staking filter inclusion for revocations"
         );
+    }
+
+    #[test]
+    fn vsp_fees_filtering_live_ticket_counts_and_snug_pills_are_wired() {
+        let mk_tx = |kind: super::TxKind, amount_atoms: i64| super::TxRecord {
+            txid: "feef0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab".to_string(),
+            short_txid: "feef01...89ab".to_string(),
+            kind,
+            amount: koban_core::Atoms(amount_atoms),
+            fee: koban_core::Atoms(2_530),
+            timestamp: "4m ago".to_string(),
+            timestamp_unix: 1_798_000_000,
+            account: "mixed".to_string(),
+            confirmations: 0,
+            block_height: None,
+            address: "TsWSF2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mo2a3".to_string(),
+            counterparty: "testnet-vsp.jholdstock.uk".to_string(),
+            ticket_immature: false,
+            vsp_ticket_hash: (kind == super::TxKind::VspFee).then(|| {
+                "91a16c0123456789abcdef0123456789abcdef0123456789abcdef0123456068".to_string()
+            }),
+        };
+
+        let vsp_fee = mk_tx(super::TxKind::VspFee, -2_654);
+        let sent = mk_tx(super::TxKind::Sent, -500_000_000);
+        let ticket = mk_tx(super::TxKind::TicketPurchase, -5_973_180_000);
+
+        let vsp_row = super::tx_record_to_row(&vsp_fee);
+        assert_eq!(vsp_row.kind_label.as_str(), "VSP Fee");
+        assert_eq!(vsp_row.kind_code, 8);
+        assert_eq!(vsp_row.amount_label.as_str(), "-0.00002654 DCR");
+        assert_eq!(vsp_row.address_label.as_str(), "VSP Fee Address");
+        assert_eq!(
+            vsp_row.linked_ticket_hash.as_str(),
+            "91a16c0123456789abcdef0123456789abcdef0123456789abcdef0123456068"
+        );
+        assert_eq!(vsp_row.short_linked_ticket.as_str(), "91a16c...6068");
+
+        // Hidden by default in All & Staking, never shown in Sent, revealed by toggle or search.
+        assert!(!super::tx_matches_activity_filter(&vsp_fee, 0, false, ""));
+        assert!(super::tx_matches_activity_filter(&sent, 0, false, ""));
+        assert!(super::tx_matches_activity_filter(&ticket, 0, false, ""));
+        assert!(super::tx_matches_activity_filter(&vsp_fee, 0, true, ""));
+        assert!(!super::tx_matches_activity_filter(&vsp_fee, 1, false, ""));
+        assert!(!super::tx_matches_activity_filter(&vsp_fee, 1, true, ""));
+        assert!(!super::tx_matches_activity_filter(&vsp_fee, 3, false, ""));
+        assert!(super::tx_matches_activity_filter(&vsp_fee, 3, true, ""));
+        assert!(super::tx_matches_activity_filter(&ticket, 3, false, ""));
+        // Search finds VSP fees by fee txid, VSP host, or linked ticket hash even when hidden.
+        assert!(super::tx_matches_activity_filter(
+            &vsp_fee, 0, false, "feef01"
+        ));
+        assert!(super::tx_matches_activity_filter(
+            &vsp_fee,
+            0,
+            false,
+            "jholdstock"
+        ));
+        assert!(super::tx_matches_activity_filter(
+            &vsp_fee, 0, false, "91a16c"
+        ));
+
+        let overview = include_str!("../../koban-ui/ui/views/overview.slint");
+        let transactions = include_str!("../../koban-ui/ui/views/transactions.slint");
+        let staking = include_str!("../../koban-ui/ui/views/staking.slint");
+        let privacy = include_str!("../../koban-ui/ui/views/privacy.slint");
+        let dcrtime = include_str!("../../koban-ui/ui/views/dcrtime.slint");
+        let main_src = include_str!("main.rs");
+        let main_code = main_src.split("#[cfg(test)]").next().unwrap_or(main_src);
+
+        // Live Tickets card must show true live count (not live + immature), with immature surfaced in subtitle.
+        assert!(
+            main_code.contains("ui.set_live_tickets_label(live_count_label.clone().into())")
+                && main_code.contains("ui.set_immature_tickets_note(")
+                && main_code.contains("filter(|t| t.kind != TxKind::VspFee)")
+                && overview.contains("immature-tickets-note"),
+            "Overview and Staking must display true live ticket counts separately from immature tickets and exclude VSP fees from Recent Activity"
+        );
+        // Transactions toggle + Staking Fees ledger + Ticket Detail Drawer wiring.
+        assert!(
+            transactions.contains("label: \"VSP Fees (\" + root.vsp-fee-count + \")\"")
+                && transactions.contains("Linked Staking Ticket")
+                && staking.contains("Ticket Details")
+                && staking.contains("VSP Fee · Transaction Details")
+                && staking.contains("Linked VSP Fee Transaction")
+                && staking.contains("if root.ticket-filter == 5"),
+            "Transactions and Staking must wire VSP fee toggle, ticket detail drawer, and dedicated Fees tab"
+        );
+        // All 4 table-cell KobanPills must sit inside a HorizontalLayout with shrinkable: true so they never stretch to 100% column width.
+        for (name, src) in [
+            ("staking.slint", staking),
+            ("transactions.slint", transactions),
+            ("privacy.slint", privacy),
+            ("dcrtime.slint", dcrtime),
+        ] {
+            let lines: Vec<&str> = src.lines().collect();
+            let mut found_table_pill = false;
+            for (idx, line) in lines.iter().enumerate() {
+                if line.contains("KobanPill {") {
+                    let prev_non_empty = lines[..idx]
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("");
+                    if prev_non_empty.contains("alignment: start;")
+                        || prev_non_empty.contains("alignment: end;")
+                    {
+                        found_table_pill = true;
+                    }
+                    assert!(
+                        !prev_non_empty.contains("clip: true;")
+                            && !prev_non_empty.contains("height: parent.height;"),
+                        "{name}:{} KobanPill must not sit directly inside a non-layout Rectangle (causes full-column width stretch)",
+                        idx + 1
+                    );
+                }
+            }
+            assert!(
+                found_table_pill,
+                "{name} must wrap its table-cell KobanPill inside a start/end-aligned HorizontalLayout"
+            );
+        }
     }
 
     #[test]

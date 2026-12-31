@@ -366,6 +366,8 @@ pub enum TxKind {
     TicketVote,
     /// Staking ticket revocation (`SSRtx`).
     TicketRevocation,
+    /// Voting Service Provider (VSP) ticket fee payment.
+    VspFee,
     /// StakeShuffle CoinJoin privacy mix.
     CoinJoinMix,
     /// Internal account-to-account transfer.
@@ -395,12 +397,14 @@ pub struct TxRecord {
     pub confirmations: u32,
     /// Block height if mined.
     pub block_height: Option<u32>,
-    /// Primary recipient (for Sent) or receiving (for Received/Mixed/Staking) Decred address, or empty if none.
+    /// Primary recipient (for Sent/VspFee) or receiving (for Received/Mixed/Staking) Decred address, or empty if none.
     pub address: String,
     /// Optional recipient or source summary.
     pub counterparty: String,
     /// True when `kind == TxKind::TicketPurchase` and the ticket is currently maturing (immature/unmined).
     pub ticket_immature: bool,
+    /// Linked staking ticket hash when `kind == TxKind::VspFee`.
+    pub vsp_ticket_hash: Option<String>,
 }
 
 /// Lifecycle status of a staking ticket.
@@ -441,6 +445,10 @@ pub struct TicketRecord {
     pub vsp_registered: bool,
     /// Whether VSP fee payment is confirmed.
     pub fee_paid: bool,
+    /// Full transaction hash of the linked VSP fee payment, if recorded.
+    pub fee_txid: Option<String>,
+    /// Total debit paid by the linked VSP fee transaction (positive atoms), if known.
+    pub fee_amount: Option<Atoms>,
     /// Whether this unmined ticket can be abandoned/released back to spendable funds
     /// (true for expired or network-rejected unmined tickets).
     pub can_release: bool,
@@ -448,6 +456,37 @@ pub struct TicketRecord {
     pub status_detail: Option<String>,
     /// Human-readable age (e.g. `"4d"`).
     pub age: String,
+}
+
+/// Single VSP ticket fee transaction record displayed in the Staking tab's VSP Fees ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VspFeeRecord {
+    /// Full VSP fee transaction hash.
+    pub fee_txid: String,
+    /// Truncated VSP fee transaction hash.
+    pub short_fee_txid: String,
+    /// Full associated staking ticket hash.
+    pub ticket_hash: String,
+    /// Truncated associated staking ticket hash.
+    pub short_ticket_hash: String,
+    /// Clean VSP hostname (e.g. `"dcrvsp.com"`).
+    pub vsp_host: String,
+    /// Total debit paid by the fee transaction (positive atoms; VSP fee + mining fee).
+    pub amount: Atoms,
+    /// Mining fee portion of the VSP fee transaction in atoms.
+    pub mining_fee: Atoms,
+    /// Confirmation count (`0` means pending in mempool).
+    pub confirmations: u32,
+    /// Block height if mined.
+    pub block_height: Option<u32>,
+    /// Human-readable relative age/timestamp.
+    pub age: String,
+    /// Canonical UNIX timestamp in seconds.
+    pub timestamp_unix: i64,
+    /// VSP fee recipient address.
+    pub fee_address: String,
+    /// Source account label.
+    pub account: String,
 }
 
 /// Active StakeShuffle epoch stage.
@@ -707,6 +746,8 @@ pub struct StakingStatisticsInput<'a> {
     pub revoked_other_tickets: u32,
     /// Reconciled lifetime vote subsidy earned across all voted tickets.
     pub lifetime_rewards: Atoms,
+    /// Cumulative VSP fee transaction debits paid across all recorded VSP tickets.
+    pub total_vsp_fees_paid: Atoms,
     /// Vote rewards earned over the last 30 days.
     pub rewards_30d: Atoms,
     /// Vote rewards earned over the last 365 days.
@@ -750,6 +791,8 @@ pub struct StakingStatistics {
     pub revoked_other_tickets: u32,
     /// Lifetime staking rewards earned.
     pub lifetime_rewards: Atoms,
+    /// Cumulative VSP fee transaction debits paid across all recorded VSP tickets.
+    pub total_vsp_fees_paid: Atoms,
     /// Staking rewards earned in the last 30 days.
     pub rewards_30d: Atoms,
     /// Staking rewards earned in the last 365 days.
@@ -800,6 +843,7 @@ impl StakingStatistics {
             expired_tickets: 0,
             revoked_other_tickets: 0,
             lifetime_rewards: Atoms::ZERO,
+            total_vsp_fees_paid: Atoms::ZERO,
             rewards_30d: Atoms::ZERO,
             rewards_1y: Atoms::ZERO,
             all_prices_sum_atoms: 0,
@@ -1020,6 +1064,7 @@ impl StakingStatistics {
             expired_tickets: input.expired_tickets,
             revoked_other_tickets: input.revoked_other_tickets,
             lifetime_rewards: input.lifetime_rewards,
+            total_vsp_fees_paid: input.total_vsp_fees_paid,
             rewards_30d: input.rewards_30d,
             rewards_1y: input.rewards_1y,
             avg_reward_per_vote,
@@ -1119,6 +1164,10 @@ pub struct StakingConfig {
     pub reward_series: StakingRewardSeries,
     /// Comprehensive wallet-wide PoS staking statistics.
     pub statistics: StakingStatistics,
+    /// Recent VSP fee payment transactions linked to wallet tickets (newest first).
+    pub vsp_fees: Vec<VspFeeRecord>,
+    /// Total VSP fee transactions recorded across the entire wallet.
+    pub total_vsp_fee_count: u32,
 }
 
 /// Status of a Politeia governance proposal.
@@ -1812,6 +1861,7 @@ pub fn format_transactions_csv(transactions: &[TxRecord]) -> String {
             TxKind::TicketPurchase => "ticket_purchase",
             TxKind::TicketVote => "ticket_vote",
             TxKind::TicketRevocation => "ticket_revocation",
+            TxKind::VspFee => "vsp_fee",
             TxKind::CoinJoinMix => "coinjoin_mix",
             TxKind::SelfTransfer => "self_transfer",
         };
@@ -2568,6 +2618,7 @@ mod tests {
                 address: "Ds...1".to_string(),
                 counterparty: "Ds...1".to_string(),
                 ticket_immature: false,
+                vsp_ticket_hash: None,
             },
             TxRecord {
                 txid: "def456".to_string(),
@@ -2583,6 +2634,23 @@ mod tests {
                 address: "Ds...2".to_string(),
                 counterparty: "Ds...2".to_string(),
                 ticket_immature: false,
+                vsp_ticket_hash: None,
+            },
+            TxRecord {
+                txid: "fee789".to_string(),
+                short_txid: "fee789".to_string(),
+                kind: TxKind::VspFee,
+                amount: Atoms(-2_654),
+                fee: Atoms(2_530),
+                timestamp: "4m ago".to_string(),
+                timestamp_unix: 1_700_000_060,
+                account: "mixed".to_string(),
+                confirmations: 1,
+                block_height: Some(101),
+                address: "Ts...vsp".to_string(),
+                counterparty: "testnet-vsp.example.org".to_string(),
+                ticket_immature: false,
+                vsp_ticket_hash: Some("tk0001".to_string()),
             },
         ]);
         assert!(
@@ -2596,6 +2664,12 @@ mod tests {
         assert!(
             csv.contains("\"Today, 14:22\",def456,sent,default,-0.0078,0.0000514,0,unmined,Ds...2"),
             "CSV must preserve full precision for small fees and fall back only when unix_secs == 0, got:\n{csv}"
+        );
+        assert!(
+            csv.contains(
+                "2023-11-14T22:14:20Z,fee789,vsp_fee,mixed,-0.00002654,0.0000253,1,101,testnet-vsp.example.org"
+            ),
+            "CSV must export VSP fee records under type vsp_fee with full precision, got:\n{csv}"
         );
         assert_eq!(format_utc_iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(format_utc_iso8601(0), "");
@@ -3050,6 +3124,7 @@ mod tests {
             expired_tickets: 1,
             revoked_other_tickets: 0,
             lifetime_rewards: Atoms(6 * reward_per_vote),
+            total_vsp_fees_paid: Atoms(72_000),
             rewards_30d: Atoms(2 * reward_per_vote),
             rewards_1y: Atoms(6 * reward_per_vote),
             all_prices_sum_atoms: 10 * i128::from(ticket_price),
@@ -3094,6 +3169,7 @@ mod tests {
             expired_tickets: 0,
             revoked_other_tickets: 0,
             lifetime_rewards: Atoms(reward_per_vote),
+            total_vsp_fees_paid: Atoms::ZERO,
             rewards_30d: Atoms(reward_per_vote),
             rewards_1y: Atoms(reward_per_vote),
             all_prices_sum_atoms: 2 * i128::from(ticket_price),
@@ -3118,6 +3194,7 @@ mod tests {
             expired_tickets: 0,
             revoked_other_tickets: 0,
             lifetime_rewards: Atoms::ZERO,
+            total_vsp_fees_paid: Atoms::ZERO,
             rewards_30d: Atoms::ZERO,
             rewards_1y: Atoms::ZERO,
             all_prices_sum_atoms: 0,

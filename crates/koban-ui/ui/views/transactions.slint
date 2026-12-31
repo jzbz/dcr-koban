@@ -29,6 +29,8 @@ export component TransactionsView inherits ScrollView {
     in property <bool> strict-privacy: false;
     in property <string> explorer-label: "data.dcr.pw";
     in property <string> hardware-device: "";
+    in-out property <bool> show-vsp-fees: false;
+    in property <int> vsp-fee-count: 0;
     in property <[TxRow]> transactions;
 
     callback preview-send(string, string, string);
@@ -45,6 +47,7 @@ export component TransactionsView inherits ScrollView {
     callback export-csv();
     callback search-changed(string);
     callback filter-changed(int);
+    callback toggle-show-vsp-fees();
     callback select-tx(string);
     callback abandon-tx(string);
 
@@ -626,6 +629,7 @@ export component TransactionsView inherits ScrollView {
                                 : tx.kind-code == 3 ? Theme.ticket-voted
                                 : tx.kind-code == 6 ? Theme.ticket-revoked
                                 : tx.kind-code == 7 ? Theme.ticket-immature
+                                : tx.kind-code == 8 ? Theme.text-secondary
                                 : Theme.text-primary;
                             font-size: 12px;
                             font-weight: 600;
@@ -639,6 +643,53 @@ export component TransactionsView inherits ScrollView {
                         spacing: 4px;
                         Text { text: "Block / Account"; color: Theme.text-muted; font-size: 11px; }
                         Text { text: tx.block-label + " · " + tx.account; color: Theme.text-secondary; font-size: 12px; overflow: elide; }
+                    }
+                }
+
+                if tx.linked-ticket-hash != "" : Rectangle {
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        padding-top: 9px;
+                        padding-bottom: 9px;
+                        spacing: 12px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 3px;
+                            alignment: center;
+                            Text {
+                                text: "Linked Staking Ticket (" + tx.counterparty + ")";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: tx.linked-ticket-hash;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                font-weight: 500;
+                                overflow: elide;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            KobanButton {
+                                label: "Copy Ticket";
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.copy-text(tx.linked-ticket-hash, "Ticket hash copied to clipboard"); }
+                            }
+                        }
                     }
                 }
 
@@ -723,7 +774,7 @@ export component TransactionsView inherits ScrollView {
                 spacing: 14px;
 
                 HorizontalLayout {
-                    spacing: 12px;
+                    spacing: 10px;
 
                     Text {
                         horizontal-stretch: 1;
@@ -736,10 +787,17 @@ export component TransactionsView inherits ScrollView {
                         vertical-alignment: center;
                     }
 
+                    if root.vsp-fee-count > 0 : FilterChip {
+                        label: "VSP Fees (" + root.vsp-fee-count + ")";
+                        active: root.show-vsp-fees;
+                        compact: true;
+                        clicked => { root.toggle-show-vsp-fees(); }
+                    }
+
                     KobanSegmentedBar {
                         options: ["All", "Sent", "Received", "Staking", "Mixes"];
                         active-index <=> root.active-filter;
-                        item-width: 74px;
+                        item-width: 64px;
                         compact: true;
                         shrinkable: true;
                         selected(idx) => { root.filter-changed(idx); }
@@ -830,6 +888,7 @@ export component TransactionsView inherits ScrollView {
                                             : tx.kind-code == 4 ? Theme.accent-mint-soft
                                             : tx.kind-code == 6 ? Theme.ticket-revoked-soft
                                             : tx.kind-code == 7 ? Theme.ticket-immature-soft
+                                            : tx.kind-code == 8 ? Theme.accent-amber-soft
                                             : Theme.bg-elevated;
                                     }
 
@@ -861,6 +920,10 @@ export component TransactionsView inherits ScrollView {
                                         x: 6.5px; y: 6.5px; width: 15px; height: 15px;
                                         icon-color: Theme.ticket-immature;
                                     }
+                                    if tx.kind-code == 8 : IconTicket {
+                                        x: 6.5px; y: 6.5px; width: 15px; height: 15px;
+                                        icon-color: Theme.accent-amber;
+                                    }
                                 }
 
                                 VerticalLayout {
@@ -872,7 +935,9 @@ export component TransactionsView inherits ScrollView {
                                         spacing: 4px;
                                         alignment: start;
                                         Text {
-                                            text: tx.short-txid;
+                                            text: tx.kind-code == 8 && tx.counterparty != ""
+                                                ? (tx.short-txid + " · " + tx.counterparty)
+                                                : tx.short-txid;
                                             color: Theme.text-muted;
                                             font-family: Theme.font-mono;
                                             font-size: 11px;
@@ -917,11 +982,15 @@ export component TransactionsView inherits ScrollView {
                                 height: parent.height;
                                 clip: true;
 
-                                KobanPill {
-                                    x: 0px;
-                                    y: (parent.height - self.height) / 2;
-                                    label: tx.account;
-                                    tone: tx.account == "Mixed" ? 2 : tx.account == "Staking" ? 1 : 0;
+                                HorizontalLayout {
+                                    alignment: start;
+
+                                    KobanPill {
+                                        y: (parent.height - self.height) / 2;
+                                        label: tx.account;
+                                        tone: tx.account == "Mixed" || tx.account == "mixed" ? 2 : tx.account == "Staking" ? 1 : 0;
+                                        shrinkable: true;
+                                    }
                                 }
                             }
 
@@ -948,6 +1017,7 @@ export component TransactionsView inherits ScrollView {
                                     : tx.kind-code == 3 ? Theme.ticket-voted
                                     : tx.kind-code == 6 ? Theme.ticket-revoked
                                     : tx.kind-code == 7 ? Theme.ticket-immature
+                                    : tx.kind-code == 8 ? Theme.text-secondary
                                     : Theme.text-primary;
                                 font-size: 13px;
                                 font-weight: 600;

@@ -65,6 +65,7 @@ export component OverviewView inherits ScrollView {
     in property <bool> vsp-connected: false;
     in property <bool> vsp-fee-warning: false;
     in property <string> live-tickets-label: "0";
+    in property <string> immature-tickets-note: "";
     in property <string> eligible-votes-label: "0";
     in property <string> liquid-reserve-label: "0.00 DCR";
     in property <string> total-rewards-label: "+0.00 DCR";
@@ -341,7 +342,8 @@ export component OverviewView inherits ScrollView {
                             overflow: elide;
                         }
                         Text {
-                            text: (hide-balances ? "•••• DCR" : liquid-reserve-label)
+                            text: (hide-balances ? "" : immature-tickets-note)
+                                + (hide-balances ? "•••• DCR" : liquid-reserve-label)
                                 + " reserve · "
                                 + (vsp-fee-warning ? "VSP Fee Attention" : (vsp-connected ? "VSP Connected" : "No VSP Connected"));
                             color: vsp-fee-warning ? Theme.accent-danger : Theme.text-muted;
@@ -539,6 +541,7 @@ export component OverviewView inherits ScrollView {
                                                     : tx.kind-code == 4 ? Theme.accent-mint-soft
                                                     : tx.kind-code == 6 ? Theme.ticket-revoked-soft
                                                     : tx.kind-code == 7 ? Theme.ticket-immature-soft
+                                                    : tx.kind-code == 8 ? Theme.accent-amber-soft
                                                     : Theme.bg-elevated;
                                             }
 
@@ -569,6 +572,10 @@ export component OverviewView inherits ScrollView {
                                             if tx.kind-code == 7 : IconTicketImmature {
                                                 x: 8px; y: 8px; width: 18px; height: 18px;
                                                 icon-color: Theme.ticket-immature;
+                                            }
+                                            if tx.kind-code == 8 : IconTicket {
+                                                x: 8px; y: 8px; width: 18px; height: 18px;
+                                                icon-color: Theme.accent-amber;
                                             }
                                         }
 
@@ -605,6 +612,7 @@ export component OverviewView inherits ScrollView {
                                             : tx.kind-code == 3 ? Theme.ticket-voted
                                             : tx.kind-code == 6 ? Theme.ticket-revoked
                                             : tx.kind-code == 7 ? Theme.ticket-immature
+                                            : tx.kind-code == 8 ? Theme.text-secondary
                                             : Theme.text-primary;
                                         font-size: 13px;
                                         font-weight: 600;

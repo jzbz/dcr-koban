@@ -6,7 +6,7 @@ export struct TxRow {
     txid: string,
     short-txid: string,
     kind-label: string,
-    /// 0 = Received, 1 = Sent, 2 = TicketPurchase, 3 = TicketVote, 4 = CoinJoinMix, 5 = Self, 6 = TicketRevocation, 7 = TicketImmature
+    /// 0 = Received, 1 = Sent, 2 = TicketPurchase, 3 = TicketVote, 4 = CoinJoinMix, 5 = Self, 6 = TicketRevocation, 7 = TicketImmature, 8 = VspFee
     kind-code: int,
     amount-label: string,
     fee-label: string,
@@ -20,6 +20,8 @@ export struct TxRow {
     address-label: string,
     address-display: string,
     counterparty: string,
+    linked-ticket-hash: string,
+    short-linked-ticket: string,
 }
 
 export struct TicketRow {
@@ -36,7 +38,26 @@ export struct TicketRow {
     fee-action-label: string,
     /// True when clicking the row button invokes `release-unmined-ticket` instead of `retry-ticket-fee`.
     release-action: bool,
+    fee-txid: string,
+    short-fee-txid: string,
+    fee-amount-label: string,
     age: string,
+}
+
+export struct VspFeeRow {
+    fee-txid: string,
+    short-fee-txid: string,
+    ticket-hash: string,
+    short-ticket-hash: string,
+    vsp-host: string,
+    amount-label: string,
+    mining-fee-label: string,
+    status-label: string,
+    confirmed: bool,
+    block-label: string,
+    age: string,
+    fee-address: string,
+    account: string,
 }
 
 export struct VoteTimeBucketRow {
@@ -59,6 +80,7 @@ export struct StakingStatsData {
     /// 0 = neutral (no resolved), 1 = mint (>=98%), 2 = gold/amber (95-98%), 3 = danger (<95%)
     vote-success-tone: int,
     lifetime-rewards-label: string,
+    total-vsp-fees-label: string,
     avg-reward-label: string,
     rewards-30d-label: string,
     rewards-1y-label: string,

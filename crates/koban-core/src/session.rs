@@ -82,7 +82,10 @@ use purse_ticketbuyer::{Config as TicketBuyerConfig, TB, WindowState};
 use purse_txauthor::{AuthoredTx, ChangeSource};
 use purse_udb::addrmgr::{EXTERNAL_BRANCH, IMPORTED_ADDR_ACCOUNT, INTERNAL_BRANCH};
 use purse_udb::txstore::verify_backup as verify_udb_backup;
-use purse_udb::vsp::{VSP_FEE_PROCESS_CONFIRMED, VSP_FEE_PROCESS_PAID, get_vsp_ticket};
+use purse_udb::vsp::{
+    VSP_FEE_PROCESS_CONFIRMED, VSP_FEE_PROCESS_ERRORED, VSP_FEE_PROCESS_PAID,
+    VSP_FEE_PROCESS_STARTED, get_vsp_host, get_vsp_ticket, get_vsp_tickets_by_fee_status,
+};
 use purse_wallet::{
     AccountsResult, Balances, BlockIdentifier, CONSOLIDATION_MIN_CONF, Config as PurseWalletConfig,
     GapPolicy, Input as PurseInput, MAINNET_CONSOLIDATION_MAX_TX_SIZE, NetworkBackend,
@@ -102,8 +105,8 @@ use crate::types::{
     MixStatus, NetworkPrivacyConfig, OpReturnInputMode, ProposalStatus, SendPreview, StakingConfig,
     StakingRewardSeries, StakingStatistics, StakingStatisticsInput, SyncBackendMode, ThemeMode,
     TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode,
-    TreasurySpend, TxKind, TxRecord, UtxoConsolidationMode, VoteChoice, VspOption, WalletSnapshot,
-    build_op_return_script, decode_printable_op_return_utf8, encode_hex_lower,
+    TreasurySpend, TxKind, TxRecord, UtxoConsolidationMode, VoteChoice, VspFeeRecord, VspOption,
+    WalletSnapshot, build_op_return_script, decode_printable_op_return_utf8, encode_hex_lower,
     extract_op_return_payload, format_timestamps_csv, format_timestamps_json,
     format_transactions_csv, format_with_commas, parse_decred_uri,
     resolve_op_return_payload_with_mode, resolve_send_amount,
@@ -9480,18 +9483,49 @@ impl PurseSession {
                 .unwrap_or(Atoms::ZERO)
         };
         let next_window_in = format_next_stake_window(tip_height, &self.params);
+        let vsp_fee_index = read_vsp_fee_index(&self.wallet);
         let TicketsReadResult {
             tickets,
             vote_rewards,
             counts: ticket_counts,
             immature_tickets,
-        } = self.read_tickets_and_rewards(tip_height);
+        } = self.read_tickets_and_rewards(tip_height, &vsp_fee_index);
         let transactions = self.read_recent_transactions(
             tip_height,
             &acct_names,
             Some(&immature_tickets),
+            &vsp_fee_index.by_fee_hash,
             Some(100),
         );
+        let vsp_fees: Vec<VspFeeRecord> = transactions
+            .iter()
+            .filter(|t| t.kind == TxKind::VspFee)
+            .map(|t| {
+                let ticket_hash = t.vsp_ticket_hash.clone().unwrap_or_default();
+                let short_ticket_hash = if ticket_hash.is_empty() {
+                    String::new()
+                } else {
+                    truncate_middle(&ticket_hash, 6, 4)
+                };
+                VspFeeRecord {
+                    fee_txid: t.txid.clone(),
+                    short_fee_txid: t.short_txid.clone(),
+                    ticket_hash,
+                    short_ticket_hash,
+                    vsp_host: t.counterparty.clone(),
+                    amount: Atoms(t.amount.0.abs()),
+                    mining_fee: t.fee,
+                    confirmations: t.confirmations,
+                    block_height: t.block_height,
+                    age: t.timestamp.clone(),
+                    timestamp_unix: t.timestamp_unix,
+                    fee_address: t.address.clone(),
+                    account: t.account.clone(),
+                }
+            })
+            .collect();
+        let total_vsp_fee_count =
+            u32::try_from(vsp_fee_index.by_fee_hash.len()).unwrap_or(u32::MAX);
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -9531,6 +9565,7 @@ impl PurseSession {
             expired_tickets: ticket_counts.expired,
             revoked_other_tickets: ticket_counts.revoked_other,
             lifetime_rewards: total_rewards,
+            total_vsp_fees_paid: vsp_fee_index.total_vsp_fees_paid,
             rewards_30d: reward_series.ranges[0].earned,
             rewards_1y: reward_series.ranges[2].earned,
             all_prices_sum_atoms: ticket_counts.all_prices_sum_atoms,
@@ -9696,6 +9731,8 @@ impl PurseSession {
                 available_vsps,
                 reward_series,
                 statistics,
+                vsp_fees,
+                total_vsp_fee_count,
             },
             network: NetworkPrivacyConfig {
                 sync_mode: self.sync_mode,
@@ -9744,21 +9781,17 @@ impl PurseSession {
         &self,
         mut r: &purse_store::ReadTx,
         ticket_hash: Hash,
-    ) -> (String, bool, bool) {
+    ) -> (String, bool, bool, Option<Hash32>) {
         match get_vsp_ticket(&mut r, &Hash32(ticket_hash.0)) {
             Ok(rec) => {
-                let host = String::from_utf8_lossy(&rec.host);
-                let clean_host = host
-                    .trim_start_matches("https://")
-                    .trim_start_matches("http://")
-                    .trim_end_matches('/')
-                    .to_string();
+                let clean_host = clean_vsp_host(&rec.host);
                 let fee_paid = rec.fee_tx_status == VSP_FEE_PROCESS_PAID
                     || rec.fee_tx_status == VSP_FEE_PROCESS_CONFIRMED;
-                (clean_host, true, fee_paid)
+                let fee_hash = (rec.fee_hash != Hash32([0; 32])).then_some(rec.fee_hash);
+                (clean_host, true, fee_paid, fee_hash)
             }
-            Err(_) if !self.requires_vsp() => ("Solo".to_string(), true, true),
-            Err(_) => ("No VSP".to_string(), false, false),
+            Err(_) if !self.requires_vsp() => ("Solo".to_string(), true, true, None),
+            Err(_) => ("No VSP".to_string(), false, false, None),
         }
     }
 
@@ -9767,9 +9800,8 @@ impl PurseSession {
         self.wallet
             .store()
             .view(|tx| {
-                Ok::<(String, bool, bool), PurseAnyError>(
-                    self.classify_ticket_vsp_in_tx(tx, ticket_hash),
-                )
+                let (host, registered, paid, _) = self.classify_ticket_vsp_in_tx(tx, ticket_hash);
+                Ok::<(String, bool, bool), PurseAnyError>((host, registered, paid))
             })
             .unwrap_or_else(|_| {
                 if !self.requires_vsp() {
@@ -9800,7 +9832,11 @@ impl PurseSession {
             })
     }
 
-    fn read_tickets_and_rewards(&self, tip_height: i32) -> TicketsReadResult {
+    fn read_tickets_and_rewards(
+        &self,
+        tip_height: i32,
+        vsp_fee_index: &VspFeeIndex,
+    ) -> TicketsReadResult {
         const MAX_DISPLAY_TICKETS: usize = 100;
         struct RawTicketRow {
             hash: Hash,
@@ -9969,7 +10005,7 @@ impl PurseSession {
         let mut historical = Vec::new();
         let _ = self.wallet.store().view(|tx| {
             for item in candidates {
-                let (vsp_host, vsp_registered, fee_paid) =
+                let (vsp_host, vsp_registered, fee_paid, fee_hash_opt) =
                     self.classify_ticket_vsp_in_tx(tx, item.hash);
                 if item.is_active {
                     if fee_paid {
@@ -9991,6 +10027,10 @@ impl PurseSession {
                 }
                 let full_hash = item.hash.to_string();
                 let short_hash = truncate_middle(&full_hash, 6, 4);
+                let fee_hash_display = fee_hash_opt.map(|h| Hash(h.0));
+                let fee_txid = fee_hash_display.map(|h| h.to_string());
+                let fee_amount =
+                    fee_hash_display.and_then(|h| vsp_fee_index.debit_by_fee_hash.get(&h).copied());
                 let rec = TicketRecord {
                     short_hash,
                     full_hash,
@@ -9999,6 +10039,8 @@ impl PurseSession {
                     vsp_host,
                     vsp_registered,
                     fee_paid,
+                    fee_txid,
+                    fee_amount,
                     can_release: item.can_release,
                     status_detail: item.status_detail,
                     age: format_unix_approx(item.timestamp),
@@ -10343,6 +10385,7 @@ impl PurseSession {
         tip_height: i32,
         acct_names: &std::collections::HashMap<u32, String>,
         immature_tickets: Option<&HashSet<Hash>>,
+        vsp_fee_map: &HashMap<Hash, (Hash, String)>,
         limit: Option<usize>,
     ) -> Vec<TxRecord> {
         read_recent_transactions_from_wallet(
@@ -10351,9 +10394,98 @@ impl PurseSession {
             tip_height,
             acct_names,
             immature_tickets,
+            vsp_fee_map,
             limit,
         )
     }
+}
+
+fn clean_vsp_host(raw: &[u8]) -> String {
+    let host = String::from_utf8_lossy(raw);
+    host.trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+#[derive(Default)]
+struct VspFeeIndex {
+    /// Maps VSP fee transaction hash -> `(ticket_hash, clean_vsp_host)`.
+    by_fee_hash: HashMap<Hash, (Hash, String)>,
+    /// Maps VSP fee transaction hash -> exact positive debit in atoms.
+    debit_by_fee_hash: HashMap<Hash, Atoms>,
+    /// Wallet-wide cumulative debit across all recorded VSP fee transactions.
+    total_vsp_fees_paid: Atoms,
+}
+
+fn read_vsp_fee_index(wallet: &Wallet) -> VspFeeIndex {
+    let mut index = VspFeeIndex::default();
+    let mut host_cache: HashMap<u32, String> = HashMap::new();
+    let mut total_atoms = 0i64;
+    let _ = wallet.store().view(|tx| {
+        let mut r = tx;
+        for status in [
+            VSP_FEE_PROCESS_STARTED,
+            VSP_FEE_PROCESS_PAID,
+            VSP_FEE_PROCESS_ERRORED,
+            VSP_FEE_PROCESS_CONFIRMED,
+        ] {
+            let Ok(entries) = get_vsp_tickets_by_fee_status(&mut r, i64::from(status)) else {
+                continue;
+            };
+            for (ticket_h, rec) in entries {
+                if rec.fee_hash == Hash32([0; 32]) {
+                    continue;
+                }
+                let fee_hash = Hash(rec.fee_hash.0);
+                if index.by_fee_hash.contains_key(&fee_hash) {
+                    continue;
+                }
+                let host = host_cache
+                    .entry(rec.vsp_host_id)
+                    .or_insert_with(|| {
+                        get_vsp_host(&mut r, rec.vsp_host_id)
+                            .map(|bytes| clean_vsp_host(&bytes))
+                            .unwrap_or_default()
+                    })
+                    .clone();
+                index.by_fee_hash.insert(fee_hash, (Hash(ticket_h.0), host));
+                if let Ok(details) = wallet.tx_store().tx_details(&mut r, &rec.fee_hash) {
+                    let total_in: i64 = details
+                        .debits
+                        .iter()
+                        .map(|d| d.amount)
+                        .fold(0i64, i64::saturating_add);
+                    let total_out: i64 = details
+                        .credits
+                        .iter()
+                        .map(|c| c.amount)
+                        .fold(0i64, i64::saturating_add);
+                    let mut spent = total_in.saturating_sub(total_out).max(0);
+                    if spent == 0 {
+                        let own_indices: HashSet<u32> =
+                            details.credits.iter().map(|c| c.index).collect();
+                        spent = details
+                            .record
+                            .msg_tx()
+                            .tx_out
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, _)| !own_indices.contains(&(*idx as u32)))
+                            .map(|(_, o)| o.value.max(0))
+                            .fold(0i64, i64::saturating_add);
+                    }
+                    if spent > 0 {
+                        index.debit_by_fee_hash.insert(fee_hash, Atoms(spent));
+                        total_atoms = total_atoms.saturating_add(spent);
+                    }
+                }
+            }
+        }
+        Ok::<(), PurseAnyError>(())
+    });
+    index.total_vsp_fees_paid = Atoms(total_atoms);
+    index
 }
 
 fn export_history_csv_from_wallet(
@@ -10380,8 +10512,16 @@ fn export_history_csv_from_wallet(
                 .collect()
         })
         .unwrap_or_default();
-    let all_txs =
-        read_recent_transactions_from_wallet(wallet, params, tip_height, &acct_names, None, None);
+    let vsp_fee_index = read_vsp_fee_index(wallet);
+    let all_txs = read_recent_transactions_from_wallet(
+        wallet,
+        params,
+        tip_height,
+        &acct_names,
+        None,
+        &vsp_fee_index.by_fee_hash,
+        None,
+    );
     let csv = format_transactions_csv(&all_txs);
     write_private_unique_export(
         exports_dir,
@@ -10805,10 +10945,13 @@ fn read_recent_transactions_from_wallet(
     tip_height: i32,
     acct_names: &std::collections::HashMap<u32, String>,
     immature_tickets: Option<&HashSet<Hash>>,
+    vsp_fee_map: &HashMap<Hash, (Hash, String)>,
     limit: Option<usize>,
 ) -> Vec<TxRecord> {
-    let mut unmined = Vec::new();
-    let mut mined = Vec::new();
+    let mut unmined_regular = Vec::new();
+    let mut mined_regular = Vec::new();
+    let mut unmined_vsp = Vec::new();
+    let mut mined_vsp = Vec::new();
     let _ = wallet.get_transactions(
         Some(BlockIdentifier::from_height(-1)),
         Some(BlockIdentifier::from_height(0)),
@@ -10832,12 +10975,23 @@ fn read_recent_transactions_from_wallet(
             });
 
             for tx in block.transactions {
-                if !is_unmined && limit.is_some_and(|max| mined.len() >= max) {
+                if !is_unmined && limit.is_some_and(|max| mined_regular.len() >= max) {
                     break;
                 }
                 let total_in: i64 = tx.my_inputs.iter().map(|i| i.previous_amount.0).sum();
                 let total_out: i64 = tx.my_outputs.iter().map(|o| o.amount.0).sum();
                 let net = total_out.saturating_sub(total_in);
+                let vsp_fee_entry = if tx.tx_type == TransactionType::Regular {
+                    vsp_fee_map.get(&tx.hash)
+                } else {
+                    None
+                };
+                if !is_unmined
+                    && vsp_fee_entry.is_some()
+                    && limit.is_some_and(|max| mined_vsp.len() >= max)
+                {
+                    continue;
+                }
                 // Parse full MsgTx bytes only when needed (Regular, TicketPurchase, Revocation, or Vote with net <= 0).
                 let needs_parsed_tx = matches!(
                     tx.tx_type,
@@ -10852,14 +11006,15 @@ fn read_recent_transactions_from_wallet(
                 } else {
                     None
                 };
-                let coinjoin_info = if tx.tx_type == TransactionType::Regular {
-                    parsed_tx
-                        .as_ref()
-                        .map(possible_coinjoin)
-                        .filter(|(is_cj, _, _)| *is_cj)
-                } else {
-                    None
-                };
+                let coinjoin_info =
+                    if tx.tx_type == TransactionType::Regular && vsp_fee_entry.is_none() {
+                        parsed_tx
+                            .as_ref()
+                            .map(possible_coinjoin)
+                            .filter(|(is_cj, _, _)| *is_cj)
+                    } else {
+                        None
+                    };
 
                 let mut seen_addrs: HashSet<String> = HashSet::new();
                 let mut first_addr: Option<String> = None;
@@ -10879,7 +11034,7 @@ fn read_recent_transactions_from_wallet(
                     })
                 };
 
-                let (kind, display_amount, address, counterparty) =
+                let (kind, display_amount, address, counterparty, vsp_ticket_hash) =
                     if let Some((_, mix_amt, mix_cnt)) = coinjoin_info {
                         let my_mixed: i64 = tx
                             .my_outputs
@@ -10900,37 +11055,41 @@ fn read_recent_transactions_from_wallet(
                             Atoms(vol),
                             mix_addr,
                             format!("{} mixed outputs", format_with_commas(mix_cnt as u64)),
+                            None,
                         )
                     } else {
-                        let kind = match tx.tx_type {
-                            TransactionType::TicketPurchase => TxKind::TicketPurchase,
-                            TransactionType::Vote => TxKind::TicketVote,
-                            TransactionType::Revocation => TxKind::TicketRevocation,
-                            TransactionType::Regular | TransactionType::Coinbase => {
-                                if total_in == 0 {
-                                    TxKind::Received
-                                } else if !tx.my_outputs.is_empty()
-                                    && parsed_tx.as_ref().is_some_and(|msg| {
-                                        !msg.tx_out.is_empty()
-                                            && msg.tx_out.iter().enumerate().all(|(idx, o)| {
-                                                o.value <= 0
-                                                    || tx
-                                                        .my_outputs
-                                                        .iter()
-                                                        .any(|mine| (mine.index as usize) == idx)
-                                            })
-                                    })
-                                {
-                                    TxKind::SelfTransfer
-                                } else if net < 0 {
-                                    TxKind::Sent
-                                } else {
-                                    TxKind::SelfTransfer
+                        let kind = if vsp_fee_entry.is_some() {
+                            TxKind::VspFee
+                        } else {
+                            match tx.tx_type {
+                                TransactionType::TicketPurchase => TxKind::TicketPurchase,
+                                TransactionType::Vote => TxKind::TicketVote,
+                                TransactionType::Revocation => TxKind::TicketRevocation,
+                                TransactionType::Regular | TransactionType::Coinbase => {
+                                    if total_in == 0 {
+                                        TxKind::Received
+                                    } else if !tx.my_outputs.is_empty()
+                                        && parsed_tx.as_ref().is_some_and(|msg| {
+                                            !msg.tx_out.is_empty()
+                                                && msg.tx_out.iter().enumerate().all(|(idx, o)| {
+                                                    o.value <= 0
+                                                        || tx.my_outputs.iter().any(|mine| {
+                                                            (mine.index as usize) == idx
+                                                        })
+                                                })
+                                        })
+                                    {
+                                        TxKind::SelfTransfer
+                                    } else if net < 0 {
+                                        TxKind::Sent
+                                    } else {
+                                        TxKind::SelfTransfer
+                                    }
                                 }
                             }
                         };
                         match kind {
-                            TxKind::Sent => {
+                            TxKind::Sent | TxKind::VspFee => {
                                 if let Some(ref msg) = parsed_tx {
                                     let mut mine_cursor = 0usize;
                                     for (vout_idx, tx_out) in msg.tx_out.iter().enumerate() {
@@ -11050,14 +11209,22 @@ fn read_recent_transactions_from_wallet(
                             }
                         }
                         let primary_addr = first_addr.unwrap_or_default();
-                        let cp = match seen_addrs.len() {
-                            0 => block_height.map_or_else(
-                                || "Mempool".to_string(),
-                                |h| format!("Block #{}", format_with_commas(u64::from(h))),
-                            ),
-                            1 => primary_addr.clone(),
-                            n => format!("{primary_addr} (+{} more)", n - 1),
+                        let cp = if let Some((_, vsp_host)) = vsp_fee_entry
+                            && !vsp_host.is_empty()
+                        {
+                            vsp_host.clone()
+                        } else {
+                            match seen_addrs.len() {
+                                0 => block_height.map_or_else(
+                                    || "Mempool".to_string(),
+                                    |h| format!("Block #{}", format_with_commas(u64::from(h))),
+                                ),
+                                1 => primary_addr.clone(),
+                                n => format!("{primary_addr} (+{} more)", n - 1),
+                            }
                         };
+                        let linked_ticket =
+                            vsp_fee_entry.map(|(ticket_hash, _)| ticket_hash.to_string());
                         let amount_atoms = match kind {
                             // An SStx ticket purchase pays Output 0 (OP_SSTX voting rights)
                             // back to the wallet, so `total_out - total_in` equals only the
@@ -11112,21 +11279,22 @@ fn read_recent_transactions_from_wallet(
                             }
                             _ => Atoms(net),
                         };
-                        (kind, amount_atoms, primary_addr, cp)
+                        (kind, amount_atoms, primary_addr, cp, linked_ticket)
                     };
-                let acct_idx = if matches!(kind, TxKind::Sent | TxKind::TicketPurchase) {
-                    tx.my_inputs
-                        .first()
-                        .map(|i| i.previous_account)
-                        .or_else(|| tx.my_outputs.first().map(|o| o.account))
-                        .unwrap_or(0)
-                } else {
-                    tx.my_outputs
-                        .first()
-                        .map(|o| o.account)
-                        .or_else(|| tx.my_inputs.first().map(|i| i.previous_account))
-                        .unwrap_or(0)
-                };
+                let acct_idx =
+                    if matches!(kind, TxKind::Sent | TxKind::TicketPurchase | TxKind::VspFee) {
+                        tx.my_inputs
+                            .first()
+                            .map(|i| i.previous_account)
+                            .or_else(|| tx.my_outputs.first().map(|o| o.account))
+                            .unwrap_or(0)
+                    } else {
+                        tx.my_outputs
+                            .first()
+                            .map(|o| o.account)
+                            .or_else(|| tx.my_inputs.first().map(|i| i.previous_account))
+                            .unwrap_or(0)
+                    };
                 let account = acct_names
                     .get(&acct_idx)
                     .cloned()
@@ -11157,17 +11325,47 @@ fn read_recent_transactions_from_wallet(
                     address,
                     counterparty,
                     ticket_immature,
+                    vsp_ticket_hash,
                 };
-                if is_unmined {
-                    unmined.push(record);
-                } else {
-                    mined.push(record);
+                match (kind == TxKind::VspFee, is_unmined) {
+                    (true, true) => unmined_vsp.push(record),
+                    (true, false) => mined_vsp.push(record),
+                    (false, true) => unmined_regular.push(record),
+                    (false, false) => mined_regular.push(record),
                 }
             }
-            Ok(!is_unmined && limit.is_some_and(|max| mined.len() >= max))
+            Ok(!is_unmined && limit.is_some_and(|max| mined_regular.len() >= max))
         },
     );
-    merge_recent_transactions(unmined, mined, limit)
+    if limit.is_none() {
+        unmined_regular.extend(unmined_vsp);
+        mined_regular.extend(mined_vsp);
+        mined_regular.sort_by(|a, b| {
+            b.block_height
+                .cmp(&a.block_height)
+                .then_with(|| b.timestamp_unix.cmp(&a.timestamp_unix))
+                .then_with(|| a.txid.cmp(&b.txid))
+        });
+        return merge_recent_transactions(unmined_regular, mined_regular, None);
+    }
+    let reg_merged = merge_recent_transactions(unmined_regular, mined_regular, limit);
+    let vsp_merged = merge_recent_transactions(unmined_vsp, mined_vsp, limit);
+    let mut combined_unmined = Vec::new();
+    let mut combined_mined = Vec::new();
+    for tx in reg_merged.into_iter().chain(vsp_merged) {
+        if tx.confirmations == 0 {
+            combined_unmined.push(tx);
+        } else {
+            combined_mined.push(tx);
+        }
+    }
+    combined_mined.sort_by(|a, b| {
+        b.block_height
+            .cmp(&a.block_height)
+            .then_with(|| b.timestamp_unix.cmp(&a.timestamp_unix))
+            .then_with(|| a.txid.cmp(&b.txid))
+    });
+    merge_recent_transactions(combined_unmined, combined_mined, None)
 }
 
 impl Drop for PurseSession {
@@ -17000,6 +17198,379 @@ mod tests {
             ext_rec.kind,
             TxKind::Sent,
             "regular tx with an external recipient output must remain TxKind::Sent"
+        );
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vsp_fee_txs_are_classified_linked_and_exported_cleanly() {
+        use dcroxide_wire::{BlockHeader, MsgTx, OutPoint, TX_TREE_REGULAR, TxIn, TxOut};
+        use purse_store::HeaderBytes;
+        use purse_udb::txstore::{BlockMeta, TxRecord as UdbTxRecord};
+        use purse_udb::vsp::{VSP_FEE_PROCESS_PAID, VspTicket as UdbVspTicket, set_vsp_ticket};
+
+        const OP_SSTX: u8 = 0xba;
+        const OP_SSTXCHANGE: u8 = 0xbd;
+        const OP_RETURN: u8 = 0x6a;
+
+        let dir = std::env::temp_dir().join(format!("koban-vsp-fee-tx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let mut session = PurseSession::create_new(
+            &registry,
+            "VSP Fee Classification",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"vsp-fee-pass-123",
+            false,
+            None,
+        )
+        .unwrap();
+        session.unlock("vsp-fee-pass-123").unwrap();
+
+        let addr_a = session.wallet.current_address(0).unwrap();
+        let (ver_a, pk_a) = addr_a.payment_script();
+        let addr_b = session
+            .wallet
+            .new_internal_address(&Ctx::background(), 0, GapPolicy::Ignore)
+            .unwrap();
+        let (ver_b, pk_b) = addr_b.payment_script();
+        let ext_vsp_pk: Vec<u8> = {
+            let mut s = vec![0x76, 0xa9, 0x14];
+            s.extend_from_slice(&[0x55; 20]);
+            s.extend_from_slice(&[0x88, 0xac]);
+            s
+        };
+        let ext_send_pk: Vec<u8> = {
+            let mut s = vec![0x76, 0xa9, 0x14];
+            s.extend_from_slice(&[0x77; 20]);
+            s.extend_from_slice(&[0x88, 0xac]);
+            s
+        };
+
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(1_798_000_000);
+
+        // Funding tx with 3 spendable UTXOs:
+        // [0]: 60 DCR for ticket, [1]: 1 DCR for VSP fee, [2]: 1 DCR for normal Sent payment.
+        let funding_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([0x12; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 6_200_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 6_000_000_000,
+                    version: ver_a,
+                    pk_script: pk_a.clone(),
+                },
+                TxOut {
+                    value: 100_000_000,
+                    version: ver_a,
+                    pk_script: pk_a.clone(),
+                },
+                TxOut {
+                    value: 100_000_000,
+                    version: ver_a,
+                    pk_script: pk_a.clone(),
+                },
+            ],
+            ..MsgTx::default()
+        };
+        let funding_hash = funding_tx.tx_hash();
+
+        // Real SStx ticket purchase (mined at block 2, tip 2 -> Immature, NOT Live).
+        let mut sstx_pk = Vec::with_capacity(1 + pk_a.len());
+        sstx_pk.push(OP_SSTX);
+        sstx_pk.extend_from_slice(&pk_a);
+        let mut commit_pk = vec![OP_RETURN, 30];
+        commit_pk.extend_from_slice(&[0x33; 30]);
+        let mut sstx_chg_pk = Vec::with_capacity(1 + pk_b.len());
+        sstx_chg_pk.push(OP_SSTXCHANGE);
+        sstx_chg_pk.extend_from_slice(&pk_b);
+        let ticket_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: funding_hash,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 6_000_000_000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 5_973_180_000,
+                    version: ver_a,
+                    pk_script: sstx_pk,
+                },
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: commit_pk,
+                },
+                TxOut {
+                    value: 0,
+                    version: ver_b,
+                    pk_script: sstx_chg_pk,
+                },
+            ],
+            ..MsgTx::default()
+        };
+        let ticket_hash = ticket_tx.tx_hash();
+        let ticket_hash_str = ticket_hash.to_string();
+
+        // VSP fee tx: spends funding[1] (100_000_000) -> 2_654 to VSP + 99_994_816 change (2_530 mining fee).
+        // Total net debit = -5_184 atoms.
+        let vsp_fee_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: funding_hash,
+                    index: 1,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000_000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 2_654,
+                    version: 0,
+                    pk_script: ext_vsp_pk,
+                },
+                TxOut {
+                    value: 99_994_816,
+                    version: ver_b,
+                    pk_script: pk_b.clone(),
+                },
+            ],
+            ..MsgTx::default()
+        };
+        let vsp_fee_hash = vsp_fee_tx.tx_hash();
+        let vsp_fee_hash_str = vsp_fee_hash.to_string();
+
+        // Regular outgoing payment: spends funding[2] (100_000_000) -> 25_000_000 external + change.
+        let normal_send_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: funding_hash,
+                    index: 2,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000_000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 25_000_000,
+                    version: 0,
+                    pk_script: ext_send_pk,
+                },
+                TxOut {
+                    value: 74_997_470,
+                    version: ver_b,
+                    pk_script: pk_b.clone(),
+                },
+            ],
+            ..MsgTx::default()
+        };
+        let normal_send_hash_str = normal_send_tx.tx_hash().to_string();
+
+        let pow_bits = session.wallet.chain_params().pow_limit_bits;
+        let make_hdr = |prev: Hash, height: u32, ts: u32| BlockHeader {
+            version: 1,
+            prev_block: prev,
+            merkle_root: Hash::ZERO,
+            stake_root: Hash::ZERO,
+            vote_bits: 1,
+            final_state: [0; 6],
+            voters: 0,
+            fresh_stake: 0,
+            revocations: 0,
+            pool_size: 0,
+            bits: pow_bits,
+            sbits: 5_973_180_000,
+            height,
+            size: 0,
+            timestamp: ts,
+            nonce: height,
+            extra_data: [0; 32],
+            stake_version: 0,
+        };
+
+        let mut prev = session.wallet.chain_params().genesis_hash;
+        session
+            .wallet
+            .store()
+            .update(|dbtx| -> Result<(), PurseAnyError> {
+                let hdr1 = make_hdr(prev, 1, (now_ts - 600) as u32);
+                let bh1 = hdr1.block_hash();
+                let bh1_32 = Hash32(bh1.0);
+                let bytes1 = HeaderBytes(hdr1.serialize());
+                let meta1 = BlockMeta::from_header(&bh1_32, &bytes1);
+                session
+                    .wallet
+                    .tx_store()
+                    .extend_main_chain(dbtx, &bytes1, &bh1_32, Some(&[]))?;
+                let rec_fund = UdbTxRecord::from_msg_tx(funding_tx, now_ts - 600)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mined_tx(dbtx, &rec_fund, &bh1_32)?;
+                for out_idx in 0..3u32 {
+                    session.wallet.tx_store().add_credit(
+                        dbtx,
+                        &rec_fund,
+                        Some(&meta1),
+                        out_idx,
+                        false,
+                        0,
+                    )?;
+                }
+                prev = bh1;
+
+                let hdr2 = make_hdr(prev, 2, (now_ts - 120) as u32);
+                let bh2 = hdr2.block_hash();
+                let bh2_32 = Hash32(bh2.0);
+                let bytes2 = HeaderBytes(hdr2.serialize());
+                let meta2 = BlockMeta::from_header(&bh2_32, &bytes2);
+                session
+                    .wallet
+                    .tx_store()
+                    .extend_main_chain(dbtx, &bytes2, &bh2_32, Some(&[]))?;
+
+                let rec_ticket = UdbTxRecord::from_msg_tx(ticket_tx, now_ts - 120)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mined_tx(dbtx, &rec_ticket, &bh2_32)?;
+                session.wallet.tx_store().add_credit(
+                    dbtx,
+                    &rec_ticket,
+                    Some(&meta2),
+                    0,
+                    false,
+                    0,
+                )?;
+
+                let rec_vsp_fee = UdbTxRecord::from_msg_tx(vsp_fee_tx, now_ts - 110)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mem_pool_tx(dbtx, &rec_vsp_fee)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .add_credit(dbtx, &rec_vsp_fee, None, 1, true, 0)?;
+
+                let rec_send = UdbTxRecord::from_msg_tx(normal_send_tx, now_ts - 100)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mem_pool_tx(dbtx, &rec_send)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .add_credit(dbtx, &rec_send, None, 1, true, 0)?;
+
+                set_vsp_ticket(
+                    dbtx,
+                    &Hash32(ticket_hash.0),
+                    &UdbVspTicket {
+                        fee_hash: Hash32(vsp_fee_hash.0),
+                        fee_tx_status: VSP_FEE_PROCESS_PAID,
+                        vsp_host_id: 1,
+                        host: b"https://testnet-vsp.jholdstock.uk/".to_vec(),
+                        pub_key: vec![7u8; 32],
+                    },
+                )?;
+
+                session
+                    .wallet
+                    .tx_store()
+                    .update_processed_txs_block_marker(dbtx, &bh2_32)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let snap = session.snapshot();
+        assert_eq!(snap.staking.live_ticket_count, 0);
+        assert_eq!(snap.staking.immature_ticket_count, 1);
+
+        let fee_rec = snap
+            .transactions
+            .iter()
+            .find(|t| t.txid == vsp_fee_hash_str)
+            .expect("VSP fee tx present in snapshot transactions");
+        assert_eq!(fee_rec.kind, TxKind::VspFee);
+        assert_eq!(fee_rec.amount, Atoms(-5_184));
+        assert_eq!(fee_rec.counterparty, "testnet-vsp.jholdstock.uk");
+        assert_eq!(
+            fee_rec.vsp_ticket_hash.as_deref(),
+            Some(ticket_hash_str.as_str())
+        );
+
+        let send_rec = snap
+            .transactions
+            .iter()
+            .find(|t| t.txid == normal_send_hash_str)
+            .expect("normal outgoing payment present");
+        assert_eq!(send_rec.kind, TxKind::Sent);
+
+        assert_eq!(snap.staking.total_vsp_fee_count, 1);
+        assert_eq!(snap.staking.vsp_fees.len(), 1);
+        assert_eq!(snap.staking.vsp_fees[0].fee_txid, vsp_fee_hash_str);
+        assert_eq!(snap.staking.vsp_fees[0].ticket_hash, ticket_hash_str);
+        assert_eq!(
+            snap.staking.vsp_fees[0].vsp_host,
+            "testnet-vsp.jholdstock.uk"
+        );
+        assert_eq!(snap.staking.vsp_fees[0].amount, Atoms(5_184));
+        assert_eq!(snap.staking.statistics.total_vsp_fees_paid, Atoms(5_184));
+
+        let tk_row = snap
+            .tickets
+            .iter()
+            .find(|t| t.full_hash == ticket_hash_str)
+            .expect("ticket row present");
+        assert_eq!(tk_row.fee_txid.as_deref(), Some(vsp_fee_hash_str.as_str()));
+        assert_eq!(tk_row.fee_amount, Some(Atoms(5_184)));
+
+        let exports_dir = dir.join("exports");
+        let csv_path =
+            export_history_csv_from_wallet(&session.wallet, &session.params, &exports_dir).unwrap();
+        let csv = fs::read_to_string(&csv_path).unwrap();
+        assert!(
+            csv.contains(&format!(
+                ",{vsp_fee_hash_str},vsp_fee,default,-0.00005184,0.0000253,0,unmined,testnet-vsp.jholdstock.uk"
+            )),
+            "CSV export must preserve VSP fee transactions under type vsp_fee, got:\n{csv}"
         );
 
         drop(session);

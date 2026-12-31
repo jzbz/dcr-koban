@@ -832,15 +832,20 @@ export component DcrtimeView inherits ScrollView {
                                 y: 0px;
                                 width: parent.w * 0.16;
                                 height: parent.height;
+                                clip: true;
 
-                                KobanPill {
-                                    x: max(0px, parent.width - self.width);
-                                    y: (parent.height - self.height) / 2;
-                                    label: item.status-label;
-                                    tone: item.status-code == 0 ? 2
-                                        : (item.status-code == 1 || item.status-code == 4) ? 1
-                                        : item.status-code == 3 ? 4
-                                        : 0;
+                                HorizontalLayout {
+                                    alignment: end;
+
+                                    KobanPill {
+                                        y: (parent.height - self.height) / 2;
+                                        label: item.status-label;
+                                        tone: item.status-code == 0 ? 2
+                                            : (item.status-code == 1 || item.status-code == 4) ? 1
+                                            : item.status-code == 3 ? 4
+                                            : 0;
+                                        shrinkable: true;
+                                    }
                                 }
                             }
 

@@ -4,7 +4,7 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
-import { TicketRow, VspRow, StakingStatsData } from "../types.slint";
+import { TicketRow, VspFeeRow, VspRow, StakingStatsData } from "../types.slint";
 import { SmoothCircle, IconCheck } from "../icons.slint";
 import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, KpiCard, FilterChip, KobanSegmentedBar } from "../components.slint";
 
@@ -22,20 +22,26 @@ export component StakingView inherits ScrollView {
     in property <string> total-rewards-label: "+0.00 DCR";
     in property <string> est-apy-label: "Est. — APY";
     in property <string> vsp-fee-summary: "0 / 0 Paid";
-    in property <string> vsp-fee-subtitle: "No live tickets";
+    in property <string> vsp-fee-subtitle: "No active tickets";
     in property <bool> vsp-fee-warning: false;
     in property <bool> staking-busy: false;
     in property <string> staking-status-text: "";
     in property <bool> staking-can-cancel: false;
     in property <string> ticket-list-note: "";
+    in property <string> vsp-fee-list-note: "";
     in property <bool> hide-balances: false;
+    in property <bool> strict-privacy: false;
+    in property <string> explorer-label: "data.dcr.pw";
     in property <bool> is-hardware-wallet: false;
     in property <bool> is-keystone-wallet: false;
     in property <string> hardware-device: "";
     in property <bool> auto-vsp: true;
     in property <[VspRow]> vsps;
     in property <[TicketRow]> tickets;
+    in property <[VspFeeRow]> vsp-fees;
     in property <StakingStatsData> staking-stats;
+    in-out property <int> selected-ticket-index: -1;
+    in-out property <int> selected-vsp-fee-index: -1;
 
     callback toggle-auto-staking();
     callback apply-liquid-reserve(string);
@@ -49,8 +55,10 @@ export component StakingView inherits ScrollView {
     callback cancel-staking-action();
     callback retry-ticket-fee(string);
     callback release-unmined-ticket(string);
+    callback copy-text(string, string);
+    callback open-in-explorer(string);
 
-    property <int> ticket-filter: 0; // 0=All, 1=Live, 2=Immature, 3=Voted, 4=Revoked, 5=Statistics
+    property <int> ticket-filter: 0; // 0=All, 1=Live, 2=Immature, 3=Voted, 4=Revoked, 5=Fees, 6=Stats
     property <bool> show-vsp-picker: false;
     in-out property <string> custom-vsp-input: "";
     in-out property <string> hw-ticket-voting-input: "";
@@ -579,6 +587,12 @@ export component StakingView inherits ScrollView {
                 title: "Live Tickets";
                 value: hide-balances ? "••" : live-tickets-label;
                 subtitle: hide-balances ? "•••• DCR locked" : staked-locked-label;
+                clickable: true;
+                clicked => {
+                    root.ticket-filter = 1;
+                    root.selected-ticket-index = -1;
+                    root.selected-vsp-fee-index = -1;
+                }
             }
             KpiCard {
                 horizontal-stretch: 1;
@@ -592,6 +606,12 @@ export component StakingView inherits ScrollView {
                 value: hide-balances ? "+•••• DCR" : total-rewards-label;
                 subtitle: est-apy-label;
                 highlight-mint: true;
+                clickable: true;
+                clicked => {
+                    root.ticket-filter = 6;
+                    root.selected-ticket-index = -1;
+                    root.selected-vsp-fee-index = -1;
+                }
             }
             KpiCard {
                 horizontal-stretch: 1;
@@ -599,6 +619,365 @@ export component StakingView inherits ScrollView {
                 value: hide-balances ? "•• / •• Paid" : vsp-fee-summary;
                 subtitle: hide-balances ? "••••" : vsp-fee-subtitle;
                 highlight-mint: !root.vsp-fee-warning;
+                clickable: true;
+                clicked => {
+                    root.ticket-filter = 5;
+                    root.selected-ticket-index = -1;
+                    root.selected-vsp-fee-index = -1;
+                }
+            }
+        }
+
+        // Ticket Detail Drawer (shown when a ticket row is clicked)
+        if root.ticket-filter < 5 && !hide-balances && root.selected-ticket-index >= 0 && root.selected-ticket-index < root.tickets.length : KobanCard {
+            property <TicketRow> tk: root.tickets[root.selected-ticket-index];
+            gold-accent: true;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "Ticket Details"; color: Theme.text-primary; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                        KobanPill {
+                            y: (parent.height - self.height) / 2;
+                            label: tk.status-label;
+                            tone: tk.status-code == 0 ? 1
+                                : tk.status-code == 1 ? 5
+                                : tk.status-code == 2 ? 8
+                                : tk.status-code == 3 ? 7
+                                : tk.status-code == 4 ? 0
+                                : tk.status-code == 7 ? 6
+                                : 4;
+                            leading-icon: tk.status-code == 0 ? 1
+                                : (tk.status-code == 1 || tk.status-code == 4) ? 2
+                                : tk.status-code == 2 ? 3
+                                : tk.status-code == 3 ? 5
+                                : 4;
+                        }
+                    }
+                    KobanButton {
+                        label: "Close";
+                        variant: 2;
+                        compact: true;
+                        clicked => { root.selected-ticket-index = -1; }
+                    }
+                }
+
+                Rectangle {
+                    height: 38px;
+                    property <length> w: self.width;
+
+                    VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.w * 0.48;
+                        spacing: 4px;
+                        Text { text: "Ticket Hash"; color: Theme.text-muted; font-size: 11px; }
+                        Text { text: tk.full-hash; color: Theme.text-primary; font-family: Theme.font-mono; font-size: 11px; overflow: elide; }
+                    }
+                    VerticalLayout {
+                        x: parent.w * 0.50;
+                        y: 0px;
+                        width: parent.w * 0.25;
+                        spacing: 4px;
+                        Text { text: "Purchase Price / VSP Fee"; color: Theme.text-muted; font-size: 11px; }
+                        Text {
+                            text: tk.fee-amount-label != ""
+                                ? (tk.price-label + " · fee " + tk.fee-amount-label)
+                                : tk.price-label;
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                    }
+                    VerticalLayout {
+                        x: parent.w * 0.77;
+                        y: 0px;
+                        width: parent.w * 0.23;
+                        spacing: 4px;
+                        Text { text: "VSP / Status"; color: Theme.text-muted; font-size: 11px; }
+                        Text {
+                            text: tk.vsp-host + " · " + tk.fee-status-label;
+                            color: tk.vsp-warning ? Theme.accent-danger : Theme.text-secondary;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                if tk.fee-txid != "" : Rectangle {
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        padding-top: 9px;
+                        padding-bottom: 9px;
+                        spacing: 12px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 3px;
+                            alignment: center;
+                            Text {
+                                text: "Linked VSP Fee Transaction"
+                                    + (tk.fee-amount-label != "" ? (" (" + tk.fee-amount-label + ")") : "");
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: tk.fee-txid;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                font-weight: 500;
+                                overflow: elide;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            if !root.strict-privacy : KobanButton {
+                                label: "View Fee Tx";
+                                trailing-icon: 4;
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.open-in-explorer(tk.fee-txid); }
+                            }
+                            KobanButton {
+                                label: "Copy Fee TxID";
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.copy-text(tk.fee-txid, "VSP fee transaction hash copied to clipboard"); }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    if !root.strict-privacy : KobanButton {
+                        label: "View on " + root.explorer-label;
+                        trailing-icon: 4;
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.open-in-explorer(tk.full-hash); }
+                    }
+                    KobanButton {
+                        label: "Copy Ticket Hash";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.copy-text(tk.full-hash, "Ticket hash copied to clipboard"); }
+                    }
+                    if tk.fee-action-label != "" : KobanButton {
+                        label: tk.fee-action-label;
+                        variant: 3;
+                        compact: true;
+                        enabled: !root.staking-busy;
+                        clicked => {
+                            if tk.release-action {
+                                root.release-unmined-ticket(tk.full-hash);
+                            } else {
+                                root.retry-ticket-fee(tk.full-hash);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // VSP Fee Detail Drawer (shown when a row in the Fees tab is clicked)
+        if root.ticket-filter == 5 && !hide-balances && root.selected-vsp-fee-index >= 0 && root.selected-vsp-fee-index < root.vsp-fees.length : KobanCard {
+            property <VspFeeRow> vf: root.vsp-fees[root.selected-vsp-fee-index];
+            gold-accent: true;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "VSP Fee · Transaction Details"; color: Theme.text-primary; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                        KobanPill {
+                            y: (parent.height - self.height) / 2;
+                            label: vf.status-label;
+                            tone: vf.confirmed ? 2 : 1;
+                            show-dot: true;
+                        }
+                    }
+                    KobanButton {
+                        label: "Close";
+                        variant: 2;
+                        compact: true;
+                        clicked => { root.selected-vsp-fee-index = -1; }
+                    }
+                }
+
+                Rectangle {
+                    height: 38px;
+                    property <length> w: self.width;
+
+                    VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.w * 0.46;
+                        spacing: 4px;
+                        Text { text: "VSP Fee Transaction Hash (TxID)"; color: Theme.text-muted; font-size: 11px; }
+                        Text { text: vf.fee-txid; color: Theme.text-primary; font-family: Theme.font-mono; font-size: 11px; overflow: elide; }
+                    }
+                    VerticalLayout {
+                        x: parent.w * 0.48;
+                        y: 0px;
+                        width: parent.w * 0.27;
+                        spacing: 4px;
+                        Text { text: "VSP Fee / Mining Fee"; color: Theme.text-muted; font-size: 11px; }
+                        Text {
+                            text: vf.amount-label + "  (tx fee " + vf.mining-fee-label + ")";
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                    }
+                    VerticalLayout {
+                        x: parent.w * 0.77;
+                        y: 0px;
+                        width: parent.w * 0.23;
+                        spacing: 4px;
+                        Text { text: "Block / Account"; color: Theme.text-muted; font-size: 11px; }
+                        Text { text: vf.block-label + " · " + vf.account; color: Theme.text-secondary; font-size: 12px; overflow: elide; }
+                    }
+                }
+
+                if vf.ticket-hash != "" : Rectangle {
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        padding-top: 9px;
+                        padding-bottom: 9px;
+                        spacing: 12px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 3px;
+                            alignment: center;
+                            Text {
+                                text: "Linked Ticket (" + vf.vsp-host + ")";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: vf.ticket-hash;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                font-weight: 500;
+                                overflow: elide;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            if !root.strict-privacy : KobanButton {
+                                label: "View Ticket";
+                                trailing-icon: 4;
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.open-in-explorer(vf.ticket-hash); }
+                            }
+                            KobanButton {
+                                label: "Copy Ticket";
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.copy-text(vf.ticket-hash, "Ticket hash copied to clipboard"); }
+                            }
+                        }
+                    }
+                }
+
+                if vf.fee-address != "" : Rectangle {
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        padding-top: 9px;
+                        padding-bottom: 9px;
+                        spacing: 12px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 3px;
+                            alignment: center;
+                            Text { text: "VSP Fee Address"; color: Theme.text-muted; font-size: 11px; }
+                            Text {
+                                text: vf.fee-address;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                font-weight: 500;
+                                overflow: elide;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            KobanButton {
+                                label: "Copy Address";
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.copy-text(vf.fee-address, "VSP fee address copied to clipboard"); }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    if !root.strict-privacy : KobanButton {
+                        label: "View on " + root.explorer-label;
+                        trailing-icon: 4;
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.open-in-explorer(vf.fee-txid); }
+                    }
+                    KobanButton {
+                        label: "Copy Fee TxID";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.copy-text(vf.fee-txid, "VSP fee transaction hash copied to clipboard"); }
+                    }
+                }
             }
         }
 
@@ -624,7 +1003,7 @@ export component StakingView inherits ScrollView {
                             overflow: elide;
                             vertical-alignment: center;
                         }
-                        if root.ticket-filter == 5 && root.staking-stats.has-tickets : Text {
+                        if root.ticket-filter == 6 && root.staking-stats.has-tickets : Text {
                             horizontal-stretch: 1;
                             min-width: 0px;
                             text: "All-time wallet totals";
@@ -633,7 +1012,16 @@ export component StakingView inherits ScrollView {
                             overflow: elide;
                             vertical-alignment: center;
                         }
-                        if root.ticket-filter != 5 && root.ticket-list-note != "" && !hide-balances : Text {
+                        if root.ticket-filter == 5 && root.vsp-fee-list-note != "" && !hide-balances : Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: root.vsp-fee-list-note;
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        if root.ticket-filter < 5 && root.ticket-list-note != "" && !hide-balances : Text {
                             horizontal-stretch: 1;
                             min-width: 0px;
                             text: root.ticket-list-note;
@@ -645,18 +1033,179 @@ export component StakingView inherits ScrollView {
                     }
 
                     KobanSegmentedBar {
-                        options: ["All", "Live", "Immature", "Voted", "Revoked", "Statistics"];
+                        options: ["All", "Live", "Immature", "Voted", "Revoked", "Fees", "Stats"];
                         active-index <=> root.ticket-filter;
-                        item-width: 82px;
+                        item-width: 64px;
                         compact: true;
                         shrinkable: true;
+                        selected => {
+                            root.selected-ticket-index = -1;
+                            root.selected-vsp-fee-index = -1;
+                        }
                     }
                 }
 
-                // Statistics Tab (ticket-filter == 5)
+                // VSP Fees Ledger Tab (ticket-filter == 5)
+                if root.ticket-filter == 5 : Rectangle {
+                    height: 20px;
+                    property <length> w: self.width - 24px;
+                    Text { x: 12px; width: parent.w * 0.21; height: parent.height; text: "Ticket Hash"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.21; width: parent.w * 0.23; height: parent.height; text: "VSP"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.44; width: parent.w * 0.16; height: parent.height; text: "Fee Paid"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.60; width: parent.w * 0.16; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.76; width: parent.w * 0.14; height: parent.height; text: "Fee TxID"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+                    Text { x: 12px + parent.w * 0.90; width: parent.w * 0.10; height: parent.height; text: "Age"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                }
+
                 if root.ticket-filter == 5 : Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                if root.ticket-filter == 5 && !root.staking-stats.has-tickets : Rectangle {
+                if root.ticket-filter == 5 && hide-balances : Rectangle {
+                    height: 56px;
+                    Text {
+                        text: "VSP fee history hidden while balances are hidden.";
+                        color: Theme.text-muted;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.ticket-filter == 5 && !hide-balances && vsp-fees.length == 0 : Rectangle {
+                    height: 84px;
+                    border-radius: Theme.radius-md;
+                    background: Theme.glass-track;
+                    border-width: 1px;
+                    border-color: Theme.glass-track-border;
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        Text {
+                            text: "No VSP fee transactions recorded yet";
+                            color: Theme.text-primary;
+                            font-size: 13px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "Fee payments sent to Voting Service Providers for your tickets appear here instead of cluttering Recent Activity.";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                if root.ticket-filter == 5 && !hide-balances && vsp-fees.length > 0 : VerticalLayout {
+                    spacing: 0px;
+
+                    for vf[idx] in vsp-fees : Rectangle {
+                        height: 48px;
+
+                        Rectangle {
+                            x: 0px;
+                            y: 2px;
+                            width: parent.width;
+                            height: 44px;
+                            property <length> w: self.width - 24px;
+                            border-radius: Theme.radius-sm;
+                            background: idx == root.selected-vsp-fee-index
+                                ? Theme.accent-gold-soft
+                                : (vf-ta.has-hover ? Theme.bg-hover : transparent);
+                            border-width: 1px;
+                            border-color: idx == root.selected-vsp-fee-index ? Theme.border-gold : transparent;
+                            animate background, border-color { duration: 150ms; easing: ease-out; }
+
+                            vf-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    if root.selected-vsp-fee-index == idx {
+                                        root.selected-vsp-fee-index = -1;
+                                    } else {
+                                        root.selected-vsp-fee-index = idx;
+                                    }
+                                }
+                            }
+
+                            Text {
+                                x: 12px;
+                                y: 0px;
+                                width: parent.w * 0.21 - 8px;
+                                height: parent.height;
+                                text: vf.short-ticket-hash != "" ? vf.short-ticket-hash : "—";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: 12px + parent.w * 0.21;
+                                y: 0px;
+                                width: parent.w * 0.23 - 8px;
+                                height: parent.height;
+                                text: vf.vsp-host;
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: 12px + parent.w * 0.44;
+                                y: 0px;
+                                width: parent.w * 0.16 - 8px;
+                                height: parent.height;
+                                text: vf.amount-label;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-mono;
+                                font-size: 12px;
+                                font-weight: 600;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: 12px + parent.w * 0.60;
+                                y: 0px;
+                                width: parent.w * 0.16 - 8px;
+                                height: parent.height;
+                                text: vf.status-label;
+                                color: vf.confirmed ? Theme.accent-mint : Theme.accent-gold;
+                                font-size: 12px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: 12px + parent.w * 0.76;
+                                y: 0px;
+                                width: parent.w * 0.14 - 8px;
+                                height: parent.height;
+                                text: vf.short-fee-txid;
+                                color: Theme.text-muted;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: 12px + parent.w * 0.90;
+                                y: 0px;
+                                width: parent.w * 0.10;
+                                height: parent.height;
+                                text: vf.age;
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                overflow: elide;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                // Statistics Tab (ticket-filter == 6)
+                if root.ticket-filter == 6 : Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                if root.ticket-filter == 6 && !root.staking-stats.has-tickets : Rectangle {
                     height: 108px;
                     border-radius: Theme.radius-md;
                     background: Theme.glass-track;
@@ -685,7 +1234,7 @@ export component StakingView inherits ScrollView {
                     }
                 }
 
-                if root.ticket-filter == 5 && root.staking-stats.has-tickets : VerticalLayout {
+                if root.ticket-filter == 6 && root.staking-stats.has-tickets : VerticalLayout {
                     spacing: 14px;
 
                     // Top 4 highlight stat tiles
@@ -1194,6 +1743,18 @@ export component StakingView inherits ScrollView {
                                     HorizontalLayout {
                                         alignment: space-between;
                                         spacing: 8px;
+                                        Text { text: "Total VSP Fees Paid"; color: Theme.text-muted; font-size: 12px; }
+                                        Text {
+                                            text: hide-balances ? "•••• DCR" : root.staking-stats.total-vsp-fees-label;
+                                            color: Theme.text-secondary;
+                                            font-family: Theme.font-mono;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 8px;
                                         Text { text: "Rewards (1Y / 30D)"; color: Theme.text-muted; font-size: 12px; }
                                         Text {
                                             text: hide-balances
@@ -1235,8 +1796,8 @@ export component StakingView inherits ScrollView {
                     }
                 }
 
-                // Ticket Table (ticket-filter != 5)
-                if root.ticket-filter != 5 : Rectangle {
+                // Ticket Table (ticket-filter < 5)
+                if root.ticket-filter < 5 : Rectangle {
                     height: 20px;
                     property <length> w: self.width - 24px;
                     Text { x: 12px; width: parent.w * 0.19; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
@@ -1247,9 +1808,9 @@ export component StakingView inherits ScrollView {
                     Text { x: 12px + parent.w * 0.88; width: parent.w * 0.12; height: parent.height; text: "Age"; color: Theme.text-muted; font-size: 11px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
                 }
 
-                if root.ticket-filter != 5 : Rectangle { height: 1px; background: Theme.border-subtle; }
+                if root.ticket-filter < 5 : Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                if root.ticket-filter != 5 && hide-balances : Rectangle {
+                if root.ticket-filter < 5 && hide-balances : Rectangle {
                     height: 56px;
                     Text {
                         text: "Ticket list hidden while balances are hidden.";
@@ -1260,7 +1821,7 @@ export component StakingView inherits ScrollView {
                     }
                 }
 
-                if root.ticket-filter != 5 && !hide-balances && tickets.length == 0 : Rectangle {
+                if root.ticket-filter < 5 && !hide-balances && tickets.length == 0 : Rectangle {
                     height: 84px;
                     border-radius: Theme.radius-md;
                     background: Theme.glass-track;
@@ -1286,10 +1847,10 @@ export component StakingView inherits ScrollView {
                     }
                 }
 
-                if root.ticket-filter != 5 && !hide-balances && tickets.length > 0 : VerticalLayout {
+                if root.ticket-filter < 5 && !hide-balances && tickets.length > 0 : VerticalLayout {
                     spacing: 0px;
 
-                    for t in tickets : Rectangle {
+                    for t[idx] in tickets : Rectangle {
                         height: self.visible-row ? 50px : 0px;
                         property <bool> visible-row:
                             ticket-filter == 0
@@ -1307,9 +1868,23 @@ export component StakingView inherits ScrollView {
                             height: 46px;
                             property <length> w: self.width - 24px;
                             border-radius: Theme.radius-sm;
-                            background: row-ta.has-hover ? Theme.bg-hover : transparent;
-                            animate background { duration: 150ms; easing: ease-out; }
-                            row-ta := TouchArea { }
+                            background: idx == root.selected-ticket-index
+                                ? Theme.accent-gold-soft
+                                : (row-ta.has-hover ? Theme.bg-hover : transparent);
+                            border-width: 1px;
+                            border-color: idx == root.selected-ticket-index ? Theme.border-gold : transparent;
+                            animate background, border-color { duration: 150ms; easing: ease-out; }
+
+                            row-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    if root.selected-ticket-index == idx {
+                                        root.selected-ticket-index = -1;
+                                    } else {
+                                        root.selected-ticket-index = idx;
+                                    }
+                                }
+                            }
 
                             Rectangle {
                                 x: 12px;
@@ -1318,22 +1893,26 @@ export component StakingView inherits ScrollView {
                                 height: parent.height;
                                 clip: true;
 
-                                KobanPill {
-                                    x: 0px;
-                                    y: (parent.height - self.height) / 2;
-                                    label: t.status-label;
-                                    tone: t.status-code == 0 ? 1
-                                        : t.status-code == 1 ? 5
-                                        : t.status-code == 2 ? 8
-                                        : t.status-code == 3 ? 7
-                                        : t.status-code == 4 ? 0
-                                        : t.status-code == 7 ? 6
-                                        : 4;
-                                    leading-icon: t.status-code == 0 ? 1
-                                        : (t.status-code == 1 || t.status-code == 4) ? 2
-                                        : t.status-code == 2 ? 3
-                                        : t.status-code == 3 ? 5
-                                        : 4;
+                                HorizontalLayout {
+                                    alignment: start;
+
+                                    KobanPill {
+                                        y: (parent.height - self.height) / 2;
+                                        label: t.status-label;
+                                        tone: t.status-code == 0 ? 1
+                                            : t.status-code == 1 ? 5
+                                            : t.status-code == 2 ? 8
+                                            : t.status-code == 3 ? 7
+                                            : t.status-code == 4 ? 0
+                                            : t.status-code == 7 ? 6
+                                            : 4;
+                                        leading-icon: t.status-code == 0 ? 1
+                                            : (t.status-code == 1 || t.status-code == 4) ? 2
+                                            : t.status-code == 2 ? 3
+                                            : t.status-code == 3 ? 5
+                                            : 4;
+                                        shrinkable: true;
+                                    }
                                 }
                             }
                             Text {

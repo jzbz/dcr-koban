@@ -25,7 +25,8 @@ use crate::types::{
     MixStatus, NetworkPrivacyConfig, ProposalStatus, StakingConfig, StakingRewardSeries,
     StakingStatistics, StakingStatisticsInput, SyncBackendMode, ThemeMode, TicketPurchasePreview,
     TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind,
-    TxRecord, VoteChoice, VspOption, WalletSnapshot, format_timestamps_csv, format_timestamps_json,
+    TxRecord, VoteChoice, VspFeeRecord, VspOption, WalletSnapshot, format_timestamps_csv,
+    format_timestamps_json,
 };
 
 const RECEIVE_ADDR_POOL: &[&str] = &[
@@ -265,6 +266,7 @@ impl MockWalletEngine {
                         expired_tickets: 1,
                         revoked_other_tickets: 0,
                         lifetime_rewards: total_rewards,
+                        total_vsp_fees_paid: Atoms::from_dcr_cents(1, 27),
                         rewards_30d: Atoms::from_dcr_cents(12, 90),
                         rewards_1y: Atoms::from_dcr_cents(64, 2),
                         all_prices_sum_atoms: 77 * i128::from(avg_price),
@@ -278,6 +280,45 @@ impl MockWalletEngine {
                         expiry_secs: 40_960 * 300,
                     })
                 },
+                vsp_fees: vec![
+                    VspFeeRecord {
+                        fee_txid: "6d21f8a4c9e3b507a1d4f6e8b2c9a3d5e7f1b4c6a8d0e2f4b6c8d0a2e4f681b2"
+                            .to_string(),
+                        short_fee_txid: "6d21f8...81b2".to_string(),
+                        ticket_hash:
+                            "c71d045e8ab1c4d7e0f3a6b9c2d5e8f1a4b7c0d3e6f9a2b5c8d1e4f7a0b35e8a"
+                                .to_string(),
+                        short_ticket_hash: "c71d04...5e8a".to_string(),
+                        vsp_host: "dcrvsp.com".to_string(),
+                        amount: Atoms(1_750_000),
+                        mining_fee: Atoms(2_530),
+                        confirmations: 112,
+                        block_height: Some(1_126_296),
+                        age: "1d ago".to_string(),
+                        timestamp_unix: 1_766_327_000,
+                        fee_address: "DsVspF3eK9mP4xN2vR7wL8qT1bC6yH5aJ2dM".to_string(),
+                        account: "Mixed".to_string(),
+                    },
+                    VspFeeRecord {
+                        fee_txid: "4a89c3e1f5b7d204a6c8e0f2b4d6a8c0e2f4b6d8a0c2e4f6b8d0a2c4e6f893c4"
+                            .to_string(),
+                        short_fee_txid: "4a89c3...93c4".to_string(),
+                        ticket_hash:
+                            "8f4b2c91d0a4e7f2b5c8d1e4a7f0b3c6d9e2f5a8b1c4d7e0f3a6b9c2d5e891d0"
+                                .to_string(),
+                        short_ticket_hash: "8f4b2c...91d0".to_string(),
+                        vsp_host: "dcrvsp.com".to_string(),
+                        amount: Atoms(1_745_000),
+                        mining_fee: Atoms(2_530),
+                        confirmations: 1_152,
+                        block_height: Some(1_125_256),
+                        age: "4d ago".to_string(),
+                        timestamp_unix: 1_766_068_000,
+                        fee_address: "DsVspG8mQ2nR5xP3vK9wL4tB7cY1hF6dN8aS".to_string(),
+                        account: "Mixed".to_string(),
+                    },
+                ],
+                total_vsp_fee_count: 2,
             },
             network: NetworkPrivacyConfig {
                 sync_mode: SyncBackendMode::Spv,
@@ -311,6 +352,7 @@ impl MockWalletEngine {
                     address: "Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x".to_string(),
                     counterparty: "Dsf8k2...9mP4x".to_string(),
                     ticket_immature: false,
+                    vsp_ticket_hash: None,
                 },
                 TxRecord {
                     txid: "3b71e4c92a5d8f0b1c4e7a2d9f6b3c8e5a1d4f7b9c2e6a8d0f3b5c7e1a4d0219"
@@ -327,6 +369,7 @@ impl MockWalletEngine {
                     address: "DsVote7mK4pR9vN2xW6yB8cT1hJ5kP3qL9a".to_string(),
                     counterparty: "Block #1,126,346".to_string(),
                     ticket_immature: false,
+                    vsp_ticket_hash: None,
                 },
                 TxRecord {
                     txid: "7c19b5e24f8a0d3c6e9b2f5a8d1c4e7b0a3d6f9c2e5b8a1d4f7c0e3b6a9e52a1"
@@ -343,6 +386,27 @@ impl MockWalletEngine {
                     address: "DsMix9k2Q4mL8pR7vN3xW6yB2cT5hJ8kP1x".to_string(),
                     counterparty: "4 outputs · 18 peers".to_string(),
                     ticket_immature: false,
+                    vsp_ticket_hash: None,
+                },
+                TxRecord {
+                    txid: "6d21f8a4c9e3b507a1d4f6e8b2c9a3d5e7f1b4c6a8d0e2f4b6c8d0a2e4f681b2"
+                        .to_string(),
+                    short_txid: "6d21f8...81b2".to_string(),
+                    kind: TxKind::VspFee,
+                    amount: Atoms(-1_750_000),
+                    fee: Atoms(2_530),
+                    timestamp: "1d ago".to_string(),
+                    timestamp_unix: 1_766_327_000,
+                    account: "Mixed".to_string(),
+                    confirmations: 112,
+                    block_height: Some(1_126_296),
+                    address: "DsVspF3eK9mP4xN2vR7wL8qT1bC6yH5aJ2dM".to_string(),
+                    counterparty: "dcrvsp.com".to_string(),
+                    ticket_immature: false,
+                    vsp_ticket_hash: Some(
+                        "c71d045e8ab1c4d7e0f3a6b9c2d5e8f1a4b7c0d3e6f9a2b5c8d1e4f7a0b35e8a"
+                            .to_string(),
+                    ),
                 },
                 TxRecord {
                     txid: "5e80a3d69b2f5c8e1a4d7b0f3c6e9a2d5b8f1c4e7a0d3b6f9c2e5a8d1b4f1b94"
@@ -359,6 +423,7 @@ impl MockWalletEngine {
                     address: String::new(),
                     counterparty: "VSP: dcrvsp.com".to_string(),
                     ticket_immature: false,
+                    vsp_ticket_hash: None,
                 },
                 TxRecord {
                     txid: "2d48c9f15a7e3b0d6f2c8a4e9b1d5f7c3a6e0b8d4f2c9a5e1b7d3f6c8a2e90c4"
@@ -375,6 +440,7 @@ impl MockWalletEngine {
                     address: "Dsk9v4M2pT8wL5nR3cX7fJ6bQ1yH4mK3aQ8z".to_string(),
                     counterparty: "Dsk9v4...3aQ8z".to_string(),
                     ticket_immature: false,
+                    vsp_ticket_hash: None,
                 },
             ],
             tickets: vec![
@@ -387,6 +453,11 @@ impl MockWalletEngine {
                     vsp_host: "dcrvsp.com".to_string(),
                     vsp_registered: true,
                     fee_paid: true,
+                    fee_txid: Some(
+                        "4a89c3e1f5b7d204a6c8e0f2b4d6a8c0e2f4b6d8a0c2e4f6b8d0a2c4e6f893c4"
+                            .to_string(),
+                    ),
+                    fee_amount: Some(Atoms(1_745_000)),
                     can_release: false,
                     status_detail: None,
                     age: "4d".to_string(),
@@ -400,6 +471,8 @@ impl MockWalletEngine {
                     vsp_host: "stakey.net".to_string(),
                     vsp_registered: true,
                     fee_paid: true,
+                    fee_txid: None,
+                    fee_amount: None,
                     can_release: false,
                     status_detail: None,
                     age: "12d".to_string(),
@@ -413,6 +486,11 @@ impl MockWalletEngine {
                     vsp_host: "dcrvsp.com".to_string(),
                     vsp_registered: true,
                     fee_paid: true,
+                    fee_txid: Some(
+                        "6d21f8a4c9e3b507a1d4f6e8b2c9a3d5e7f1b4c6a8d0e2f4b6c8d0a2e4f681b2"
+                            .to_string(),
+                    ),
+                    fee_amount: Some(Atoms(1_750_000)),
                     can_release: false,
                     status_detail: None,
                     age: "1d".to_string(),
@@ -426,6 +504,8 @@ impl MockWalletEngine {
                     vsp_host: "dcrpool.io".to_string(),
                     vsp_registered: true,
                     fee_paid: true,
+                    fee_txid: None,
+                    fee_amount: None,
                     can_release: false,
                     status_detail: None,
                     age: "28d".to_string(),
@@ -439,6 +519,8 @@ impl MockWalletEngine {
                     vsp_host: "stakey.net".to_string(),
                     vsp_registered: true,
                     fee_paid: true,
+                    fee_txid: None,
+                    fee_amount: None,
                     can_release: false,
                     status_detail: None,
                     age: "35d".to_string(),
@@ -853,6 +935,7 @@ impl MockWalletEngine {
                 address: recipient.to_string(),
                 counterparty,
                 ticket_immature: false,
+                vsp_ticket_hash: None,
             },
         );
         if op_return.is_some() {
@@ -1191,6 +1274,8 @@ impl MockWalletEngine {
                     vsp_host: self.snapshot.staking.active_vsp_host.clone(),
                     vsp_registered: true,
                     fee_paid: true,
+                    fee_txid: None,
+                    fee_amount: None,
                     can_release: false,
                     status_detail: None,
                     age: "Just now".to_string(),
@@ -1239,6 +1324,7 @@ impl MockWalletEngine {
                     address: String::new(),
                     counterparty: format!("VSP: {}", self.snapshot.staking.active_vsp_host),
                     ticket_immature: true,
+                    vsp_ticket_hash: None,
                 },
             );
         }

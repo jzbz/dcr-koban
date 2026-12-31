@@ -736,9 +736,11 @@ export component KobanRingGauge inherits Rectangle {
 export component FilterChip inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
+    in property <bool> compact: false;
     callback clicked();
 
-    height: 31px;
+    horizontal-stretch: 0;
+    height: compact ? 30px : 31px;
     border-radius: Theme.radius-pill;
     background: active
         ? Theme.accent-gold-soft
@@ -930,8 +932,18 @@ export component KpiCard inherits KobanCard {
     in property <string> value;
     in property <string> subtitle;
     in property <bool> highlight-mint: false;
+    in property <bool> clickable: false;
+    callback clicked();
 
     min-width: 0px;
+    interactive: root.clickable;
+    hovered: root.clickable && kpi-ta.has-hover;
+
+    kpi-ta := TouchArea {
+        enabled: root.clickable;
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => { root.clicked(); }
+    }
 
     VerticalLayout {
         padding: 18px;
