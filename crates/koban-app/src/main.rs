@@ -31,11 +31,11 @@ use koban_core::{
     MixEpochStage, MockWalletEngine, NetworkKind, OpReturnInputMode, PassportBalancePackage,
     PoliteiaProposal, PreparedKeystoneSendTx, PreparedKeystoneSignMessage, PreparedPassportSendTx,
     PreparedPassportSignMessage, PreparedVspTicketSync, PreparedVspVoteChoiceSync, ProposalStatus,
-    PurseSession, SeedFormat, SendPreview, StakingStatistics, StakingTaskCancel, SyncBackendMode,
-    ThemeMode, TicketPurchaseOutcome, TicketPurchasePreview, TicketStatus, TimestampRecord,
-    TimestampStatus, TorMode, TxKind, TxRecord, UrScanAccumulator, UrScanStep,
-    UtxoConsolidationMode, VoteChoice, VspSyncOutcome, VspVoteChoiceSyncOutcome, WalletEntry,
-    WalletRegistry, WalletSnapshot, WebcamScanUpdate, build_receive_payment_uri,
+    PurseSession, RecipientValidation, SeedFormat, SendPreview, StakingStatistics,
+    StakingTaskCancel, SyncBackendMode, ThemeMode, TicketPurchaseOutcome, TicketPurchasePreview,
+    TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind, TxRecord, UrScanAccumulator,
+    UrScanStep, UtxoConsolidationMode, VoteChoice, VspSyncOutcome, VspVoteChoiceSyncOutcome,
+    WalletEntry, WalletRegistry, WalletSnapshot, WebcamScanUpdate, build_receive_payment_uri,
     decode_qr_strings_from_image_bytes, detect_passport_airlock_dir, discover_devices,
     enumerate_devices, execute_dcrtime_submit, execute_dcrtime_verify, fetch_dcr_usd_cents,
     format_byte_size, format_op_return_input_status, format_relative_timestamp,
@@ -44,8 +44,8 @@ use koban_core::{
     matches_wallet_delete_confirmation, normalize_sha256_hex, open_device, parse_birthday_input,
     parse_decred_uri, parse_formatted_seed_backup, parse_keystone_accounts_input,
     parse_passport_account_input, parse_ticket_count, random_token_hex_64, resolve_target_digest,
-    resolve_uri_op_return, scan_qr_from_webcam, short_hex_id, try_read_proof_json_input,
-    unescape_file_uri, verify_digests_chunked, write_private_file,
+    resolve_uri_op_return, scan_qr_from_webcam, short_hex_id, split_address_for_display,
+    try_read_proof_json_input, unescape_file_uri, verify_digests_chunked, write_private_file,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
@@ -1112,7 +1112,12 @@ fn take_and_apply_pending_payment_uri<T: SendComposerTarget>(
 fn apply_pending_payment_uri(ui: &MainWindow, state: &mut AppState) -> bool {
     // `MainWindow` is a cheap `Rc`-backed Slint handle clone.
     let mut handle = ui.clone_strong();
-    take_and_apply_pending_payment_uri(&mut handle, &mut state.pending_payment_uri)
+    let applied = take_and_apply_pending_payment_uri(&mut handle, &mut state.pending_payment_uri);
+    if applied {
+        let recipient = ui.get_send_recipient_input();
+        apply_send_recipient_validation(ui, state, recipient.as_str());
+    }
+    applied
 }
 
 const URI_IPC_COOKIE_FILE: &str = "uri-ipc.cookie";
@@ -2477,8 +2482,28 @@ fn render_ring_gauge_image(percent: u8, theme: ThemeMode, stroke_units: f32) -> 
     Image::load_from_svg_data(svg.as_bytes()).unwrap_or_default()
 }
 
+fn set_send_recipient_validation(w: &MainWindow, res: &RecipientValidation) {
+    w.set_send_recipient_state(res.state_code);
+    w.set_send_recipient_status(res.status.as_str().into());
+    w.set_send_recipient_notice(res.notice.as_str().into());
+    w.set_send_recipient_notice_masked(res.notice_masked.as_str().into());
+    w.set_send_recipient_addr_prefix(res.addr_prefix.as_str().into());
+    w.set_send_recipient_addr_middle(res.addr_middle.as_str().into());
+    w.set_send_recipient_addr_suffix(res.addr_suffix.as_str().into());
+}
+
+fn apply_send_recipient_validation(w: &MainWindow, s: &AppState, raw: &str) {
+    let res = match &s.backend {
+        ActiveBackend::Demo(mock) => mock.validate_send_recipient(raw),
+        ActiveBackend::Live(live) => live.validate_send_recipient(raw),
+        ActiveBackend::None => RecipientValidation::default(),
+    };
+    set_send_recipient_validation(w, &res);
+}
+
 fn clear_send_composer_inputs(w: &MainWindow) {
     w.set_send_recipient_input(SharedString::new());
+    set_send_recipient_validation(w, &RecipientValidation::default());
     w.set_send_amount_input(SharedString::new());
     w.set_send_op_return_input(SharedString::new());
     w.set_send_op_return_mode(OpReturnInputMode::Text.to_ui_code());
@@ -4527,6 +4552,19 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
+    // Live recipient address & payment URI validation (valid / invalid / own-wallet / prior history)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_recipient_changed(move |raw| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let s = st.borrow();
+            apply_send_recipient_validation(&w, &s, raw.as_str());
+        });
+    }
+
     // Live OP_RETURN byte-length & validation counter
     {
         let ui_weak = ui.as_weak();
@@ -4617,7 +4655,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 Ok(p) => {
                     let amt_exact = p.amount.format_exact();
                     let total_atoms = Atoms(p.amount.0.saturating_add(p.estimated_fee.0));
+                    let (rcp_pre, rcp_mid, rcp_suf) = split_address_for_display(&p.recipient);
                     w.set_confirm_send_recipient(p.recipient.as_str().into());
+                    w.set_confirm_send_recipient_prefix(rcp_pre.into());
+                    w.set_confirm_send_recipient_middle(rcp_mid.into());
+                    w.set_confirm_send_recipient_suffix(rcp_suf.into());
                     w.set_confirm_send_amount(format!("{} DCR", p.amount.format_precise()).into());
                     w.set_confirm_send_fee(
                         format!("{} DCR", p.estimated_fee.format_precise()).into(),
@@ -8651,6 +8693,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         &raw,
                         "Loaded payment details into Send DCR composer",
                     );
+                    let recipient = w.get_send_recipient_input();
+                    let s = st.borrow();
+                    apply_send_recipient_validation(&w, &s, recipient.as_str());
                 }
                 CommandPaletteAction::SearchTx(hash) => {
                     w.invoke_search_changed(hash.into());
@@ -9641,6 +9686,7 @@ fn tx_record_to_row_with_ts(t: &TxRecord, refresh_live_timestamp: bool) -> TxRow
     } else {
         t.timestamp.clone()
     };
+    let (addr_prefix, addr_middle, addr_suffix) = split_address_for_display(&t.address);
     TxRow {
         txid: t.txid.clone().into(),
         short_txid: t.short_txid.clone().into(),
@@ -9663,6 +9709,9 @@ fn tx_record_to_row_with_ts(t: &TxRecord, refresh_live_timestamp: bool) -> TxRow
         short_address: short_address.into(),
         address_label: address_label.into(),
         address_display: address_display.into(),
+        addr_prefix: addr_prefix.into(),
+        addr_middle: addr_middle.into(),
+        addr_suffix: addr_suffix.into(),
         counterparty: t.counterparty.clone().into(),
         linked_ticket_hash: linked_ticket_hash.into(),
         short_linked_ticket: short_linked_ticket.into(),
@@ -10419,7 +10468,11 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     sync_staking_status(ui, state);
 
     // Receive address + live QR code & optional ?amount= URI generation
+    let (recv_pre, recv_mid, recv_suf) = split_address_for_display(&snap.receive_address);
     ui.set_receive_address(snap.receive_address.clone().into());
+    ui.set_receive_address_prefix(recv_pre.into());
+    ui.set_receive_address_middle(recv_mid.into());
+    ui.set_receive_address_suffix(recv_suf.into());
     refresh_receive_qr_and_uri(ui, &snap.receive_address, state);
 
     // Governance & Settings
@@ -10546,6 +10599,8 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                 } else {
                     format!("{} confs", format_with_commas(u64::from(vf.confirmations)))
                 };
+                let (fee_addr_prefix, fee_addr_middle, fee_addr_suffix) =
+                    split_address_for_display(&vf.fee_address);
                 VspFeeRow {
                     fee_txid: vf.fee_txid.clone().into(),
                     short_fee_txid: vf.short_fee_txid.clone().into(),
@@ -10565,6 +10620,9 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                         .into(),
                     age: vf.age.clone().into(),
                     fee_address: vf.fee_address.clone().into(),
+                    fee_addr_prefix: fee_addr_prefix.into(),
+                    fee_addr_middle: fee_addr_middle.into(),
+                    fee_addr_suffix: fee_addr_suffix.into(),
                     account: vf.account.clone().into(),
                 }
             })
@@ -13482,5 +13540,82 @@ mod tests {
             820,
             &mut tick_ms,
         );
+
+        // Send DCR live recipient validation states (own wallet, invalid, previously-sent external)
+        let demo_engine = super::MockWalletEngine::new();
+        ui.set_active_route(1);
+        ui.set_tx_sub_mode(1);
+
+        let own_addr = snap.receive_address.clone();
+        ui.set_send_recipient_input(own_addr.as_str().into());
+        super::set_send_recipient_validation(&ui, &demo_engine.validate_send_recipient(&own_addr));
+        render_snap("send_recipient_own_1400x820.png", 1400, 820, &mut tick_ms);
+
+        let bad_addr = "not-a-valid-address";
+        ui.set_send_recipient_input(bad_addr.into());
+        super::set_send_recipient_validation(&ui, &demo_engine.validate_send_recipient(bad_addr));
+        render_snap(
+            "send_recipient_invalid_1400x820.png",
+            1400,
+            820,
+            &mut tick_ms,
+        );
+
+        if let Some(prev_sent) = snap
+            .transactions
+            .iter()
+            .find(|t| t.kind == super::TxKind::Sent && !t.address.is_empty())
+        {
+            ui.set_send_recipient_input(prev_sent.address.as_str().into());
+            super::set_send_recipient_validation(
+                &ui,
+                &demo_engine.validate_send_recipient(&prev_sent.address),
+            );
+            render_snap(
+                "send_recipient_repeat_1400x820.png",
+                1400,
+                820,
+                &mut tick_ms,
+            );
+        }
+    }
+
+    #[test]
+    fn send_recipient_validation_and_mainnet_only_placeholders_are_wired() {
+        let components = include_str!("../../koban-ui/ui/components.slint");
+        let txs = include_str!("../../koban-ui/ui/views/transactions.slint");
+        let tools = include_str!("../../koban-ui/ui/views/tools.slint");
+        let staking = include_str!("../../koban-ui/ui/views/staking.slint");
+        let app = include_str!("../../koban-ui/ui/app.slint");
+
+        assert!(
+            components.contains("in property <int> validation-state: 0;")
+                && components.contains("export component ChunkedAddress")
+                && txs.contains("callback recipient-changed(string);")
+                && txs.contains("validation-state:")
+                && txs.contains("recipient-notice-masked")
+                && txs.contains("ChunkedAddress")
+                && app.contains("callback recipient-changed(string);")
+                && app.contains("ChunkedAddress"),
+            "Send DCR recipient input and confirmation modal must wire live validation-state ring, chunked address review, and privacy-masked notice"
+        );
+        assert_eq!(
+            super::split_address_for_display("DscUJcXSPzZh2tBuNHtGVfC4N12QDvegtMZ"),
+            (
+                "DscUJ".to_string(),
+                "cXSPz Zh2tB uNHtG VfC4N 12QDv".to_string(),
+                "egtMZ".to_string(),
+            )
+        );
+        for (name, src) in [
+            ("transactions.slint", txs),
+            ("tools.slint", tools),
+            ("staking.slint", staking),
+        ] {
+            assert!(
+                !src.contains("Ts...") && !src.contains("Ss...") && !src.contains("Tc..."),
+                "{name} must not expose Testnet/Simnet address prefixes in UI placeholders"
+            );
+        }
     }
 }

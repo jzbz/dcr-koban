@@ -339,7 +339,7 @@ export component StakingView inherits ScrollView {
                     KobanInput {
                         text <=> root.hw-ticket-voting-input;
                         monospace: true;
-                        placeholder: "Ds... / Dc... / Ts... / Tc...";
+                        placeholder: "Ds... / Dc...";
                     }
                 }
 
@@ -861,13 +861,37 @@ export component StakingView inherits ScrollView {
                     }
                 }
 
-                if vf.fee-address != "" : CopyableField {
-                    label: "VSP Fee Address";
-                    value: vf.fee-address;
-                    clicked => { root.copy-text(vf.fee-address, "VSP fee address copied to clipboard"); }
+                if vf.fee-address != "" : HorizontalLayout {
+                    vertical-stretch: 0;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    CopyableField {
+                        horizontal-stretch: 1;
+                        max-width: 460px;
+                        label: "VSP Fee Address";
+                        value: vf.fee-address;
+                        display-prefix: vf.fee-addr-prefix;
+                        display-middle: vf.fee-addr-middle;
+                        display-suffix: vf.fee-addr-suffix;
+                        clicked => { root.copy-text(vf.fee-address, "VSP fee address copied to clipboard"); }
+                    }
+
+                    if !root.strict-privacy : VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        KobanButton {
+                            label: "View on " + root.explorer-label;
+                            trailing-icon: 4;
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.open-in-explorer(vf.fee-txid); }
+                        }
+                    }
                 }
 
-                if !root.strict-privacy : HorizontalLayout {
+                if vf.fee-address == "" && !root.strict-privacy : HorizontalLayout {
+                    vertical-stretch: 0;
                     spacing: 10px;
                     alignment: end;
                     KobanButton {

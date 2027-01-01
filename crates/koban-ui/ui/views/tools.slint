@@ -170,7 +170,7 @@ export component ToolsView inherits ScrollView {
                                 min-width: 0px;
                                 text <=> root.validate-input;
                                 monospace: true;
-                                placeholder: "Ds... / Ts... / Ss...";
+                                placeholder: "Ds...";
                                 accepted(a) => { root.validate-address(a); }
                             }
                             KobanButton {
@@ -415,7 +415,7 @@ export component ToolsView inherits ScrollView {
                         font-size: 12px;
                         wrap: word-wrap;
                     }
-                    KobanInput { text <=> root.sign-addr-input; monospace: true; placeholder: "Wallet address (Ds... / Ts...)"; }
+                    KobanInput { text <=> root.sign-addr-input; monospace: true; placeholder: "Wallet address (Ds...)"; }
                     KobanInput { text <=> root.sign-msg-input; placeholder: "Message to sign..."; }
                     HorizontalLayout {
                         alignment: start;
@@ -451,7 +451,7 @@ export component ToolsView inherits ScrollView {
                         font-size: 12px;
                         wrap: word-wrap;
                     }
-                    KobanInput { text <=> root.verify-addr-input; monospace: true; placeholder: "Signer address (Ds... / Ts...)"; }
+                    KobanInput { text <=> root.verify-addr-input; monospace: true; placeholder: "Signer address (Ds...)"; }
                     KobanInput { text <=> root.verify-msg-input; placeholder: "Original message..."; }
                     KobanInput { text <=> root.verify-sig-input; monospace: true; placeholder: "Base64 signature..."; }
                     KobanButton {

@@ -409,6 +409,8 @@ export component KobanInput inherits Rectangle {
     in property <bool> password: false;
     in property <bool> show-paste: true;
     in property <bool> centered: false;
+    /// Live validation ring: 0 = Neutral, 1 = Valid (mint green), 2 = Invalid (red)
+    in property <int> validation-state: 0;
     callback edited(string);
     callback accepted(string);
 
@@ -420,9 +422,17 @@ export component KobanInput inherits Rectangle {
     border-radius: Theme.radius-md;
     background: Theme.bg-input;
     border-width: 1px;
-    border-color: ti.has-focus ? Theme.accent-gold : Theme.border-strong;
+    border-color: root.validation-state == 1
+        ? (ti.has-focus ? Theme.accent-mint : Theme.bar-mint)
+        : (root.validation-state == 2
+            ? (ti.has-focus ? Theme.accent-danger : Theme.bar-danger)
+            : (ti.has-focus ? Theme.accent-gold : Theme.border-strong));
     drop-shadow-blur: 12px;
-    drop-shadow-color: ti.has-focus ? Theme.shadow-glow-gold : transparent;
+    drop-shadow-color: root.validation-state == 1
+        ? Theme.accent-mint-soft
+        : (root.validation-state == 2
+            ? Theme.accent-danger-soft
+            : (ti.has-focus ? Theme.shadow-glow-gold : transparent));
     animate border-color, drop-shadow-color { duration: 180ms; easing: ease-out; }
 
     Rectangle {
@@ -974,11 +984,60 @@ export component KpiCard inherits KobanCard {
     }
 }
 
+/// Displays a Decred address split into 5-character groups with the leading 5
+/// and trailing 5 characters highlighted in mint green for fast visual verification.
+export component ChunkedAddress inherits HorizontalLayout {
+    in property <string> prefix: "";
+    in property <string> middle: "";
+    in property <string> suffix: "";
+    in property <length> font-size: 13px;
+    in property <color> accent-color: Theme.accent-mint;
+    in property <color> body-color: Theme.text-primary;
+
+    alignment: start;
+    spacing: 6px;
+    min-width: 0px;
+
+    Text {
+        horizontal-stretch: 0;
+        text: root.prefix;
+        color: root.accent-color;
+        font-family: Theme.font-mono;
+        font-size: root.font-size;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+    if root.middle != "" : Text {
+        horizontal-stretch: 0;
+        min-width: 0px;
+        text: root.middle;
+        color: root.body-color;
+        font-family: Theme.font-mono;
+        font-size: root.font-size;
+        font-weight: 400;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+    if root.suffix != "" : Text {
+        horizontal-stretch: 0;
+        text: root.suffix;
+        color: root.accent-color;
+        font-family: Theme.font-mono;
+        font-size: root.font-size;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+}
+
 /// Click-to-copy monospace field with hover affordance, trailing copy icon,
 /// and transient mint checkmark + "Copied" confirmation badge.
 export component CopyableField inherits Rectangle {
     in property <string> label: "";
     in property <string> value: "";
+    /// Optional 5-char highlighted address parts (renders ChunkedAddress while still copying raw `value`).
+    in property <string> display-prefix: "";
+    in property <string> display-middle: "";
+    in property <string> display-suffix: "";
     in property <bool> copyable: true;
     in property <bool> compact: false;
     in property <bool> multiline: false;
@@ -1056,7 +1115,16 @@ export component CopyableField inherits Rectangle {
                 overflow: elide;
             }
 
-            if !root.multiline : Text {
+            if !root.multiline && root.display-prefix != "" : ChunkedAddress {
+                prefix: root.display-prefix;
+                middle: root.display-middle;
+                suffix: root.display-suffix;
+                font-size: root.value-font-size;
+                accent-color: Theme.accent-mint;
+                body-color: root.show-copied ? Theme.accent-mint : root.value-color;
+            }
+
+            if !root.multiline && root.display-prefix == "" : Text {
                 text: root.value;
                 color: root.show-copied ? Theme.accent-mint : root.value-color;
                 font-family: Theme.font-mono;

@@ -20,13 +20,14 @@ use koban_services::dcrtime::{
 };
 
 use crate::types::{
-    AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
-    GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage,
-    MixStatus, NetworkPrivacyConfig, ProposalStatus, StakingConfig, StakingRewardSeries,
-    StakingStatistics, StakingStatisticsInput, SyncBackendMode, ThemeMode, TicketPurchasePreview,
-    TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind,
-    TxRecord, VoteChoice, VspFeeRecord, VspOption, WalletSnapshot, format_timestamps_csv,
-    format_timestamps_json,
+    AccountRole, AccountSummary, AddressHistorySummary, Atoms, BalanceSummary, BlockExplorer,
+    ConsensusAgenda, GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT,
+    MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus, RecipientValidation,
+    StakingConfig, StakingRewardSeries, StakingStatistics, StakingStatisticsInput, SyncBackendMode,
+    ThemeMode, TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord, TimestampStatus,
+    TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, VspFeeRecord, VspOption, WalletSnapshot,
+    format_external_address_validation, format_own_address_validation, format_timestamps_csv,
+    format_timestamps_json, is_payment_uri_syntax, validate_payment_uri_extras,
 };
 
 const RECEIVE_ADDR_POOL: &[&str] = &[
@@ -1621,6 +1622,107 @@ impl MockWalletEngine {
             self.snapshot.balances.spendable.0 += refund;
         }
         Ok(format!("Abandoned unconfirmed tx {}", removed.short_txid))
+    }
+
+    /// Validates the live Send DCR recipient input in Demo mode, recognizing
+    /// real Mainnet addresses, demo receive addresses (as own-wallet), wrong-network
+    /// addresses, prior demo transaction history, and `decred:` payment URIs.
+    #[must_use]
+    pub fn validate_send_recipient(&self, raw: &str) -> RecipientValidation {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return RecipientValidation::default();
+        }
+        let is_uri = is_payment_uri_syntax(trimmed);
+        let parsed = crate::parse_decred_uri(trimmed);
+        if parsed.address.is_empty() {
+            return RecipientValidation {
+                state_code: 2,
+                status: "Missing address in payment URI".to_string(),
+                ..RecipientValidation::default()
+            };
+        }
+        let is_own_demo = RECEIVE_ADDR_POOL.contains(&parsed.address.as_str());
+        let is_real_mainnet = dcroxide_txscript::stdaddr::decode_address(
+            &parsed.address,
+            &crate::NetworkKind::Mainnet.chain_params(),
+        )
+        .is_ok();
+        let is_demo_shape = parsed.address.len() >= 25
+            && parsed.address.starts_with('D')
+            && parsed.address.is_ascii()
+            && parsed.address.bytes().all(|b| b.is_ascii_alphanumeric());
+
+        if !is_own_demo && !is_real_mainnet && !is_demo_shape {
+            for other in [crate::NetworkKind::Testnet3, crate::NetworkKind::Simnet] {
+                if dcroxide_txscript::stdaddr::decode_address(
+                    &parsed.address,
+                    &other.chain_params(),
+                )
+                .is_ok()
+                {
+                    return RecipientValidation {
+                        state_code: 2,
+                        status: format!(
+                            "Wrong network ({} address on Mainnet)",
+                            other.display_name()
+                        ),
+                        ..RecipientValidation::default()
+                    };
+                }
+            }
+            return RecipientValidation {
+                state_code: 2,
+                status: "Invalid Mainnet address".to_string(),
+                ..RecipientValidation::default()
+            };
+        }
+
+        let uri_amt = if is_uri {
+            match validate_payment_uri_extras(&parsed) {
+                Ok(amt) => amt,
+                Err(err) => {
+                    return RecipientValidation {
+                        state_code: 2,
+                        status: err,
+                        ..RecipientValidation::default()
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut hist = AddressHistorySummary::default();
+        let mut last_rel = String::new();
+        for tx in &self.snapshot.transactions {
+            if tx.address == parsed.address {
+                let is_sent = matches!(tx.kind, TxKind::Sent | TxKind::VspFee);
+                let amt = Atoms(tx.amount.0.abs());
+                if hist.total_count() == 0 || tx.timestamp_unix >= hist.last_timestamp_unix {
+                    last_rel.clone_from(&tx.timestamp);
+                }
+                hist.record_tx(is_sent, tx.timestamp_unix, amt);
+            }
+        }
+        let hist_ref = (hist.total_count() > 0).then_some((hist, last_rel.as_str()));
+
+        if is_own_demo {
+            let acct = if self.snapshot.mix.enabled {
+                "unmixed"
+            } else {
+                "default"
+            };
+            return format_own_address_validation(&parsed.address, acct, false, is_uri, hist_ref);
+        }
+
+        format_external_address_validation(
+            &parsed.address,
+            "Mainnet",
+            is_uri,
+            uri_amt.as_deref(),
+            hist_ref,
+        )
     }
 
     /// Builds a send preview for demo confirmation.

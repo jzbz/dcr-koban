@@ -5,8 +5,8 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TxRow, AccountRow } from "../types.slint";
-import { KobanLogo, SmoothCircle, IconChevronUp, IconChevronDown, IconArrowRight, IconReceived, IconSent, IconShuffle, IconTicket, IconTicketVoted, IconTicketImmature, IconTicketRevoked } from "../icons.slint";
-import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip, KobanSegmentedBar, CopyableField, CopyableMeta } from "../components.slint";
+import { KobanLogo, SmoothCircle, IconCheck, IconClose, IconChevronUp, IconChevronDown, IconArrowRight, IconReceived, IconSent, IconShuffle, IconTicket, IconTicketVoted, IconTicketImmature, IconTicketRevoked } from "../icons.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip, KobanSegmentedBar, CopyableField, CopyableMeta, ChunkedAddress } from "../components.slint";
 
 export component TransactionsView inherits Rectangle {
     background: transparent;
@@ -14,6 +14,9 @@ export component TransactionsView inherits Rectangle {
     in-out property <int> sub-mode: 0;
 
     in property <string> receive-address;
+    in property <string> receive-address-prefix: "";
+    in property <string> receive-address-middle: "";
+    in property <string> receive-address-suffix: "";
     in property <image> receive-qr;
     in-out property <string> request-amount-input: "";
     in property <string> receive-payment-uri: "";
@@ -39,6 +42,7 @@ export component TransactionsView inherits Rectangle {
     callback preview-send(string, string, string);
     callback select-send-account(int);
     callback fill-max-send(string, string);
+    callback recipient-changed(string);
     callback op-return-changed(string, int);
     callback new-receive-address();
     callback copy-address();
@@ -56,6 +60,14 @@ export component TransactionsView inherits Rectangle {
     callback abandon-tx(string);
 
     in-out property <string> recipient-input: "";
+    /// Recipient live validation state: 0 = Neutral, 1 = Valid external, 2 = Invalid, 3 = Valid own wallet address
+    in property <int> recipient-state: 0;
+    in property <string> recipient-status: "";
+    in property <string> recipient-notice: "";
+    in property <string> recipient-notice-masked: "";
+    in property <string> recipient-addr-prefix: "";
+    in property <string> recipient-addr-middle: "";
+    in property <string> recipient-addr-suffix: "";
     in-out property <string> amount-input: "";
     in-out property <string> op-return-input: "";
     /// OP_RETURN input encoding mode: 0 = Hex, 1 = Text Memo
@@ -189,11 +201,124 @@ export component TransactionsView inherits Rectangle {
 
                 VerticalLayout {
                     spacing: 6px;
-                    Text { text: "Recipient Address or Payment URI"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 10px;
+                        Text {
+                            text: "Recipient Address or Payment URI";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                        if root.recipient-state != 0 && root.recipient-status != "" : HorizontalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 5px;
+                            alignment: end;
+
+                            if root.recipient-state == 1 || root.recipient-state == 3 : VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                IconCheck {
+                                    width: 12px;
+                                    height: 12px;
+                                    icon-color: root.recipient-state == 3 ? Theme.accent-gold : Theme.accent-mint;
+                                }
+                            }
+                            if root.recipient-state == 2 : VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                IconClose {
+                                    width: 12px;
+                                    height: 12px;
+                                    icon-color: Theme.accent-danger;
+                                }
+                            }
+                            Text {
+                                min-width: 0px;
+                                text: root.recipient-status;
+                                color: root.recipient-state == 1
+                                    ? Theme.accent-mint
+                                    : (root.recipient-state == 3 ? Theme.accent-gold : Theme.accent-danger);
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
                     KobanInput {
                         text <=> root.recipient-input;
                         monospace: true;
-                        placeholder: "Ds... / Ts... or decred:<addr>?amount=...&memo=...";
+                        validation-state: root.recipient-state == 2 ? 2
+                            : ((root.recipient-state == 1 || root.recipient-state == 3) ? 1 : 0);
+                        placeholder: "Ds... or decred:<addr>?amount=...&memo=...";
+                        edited(v) => { root.recipient-changed(v); }
+                    }
+                    if (root.recipient-state == 1 || root.recipient-state == 3)
+                        && (root.recipient-addr-prefix != "" || root.recipient-notice != "") : Rectangle {
+                        vertical-stretch: 0;
+                        border-radius: Theme.radius-sm;
+                        background: root.recipient-state == 3
+                            ? Theme.accent-gold-soft
+                            : (root.recipient-notice != "" ? Theme.accent-cobalt-soft : Theme.bg-elevated);
+                        border-width: 1px;
+                        border-color: root.recipient-state == 3
+                            ? Theme.border-gold
+                            : (root.recipient-notice != "" ? Theme.border-cobalt : Theme.border-subtle);
+
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            spacing: 6px;
+
+                            if root.recipient-addr-prefix != "" : HorizontalLayout {
+                                spacing: 10px;
+                                alignment: space-between;
+
+                                ChunkedAddress {
+                                    horizontal-stretch: 1;
+                                    prefix: root.recipient-addr-prefix;
+                                    middle: root.recipient-addr-middle;
+                                    suffix: root.recipient-addr-suffix;
+                                    font-size: 13px;
+                                }
+                                Text {
+                                    horizontal-stretch: 0;
+                                    text: "Verify";
+                                    color: Theme.text-muted;
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            if root.recipient-notice != "" : HorizontalLayout {
+                                spacing: 8px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 0;
+                                    alignment: center;
+                                    SmoothCircle {
+                                        width: 6px;
+                                        height: 6px;
+                                        fill-color: root.recipient-state == 3 ? Theme.accent-gold : Theme.accent-cobalt;
+                                    }
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    text: hide-balances ? root.recipient-notice-masked : root.recipient-notice;
+                                    color: Theme.text-primary;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -478,6 +603,9 @@ export component TransactionsView inherits Rectangle {
                         Text { text: "Receive Address"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
                         CopyableField {
                             value: root.receive-address;
+                            display-prefix: root.receive-address-prefix;
+                            display-middle: root.receive-address-middle;
+                            display-suffix: root.receive-address-suffix;
                             compact: true;
                             input-surface: true;
                             clicked => { root.copy-address(); }
@@ -642,14 +770,56 @@ export component TransactionsView inherits Rectangle {
                     clicked => { root.copy-text(tx.linked-ticket-hash, "Ticket hash copied to clipboard"); }
                 }
 
-                if tx.address-display != "" : CopyableField {
-                    label: tx.address-label;
-                    value: tx.address-display;
-                    copyable: tx.address != "";
-                    clicked => { root.copy-text(tx.address, "Address copied to clipboard"); }
+                if tx.address-display != "" : HorizontalLayout {
+                    vertical-stretch: 0;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    CopyableField {
+                        horizontal-stretch: 1;
+                        max-width: 460px;
+                        label: tx.address-label;
+                        value: tx.address-display;
+                        display-prefix: tx.address != "" ? tx.addr-prefix : "";
+                        display-middle: tx.address != "" ? tx.addr-middle : "";
+                        display-suffix: tx.address != "" ? tx.addr-suffix : "";
+                        copyable: tx.address != "";
+                        clicked => { root.copy-text(tx.address, "Address copied to clipboard"); }
+                    }
+
+                    if !root.strict-privacy || !tx.confirmed : HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 10px;
+                        alignment: end;
+
+                        if !root.strict-privacy : VerticalLayout {
+                            alignment: center;
+                            KobanButton {
+                                label: "View on " + root.explorer-label;
+                                trailing-icon: 4;
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.open-in-explorer(tx.txid); }
+                            }
+                        }
+                        if !tx.confirmed : VerticalLayout {
+                            alignment: center;
+                            KobanButton {
+                                label: "Abandon Unconfirmed Tx";
+                                variant: 3;
+                                compact: true;
+                                clicked => {
+                                    root.abandon-tx(tx.txid);
+                                    root.selected-txid = "";
+                                    root.selected-tx-index = -1;
+                                }
+                            }
+                        }
+                    }
                 }
 
-                if !root.strict-privacy || !tx.confirmed : HorizontalLayout {
+                if tx.address-display == "" && (!root.strict-privacy || !tx.confirmed) : HorizontalLayout {
+                    vertical-stretch: 0;
                     spacing: 10px;
                     alignment: end;
                     if !root.strict-privacy : KobanButton {

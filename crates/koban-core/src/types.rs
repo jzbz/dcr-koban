@@ -1357,6 +1357,248 @@ impl OpReturnInputMode {
     }
 }
 
+/// Local wallet transaction history summary for a single Decred address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AddressHistorySummary {
+    /// Number of prior outgoing transactions from this wallet that paid this address.
+    pub sent_count: u32,
+    /// Number of prior transactions where this wallet received funds on this address.
+    pub received_count: u32,
+    /// UNIX timestamp (seconds) of the most recent transaction involving this address.
+    pub last_timestamp_unix: i64,
+    /// Positive output amount (in atoms) from the most recent transaction involving this address.
+    pub last_amount: Atoms,
+}
+
+impl AddressHistorySummary {
+    /// Total prior wallet transactions involving this address (sent + received).
+    #[must_use]
+    pub const fn total_count(self) -> u32 {
+        self.sent_count.saturating_add(self.received_count)
+    }
+
+    /// Records a transaction occurrence against this address summary.
+    pub fn record_tx(&mut self, is_sent: bool, timestamp_unix: i64, amount: Atoms) {
+        if is_sent {
+            self.sent_count = self.sent_count.saturating_add(1);
+        } else {
+            self.received_count = self.received_count.saturating_add(1);
+        }
+        if timestamp_unix >= self.last_timestamp_unix || self.last_timestamp_unix <= 0 {
+            self.last_timestamp_unix = timestamp_unix;
+            if amount.0 > 0 {
+                self.last_amount = amount;
+            }
+        }
+    }
+}
+
+/// Live validation result for the Send DCR recipient address or payment URI input.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecipientValidation {
+    /// UI validation state:
+    /// - `0` = Empty / neutral
+    /// - `1` = Valid external address or Payment URI (mint green)
+    /// - `2` = Invalid address, wrong network, or malformed Payment URI (red)
+    /// - `3` = Valid address belonging to this wallet (mint green border + own-wallet callout)
+    pub state_code: i32,
+    /// Short status label displayed inline beside the Recipient field label.
+    pub status: String,
+    /// Optional contextual notice shown beneath the input (own-wallet note or prior-tx history).
+    pub notice: String,
+    /// Privacy-masked variant of `notice` (omits DCR amounts when Hide Balances is active).
+    pub notice_masked: String,
+    /// First 5 characters of the validated target address (highlighted in mint).
+    pub addr_prefix: String,
+    /// Space-separated 5-character middle groups of the validated target address.
+    pub addr_middle: String,
+    /// Last 5 characters of the validated target address (highlighted in mint).
+    pub addr_suffix: String,
+}
+
+/// Splits a Decred address into `(prefix_5, chunked_middle, suffix_5)` for
+/// high-contrast visual verification (e.g. `DscUJ` · `cXSPz Zh2tB uNHtG VfC4N 12QDv` · `egtMZ`).
+///
+/// Returns empty strings if `raw` is not ASCII or shorter than 12 characters.
+#[must_use]
+pub fn split_address_for_display(raw: &str) -> (String, String, String) {
+    let trimmed = raw.trim();
+    if !trimmed.is_ascii() || trimmed.len() < 12 {
+        return (String::new(), String::new(), String::new());
+    }
+    let prefix = trimmed[..5].to_string();
+    let suffix = trimmed[trimmed.len() - 5..].to_string();
+    let mid_slice = &trimmed[5..trimmed.len() - 5];
+    let mut middle = String::with_capacity(mid_slice.len() + mid_slice.len() / 5);
+    for (i, chunk) in mid_slice.as_bytes().chunks(5).enumerate() {
+        if i > 0 {
+            middle.push(' ');
+        }
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            middle.push_str(s);
+        }
+    }
+    (prefix, middle, suffix)
+}
+
+/// Returns true if `trimmed` uses `decred:` payment URI syntax or query parameters.
+#[must_use]
+pub fn is_payment_uri_syntax(trimmed: &str) -> bool {
+    (trimmed.len() >= 7
+        && trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"decred:")))
+        || trimmed.contains('?')
+}
+
+/// Validates optional `?amount=`, `?memo=`, and `?op_return=` query parameters
+/// on a parsed payment URI, returning the formatted DCR amount when present.
+///
+/// # Errors
+/// Returns a concise user-facing error if the URI amount or OP_RETURN parameters
+/// are invalid or conflicting.
+pub fn validate_payment_uri_extras(parsed: &ParsedPaymentUri) -> Result<Option<String>, String> {
+    let formatted_amt = if let Some(raw_amt) = parsed.amount.as_deref() {
+        let atoms =
+            Atoms::parse_dcr(raw_amt).map_err(|_| "Invalid payment URI amount".to_string())?;
+        if atoms.0 <= 0 {
+            return Err("Payment URI amount must be greater than zero".to_string());
+        }
+        Some(atoms.format_input())
+    } else {
+        None
+    };
+    let _ = resolve_uri_op_return(parsed.op_return_hex.as_deref(), parsed.memo.as_deref())?;
+    Ok(formatted_amt)
+}
+
+/// Formats a [`RecipientValidation`] for a valid address belonging to one of
+/// this wallet's own accounts, optionally annotated with prior local usage.
+#[must_use]
+pub fn format_own_address_validation(
+    address: &str,
+    acct_name: &str,
+    is_change: bool,
+    is_uri: bool,
+    history: Option<(AddressHistorySummary, &str)>,
+) -> RecipientValidation {
+    let trimmed_acct = acct_name.trim();
+    let scope = match (trimmed_acct.is_empty(), is_change) {
+        (false, true) => format!("{trimmed_acct} · change"),
+        (false, false) => trimmed_acct.to_string(),
+        (true, true) => "change".to_string(),
+        (true, false) => "this wallet".to_string(),
+    };
+    let status = if is_uri {
+        format!("Payment URI · Own address ({scope})")
+    } else {
+        format!("Own wallet address ({scope})")
+    };
+    let acct_desc = match (trimmed_acct.is_empty(), is_change) {
+        (false, true) => format!("your own \"{trimmed_acct}\" account (change address)"),
+        (false, false) => format!("your own \"{trimmed_acct}\" account"),
+        (true, true) => "this wallet (change address)".to_string(),
+        (true, false) => "this wallet".to_string(),
+    };
+    let notice = if let Some((hist, rel_time)) = history
+        && hist.total_count() > 0
+    {
+        let total = hist.total_count();
+        let times = if total == 1 {
+            "used once before".to_string()
+        } else {
+            format!("used {total}× before")
+        };
+        let when = if rel_time.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" · last {}", rel_time.trim())
+        };
+        format!(
+            "Belongs to {acct_desc} ({times}{when}) — funds stay in this wallet; reusing addresses reduces privacy."
+        )
+    } else {
+        format!("Belongs to {acct_desc} (unused) — funds stay in this wallet (mining fee only).")
+    };
+    let (addr_prefix, addr_middle, addr_suffix) = split_address_for_display(address);
+    RecipientValidation {
+        state_code: 3,
+        status,
+        notice_masked: notice.clone(),
+        notice,
+        addr_prefix,
+        addr_middle,
+        addr_suffix,
+    }
+}
+
+/// Formats a [`RecipientValidation`] for a valid external Decred address or
+/// payment URI, optionally noting prior outgoing transactions to that address.
+#[must_use]
+pub fn format_external_address_validation(
+    address: &str,
+    net_name: &str,
+    is_uri: bool,
+    uri_amt: Option<&str>,
+    history: Option<(AddressHistorySummary, &str)>,
+) -> RecipientValidation {
+    let status = if is_uri {
+        match uri_amt {
+            Some(amt) => format!("Valid {net_name} URI · {amt} DCR"),
+            None => format!("Valid {net_name} Payment URI"),
+        }
+    } else {
+        format!("Valid {net_name} address")
+    };
+    let (notice, notice_masked) = if let Some((hist, rel_time)) = history
+        && hist.sent_count > 0
+    {
+        let times = if hist.sent_count == 1 {
+            "Previously sent to this address".to_string()
+        } else {
+            format!("Previously sent to this address {}×", hist.sent_count)
+        };
+        let when = if rel_time.trim().is_empty() {
+            String::new()
+        } else {
+            format!("last {}", rel_time.trim())
+        };
+        let amt_part = if hist.last_amount.0 > 0 {
+            format!("{} DCR", hist.last_amount.format_short())
+        } else {
+            String::new()
+        };
+        let detail_full = match (when.is_empty(), amt_part.is_empty()) {
+            (false, false) => format!(" ({when} · {amt_part})"),
+            (false, true) => format!(" ({when})"),
+            (true, false) => format!(" ({amt_part})"),
+            (true, true) => String::new(),
+        };
+        let detail_masked = if when.is_empty() {
+            String::new()
+        } else {
+            format!(" ({when})")
+        };
+        (
+            format!("{times}{detail_full} — reusing addresses can link payments on-chain."),
+            format!("{times}{detail_masked} — reusing addresses can link payments on-chain."),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let (addr_prefix, addr_middle, addr_suffix) = split_address_for_display(address);
+    RecipientValidation {
+        state_code: 1,
+        status,
+        notice,
+        notice_masked,
+        addr_prefix,
+        addr_middle,
+        addr_suffix,
+    }
+}
+
 /// Maximum number of tickets permitted in a single unmixed manual purchase request.
 pub const MAX_MANUAL_TICKET_COUNT: u32 = 1_000;
 

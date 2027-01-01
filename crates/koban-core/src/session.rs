@@ -100,16 +100,18 @@ use zeroize::Zeroizing;
 use crate::settings::{AppSettings, atomic_write_private, ensure_private_dir};
 
 use crate::types::{
-    AccountRole, AccountSummary, Atoms, BalanceSummary, BlockExplorer, ConsensusAgenda,
-    GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage,
-    MixStatus, NetworkPrivacyConfig, OpReturnInputMode, ProposalStatus, SendPreview, StakingConfig,
-    StakingRewardSeries, StakingStatistics, StakingStatisticsInput, SyncBackendMode, ThemeMode,
-    TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode,
-    TreasurySpend, TxKind, TxRecord, UtxoConsolidationMode, VoteChoice, VspFeeRecord, VspOption,
-    WalletSnapshot, build_op_return_script, decode_printable_op_return_utf8, encode_hex_lower,
-    extract_op_return_payload, format_timestamps_csv, format_timestamps_json,
-    format_transactions_csv, format_with_commas, parse_decred_uri,
-    resolve_op_return_payload_with_mode, resolve_send_amount,
+    AccountRole, AccountSummary, AddressHistorySummary, Atoms, BalanceSummary, BlockExplorer,
+    ConsensusAgenda, GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT,
+    MixEpochStage, MixStatus, NetworkPrivacyConfig, OpReturnInputMode, ProposalStatus,
+    RecipientValidation, SendPreview, StakingConfig, StakingRewardSeries, StakingStatistics,
+    StakingStatisticsInput, SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketRecord,
+    TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord,
+    UtxoConsolidationMode, VoteChoice, VspFeeRecord, VspOption, WalletSnapshot,
+    build_op_return_script, decode_printable_op_return_utf8, encode_hex_lower,
+    extract_op_return_payload, format_external_address_validation, format_own_address_validation,
+    format_timestamps_csv, format_timestamps_json, format_transactions_csv, format_with_commas,
+    is_payment_uri_syntax, parse_decred_uri, resolve_op_return_payload_with_mode,
+    resolve_send_amount, validate_payment_uri_extras,
 };
 use crate::wallets::{
     BIRTHDAY_HEIGHT_SAFETY_BLOCKS, NEW_WALLET_SAFETY_SECS, NetworkKind, WalletBirthday,
@@ -2654,6 +2656,7 @@ struct CachedFullTxHistory {
     vsp_fee_fingerprint: (usize, u64),
     acct_fingerprint: u64,
     txs: Arc<Vec<TxRecord>>,
+    addr_history: Arc<HashMap<String, AddressHistorySummary>>,
 }
 
 /// RAII rollback guard that unloads and removes a newly created wallet directory
@@ -8697,6 +8700,100 @@ impl PurseSession {
         ))
     }
 
+    /// Validates the live Send DCR recipient input (raw Decred address or
+    /// `decred:` payment URI), checking checksum, network match, URI query
+    /// parameters, wallet ownership, and local prior-transaction history.
+    #[must_use]
+    pub fn validate_send_recipient(&self, raw: &str) -> RecipientValidation {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return RecipientValidation::default();
+        }
+        let is_uri = is_payment_uri_syntax(trimmed);
+        let parsed = parse_decred_uri(trimmed);
+        if parsed.address.is_empty() {
+            return RecipientValidation {
+                state_code: 2,
+                status: "Missing address in payment URI".to_string(),
+                ..RecipientValidation::default()
+            };
+        }
+        let current_net = self.entry.network;
+        let addr = match decode_address(&parsed.address, &self.params) {
+            Ok(a) => a,
+            Err(_) => {
+                for other in [
+                    NetworkKind::Mainnet,
+                    NetworkKind::Testnet3,
+                    NetworkKind::Simnet,
+                ] {
+                    if other == current_net {
+                        continue;
+                    }
+                    if decode_address(&parsed.address, &other.chain_params()).is_ok() {
+                        return RecipientValidation {
+                            state_code: 2,
+                            status: format!(
+                                "Wrong network ({} address on {})",
+                                other.display_name(),
+                                current_net.display_name()
+                            ),
+                            ..RecipientValidation::default()
+                        };
+                    }
+                }
+                return RecipientValidation {
+                    state_code: 2,
+                    status: format!("Invalid {} address", current_net.display_name()),
+                    ..RecipientValidation::default()
+                };
+            }
+        };
+
+        let uri_amt = if is_uri {
+            match validate_payment_uri_extras(&parsed) {
+                Ok(amt) => amt,
+                Err(err) => {
+                    return RecipientValidation {
+                        state_code: 2,
+                        status: err,
+                        ..RecipientValidation::default()
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
+        let history = self
+            .cached_full_history()
+            .1
+            .get(parsed.address.as_str())
+            .copied();
+        let rel_time = history
+            .map(|h| format_unix_approx(h.last_timestamp_unix))
+            .unwrap_or_default();
+        let hist_ref = history.map(|h| (h, rel_time.as_str()));
+
+        if let Some((_, acct_name, branch, _, _)) = self.find_wallet_address(&addr) {
+            return format_own_address_validation(
+                &parsed.address,
+                &acct_name,
+                branch == INTERNAL_BRANCH,
+                is_uri,
+                hist_ref,
+            );
+        }
+
+        format_external_address_validation(
+            &parsed.address,
+            current_net.display_name(),
+            is_uri,
+            uri_amt.as_deref(),
+            hist_ref,
+        )
+    }
+
     /// Signs a plain-text message using a wallet-owned address, returning a
     /// standard Base64 signature compatible with Decrediton & `dcrwallet`.
     ///
@@ -9356,6 +9453,15 @@ impl PurseSession {
     /// and session generation remain unchanged.
     #[must_use]
     pub fn all_transactions(&self) -> Arc<Vec<TxRecord>> {
+        self.cached_full_history().0
+    }
+
+    fn cached_full_history(
+        &self,
+    ) -> (
+        Arc<Vec<TxRecord>>,
+        Arc<HashMap<String, AddressHistorySummary>>,
+    ) {
         let generation = self.snapshot_gen.load(Ordering::Acquire);
         let (tip_hash, tip_height) = self.wallet.main_chain_tip();
         let acct_names: HashMap<u32, String> = self
@@ -9385,18 +9491,23 @@ impl PurseSession {
             && c.vsp_fee_fingerprint == vsp_fee_fingerprint
             && c.acct_fingerprint == acct_fingerprint
         {
-            return Arc::clone(&c.txs);
+            return (Arc::clone(&c.txs), Arc::clone(&c.addr_history));
         }
 
         let vsp_fee_index = read_vsp_fee_index(&self.wallet);
         let immature_tickets = self.read_immature_ticket_hashes(tip_height);
-        let txs = Arc::new(self.read_recent_transactions(
+        let mut addr_index = HashMap::new();
+        let txs = Arc::new(read_recent_transactions_from_wallet(
+            &self.wallet,
+            &self.params,
             tip_height,
             &acct_names,
             Some(&immature_tickets),
             &vsp_fee_index.by_fee_hash,
             None,
+            Some(&mut addr_index),
         ));
+        let addr_history = Arc::new(addr_index);
         if let Ok(mut cache) = self.full_tx_cache.lock() {
             *cache = Some(CachedFullTxHistory {
                 generation,
@@ -9406,9 +9517,10 @@ impl PurseSession {
                 vsp_fee_fingerprint,
                 acct_fingerprint,
                 txs: Arc::clone(&txs),
+                addr_history: Arc::clone(&addr_history),
             });
         }
-        txs
+        (txs, addr_history)
     }
 
     fn read_immature_ticket_hashes(&self, tip_height: i32) -> HashSet<Hash> {
@@ -10511,6 +10623,7 @@ impl PurseSession {
             immature_tickets,
             vsp_fee_map,
             limit,
+            None,
         )
     }
 }
@@ -10693,6 +10806,7 @@ fn export_history_csv_from_wallet(
         &acct_names,
         None,
         &vsp_fee_index.by_fee_hash,
+        None,
         None,
     );
     let csv = format_transactions_csv(&all_txs);
@@ -11112,6 +11226,7 @@ fn merge_recent_transactions(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_recent_transactions_from_wallet(
     wallet: &Wallet,
     params: &Params,
@@ -11120,6 +11235,7 @@ fn read_recent_transactions_from_wallet(
     immature_tickets: Option<&HashSet<Hash>>,
     vsp_fee_map: &HashMap<Hash, (Hash, String)>,
     limit: Option<usize>,
+    mut addr_index: Option<&mut HashMap<String, AddressHistorySummary>>,
 ) -> Vec<TxRecord> {
     let mut unmined_regular = Vec::new();
     let mut mined_regular = Vec::new();
@@ -11190,6 +11306,7 @@ fn read_recent_transactions_from_wallet(
                     };
 
                 let mut seen_addrs: HashSet<String> = HashSet::new();
+                let mut sent_out_amounts: HashMap<String, i64> = HashMap::new();
                 let mut first_addr: Option<String> = None;
                 let push_unique =
                     |seen: &mut HashSet<String>, first: &mut Option<String>, addr: String| {
@@ -11284,11 +11401,13 @@ fn read_recent_transactions_from_wallet(
                                             params,
                                         );
                                         for a in extracted {
-                                            push_unique(
-                                                &mut seen_addrs,
-                                                &mut first_addr,
-                                                a.to_string(),
-                                            );
+                                            let s = a.to_string();
+                                            if addr_index.is_some() {
+                                                let entry =
+                                                    sent_out_amounts.entry(s.clone()).or_insert(0);
+                                                *entry = entry.saturating_add(tx_out.value.max(0));
+                                            }
+                                            push_unique(&mut seen_addrs, &mut first_addr, s);
                                         }
                                     }
                                 }
@@ -11371,11 +11490,13 @@ fn read_recent_transactions_from_wallet(
                                             params,
                                         );
                                         for a in extracted {
-                                            push_unique(
-                                                &mut seen_addrs,
-                                                &mut first_addr,
-                                                a.to_string(),
-                                            );
+                                            let s = a.to_string();
+                                            if addr_index.is_some() {
+                                                let entry =
+                                                    sent_out_amounts.entry(s.clone()).or_insert(0);
+                                                *entry = entry.saturating_add(tx_out.value.max(0));
+                                            }
+                                            push_unique(&mut seen_addrs, &mut first_addr, s);
                                         }
                                     }
                                 }
@@ -11475,6 +11596,50 @@ fn read_recent_transactions_from_wallet(
                 let txid = tx.hash.to_string();
                 let short_txid = truncate_middle(&txid, 6, 4);
                 let tx_timestamp = block_timestamp.unwrap_or(tx.timestamp);
+                if let Some(index) = addr_index.as_deref_mut() {
+                    for (ext_addr, out_atoms) in &sent_out_amounts {
+                        index.entry(ext_addr.clone()).or_default().record_tx(
+                            true,
+                            tx_timestamp,
+                            Atoms(*out_atoms),
+                        );
+                    }
+                    let mut my_out_amounts: HashMap<String, i64> = HashMap::new();
+                    for o in &tx.my_outputs {
+                        let addr_opt = decode_my_out_addr(o.address.as_ref(), &o.output_script)
+                            .or_else(|| {
+                                parsed_tx
+                                    .as_ref()
+                                    .and_then(|msg| msg.tx_out.get(o.index as usize))
+                                    .and_then(|out| {
+                                        extract_addrs(out.version, &out.pk_script, params)
+                                            .1
+                                            .into_iter()
+                                            .next()
+                                            .map(|a| a.to_string())
+                                    })
+                            });
+                        let out_val = if o.amount.0 > 0 {
+                            o.amount.0
+                        } else {
+                            parsed_tx
+                                .as_ref()
+                                .and_then(|msg| msg.tx_out.get(o.index as usize))
+                                .map_or(0, |out| out.value.max(0))
+                        };
+                        if let Some(a) = addr_opt {
+                            let entry = my_out_amounts.entry(a).or_insert(0);
+                            *entry = entry.saturating_add(out_val);
+                        }
+                    }
+                    for (own_addr, own_atoms) in my_out_amounts {
+                        index.entry(own_addr).or_default().record_tx(
+                            false,
+                            tx_timestamp,
+                            Atoms(own_atoms),
+                        );
+                    }
+                }
                 let ticket_immature = if kind == TxKind::TicketPurchase {
                     if let Some(immature) = immature_tickets {
                         immature.contains(&tx.hash)
@@ -17897,6 +18062,204 @@ mod tests {
         assert!(!Arc::ptr_eq(&full_1, &full_3));
         assert_eq!(full_3.len(), 121);
         assert_eq!(full_3[0].txid, unmined_txid);
+
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_send_recipient_reports_valid_invalid_wrong_network_own_and_prior_history() {
+        use dcroxide_wire::{MsgTx, OutPoint, TX_TREE_REGULAR, TxIn, TxOut};
+        use purse_udb::txstore::TxRecord as UdbTxRecord;
+
+        let dir = std::env::temp_dir().join(format!(
+            "koban-validate-send-recipient-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let registry = WalletRegistry::new(dir.clone());
+        let seed = GeneratedSeed::generate().unwrap();
+        let session = PurseSession::create_new(
+            &registry,
+            "Recipient Validation Test",
+            NetworkKind::Simnet,
+            seed.bytes.as_bytes(),
+            b"pass1234",
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Empty input -> neutral
+        assert_eq!(session.validate_send_recipient("   ").state_code, 0);
+
+        // Garbage string -> invalid (red)
+        let bad = session.validate_send_recipient("not-a-decred-address");
+        assert_eq!(bad.state_code, 2);
+        assert!(bad.status.contains("Invalid Simnet address"));
+
+        // Valid Mainnet address pasted into Simnet wallet -> wrong network (red)
+        let mainnet_addr = new_address_pub_key_hash_ecdsa_secp256k1_v0(
+            &[0x11; 20],
+            &NetworkKind::Mainnet.chain_params(),
+        )
+        .unwrap()
+        .to_string();
+        let wrong_net = session.validate_send_recipient(&mainnet_addr);
+        assert_eq!(wrong_net.state_code, 2);
+        assert!(
+            wrong_net.status.contains("Wrong network")
+                && wrong_net.status.contains("Mainnet")
+                && wrong_net.status.contains("Simnet"),
+            "unexpected wrong-network status: {}",
+            wrong_net.status
+        );
+
+        // Own unused receive address -> state 3 (green border + own-wallet notice)
+        let own_addr_str = session.snapshot().receive_address;
+        let own_unused = session.validate_send_recipient(&own_addr_str);
+        assert_eq!(own_unused.state_code, 3);
+        assert!(own_unused.status.contains("Own wallet address"));
+        assert!(own_unused.notice.contains("unused"));
+
+        // Valid external Simnet address (unseen) -> state 1, no history banner
+        let ext_addr = new_address_pub_key_hash_ecdsa_secp256k1_v0(
+            &[0x22; 20],
+            &NetworkKind::Simnet.chain_params(),
+        )
+        .unwrap();
+        let ext_addr_str = ext_addr.to_string();
+        let ext_clean = session.validate_send_recipient(&ext_addr_str);
+        assert_eq!(ext_clean.state_code, 1);
+        assert_eq!(ext_clean.status, "Valid Simnet address");
+        assert!(ext_clean.notice.is_empty());
+
+        // Payment URI with valid amount vs invalid amount
+        let uri_ok = session.validate_send_recipient(&format!("decred:{ext_addr_str}?amount=1.5"));
+        assert_eq!(uri_ok.state_code, 1);
+        assert!(
+            uri_ok.status.contains("1.50 DCR"),
+            "unexpected URI status: {}",
+            uri_ok.status
+        );
+        let uri_bad_amt =
+            session.validate_send_recipient(&format!("decred:{ext_addr_str}?amount=nope"));
+        assert_eq!(uri_bad_amt.state_code, 2);
+
+        // Record a funding receive on own_addr_str + an outgoing send to ext_addr_str (2.50 DCR)
+        let own_addr_decoded =
+            decode_address(&own_addr_str, &session.params).expect("decode own addr");
+        let (own_ver, own_script) = own_addr_decoded.payment_script();
+        let (ext_ver, ext_script) = ext_addr.payment_script();
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let recv_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                value_in: 10_0000_0000,
+                block_height: 0,
+                block_index: u32::MAX,
+                previous_out_point: OutPoint {
+                    hash: Hash::from([0xaa; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 10_0000_0000,
+                version: own_ver,
+                pk_script: own_script.clone(),
+            }],
+            ..MsgTx::default()
+        };
+        let recv_hash = recv_tx.tx_hash();
+        let send_tx = MsgTx {
+            version: 1,
+            tx_in: vec![TxIn {
+                value_in: 10_0000_0000,
+                block_height: 0,
+                block_index: u32::MAX,
+                previous_out_point: OutPoint {
+                    hash: recv_hash,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 2_5000_0000,
+                    version: ext_ver,
+                    pk_script: ext_script,
+                },
+                TxOut {
+                    value: 7_4999_0000,
+                    version: own_ver,
+                    pk_script: own_script,
+                },
+            ],
+            ..MsgTx::default()
+        };
+        session
+            .wallet
+            .store()
+            .update(|wtx| {
+                let rec_recv = UdbTxRecord::from_msg_tx(recv_tx, now_ts - 3600)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mem_pool_tx(wtx, &rec_recv)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .add_credit(wtx, &rec_recv, None, 0, false, 0)?;
+
+                let rec_send = UdbTxRecord::from_msg_tx(send_tx, now_ts - 600)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .insert_mem_pool_tx(wtx, &rec_send)?;
+                session
+                    .wallet
+                    .tx_store()
+                    .add_credit(wtx, &rec_send, None, 1, true, 0)?;
+                Ok::<(), PurseAnyError>(())
+            })
+            .unwrap();
+
+        // External address must now report prior send with unmasked + masked notices.
+        let ext_repeat = session.validate_send_recipient(&ext_addr_str);
+        assert_eq!(ext_repeat.state_code, 1);
+        assert!(
+            ext_repeat
+                .notice
+                .contains("Previously sent to this address")
+                && ext_repeat.notice.contains("2.50 DCR"),
+            "unexpected repeat notice: {}",
+            ext_repeat.notice
+        );
+        assert!(
+            ext_repeat
+                .notice_masked
+                .contains("Previously sent to this address")
+                && !ext_repeat.notice_masked.contains("2.50 DCR"),
+            "masked notice must omit DCR amount: {}",
+            ext_repeat.notice_masked
+        );
+
+        // Own address must now report prior usage.
+        let own_used = session.validate_send_recipient(&own_addr_str);
+        assert_eq!(own_used.state_code, 3);
+        assert!(
+            own_used.notice.contains("used 2× before"),
+            "expected own address prior-usage count, got: {}",
+            own_used.notice
+        );
 
         drop(session);
         let _ = fs::remove_dir_all(&dir);

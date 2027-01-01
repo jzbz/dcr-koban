@@ -21,7 +21,7 @@ import {
     IconEye, IconEyeOff, IconClose, IconSearch, IconPaste, IconChevronsLeft, IconChevronsRight,
     IconChevronDown, IconChevronRight, IconArrowUpDown, IconReturn, SmoothCircle
 } from "icons.slint";
-import { KobanCard, KobanButton, KobanInput, KobanPill, PulsingDot } from "components.slint";
+import { KobanCard, KobanButton, KobanInput, KobanPill, PulsingDot, ChunkedAddress } from "components.slint";
 import { LauncherView } from "views/launcher.slint";
 import { OverviewView } from "views/overview.slint";
 import { TransactionsView } from "views/transactions.slint";
@@ -216,6 +216,9 @@ export component MainWindow inherits Window {
     in property <bool> delete-wallet-confirm-valid: false;
     in-out property <bool> show-send-confirm: false;
     in property <string> confirm-send-recipient: "";
+    in property <string> confirm-send-recipient-prefix: "";
+    in property <string> confirm-send-recipient-middle: "";
+    in property <string> confirm-send-recipient-suffix: "";
     in property <string> confirm-send-amount: "";
     in property <string> confirm-send-fee: "";
     in property <string> confirm-send-total: "";
@@ -236,6 +239,14 @@ export component MainWindow inherits Window {
     in property <bool> confirm-ticket-valid: false;
     in property <bool> confirm-ticket-mixing: false;
     in-out property <string> send-recipient-input: "";
+    /// Recipient live validation state: 0 = Neutral, 1 = Valid external, 2 = Invalid, 3 = Valid own wallet address
+    in property <int> send-recipient-state: 0;
+    in property <string> send-recipient-status: "";
+    in property <string> send-recipient-notice: "";
+    in property <string> send-recipient-notice-masked: "";
+    in property <string> send-recipient-addr-prefix: "";
+    in property <string> send-recipient-addr-middle: "";
+    in property <string> send-recipient-addr-suffix: "";
     in-out property <string> send-amount-input: "";
     in-out property <string> send-op-return-input: "";
     /// OP_RETURN input encoding mode: 0 = Hex, 1 = Text Memo
@@ -400,6 +411,9 @@ export component MainWindow inherits Window {
     in-out property <int> selected-tx-index: -1;
     in-out property <string> selected-txid: "";
     in property <string> receive-address: "";
+    in property <string> receive-address-prefix: "";
+    in property <string> receive-address-middle: "";
+    in property <string> receive-address-suffix: "";
     in property <image> receive-qr;
     in-out property <string> receive-request-amount: "";
     in property <string> receive-payment-uri: "";
@@ -497,6 +511,7 @@ export component MainWindow inherits Window {
     callback preview-send(string, string, string);
     callback select-send-account(int);
     callback fill-max-send(string, string);
+    callback recipient-changed(string);
     callback op-return-changed(string, int);
     callback confirm-send();
     callback cancel-send-confirm();
@@ -1608,6 +1623,9 @@ export component MainWindow inherits Window {
                         height: parent.height;
                         sub-mode <=> root.tx-sub-mode;
                         receive-address: root.receive-address;
+                        receive-address-prefix: root.receive-address-prefix;
+                        receive-address-middle: root.receive-address-middle;
+                        receive-address-suffix: root.receive-address-suffix;
                         receive-qr: root.receive-qr;
                         request-amount-input <=> root.receive-request-amount;
                         receive-payment-uri: root.receive-payment-uri;
@@ -1632,6 +1650,13 @@ export component MainWindow inherits Window {
                         selected-tx-index <=> root.selected-tx-index;
                         selected-txid <=> root.selected-txid;
                         recipient-input <=> root.send-recipient-input;
+                        recipient-state: root.send-recipient-state;
+                        recipient-status: root.send-recipient-status;
+                        recipient-notice: root.send-recipient-notice;
+                        recipient-notice-masked: root.send-recipient-notice-masked;
+                        recipient-addr-prefix: root.send-recipient-addr-prefix;
+                        recipient-addr-middle: root.send-recipient-addr-middle;
+                        recipient-addr-suffix: root.send-recipient-addr-suffix;
                         amount-input <=> root.send-amount-input;
                         op-return-input <=> root.send-op-return-input;
                         op-return-mode <=> root.send-op-return-mode;
@@ -1641,6 +1666,7 @@ export component MainWindow inherits Window {
                         preview-send(addr, amt, op-ret) => { root.preview-send(addr, amt, op-ret); }
                         select-send-account(idx) => { root.select-send-account(idx); }
                         fill-max-send(addr, op-ret) => { root.fill-max-send(addr, op-ret); }
+                        recipient-changed(raw) => { root.recipient-changed(raw); }
                         op-return-changed(raw, mode) => { root.op-return-changed(raw, mode); }
                         new-receive-address => { root.new-receive-address(); }
                         copy-address => { root.copy-address(); }
@@ -1919,9 +1945,15 @@ export component MainWindow inherits Window {
                         padding: 14px;
                         spacing: 8px;
                         VerticalLayout {
-                            spacing: 3px;
+                            spacing: 4px;
                             Text { text: "Recipient"; color: Theme.text-muted; font-size: 11px; }
-                            Text {
+                            if root.confirm-send-recipient-prefix != "" : ChunkedAddress {
+                                prefix: root.confirm-send-recipient-prefix;
+                                middle: root.confirm-send-recipient-middle;
+                                suffix: root.confirm-send-recipient-suffix;
+                                font-size: 12px;
+                            }
+                            if root.confirm-send-recipient-prefix == "" : Text {
                                 text: root.confirm-send-recipient;
                                 color: Theme.text-primary;
                                 font-family: Theme.font-mono;
