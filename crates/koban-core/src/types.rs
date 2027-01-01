@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 /// Number of atoms in one Decred (`1 DCR = 100_000_000 atoms`).
 pub const ATOMS_PER_DCR: i64 = 100_000_000;
 
+/// Maximum Decred consensus supply in atoms (`21,000,000 DCR`).
+pub const MAX_DCR_ATOMS: i64 = 21_000_000 * ATOMS_PER_DCR;
+
 /// Exact fixed-point Decred quantity represented in atoms (`10^-8 DCR`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Atoms(pub i64);
@@ -1460,10 +1463,20 @@ pub fn is_payment_uri_syntax(trimmed: &str) -> bool {
 /// are invalid or conflicting.
 pub fn validate_payment_uri_extras(parsed: &ParsedPaymentUri) -> Result<Option<String>, String> {
     let formatted_amt = if let Some(raw_amt) = parsed.amount.as_deref() {
-        let atoms =
-            Atoms::parse_dcr(raw_amt).map_err(|_| "Invalid payment URI amount".to_string())?;
+        let atoms = Atoms::parse_dcr(raw_amt).map_err(|err| match err {
+            "amount has more than 8 decimal places" => {
+                "Payment URI amount has more than 8 decimal places".to_string()
+            }
+            "amount overflows range" => {
+                "Payment URI amount exceeds 21,000,000 DCR max supply".to_string()
+            }
+            _ => "Invalid payment URI amount".to_string(),
+        })?;
         if atoms.0 <= 0 {
             return Err("Payment URI amount must be greater than zero".to_string());
+        }
+        if atoms.0 > MAX_DCR_ATOMS {
+            return Err("Payment URI amount exceeds 21,000,000 DCR max supply".to_string());
         }
         Some(atoms.format_input())
     } else {
@@ -2684,6 +2697,32 @@ pub fn format_short_utc_date(unix_secs: i64, include_year: bool) -> String {
     }
 }
 
+/// Validates the optional Receive DCR request amount input for live UI feedback
+/// and payment URI embedding.
+///
+/// Returns `(validation_state, status_message)` matching `KobanInput`:
+/// - `0`: neutral (empty input)
+/// - `1`: valid (`0 < atoms <= MAX_DCR_ATOMS`)
+/// - `2`: invalid (omitted from `?amount=` in the generated payment URI)
+#[must_use]
+pub fn validate_receive_request_amount(request_amount_input: &str) -> (i32, String) {
+    let trimmed = request_amount_input.trim();
+    if trimmed.is_empty() {
+        return (0, String::new());
+    }
+    match Atoms::parse_dcr(trimmed) {
+        Ok(atoms) if atoms.0 <= 0 => (2, "Amount must be greater than 0".to_string()),
+        Ok(atoms) if atoms.0 > MAX_DCR_ATOMS => {
+            (2, "Exceeds 21,000,000 DCR max supply".to_string())
+        }
+        Ok(_) => (1, "Embedded in QR & URI".to_string()),
+        Err("amount has more than 8 decimal places") => (2, "Max 8 decimal places".to_string()),
+        Err("amount overflows range") => (2, "Exceeds 21,000,000 DCR max supply".to_string()),
+        Err("amount must be non-negative") => (2, "Amount must be positive".to_string()),
+        Err(_) => (2, "Invalid DCR amount".to_string()),
+    }
+}
+
 /// Builds a canonical `decred:<address>` or `decred:<address>?amount=<dcr>`
 /// payment request URI for QR rendering and clipboard sharing.
 #[must_use]
@@ -2708,6 +2747,7 @@ pub fn build_receive_payment_uri(address: &str, request_amount_input: &str) -> S
     if !amt_trimmed.is_empty()
         && let Ok(atoms) = Atoms::parse_dcr(amt_trimmed)
         && atoms.0 > 0
+        && atoms.0 <= MAX_DCR_ATOMS
     {
         return format!("{base}?amount={}", atoms.format_input());
     }
@@ -3082,6 +3122,66 @@ mod tests {
         assert_eq!(
             build_receive_payment_uri("Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx", ""),
             "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx"
+        );
+        // Request amount validation & max-supply / 8-decimal enforcement
+        assert_eq!(validate_receive_request_amount(""), (0, String::new()));
+        assert_eq!(
+            validate_receive_request_amount("1.12345678"),
+            (1, "Embedded in QR & URI".to_string())
+        );
+        assert_eq!(
+            validate_receive_request_amount("1.123456789"),
+            (2, "Max 8 decimal places".to_string())
+        );
+        assert_eq!(
+            validate_receive_request_amount("21000000"),
+            (1, "Embedded in QR & URI".to_string())
+        );
+        assert_eq!(
+            build_receive_payment_uri("Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx", "21000000"),
+            "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=21000000.00"
+        );
+        assert_eq!(
+            validate_receive_request_amount("21000000.00000001"),
+            (2, "Exceeds 21,000,000 DCR max supply".to_string())
+        );
+        assert_eq!(
+            validate_receive_request_amount("111111111111"),
+            (2, "Exceeds 21,000,000 DCR max supply".to_string())
+        );
+        assert_eq!(
+            build_receive_payment_uri("Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx", "1111111111.12345678"),
+            "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx"
+        );
+        assert_eq!(
+            build_receive_payment_uri("Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx", "1.123456789"),
+            "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx"
+        );
+        assert_eq!(
+            validate_receive_request_amount("0"),
+            (2, "Amount must be greater than 0".to_string())
+        );
+        assert_eq!(
+            validate_receive_request_amount("-5"),
+            (2, "Amount must be positive".to_string())
+        );
+        assert_eq!(
+            validate_receive_request_amount("abc"),
+            (2, "Invalid DCR amount".to_string())
+        );
+        let over_supply_uri =
+            parse_decred_uri("decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=21000000.00000001");
+        assert!(
+            validate_payment_uri_extras(&over_supply_uri)
+                .unwrap_err()
+                .contains("21,000,000 DCR")
+        );
+        let too_many_dec_uri =
+            parse_decred_uri("decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=1.123456789");
+        assert!(
+            validate_payment_uri_extras(&too_many_dec_uri)
+                .unwrap_err()
+                .contains("8 decimal places")
         );
     }
 

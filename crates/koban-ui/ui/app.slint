@@ -416,6 +416,9 @@ export component MainWindow inherits Window {
     in property <string> receive-address-suffix: "";
     in property <image> receive-qr;
     in-out property <string> receive-request-amount: "";
+    /// Receive request amount validation state: 0 = Neutral, 1 = Valid, 2 = Invalid
+    in property <int> receive-request-amount-state: 0;
+    in property <string> receive-request-amount-status: "";
     in property <string> receive-payment-uri: "";
     in property <bool> has-valid-request-amount: false;
     in property <string> receive-account-label: "Default Account";
@@ -1628,6 +1631,8 @@ export component MainWindow inherits Window {
                         receive-address-suffix: root.receive-address-suffix;
                         receive-qr: root.receive-qr;
                         request-amount-input <=> root.receive-request-amount;
+                        request-amount-state: root.receive-request-amount-state;
+                        request-amount-status: root.receive-request-amount-status;
                         receive-payment-uri: root.receive-payment-uri;
                         has-valid-request-amount: root.has-valid-request-amount;
                         receive-account-label: root.receive-account-label;

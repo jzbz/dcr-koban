@@ -19,6 +19,9 @@ export component TransactionsView inherits Rectangle {
     in property <string> receive-address-suffix: "";
     in property <image> receive-qr;
     in-out property <string> request-amount-input: "";
+    /// Request amount live validation state: 0 = Neutral, 1 = Valid, 2 = Invalid
+    in property <int> request-amount-state: 0;
+    in property <string> request-amount-status: "";
     in property <string> receive-payment-uri: "";
     in property <bool> has-valid-request-amount: false;
     in property <string> receive-account-label: "Default Account";
@@ -517,6 +520,8 @@ export component TransactionsView inherits Rectangle {
 
                 // Left: High-Contrast QR Tile with Center Minted Koban Coin Medallion (QR EcLevel::H)
                 VerticalLayout {
+                    width: 214px;
+                    horizontal-stretch: 0;
                     alignment: center;
                     spacing: 10px;
 
@@ -574,10 +579,15 @@ export component TransactionsView inherits Rectangle {
                     }
 
                     Text {
-                        text: root.has-valid-request-amount ? "Payment URI QR (Amount Embedded)" : "Standard Decred Address QR";
-                        color: Theme.text-muted;
+                        text: root.has-valid-request-amount
+                            ? "Payment URI QR (Amount Embedded)"
+                            : (root.request-amount-state == 2
+                                ? "Address QR Only (Invalid Amount)"
+                                : "Standard Decred Address QR");
+                        color: root.request-amount-state == 2 ? Theme.accent-danger : Theme.text-muted;
                         font-size: 11px;
                         horizontal-alignment: center;
+                        wrap: word-wrap;
                     }
                 }
 
@@ -616,26 +626,78 @@ export component TransactionsView inherits Rectangle {
                         spacing: 6px;
                         HorizontalLayout {
                             alignment: space-between;
-                            Text { text: "Request Amount (Optional DCR)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
-                            if root.request-amount-input != "" : TouchArea {
-                                width: 48px;
-                                height: 18px;
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.request-amount-input = "";
-                                    root.request-amount-changed("");
+                            spacing: 10px;
+                            Text {
+                                text: "Request Amount (Optional DCR)";
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                spacing: 8px;
+                                alignment: end;
+
+                                if root.request-amount-state != 0 && root.request-amount-status != "" : HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 4px;
+                                    alignment: end;
+
+                                    if root.request-amount-state == 1 : VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+                                        IconCheck {
+                                            width: 12px;
+                                            height: 12px;
+                                            icon-color: Theme.accent-mint;
+                                        }
+                                    }
+                                    if root.request-amount-state == 2 : VerticalLayout {
+                                        horizontal-stretch: 0;
+                                        alignment: center;
+                                        IconClose {
+                                            width: 12px;
+                                            height: 12px;
+                                            icon-color: Theme.accent-danger;
+                                        }
+                                    }
+                                    Text {
+                                        min-width: 0px;
+                                        text: root.request-amount-status;
+                                        color: root.request-amount-state == 1 ? Theme.accent-mint : Theme.accent-danger;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
                                 }
-                                Text {
-                                    text: "Clear";
-                                    color: Theme.accent-gold;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    horizontal-alignment: right;
+
+                                if root.request-amount-input != "" : TouchArea {
+                                    horizontal-stretch: 0;
+                                    width: 36px;
+                                    height: 18px;
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.request-amount-input = "";
+                                        root.request-amount-changed("");
+                                    }
+                                    Text {
+                                        text: "Clear";
+                                        color: Theme.accent-gold;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
                         }
                         KobanInput {
                             text <=> root.request-amount-input;
+                            validation-state: root.request-amount-state;
                             placeholder: "0.00 (embeds ?amount= directly into QR & URI)";
                             edited(v) => { root.request-amount-changed(v); }
                         }
@@ -649,7 +711,7 @@ export component TransactionsView inherits Rectangle {
                         compact: true;
                         value-color: Theme.accent-gold;
                         value-font-size: 11px;
-                        gold-accent: root.request-amount-input != "";
+                        gold-accent: root.has-valid-request-amount;
                         clicked => {
                             root.copy-text(
                                 root.receive-payment-uri != "" ? root.receive-payment-uri : ("decred:" + root.receive-address),

@@ -45,7 +45,8 @@ use koban_core::{
     parse_decred_uri, parse_formatted_seed_backup, parse_keystone_accounts_input,
     parse_passport_account_input, parse_ticket_count, random_token_hex_64, resolve_target_digest,
     resolve_uri_op_return, scan_qr_from_webcam, short_hex_id, split_address_for_display,
-    try_read_proof_json_input, unescape_file_uri, verify_digests_chunked, write_private_file,
+    try_read_proof_json_input, unescape_file_uri, validate_receive_request_amount,
+    verify_digests_chunked, write_private_file,
 };
 use koban_ui::{
     AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
@@ -2393,8 +2394,11 @@ fn default_qr_export_dir(fallback_root: &Path) -> PathBuf {
 }
 
 fn refresh_receive_qr_and_uri(ui: &MainWindow, receive_address: &str, state: &mut AppState) {
+    let (amt_state, amt_status) = validate_receive_request_amount(&state.receive_request_amount);
     let uri = build_receive_payment_uri(receive_address, &state.receive_request_amount);
     let theme = ThemeMode::from_ui_code(ui.global::<Theme>().get_theme_mode());
+    ui.set_receive_request_amount_state(amt_state);
+    ui.set_receive_request_amount_status(amt_status.into());
     ui.set_has_valid_request_amount(uri.contains("?amount="));
     ui.set_receive_payment_uri(uri.as_str().into());
     let key = (uri.clone(), theme);
@@ -13594,10 +13598,12 @@ mod tests {
                 && txs.contains("callback recipient-changed(string);")
                 && txs.contains("validation-state:")
                 && txs.contains("recipient-notice-masked")
+                && txs.contains("request-amount-state")
                 && txs.contains("ChunkedAddress")
                 && app.contains("callback recipient-changed(string);")
+                && app.contains("receive-request-amount-state")
                 && app.contains("ChunkedAddress"),
-            "Send DCR recipient input and confirmation modal must wire live validation-state ring, chunked address review, and privacy-masked notice"
+            "Send DCR recipient input, confirmation modal, and Receive DCR request amount must wire live validation-state rings and chunked address review"
         );
         assert_eq!(
             super::split_address_for_display("DscUJcXSPzZh2tBuNHtGVfC4N12QDvegtMZ"),
