@@ -491,11 +491,18 @@ enum VspSyncTarget {
     SelectIndex(usize),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingUnlockAction {
     AutoMix,
     MixPause,
     AutoStaking,
+    PreviewSend {
+        recipient: String,
+        amount: String,
+        op_return: String,
+        op_return_mode: OpReturnInputMode,
+        source_account: Option<u32>,
+    },
 }
 
 struct OpenedWalletSession {
@@ -2505,6 +2512,33 @@ fn apply_send_recipient_validation(w: &MainWindow, s: &AppState, raw: &str) {
     set_send_recipient_validation(w, &res);
 }
 
+fn open_send_confirm_modal(w: &MainWindow, s: &mut AppState, p: SendPreview) {
+    let amt_exact = p.amount.format_exact();
+    let total_atoms = Atoms(p.amount.0.saturating_add(p.estimated_fee.0));
+    let (rcp_pre, rcp_mid, rcp_suf) = split_address_for_display(&p.recipient);
+    w.set_confirm_send_recipient(p.recipient.as_str().into());
+    w.set_confirm_send_recipient_prefix(rcp_pre.into());
+    w.set_confirm_send_recipient_middle(rcp_mid.into());
+    w.set_confirm_send_recipient_suffix(rcp_suf.into());
+    w.set_confirm_send_amount(format!("{} DCR", p.amount.format_precise()).into());
+    w.set_confirm_send_fee(format!("{} DCR", p.estimated_fee.format_precise()).into());
+    w.set_confirm_send_total(format!("{} DCR", total_atoms.format_precise()).into());
+    w.set_confirm_send_account(p.source_account_name.as_str().into());
+    w.set_confirm_send_account_is_mixed(p.source_account_name.eq_ignore_ascii_case("mixed"));
+    let (op_text_display, op_hex_display) = match (&p.op_return_text, &p.op_return_hex) {
+        (Some(text), Some(hex)) => (
+            text.clone(),
+            format!("{} B (UTF-8) · hex {hex}", hex.len() / 2),
+        ),
+        (None, Some(hex)) => (String::new(), format!("{} B · {hex}", hex.len() / 2)),
+        _ => (String::new(), String::new()),
+    };
+    w.set_confirm_send_op_return_text(op_text_display.into());
+    w.set_confirm_send_op_return(op_hex_display.into());
+    s.pending_send = Some((p, amt_exact));
+    w.set_show_send_confirm(true);
+}
+
 fn clear_send_composer_inputs(w: &MainWindow) {
     w.set_send_recipient_input(SharedString::new());
     set_send_recipient_validation(w, &RecipientValidation::default());
@@ -4501,6 +4535,30 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     }
                                 }
                             }
+                            PendingUnlockAction::PreviewSend {
+                                recipient,
+                                amount,
+                                op_return,
+                                op_return_mode,
+                                source_account,
+                            } => {
+                                let preview_res = match &s.backend {
+                                    ActiveBackend::Live(live) => live
+                                        .preview_send_from_account_with_mode(
+                                            &recipient,
+                                            &amount,
+                                            &op_return,
+                                            op_return_mode,
+                                            source_account,
+                                        ),
+                                    _ => Err(String::new()),
+                                };
+                                match preview_res {
+                                    Ok(preview) => open_send_confirm_modal(&w, &mut s, preview),
+                                    Err(err) if !err.is_empty() => final_toast = Err(err),
+                                    Err(_) => {}
+                                }
+                            }
                         }
                     }
 
@@ -4656,42 +4714,25 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::None => return,
             };
             match preview_res {
-                Ok(p) => {
-                    let amt_exact = p.amount.format_exact();
-                    let total_atoms = Atoms(p.amount.0.saturating_add(p.estimated_fee.0));
-                    let (rcp_pre, rcp_mid, rcp_suf) = split_address_for_display(&p.recipient);
-                    w.set_confirm_send_recipient(p.recipient.as_str().into());
-                    w.set_confirm_send_recipient_prefix(rcp_pre.into());
-                    w.set_confirm_send_recipient_middle(rcp_mid.into());
-                    w.set_confirm_send_recipient_suffix(rcp_suf.into());
-                    w.set_confirm_send_amount(format!("{} DCR", p.amount.format_precise()).into());
-                    w.set_confirm_send_fee(
-                        format!("{} DCR", p.estimated_fee.format_precise()).into(),
-                    );
-                    w.set_confirm_send_total(
-                        format!("{} DCR", total_atoms.format_precise()).into(),
-                    );
-                    w.set_confirm_send_account(p.source_account_name.as_str().into());
-                    w.set_confirm_send_account_is_mixed(
-                        p.source_account_name.eq_ignore_ascii_case("mixed"),
-                    );
-                    let (op_text_display, op_hex_display) =
-                        match (&p.op_return_text, &p.op_return_hex) {
-                            (Some(text), Some(hex)) => (
-                                text.clone(),
-                                format!("{} B (UTF-8) · hex {hex}", hex.len() / 2),
-                            ),
-                            (None, Some(hex)) => {
-                                (String::new(), format!("{} B · {hex}", hex.len() / 2))
-                            }
-                            _ => (String::new(), String::new()),
-                        };
-                    w.set_confirm_send_op_return_text(op_text_display.into());
-                    w.set_confirm_send_op_return(op_hex_display.into());
-                    s.pending_send = Some((p, amt_exact));
-                    w.set_show_send_confirm(true);
+                Ok(p) => open_send_confirm_modal(&w, &mut s, p),
+                Err(err) => {
+                    if err.contains("Unlock wallet")
+                        && let Some(wk) = s.active_live_wallet_key()
+                    {
+                        s.pending_unlock_action = Some((
+                            wk,
+                            PendingUnlockAction::PreviewSend {
+                                recipient: addr.to_string(),
+                                amount: amt.to_string(),
+                                op_return: op_ret.to_string(),
+                                op_return_mode: op_mode,
+                                source_account: src,
+                            },
+                        ));
+                        w.set_show_unlock_modal(true);
+                    }
+                    show_toast(&w, &err, true);
                 }
-                Err(err) => show_toast(&w, &err, true),
             }
         });
     }
@@ -4929,6 +4970,16 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         Ok(job) => job,
                         Err(err) => {
                             if err.contains("Unlock wallet") {
+                                s.pending_unlock_action = Some((
+                                    wallet_key,
+                                    PendingUnlockAction::PreviewSend {
+                                        recipient: preview.recipient,
+                                        amount: amt_str,
+                                        op_return: preview.op_return_hex.unwrap_or_default(),
+                                        op_return_mode: OpReturnInputMode::Hex,
+                                        source_account: src_acct,
+                                    },
+                                ));
                                 w.set_show_unlock_modal(true);
                             }
                             show_toast(&w, &err, true);
@@ -11318,17 +11369,30 @@ mod tests {
     fn preview_send_preserves_full_eight_decimal_precision() {
         let src = include_str!("main.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
-        let start = code.find("ui.on_preview_send(").expect("on_preview_send");
-        let snippet = &code[start..code.len().min(start + 2600)];
+        let modal_start = code
+            .find("fn open_send_confirm_modal(")
+            .expect("open_send_confirm_modal");
+        let modal_snippet = &code[modal_start..code.len().min(modal_start + 1800)];
         assert!(
-            snippet.contains("p.amount.format_precise()")
-                && snippet.contains("p.estimated_fee.format_precise()"),
-            "on_preview_send must format send amount and fee with full 8-decimal precision: {snippet}"
+            modal_snippet.contains("p.amount.format_precise()")
+                && modal_snippet.contains("p.estimated_fee.format_precise()"),
+            "open_send_confirm_modal must format send amount and fee with full 8-decimal precision: {modal_snippet}"
         );
         assert!(
-            !snippet.contains("p.amount.format_ledger()")
-                && !snippet.contains("p.estimated_fee.format_ledger()"),
-            "on_preview_send must not truncate send amount or fee via format_ledger(): {snippet}"
+            !modal_snippet.contains("p.amount.format_ledger()")
+                && !modal_snippet.contains("p.estimated_fee.format_ledger()"),
+            "open_send_confirm_modal must not truncate send amount or fee via format_ledger(): {modal_snippet}"
+        );
+        let start = code.find("ui.on_preview_send(").expect("on_preview_send");
+        let end = code[start..]
+            .find("ui.on_cancel_send_confirm(")
+            .map_or(code.len(), |off| start + off);
+        let snippet = &code[start..end];
+        assert!(
+            snippet.contains("open_send_confirm_modal(")
+                && snippet.contains("PendingUnlockAction::PreviewSend")
+                && snippet.contains("w.set_show_unlock_modal(true)"),
+            "on_preview_send must open Confirm Send via open_send_confirm_modal and prompt unlock modal when locked: {snippet}"
         );
     }
 
@@ -13623,5 +13687,11 @@ mod tests {
                 "{name} must not expose Testnet/Simnet address prefixes in UI placeholders"
             );
         }
+        let main_src = include_str!("main.rs");
+        assert!(
+            main_src.contains("PendingUnlockAction::PreviewSend")
+                && main_src.contains("fn open_send_confirm_modal("),
+            "Locked Review & Send must prompt the unlock modal and resume into Confirm Send"
+        );
     }
 }
