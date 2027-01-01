@@ -616,7 +616,7 @@ export component TransactionsView inherits Rectangle {
                             display-prefix: root.receive-address-prefix;
                             display-middle: root.receive-address-middle;
                             display-suffix: root.receive-address-suffix;
-                            compact: true;
+                            value-font-size: root.width >= 1040px ? 17px : (root.width >= 900px ? 16px : 14px);
                             input-surface: true;
                             clicked => { root.copy-address(); }
                         }

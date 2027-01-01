@@ -13599,6 +13599,7 @@ mod tests {
         ui.set_selected_tx_index(-1);
         ui.set_tx_sub_mode(2);
         render_snap("receive_dcr_1400x820.png", 1400, 820, &mut tick_ms);
+        render_snap("receive_dcr_1080x760.png", 1080, 760, &mut tick_ms);
 
         ui.set_active_route(3);
         ui.set_selected_ticket_index(0);
