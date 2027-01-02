@@ -5,7 +5,8 @@
 import { Theme } from "tokens.slint";
 import {
     SmoothCircle, IconPaste, IconCopy, IconCheck, IconChevronUp, IconChevronDown,
-    IconArrowLeft, IconArrowRight, IconArrowUpRight,
+    IconArrowLeft, IconArrowRight, IconArrowUpRight, IconReceived, IconSent,
+    IconQrCode, IconImage, IconContacts, IconDownload, IconSliders, IconHelp,
     IconTicket, IconTicketImmature, IconTicketVoted, IconTicketMissed, IconTicketRevoked,
 } from "icons.slint";
 
@@ -89,7 +90,9 @@ export component KobanButton inherits Rectangle {
     in property <bool> enabled: true;
     /// When true, allows the button label to elide inside narrow containers instead of enforcing its full text width.
     in property <bool> shrinkable: false;
-    /// Optional leading vector icon: 0 = none, 1 = arrow-left
+    /// Optional leading vector icon:
+    /// 0 = none, 1 = arrow-left, 2 = sent, 3 = received, 4 = ticket,
+    /// 5 = qr-code, 6 = image, 7 = contacts, 8 = download, 9 = sliders
     in property <int> leading-icon: 0;
     /// Optional trailing vector icon: 0 = none, 1 = chevron-up, 2 = chevron-down, 3 = arrow-right, 4 = arrow-up-right
     in property <int> trailing-icon: 0;
@@ -145,10 +148,60 @@ export component KobanButton inherits Rectangle {
     HorizontalLayout {
         padding-left: compact ? 13px : 18px;
         padding-right: compact ? 13px : 18px;
-        spacing: 5px;
+        padding-top: ta.pressed && root.enabled ? 2px : 0px;
+        padding-bottom: ta.pressed && root.enabled ? 0px : 2px;
+        spacing: 6px;
         alignment: center;
 
         if root.leading-icon == 1 : IconArrowLeft {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if root.leading-icon == 2 : IconSent {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if root.leading-icon == 3 : IconReceived {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if root.leading-icon == 4 : IconTicket {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if root.leading-icon == 5 : IconQrCode {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if root.leading-icon == 6 : IconImage {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if root.leading-icon == 7 : IconContacts {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if root.leading-icon == 8 : IconDownload {
+            width: root.icon-size;
+            height: root.icon-size;
+            y: (parent.height - self.height) / 2;
+            icon-color: root.fg-color;
+        }
+        if root.leading-icon == 9 : IconSliders {
             width: root.icon-size;
             height: root.icon-size;
             y: (parent.height - self.height) / 2;
@@ -585,6 +638,8 @@ export component KobanProgressBar inherits Rectangle {
     in property <int> tone: 0;
     /// When tone == 3 and split-empty is true, render a neutral smoked track instead of ruby.
     in property <bool> split-empty: false;
+    /// Optional threshold tick mark position in `(0.0, 1.0)` (e.g. `0.60` for 60% approval).
+    in property <float> marker-pos: -1.0;
     in property <length> bar-height: 8px;
 
     height: bar-height;
@@ -614,6 +669,15 @@ export component KobanProgressBar inherits Rectangle {
             height: 1px;
             background: #FFFFFF55;
         }
+    }
+
+    if root.marker-pos > 0.0 && root.marker-pos < 1.0 : Rectangle {
+        x: parent.width * clamp(root.marker-pos, 0.0, 1.0) - 1px;
+        y: 0px;
+        width: 2px;
+        height: parent.height;
+        background: Theme.text-primary;
+        opacity: 0.78;
     }
 }
 
@@ -936,16 +1000,147 @@ export component SplitBalanceText inherits HorizontalLayout {
     }
 }
 
+/// Compact tabular monospace amount with dimmed fractional tail for ledgers and account rows.
+export component SplitAmountText inherits HorizontalLayout {
+    in property <string> whole-part: "";
+    in property <string> frac-part: "";
+    in property <string> unit: "DCR";
+    in property <string> fallback-text: "";
+    in property <bool> masked: false;
+    in property <string> masked-label: "••••";
+    in property <color> text-color: Theme.text-primary;
+    in property <length> font-size: 13px;
+    in property <int> font-weight: 600;
+    in property <bool> align-right: true;
+
+    min-width: 0px;
+    alignment: root.align-right ? end : start;
+    spacing: 0px;
+
+    if root.masked : Text {
+        text: root.masked-label;
+        color: root.text-color;
+        font-family: Theme.font-mono;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        vertical-alignment: center;
+    }
+    if !root.masked && root.whole-part != "" : Text {
+        text: root.whole-part;
+        color: root.text-color;
+        font-family: Theme.font-mono;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        vertical-alignment: center;
+    }
+    if !root.masked && root.whole-part != "" && root.frac-part != "" : Text {
+        text: root.frac-part;
+        color: root.text-color;
+        opacity: 0.62;
+        font-family: Theme.font-mono;
+        font-size: max(10px, root.font-size - 1.5px);
+        font-weight: 500;
+        vertical-alignment: center;
+    }
+    if !root.masked && root.whole-part != "" && root.unit != "" : Text {
+        text: " " + root.unit;
+        color: root.text-color;
+        opacity: 0.72;
+        font-family: Theme.font-mono;
+        font-size: max(10px, root.font-size - 1.5px);
+        font-weight: 500;
+        vertical-alignment: center;
+    }
+    if !root.masked && root.whole-part == "" : Text {
+        text: root.fallback-text;
+        color: root.text-color;
+        font-family: Theme.font-mono;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+}
+
+/// Subtle circular `?` icon trigger for inline plain-English Decred explainers.
+export component InfoHintButton inherits Rectangle {
+    in-out property <bool> open: false;
+
+    width: 18px;
+    height: 18px;
+    border-radius: 9px;
+    background: root.open
+        ? Theme.accent-gold-soft
+        : (hint-ta.has-hover ? Theme.bg-hover : transparent);
+    border-width: 1px;
+    border-color: root.open
+        ? Theme.border-gold
+        : (hint-ta.has-hover ? Theme.border-strong : transparent);
+    animate background, border-color { duration: 140ms; }
+
+    hint-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.open = !root.open; }
+    }
+
+    IconHelp {
+        x: 2px;
+        y: 2px;
+        width: 14px;
+        height: 14px;
+        icon-color: root.open ? Theme.accent-gold : (hint-ta.has-hover ? Theme.text-primary : Theme.text-muted);
+    }
+}
+
+/// Frosted inline explainer card paired with [`InfoHintButton`].
+export component InfoHintCard inherits Rectangle {
+    in property <string> title: "";
+    in property <string> body: "";
+
+    vertical-stretch: 0;
+    border-radius: Theme.radius-sm;
+    background: Theme.bg-elevated;
+    border-width: 1px;
+    border-color: Theme.border-gold;
+
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 3px;
+
+        if root.title != "" : Text {
+            text: root.title;
+            color: Theme.accent-gold;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        Text {
+            text: root.body;
+            color: Theme.text-secondary;
+            font-size: 11.5px;
+            wrap: word-wrap;
+        }
+    }
+}
+
 /// Frosted KPI metric card used across Staking and Dashboard sections.
 export component KpiCard inherits KobanCard {
     in property <string> title;
     in property <string> value;
+    in property <string> value-whole: "";
+    in property <string> value-frac: "";
+    in property <string> value-unit: "";
+    in property <bool> masked: false;
     in property <string> subtitle;
     in property <bool> highlight-mint: false;
     in property <bool> clickable: false;
     callback clicked();
 
     min-width: 0px;
+    preferred-width: 120px;
+    clip: true;
     interactive: root.clickable;
     hovered: root.clickable && kpi-ta.has-hover;
 
@@ -967,7 +1162,19 @@ export component KpiCard inherits KobanCard {
             overflow: elide;
         }
 
-        Text {
+        if root.value-whole != "" : SplitBalanceText {
+            whole-part: root.value-whole;
+            frac-part: root.value-frac;
+            unit: root.value-unit;
+            masked: root.masked;
+            masked-label: "••••";
+            whole-size: 22px;
+            frac-size: 14px;
+            unit-size: 12px;
+            unit-color: Theme.text-secondary;
+        }
+
+        if root.value-whole == "" : Text {
             text: root.value;
             color: Theme.text-primary;
             font-size: 22px;
