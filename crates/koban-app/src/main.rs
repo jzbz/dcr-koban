@@ -15697,6 +15697,84 @@ mod tests {
         ui.set_show_contacts_modal(false);
         ui.set_show_sync_popover(true);
         render_snap("sync_popover_1400x820.png", 1400, 820, &mut tick_ms);
+        ui.set_show_sync_popover(false);
+
+        // Capture nested scroll containers when overflowing to verify scrollbar clearance.
+        let many_utxos: Vec<super::UtxoRow> = (0..7)
+            .map(|i| super::UtxoRow {
+                outpoint_key: format!("deadbeef{i:02}:0").into(),
+                short_outpoint: format!("deadbeef…{i:02}:0").into(),
+                amount_label: "0.00259491 DCR".into(),
+                amount_whole: "0".into(),
+                amount_frac: ".00259491".into(),
+                confirmations_label: format!("{} confs", 12 + i).into(),
+                is_mixed: true,
+                selected: i == 0,
+                frozen: i == 2,
+                ..Default::default()
+            })
+            .collect();
+        ui.set_send_utxos(super::ModelRc::new(super::VecModel::from(many_utxos)));
+        ui.set_active_route(1);
+        ui.set_tx_sub_mode(1);
+        ui.set_send_show_advanced(true);
+        render_snap(
+            "send_coin_control_scroll_1400x820.png",
+            1400,
+            820,
+            &mut tick_ms,
+        );
+        ui.set_send_show_advanced(false);
+
+        let many_txs: Vec<super::TxRow> = (0..15)
+            .map(|i| super::TxRow {
+                txid: format!("txhash{i:060x}").into(),
+                short_txid: format!("txhash…{i:04x}").into(),
+                kind_label: if i % 2 == 0 { "Received" } else { "Sent" }.into(),
+                kind_code: if i % 2 == 0 { 0 } else { 1 },
+                amount_label: if i % 2 == 0 {
+                    "+12.3456 DCR".into()
+                } else {
+                    "-4.5000 DCR".into()
+                },
+                amount_whole: if i % 2 == 0 { "+12" } else { "-4" }.into(),
+                amount_frac: if i % 2 == 0 { ".3456" } else { ".5000" }.into(),
+                timestamp: format!("{}h ago", i + 1).into(),
+                account: "mixed".into(),
+                status_label: "Confirmed".into(),
+                confirmed: true,
+                ..Default::default()
+            })
+            .collect();
+        ui.set_transactions(super::ModelRc::new(super::VecModel::from(many_txs)));
+        ui.set_tx_sub_mode(0);
+        ui.set_selected_tx_index(-1);
+        render_snap("tx_history_scroll_1400x760.png", 1400, 760, &mut tick_ms);
+
+        let many_tickets: Vec<super::TicketRow> = (0..14)
+            .map(|i| super::TicketRow {
+                full_hash: format!("tickethash{i:054x}").into(),
+                short_hash: format!("ticket…{i:04x}").into(),
+                status_label: "Live".into(),
+                status_code: 0,
+                price_label: "224.35 DCR".into(),
+                vsp_host: "vsp.example.org".into(),
+                fee_paid: true,
+                fee_status_label: "Paid".into(),
+                age: format!("{}d", i + 1).into(),
+                ..Default::default()
+            })
+            .collect();
+        ui.set_tickets(super::ModelRc::new(super::VecModel::from(many_tickets)));
+        ui.set_active_route(3);
+        ui.set_ticket_active_filter(0);
+        ui.set_selected_ticket_index(-1);
+        render_snap(
+            "staking_tickets_scroll_1400x820.png",
+            1400,
+            820,
+            &mut tick_ms,
+        );
     }
 
     #[test]
@@ -15751,6 +15829,55 @@ mod tests {
             main_src.contains("PendingUnlockAction::PreviewSend")
                 && main_src.contains("fn open_send_confirm_modal("),
             "Locked Review & Send must prompt the unlock modal and resume into Confirm Send"
+        );
+    }
+
+    #[test]
+    fn nested_scroll_containers_reserve_scrollbar_clearance() {
+        let txs = include_str!("../../koban-ui/ui/views/transactions.slint");
+        let staking = include_str!("../../koban-ui/ui/views/staking.slint");
+        let tools = include_str!("../../koban-ui/ui/views/tools.slint");
+
+        assert!(
+            txs.contains("send-scroll := ScrollView")
+                && txs.contains("recv-scroll := ScrollView")
+                && txs.contains(
+                    "width: parent.width - (root.send-utxos.length * 40px > 176px ? 18px : 0px);"
+                )
+                && txs.contains("tx-list-area := Rectangle")
+                && txs.contains(
+                    "property <length> sb-pad: transactions.length * 54px > self.height ? 18px : 0px;"
+                )
+                && txs.contains("property <length> w: self.width - tx-list-area.sb-pad - 24px;")
+                && txs.contains("width: parent.width - tx-list-area.sb-pad;"),
+            "TransactionsView nested scroll containers must reserve clearance for the 14px overlay scrollbar"
+        );
+        assert!(
+            staking.contains(
+                "property <length> w: self.width - (vsp-fees.length * 48px > 500px ? 18px : 0px) - 24px;"
+            ) && staking.contains(
+                "width: parent.width - (vsp-fees.length * 48px > 500px ? 18px : 0px);"
+            ) && staking.contains(
+                "property <length> w: self.width - (tickets.length * 50px > 500px ? 18px : 0px) - 24px;"
+            ) && staking.contains(
+                "width: parent.width - (tickets.length * 50px > 500px ? 18px : 0px);"
+            ),
+            "StakingView VSP Fees and My Tickets tables must reserve scrollbar clearance in both headers and rows"
+        );
+        assert!(
+            tools.contains("padding-right: 24px;")
+                && tools.contains("width: max(0px, log-scroll.visible-width - 38px);"),
+            "ToolsView diagnostic log ScrollView must keep wrapped text clear of the overlay scrollbar"
+        );
+        let settings = include_str!("../../koban-ui/ui/views/settings.slint");
+        let privacy = include_str!("../../koban-ui/ui/views/privacy.slint");
+        assert!(
+            settings.contains("horizontal-stretch: 1;\n    min-width: 0px;\n    preferred-width: 0px;\n    height: 92px;"),
+            "ThemeSwatchCard must pin preferred-width: 0px so all 5 theme boxes share equal widths regardless of label length"
+        );
+        assert!(
+            privacy.matches("preferred-width: 0px;").count() >= 8,
+            "PrivacyView CoinJoin Routing stages must pin preferred-width: 0px for equal column widths"
         );
     }
 }

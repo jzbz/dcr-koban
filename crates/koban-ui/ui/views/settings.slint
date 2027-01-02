@@ -20,7 +20,9 @@ component ThemeSwatchCard inherits Rectangle {
 
     horizontal-stretch: 1;
     min-width: 0px;
+    preferred-width: 0px;
     height: 92px;
+    clip: true;
     border-radius: Theme.radius-md;
     background: root.selected
         ? Theme.accent-gold-soft

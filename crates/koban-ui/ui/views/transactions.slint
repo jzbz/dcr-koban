@@ -117,18 +117,17 @@ export component TransactionsView inherits Rectangle {
     in-out property <int> active-filter: 0; // 0=All, 1=Sent, 2=Received, 3=Staking, 4=Mixes
     in-out property <int> selected-tx-index: -1;
     in-out property <string> selected-txid: "";
-    property <bool> show-advanced: false;
+    in-out property <bool> show-advanced: false;
 
     VerticalLayout {
-        padding-left: 28px;
-        padding-right: 28px;
         padding-top: 12px;
-        padding-bottom: 24px;
         spacing: 18px;
 
         // Top Segmented Mode Bar (Activity · Send DCR · Receive DCR) + Contextual Controls
         HorizontalLayout {
             vertical-stretch: 0;
+            padding-left: 28px;
+            padding-right: 28px;
             alignment: space-between;
             spacing: 14px;
 
@@ -184,7 +183,7 @@ export component TransactionsView inherits Rectangle {
         }
 
         // ==================== MODE 1: FOCUSED SEND DCR COMPOSER ====================
-        if root.sub-mode == 1 : ScrollView {
+        if root.sub-mode == 1 : send-scroll := ScrollView {
             vertical-stretch: 1;
             min-height: 0px;
             horizontal-scrollbar-policy: always-off;
@@ -192,7 +191,9 @@ export component TransactionsView inherits Rectangle {
 
             VerticalLayout {
                 alignment: start;
-                padding-bottom: 12px;
+                padding-left: 28px;
+                padding-right: 28px;
+                padding-bottom: 24px;
 
                 KobanCard {
                     gold-accent: true;
@@ -665,7 +666,7 @@ export component TransactionsView inherits Rectangle {
                                     Rectangle {
                                         x: 0px;
                                         y: 2px;
-                                        width: parent.width;
+                                        width: parent.width - (root.send-utxos.length * 40px > 176px ? 18px : 0px);
                                         height: 36px;
                                         border-radius: Theme.radius-sm;
                                         background: u.selected
@@ -763,7 +764,7 @@ export component TransactionsView inherits Rectangle {
         }
 
         // ==================== MODE 2: BRANDED KOBAN QR MEDALLION & REQUEST URI BUILDER (#9A) ====================
-        if root.sub-mode == 2 : ScrollView {
+        if root.sub-mode == 2 : recv-scroll := ScrollView {
             vertical-stretch: 1;
             min-height: 0px;
             horizontal-scrollbar-policy: always-off;
@@ -771,7 +772,9 @@ export component TransactionsView inherits Rectangle {
 
             VerticalLayout {
                 alignment: start;
-                padding-bottom: 12px;
+                padding-left: 28px;
+                padding-right: 28px;
+                padding-bottom: 24px;
 
                 KobanCard {
                     gold-accent: true;
@@ -1079,7 +1082,15 @@ export component TransactionsView inherits Rectangle {
         }
 
         // ==================== MODE 0: FULL-HEIGHT BREATHING ACTIVITY LEDGER ====================
-        if root.sub-mode == 0 && root.selected-tx-index >= 0 && root.selected-tx-index < root.transactions.length : KobanCard {
+        if root.sub-mode == 0 : VerticalLayout {
+            vertical-stretch: 1;
+            min-height: 0px;
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-bottom: 24px;
+            spacing: 18px;
+
+        if root.selected-tx-index >= 0 && root.selected-tx-index < root.transactions.length : KobanCard {
             vertical-stretch: 0;
             property <TxRow> tx: root.transactions[root.selected-tx-index];
             gold-accent: true;
@@ -1262,7 +1273,7 @@ export component TransactionsView inherits Rectangle {
             }
         }
 
-        if root.sub-mode == 0 : KobanCard {
+        KobanCard {
             vertical-stretch: 1;
             min-height: 220px;
 
@@ -1318,7 +1329,7 @@ export component TransactionsView inherits Rectangle {
                 // Header row (exact proportional column grid matching every data row)
                 Rectangle {
                     height: 20px;
-                    property <length> w: self.width - 24px;
+                    property <length> w: self.width - tx-list-area.sb-pad - 24px;
                     Text { x: 12px; width: parent.w * 0.28; height: parent.height; text: "Type"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.28; width: parent.w * 0.17; height: parent.height; text: "Timestamp"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.45; width: parent.w * 0.15; height: parent.height; text: "Account"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
@@ -1328,9 +1339,17 @@ export component TransactionsView inherits Rectangle {
 
                 Rectangle { height: 1px; background: Theme.border-subtle; }
 
-                if transactions.length == 0 : Rectangle {
+                tx-list-area := Rectangle {
                     vertical-stretch: 1;
-                    min-height: 92px;
+                    min-height: transactions.length == 0 ? 92px : 0px;
+                    background: transparent;
+                    property <length> sb-pad: transactions.length * 54px > self.height ? 18px : 0px;
+
+                if transactions.length == 0 : Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
                     Text {
                         text: root.active-filter == 0 && root.search-query == ""
                             ? "No transactions recorded yet."
@@ -1343,8 +1362,10 @@ export component TransactionsView inherits Rectangle {
                 }
 
                 if transactions.length > 0 : tx-list := ListView {
-                    vertical-stretch: 1;
-                    min-height: 0px;
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
                     horizontal-scrollbar-policy: always-off;
                     scrolled => {
                         if root.tx-has-more
@@ -1361,7 +1382,7 @@ export component TransactionsView inherits Rectangle {
                         Rectangle {
                             x: 0px;
                             y: 2px;
-                            width: parent.width;
+                            width: parent.width - tx-list-area.sb-pad;
                             height: 50px;
                             property <length> w: self.width - 24px;
                             border-radius: Theme.radius-sm;
@@ -1577,6 +1598,7 @@ export component TransactionsView inherits Rectangle {
                         }
                     }
                 }
+                }
 
                 if root.tx-has-more : HorizontalLayout {
                     alignment: space-between;
@@ -1600,6 +1622,7 @@ export component TransactionsView inherits Rectangle {
                     }
                 }
             }
+        }
         }
     }
 }

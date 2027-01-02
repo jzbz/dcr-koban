@@ -526,11 +526,14 @@ export component ToolsView inherits ScrollView {
                         content-width: self.visible-width;
 
                         VerticalLayout {
-                            padding: 14px;
+                            padding-left: 14px;
+                            padding-top: 14px;
+                            padding-bottom: 14px;
+                            padding-right: 24px;
                             alignment: start;
 
                             Text {
-                                width: max(0px, log-scroll.visible-width - 28px);
+                                width: max(0px, log-scroll.visible-width - 38px);
                                 text: root.diagnostic-logs;
                                 color: Theme.text-secondary;
                                 font-family: Theme.font-mono;

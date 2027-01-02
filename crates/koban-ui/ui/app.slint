@@ -255,6 +255,7 @@ export component MainWindow inherits Window {
     in property <string> inline-send-fee-label: "";
     in property <bool> inline-send-fee-is-error: false;
     in property <[UtxoRow]> send-utxos: [];
+    in-out property <bool> send-show-advanced: false;
     in property <int> selected-utxo-count: 0;
     in property <string> selected-utxo-total-label: "";
     in-out property <int> receive-target-account: -1;
@@ -1758,6 +1759,7 @@ export component MainWindow inherits Window {
                         matched-contacts: root.matched-contacts;
                         total-contact-count: root.contacts.length;
                         send-utxos: root.send-utxos;
+                        show-advanced <=> root.send-show-advanced;
                         selected-utxo-count: root.selected-utxo-count;
                         selected-utxo-total-label: root.selected-utxo-total-label;
                         auto-mix-active: root.auto-mix-enabled;

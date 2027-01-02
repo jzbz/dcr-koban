@@ -1044,7 +1044,7 @@ export component StakingView inherits ScrollView {
                 // VSP Fees Ledger Tab (ticket-filter == 5)
                 if root.ticket-filter == 5 : Rectangle {
                     height: 20px;
-                    property <length> w: self.width - 24px;
+                    property <length> w: self.width - (vsp-fees.length * 48px > 500px ? 18px : 0px) - 24px;
                     Text { x: 12px; width: parent.w * 0.21; height: parent.height; text: "Ticket Hash"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.21; width: parent.w * 0.23; height: parent.height; text: "VSP"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.44; width: parent.w * 0.16; height: parent.height; text: "Fee Paid"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
@@ -1102,7 +1102,7 @@ export component StakingView inherits ScrollView {
                         Rectangle {
                             x: 0px;
                             y: 2px;
-                            width: parent.width;
+                            width: parent.width - (vsp-fees.length * 48px > 500px ? 18px : 0px);
                             height: 44px;
                             property <length> w: self.width - 24px;
                             border-radius: Theme.radius-sm;
@@ -1884,7 +1884,7 @@ export component StakingView inherits ScrollView {
                 // Ticket Table (ticket-filter < 5)
                 if root.ticket-filter < 5 : Rectangle {
                     height: 20px;
-                    property <length> w: self.width - 24px;
+                    property <length> w: self.width - (tickets.length * 50px > 500px ? 18px : 0px) - 24px;
                     Text { x: 12px; width: parent.w * 0.19; height: parent.height; text: "Status"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.19; width: parent.w * 0.16; height: parent.height; text: "Ticket Hash"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
                     Text { x: 12px + parent.w * 0.35; width: parent.w * 0.17; height: parent.height; text: "Purchase Price"; color: Theme.text-muted; font-size: 11px; font-weight: 600; vertical-alignment: center; }
@@ -1947,7 +1947,7 @@ export component StakingView inherits ScrollView {
                         Rectangle {
                             x: 0px;
                             y: 2px;
-                            width: parent.width;
+                            width: parent.width - (tickets.length * 50px > 500px ? 18px : 0px);
                             height: 46px;
                             property <length> w: self.width - 24px;
                             border-radius: Theme.radius-sm;
