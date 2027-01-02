@@ -13,13 +13,13 @@ import { Theme } from "tokens.slint";
 import {
     TxRow, TicketRow, VspFeeRow, VspRow, ProposalRow, AgendaRow, TSpendRow, AccountRow, WalletListItem,
     HardwareDeviceItem, SeedWordItem, ChartHoverPoint, RewardChartSeries, TimestampRow, CommandItem,
-    VoteTimeBucketRow, StakingStatsData
+    VoteTimeBucketRow, MonthlyRewardBarRow, StakingStatsData, ContactRow, UtxoRow
 } from "types.slint";
 import {
     KobanLogo, IconOverview, IconTransactions, IconStaking, IconPrivacy,
     IconGovernance, IconAccounts, IconTimestamp, IconTools, IconSettings, IconLock, IconUnlock,
     IconEye, IconEyeOff, IconClose, IconSearch, IconPaste, IconChevronsLeft, IconChevronsRight,
-    IconChevronDown, IconChevronRight, IconArrowUpDown, IconReturn, SmoothCircle
+    IconChevronDown, IconChevronRight, IconArrowUpDown, IconReturn, SmoothCircle, IconContacts, IconTrash
 } from "icons.slint";
 import { KobanCard, KobanButton, KobanInput, KobanPill, PulsingDot, ChunkedAddress } from "components.slint";
 import { LauncherView } from "views/launcher.slint";
@@ -224,8 +224,50 @@ export component MainWindow inherits Window {
     in property <string> confirm-send-total: "";
     in property <string> confirm-send-account: "";
     in property <bool> confirm-send-account-is-mixed: false;
+    in property <string> confirm-send-contact-label: "";
+    in property <string> confirm-send-coin-control: "";
     in property <string> confirm-send-op-return: "";
     in property <string> confirm-send-op-return-text: "";
+    in-out property <bool> show-contacts-modal: false;
+    in-out property <string> contact-label-input: "";
+    in-out property <string> contact-address-input: "";
+    in-out property <string> contact-note-input: "";
+    in property <[ContactRow]> contacts: [];
+    in property <[ContactRow]> matched-contacts: [];
+    in-out property <bool> show-sync-popover: false;
+    in property <string> sync-block-height-label: "#0";
+    in property <string> sync-last-block-age: "—";
+    in property <string> sync-stage-detail: "Connecting...";
+    in property <bool> show-onboarding: false;
+    in property <bool> onboarding-has-backup: false;
+    in property <bool> onboarding-has-funds: false;
+    in property <bool> hide-balances-effective: root.hide-balances || root.unfocus-masked;
+    in-out property <bool> unfocus-masked: false;
+    in property <string> fiat-currency-label: "USD";
+    in property <bool> fiat-available: true;
+    in-out property <int> fiat-currency-code: 0;
+    in-out property <int> auto-lock-code: 0;
+    in-out property <bool> hide-on-unfocus: false;
+    in-out property <bool> send-fiat-mode: false;
+    in property <int> send-amount-state: 0;
+    in property <string> send-amount-status: "";
+    in property <string> send-amount-equiv: "";
+    in property <string> inline-send-fee-label: "";
+    in property <bool> inline-send-fee-is-error: false;
+    in property <[UtxoRow]> send-utxos: [];
+    in property <int> selected-utxo-count: 0;
+    in property <string> selected-utxo-total-label: "";
+    in-out property <int> receive-target-account: -1;
+    in-out property <bool> receive-fiat-mode: false;
+    in property <string> receive-request-amount-equiv: "";
+    in-out property <string> receive-memo-input: "";
+    in property <int> receive-memo-state: 0;
+    in property <string> receive-memo-status: "";
+    in-out property <string> tx-note-draft: "";
+    in property <string> ticket-price-whole: "";
+    in property <string> ticket-price-frac: "";
+    in property <string> total-rewards-whole: "";
+    in property <string> total-rewards-frac: "";
     in-out property <bool> show-ticket-confirm: false;
     in-out property <string> confirm-ticket-count-input: "1";
     in property <int> confirm-ticket-count: 1;
@@ -321,7 +363,9 @@ export component MainWindow inherits Window {
         || root.show-delete-wallet-modal
         || root.show-command-palette
         || root.show-passport-modal
-        || root.show-webcam-scanner;
+        || root.show-webcam-scanner
+        || root.show-contacts-modal
+        || root.show-sync-popover;
 
     // Header / global wallet state
     in property <string> wallet-name: "Main Wallet";
@@ -513,9 +557,37 @@ export component MainWindow inherits Window {
     callback set-theme-mode(int);
     callback preview-send(string, string, string);
     callback select-send-account(int);
+    callback select-receive-account(int);
     callback fill-max-send(string, string);
+    callback fill-pct-send(int);
     callback recipient-changed(string);
+    callback send-amount-changed(string);
+    callback toggle-send-fiat-mode();
+    callback toggle-receive-fiat-mode();
+    callback receive-memo-changed(string);
     callback op-return-changed(string, int);
+    callback open-contacts-modal();
+    callback open-send-qr-scanner();
+    callback pick-send-qr-image();
+    callback pick-contact-recipient(string);
+    callback upsert-contact(string, string, string);
+    callback delete-contact(string);
+    callback toggle-select-utxo(string);
+    callback toggle-freeze-utxo(string);
+    callback clear-coin-control();
+    callback save-tx-note(string, string);
+    callback save-address-as-contact(string);
+    callback copy-receive-qr-image();
+    callback open-tx-detail(string);
+    callback dismiss-onboarding();
+    callback open-proposal-web(string);
+    callback export-staking-income-csv();
+    callback send-from-account(int);
+    callback receive-to-account(int);
+    callback set-fiat-currency(int);
+    callback set-auto-lock(int);
+    callback toggle-hide-on-unfocus();
+    callback note-user-activity();
     callback confirm-send();
     callback cancel-send-confirm();
     callback new-receive-address();
@@ -812,6 +884,16 @@ export component MainWindow inherits Window {
                     root.delete-wallet-confirm-input = "";
                     root.delete-wallet-confirm-changed("");
                     root.show-delete-wallet-modal = false;
+                    self.focus();
+                    return accept;
+                }
+                if root.show-contacts-modal {
+                    root.show-contacts-modal = false;
+                    self.focus();
+                    return accept;
+                }
+                if root.show-sync-popover {
+                    root.show-sync-popover = false;
                     self.focus();
                     return accept;
                 }
@@ -1308,7 +1390,7 @@ export component MainWindow inherits Window {
 
                         sync-ta := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { active-route = 8; }
+                            clicked => { root.show-sync-popover = !root.show-sync-popover; }
                         }
 
                         HorizontalLayout {
@@ -1593,7 +1675,7 @@ export component MainWindow inherits Window {
                         spendable-ratio: root.spendable-ratio;
                         staked-ratio: root.staked-ratio;
                         mixing-ratio: root.mixing-ratio;
-                        hide-balances: root.hide-balances;
+                        hide-balances: root.hide-balances-effective;
                         strict-privacy: root.strict-privacy;
                         privacy-pct: root.privacy-pct;
                         mini-privacy-gauge-image: root.mini-privacy-gauge-image;
@@ -1611,10 +1693,25 @@ export component MainWindow inherits Window {
                         open-proposals: root.open-proposals;
                         total-proposals: root.total-proposals;
                         recent-txs: root.recent-txs;
-                        navigate-to(r) => { root.active-route = r; }
+                        show-onboarding: root.show-onboarding;
+                        onboarding-has-backup: root.onboarding-has-backup;
+                        onboarding-has-funds: root.onboarding-has-funds;
+                        navigate-to(r) => {
+                            root.note-user-activity();
+                            root.active-route = r;
+                        }
                         open-tx-mode(m) => {
+                            root.note-user-activity();
                             root.tx-sub-mode = m;
                             root.active-route = 1;
+                        }
+                        open-tx-detail(id) => {
+                            root.note-user-activity();
+                            root.open-tx-detail(id);
+                        }
+                        dismiss-onboarding => {
+                            root.note-user-activity();
+                            root.dismiss-onboarding();
                         }
                     }
                 }
@@ -1633,17 +1730,36 @@ export component MainWindow inherits Window {
                         request-amount-input <=> root.receive-request-amount;
                         request-amount-state: root.receive-request-amount-state;
                         request-amount-status: root.receive-request-amount-status;
+                        request-amount-equiv: root.receive-request-amount-equiv;
+                        receive-fiat-mode <=> root.receive-fiat-mode;
+                        receive-memo-input <=> root.receive-memo-input;
+                        receive-memo-state: root.receive-memo-state;
+                        receive-memo-status: root.receive-memo-status;
                         receive-payment-uri: root.receive-payment-uri;
                         has-valid-request-amount: root.has-valid-request-amount;
                         receive-account-label: root.receive-account-label;
+                        selected-receive-account <=> root.receive-target-account;
                         watch-only-no-hw: root.watch-only-no-hw;
                         send-accounts: root.send-accounts;
                         selected-send-account <=> root.send-source-account;
                         send-account-name: root.send-account-name;
                         send-account-spendable: root.send-account-spendable;
                         send-account-is-mixed: root.send-account-is-mixed;
+                        fiat-currency-code: root.fiat-currency-label;
+                        fiat-available: root.fiat-available;
+                        send-fiat-mode <=> root.send-fiat-mode;
+                        send-amount-state: root.send-amount-state;
+                        send-amount-status: root.send-amount-status;
+                        send-amount-equiv: root.send-amount-equiv;
+                        inline-send-fee-label: root.inline-send-fee-label;
+                        inline-send-fee-is-error: root.inline-send-fee-is-error;
+                        matched-contacts: root.matched-contacts;
+                        total-contact-count: root.contacts.length;
+                        send-utxos: root.send-utxos;
+                        selected-utxo-count: root.selected-utxo-count;
+                        selected-utxo-total-label: root.selected-utxo-total-label;
                         auto-mix-active: root.auto-mix-enabled;
-                        hide-balances: root.hide-balances;
+                        hide-balances: root.hide-balances-effective;
                         strict-privacy: root.strict-privacy;
                         explorer-label: root.explorer-label;
                         hardware-device: root.hardware-device-label;
@@ -1654,6 +1770,7 @@ export component MainWindow inherits Window {
                         tx-has-more: root.tx-has-more;
                         selected-tx-index <=> root.selected-tx-index;
                         selected-txid <=> root.selected-txid;
+                        tx-note-draft <=> root.tx-note-draft;
                         recipient-input <=> root.send-recipient-input;
                         recipient-state: root.send-recipient-state;
                         recipient-status: root.send-recipient-status;
@@ -1668,25 +1785,40 @@ export component MainWindow inherits Window {
                         op-return-status: root.send-op-return-status;
                         op-return-is-error: root.send-op-return-is-error;
                         transactions: root.transactions;
-                        preview-send(addr, amt, op-ret) => { root.preview-send(addr, amt, op-ret); }
-                        select-send-account(idx) => { root.select-send-account(idx); }
-                        fill-max-send(addr, op-ret) => { root.fill-max-send(addr, op-ret); }
-                        recipient-changed(raw) => { root.recipient-changed(raw); }
-                        op-return-changed(raw, mode) => { root.op-return-changed(raw, mode); }
-                        new-receive-address => { root.new-receive-address(); }
-                        copy-address => { root.copy-address(); }
-                        save-receive-qr => { root.save-receive-qr(); }
-                        request-amount-changed(v) => { root.receive-amount-changed(v); }
-                        verify-receive-on-device => { root.verify-receive-on-device(); }
-                        copy-text(t, m) => { root.copy-text(t, m); }
-                        open-in-explorer(txid) => { root.open-in-explorer(txid); }
-                        export-csv => { root.export-csv(); }
-                        search-changed(q) => { root.search-changed(q); }
-                        filter-changed(f) => { root.tx-filter-changed(f); }
-                        toggle-show-vsp-fees => { root.toggle-show-vsp-fees(); }
-                        load-more-txs => { root.load-more-txs(); }
-                        select-tx(id) => { root.tx-selected(id); }
-                        abandon-tx(txid) => { root.abandon-tx(txid); }
+                        preview-send(addr, amt, op-ret) => { root.note-user-activity(); root.preview-send(addr, amt, op-ret); }
+                        select-send-account(idx) => { root.note-user-activity(); root.select-send-account(idx); }
+                        select-receive-account(idx) => { root.note-user-activity(); root.select-receive-account(idx); }
+                        fill-max-send(addr, op-ret) => { root.note-user-activity(); root.fill-max-send(addr, op-ret); }
+                        fill-pct-send(pct) => { root.note-user-activity(); root.fill-pct-send(pct); }
+                        recipient-changed(raw) => { root.note-user-activity(); root.recipient-changed(raw); }
+                        send-amount-changed(v) => { root.note-user-activity(); root.send-amount-changed(v); }
+                        toggle-send-fiat-mode => { root.note-user-activity(); root.toggle-send-fiat-mode(); }
+                        toggle-receive-fiat-mode => { root.note-user-activity(); root.toggle-receive-fiat-mode(); }
+                        receive-memo-changed(m) => { root.note-user-activity(); root.receive-memo-changed(m); }
+                        op-return-changed(raw, mode) => { root.note-user-activity(); root.op-return-changed(raw, mode); }
+                        open-contacts-modal => { root.note-user-activity(); root.open-contacts-modal(); }
+                        open-send-qr-scanner => { root.note-user-activity(); root.open-send-qr-scanner(); }
+                        pick-contact-recipient(a) => { root.note-user-activity(); root.pick-contact-recipient(a); }
+                        toggle-select-utxo(k) => { root.note-user-activity(); root.toggle-select-utxo(k); }
+                        toggle-freeze-utxo(k) => { root.note-user-activity(); root.toggle-freeze-utxo(k); }
+                        clear-coin-control => { root.note-user-activity(); root.clear-coin-control(); }
+                        save-tx-note(id, n) => { root.note-user-activity(); root.save-tx-note(id, n); }
+                        save-address-as-contact(a) => { root.note-user-activity(); root.save-address-as-contact(a); }
+                        new-receive-address => { root.note-user-activity(); root.new-receive-address(); }
+                        copy-address => { root.note-user-activity(); root.copy-address(); }
+                        copy-receive-qr-image => { root.note-user-activity(); root.copy-receive-qr-image(); }
+                        save-receive-qr => { root.note-user-activity(); root.save-receive-qr(); }
+                        request-amount-changed(v) => { root.note-user-activity(); root.receive-amount-changed(v); }
+                        verify-receive-on-device => { root.note-user-activity(); root.verify-receive-on-device(); }
+                        copy-text(t, m) => { root.note-user-activity(); root.copy-text(t, m); }
+                        open-in-explorer(txid) => { root.note-user-activity(); root.open-in-explorer(txid); }
+                        export-csv => { root.note-user-activity(); root.export-csv(); }
+                        search-changed(q) => { root.note-user-activity(); root.search-changed(q); }
+                        filter-changed(f) => { root.note-user-activity(); root.tx-filter-changed(f); }
+                        toggle-show-vsp-fees => { root.note-user-activity(); root.toggle-show-vsp-fees(); }
+                        load-more-txs => { root.note-user-activity(); root.load-more-txs(); }
+                        select-tx(id) => { root.note-user-activity(); root.tx-selected(id); }
+                        abandon-tx(txid) => { root.note-user-activity(); root.abandon-tx(txid); }
                     }
                 }
 
@@ -1705,7 +1837,7 @@ export component MainWindow inherits Window {
                         mixed-frac: root.mixed-frac;
                         unmixed-whole: root.unmixed-whole;
                         unmixed-frac: root.unmixed-frac;
-                        hide-balances: root.hide-balances;
+                        hide-balances: root.hide-balances-effective;
                         epoch-label: root.epoch-label;
                         mixpool-status: root.mixpool-status;
                         mix-tx-count: root.mix-tx-count;
@@ -1729,8 +1861,12 @@ export component MainWindow inherits Window {
                         live-tickets-label: root.live-tickets-label;
                         staked-locked-label: root.staked-locked-label;
                         ticket-price-label: root.ticket-price-label;
+                        ticket-price-whole: root.ticket-price-whole;
+                        ticket-price-frac: root.ticket-price-frac;
                         next-window-label: root.next-window-label;
                         total-rewards-label: root.total-rewards-label;
+                        total-rewards-whole: root.total-rewards-whole;
+                        total-rewards-frac: root.total-rewards-frac;
                         est-apy-label: root.est-apy-label;
                         vsp-fee-summary: root.vsp-fee-summary;
                         vsp-fee-subtitle: root.vsp-fee-subtitle;
@@ -1740,7 +1876,7 @@ export component MainWindow inherits Window {
                         staking-can-cancel: root.staking-can-cancel;
                         ticket-list-note: root.ticket-list-note;
                         vsp-fee-list-note: root.vsp-fee-list-note;
-                        hide-balances: root.hide-balances;
+                        hide-balances: root.hide-balances-effective;
                         strict-privacy: root.strict-privacy;
                         explorer-label: root.explorer-label;
                         is-hardware-wallet: root.hardware-device-label != "";
@@ -1769,6 +1905,7 @@ export component MainWindow inherits Window {
                         copy-text(t, m) => { root.copy-text(t, m); }
                         open-in-explorer(txid) => { root.open-in-explorer(txid); }
                         ticket-filter-changed(f) => { root.ticket-filter-changed(f); }
+                        export-staking-income-csv => { root.export-staking-income-csv(); }
                     }
                 }
 
@@ -1780,13 +1917,14 @@ export component MainWindow inherits Window {
                         proposals: root.proposals;
                         agendas: root.agendas;
                         tspends: root.tspends;
-                        hide-balances: root.hide-balances;
+                        hide-balances: root.hide-balances-effective;
                         strict-privacy: root.strict-privacy;
                         politeia-syncing: root.politeia-syncing;
                         vote-proposal(tok, c) => { root.vote-proposal(tok, c); }
                         vote-agenda(id, c) => { root.vote-agenda(id, c); }
                         vote-tspend(h, c) => { root.vote-tspend(h, c); }
                         refresh-governance => { root.refresh-governance(); }
+                        open-proposal-web(tok) => { root.open-proposal-web(tok); }
                     }
                 }
 
@@ -1796,10 +1934,12 @@ export component MainWindow inherits Window {
                         width: parent.width;
                         height: parent.height;
                         accounts: root.accounts;
-                        hide-balances: root.hide-balances;
+                        hide-balances: root.hide-balances-effective;
                         create-account(n) => { root.create-account(n); }
                         rename-account(i, n) => { root.rename-account(i, n); }
                         copy-xpub(n, x) => { root.copy-xpub(n, x); }
+                        send-from-account(i) => { root.send-from-account(i); }
+                        receive-to-account(i) => { root.receive-to-account(i); }
                     }
                 }
 
@@ -1868,6 +2008,10 @@ export component MainWindow inherits Window {
                         sync-mode <=> root.sync-mode;
                         tor-mode <=> root.tor-mode;
                         block-explorer <=> root.block-explorer;
+                        fiat-currency-code <=> root.fiat-currency-code;
+                        fiat-ticker-label: root.fiat-currency-label;
+                        auto-lock-code <=> root.auto-lock-code;
+                        hide-on-unfocus <=> root.hide-on-unfocus;
                         socks5-addr <=> root.socks5-addr;
                         arti-bootstrap-pct: root.arti-bootstrap-pct;
                         external-rpc-addr <=> root.external-rpc-addr;
@@ -1884,6 +2028,9 @@ export component MainWindow inherits Window {
                         apply-socks5-addr(a) => { root.apply-socks5-addr(a); }
                         apply-external-rpc(a, u, p, c) => { root.apply-external-rpc(a, u, p, c); }
                         set-block-explorer(e) => { root.set-block-explorer(e); }
+                        set-fiat-currency(c) => { root.set-fiat-currency(c); }
+                        set-auto-lock(a) => { root.set-auto-lock(a); }
+                        toggle-hide-on-unfocus => { root.toggle-hide-on-unfocus(); }
                         toggle-tor-isolation => { root.toggle-tor-isolation(); }
                         toggle-strict-privacy => { root.toggle-strict-privacy(); }
                         refresh-rate => { root.refresh-rate(); }
@@ -1951,7 +2098,15 @@ export component MainWindow inherits Window {
                         spacing: 8px;
                         VerticalLayout {
                             spacing: 4px;
-                            Text { text: "Recipient"; color: Theme.text-muted; font-size: 11px; }
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+                                Text { text: "Recipient"; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
+                                if root.confirm-send-contact-label != "" : KobanPill {
+                                    label: root.confirm-send-contact-label;
+                                    tone: 2;
+                                }
+                            }
                             if root.confirm-send-recipient-prefix != "" : ChunkedAddress {
                                 prefix: root.confirm-send-recipient-prefix;
                                 middle: root.confirm-send-recipient-middle;
@@ -1992,6 +2147,11 @@ export component MainWindow inherits Window {
                                 font-size: 12px;
                                 font-weight: 600;
                             }
+                        }
+                        if root.confirm-send-coin-control != "" : HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Coin Control"; color: Theme.text-muted; font-size: 12px; }
+                            Text { text: root.confirm-send-coin-control; color: Theme.accent-gold; font-size: 12px; font-weight: 600; }
                         }
                         if root.confirm-send-op-return != "" : VerticalLayout {
                             spacing: 4px;
@@ -2365,7 +2525,19 @@ export component MainWindow inherits Window {
                 }
 
                 HorizontalLayout {
-                    alignment: end;
+                    alignment: space-between;
+                    spacing: 10px;
+                    KobanButton {
+                        label: "Choose QR Image…";
+                        leading-icon: 6;
+                        variant: 1;
+                        compact: true;
+                        clicked => {
+                            root.show-webcam-scanner = false;
+                            root.webcam-stop-scan();
+                            root.pick-send-qr-image();
+                        }
+                    }
                     KobanButton {
                         label: "Stop Camera";
                         variant: 1;
@@ -2373,6 +2545,313 @@ export component MainWindow inherits Window {
                         clicked => {
                             root.show-webcam-scanner = false;
                             root.webcam-stop-scan();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // INTERACTIVE SPV / NETWORK & SYNC POPOVER (opened by clicking the bottom-left status pill)
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+        opacity: show-sync-popover ? 1.0 : 0.0;
+        visible: root.show-sync-popover || self.opacity > 0.01;
+        animate opacity { duration: 150ms; easing: ease-out; }
+
+        TouchArea {
+            clicked => { root.show-sync-popover = false; }
+        }
+
+        KobanCard {
+            x: 16px;
+            y: max(20px, parent.height - self.height - 62px);
+            width: 336px;
+            height: sync-pop-layout.preferred-height;
+            gold-accent: true;
+
+            TouchArea { }
+
+            sync-pop-layout := VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PulsingDot {
+                            dot-size: 8px;
+                            y: 5px;
+                            dot-color: peer-count == 0 ? Theme.text-muted : (sync-pct < 100 ? Theme.accent-gold : Theme.accent-mint);
+                            pulsing: peer-count > 0 && sync-pct < 100;
+                        }
+                        Text { text: "Network & Sync"; color: Theme.text-primary; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                    }
+                    KobanPill {
+                        label: root.sync-backend-label;
+                        tone: 2;
+                    }
+                }
+
+                Rectangle {
+                    border-radius: Theme.radius-sm;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    VerticalLayout {
+                        padding: 11px;
+                        spacing: 7px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Status"; color: Theme.text-muted; font-size: 11.5px; }
+                            Text { text: root.sync-stage-detail; color: Theme.text-primary; font-size: 11.5px; font-weight: 600; }
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Block Height"; color: Theme.text-muted; font-size: 11.5px; }
+                            Text { text: root.sync-block-height-label; color: Theme.accent-gold; font-family: Theme.font-mono; font-size: 11.5px; font-weight: 600; }
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Latest Block"; color: Theme.text-muted; font-size: 11.5px; }
+                            Text { text: root.sync-last-block-age; color: Theme.text-secondary; font-size: 11.5px; }
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Connected Peers"; color: Theme.text-muted; font-size: 11.5px; }
+                            Text { text: root.peer-count + " peers"; color: Theme.text-secondary; font-family: Theme.font-mono; font-size: 11.5px; }
+                        }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Transport"; color: Theme.text-muted; font-size: 11.5px; }
+                            Text {
+                                text: root.tor-mode == 1
+                                    ? ("Built-in Tor (Arti " + root.arti-bootstrap-pct + "%)")
+                                    : (root.tor-mode == 2 ? "External SOCKS5" : "Direct P2P");
+                                color: root.tor-mode > 0 ? Theme.accent-mint : Theme.text-secondary;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    KobanButton {
+                        horizontal-stretch: 1;
+                        label: "Rescan";
+                        variant: 1;
+                        compact: true;
+                        enabled: !root.rescan-busy;
+                        clicked => {
+                            root.show-sync-popover = false;
+                            root.rescan-wallet("");
+                        }
+                    }
+                    KobanButton {
+                        horizontal-stretch: 1;
+                        label: "Settings";
+                        variant: 1;
+                        compact: true;
+                        clicked => {
+                            root.show-sync-popover = false;
+                            root.active-route = 8;
+                        }
+                    }
+                    KobanButton {
+                        horizontal-stretch: 1;
+                        label: "Logs";
+                        variant: 2;
+                        compact: true;
+                        clicked => {
+                            root.show-sync-popover = false;
+                            root.active-route = 7;
+                            root.refresh-logs();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // GLASSY LOCAL ADDRESS BOOK / CONTACTS MANAGER MODAL
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.bg-scrim;
+        opacity: show-contacts-modal ? 1.0 : 0.0;
+        visible: root.show-contacts-modal || self.opacity > 0.01;
+        animate opacity { duration: 180ms; easing: ease-in-out; }
+
+        TouchArea {
+            clicked => { root.show-contacts-modal = false; }
+        }
+
+        KobanCard {
+            width: 560px;
+            height: min(parent.height - 80px, max(320px, contacts-modal-layout.preferred-height));
+            x: (parent.width - self.width) / 2;
+            y: show-contacts-modal
+                ? (parent.height - self.height) / 2
+                : (parent.height - self.height) / 2 + 12px;
+            gold-accent: true;
+            animate y { duration: 210ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+            TouchArea { }
+
+            contacts-modal-layout := VerticalLayout {
+                padding: 22px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        IconContacts { width: 18px; height: 18px; y: 3px; icon-color: Theme.accent-gold; }
+                        Text { text: "Address Book · Local Contacts"; color: Theme.text-primary; font-size: 17px; font-weight: 700; }
+                    }
+                    KobanButton {
+                        label: "Close";
+                        variant: 2;
+                        compact: true;
+                        clicked => { root.show-contacts-modal = false; }
+                    }
+                }
+
+                // Add / Update contact form
+                Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.bg-elevated;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            KobanInput {
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                text <=> root.contact-label-input;
+                                show-paste: false;
+                                placeholder: "Label (e.g. Cold Vault)";
+                            }
+                            KobanInput {
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                text <=> root.contact-note-input;
+                                show-paste: false;
+                                placeholder: "Optional note";
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            KobanInput {
+                                horizontal-stretch: 1;
+                                height: 34px;
+                                monospace: true;
+                                text <=> root.contact-address-input;
+                                placeholder: "Ds... Decred address";
+                            }
+                            KobanButton {
+                                label: "Save Contact";
+                                variant: 0;
+                                compact: true;
+                                clicked => {
+                                    root.upsert-contact(
+                                        root.contact-label-input,
+                                        root.contact-address-input,
+                                        root.contact-note-input
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.contacts.length == 0 : Rectangle {
+                    height: 76px;
+                    Text {
+                        text: "No saved contacts yet. Contacts stay private on this device in your wallet folder.";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if root.contacts.length > 0 : Flickable {
+                    vertical-stretch: 1;
+                    height: min(260px, root.contacts.length * 56px);
+                    VerticalLayout {
+                        spacing: 6px;
+                        for ct in root.contacts : Rectangle {
+                            height: 50px;
+                            border-radius: Theme.radius-sm;
+                            background: ct-row-ta.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            ct-row-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.show-contacts-modal = false;
+                                    root.pick-contact-recipient(ct.address);
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: ct.label; color: Theme.text-primary; font-size: 13px; font-weight: 600; overflow: elide; }
+                                        if ct.note != "" : Text { horizontal-stretch: 1; min-width: 0px; text: ct.note; color: Theme.text-muted; font-size: 11px; overflow: elide; vertical-alignment: center; }
+                                    }
+                                    ChunkedAddress {
+                                        prefix: ct.addr-prefix;
+                                        middle: ct.addr-middle;
+                                        suffix: ct.addr-suffix;
+                                        font-size: 11px;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    horizontal-stretch: 0;
+                                    spacing: 6px;
+                                    alignment: end;
+                                    KobanButton {
+                                        label: "Use";
+                                        variant: 1;
+                                        compact: true;
+                                        y: 9px;
+                                        clicked => {
+                                            root.show-contacts-modal = false;
+                                            root.pick-contact-recipient(ct.address);
+                                        }
+                                    }
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 28px;
+                                        y: 11px;
+                                        border-radius: Theme.radius-sm;
+                                        background: del-ct-ta.has-hover ? Theme.accent-danger-soft : transparent;
+                                        del-ct-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.delete-contact(ct.address); }
+                                        }
+                                        IconTrash { x: 7px; y: 7px; width: 14px; height: 14px; icon-color: del-ct-ta.has-hover ? Theme.accent-danger : Theme.text-muted; }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

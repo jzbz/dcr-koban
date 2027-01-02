@@ -6,7 +6,7 @@ import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TicketRow, VspFeeRow, VspRow, StakingStatsData } from "../types.slint";
 import { SmoothCircle, IconCheck } from "../icons.slint";
-import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, KpiCard, FilterChip, KobanSegmentedBar, CopyableField, CopyableMeta } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanInput, KpiCard, FilterChip, KobanSegmentedBar, CopyableField, CopyableMeta, InfoHintButton, InfoHintCard } from "../components.slint";
 
 export component StakingView inherits ScrollView {
     in-out property <bool> auto-staking-enabled: true;
@@ -18,8 +18,12 @@ export component StakingView inherits ScrollView {
     in property <string> live-tickets-label: "14";
     in property <string> staked-locked-label: "3,140.00 DCR locked";
     in property <string> ticket-price-label: "224.35 DCR";
+    in property <string> ticket-price-whole: "224";
+    in property <string> ticket-price-frac: ".35";
     in property <string> next-window-label: "Next window in 4h 12m";
     in property <string> total-rewards-label: "+0.00 DCR";
+    in property <string> total-rewards-whole: "+0";
+    in property <string> total-rewards-frac: ".00";
     in property <string> est-apy-label: "Est. — APY";
     in property <string> vsp-fee-summary: "0 / 0 Paid";
     in property <string> vsp-fee-subtitle: "No active tickets";
@@ -58,9 +62,11 @@ export component StakingView inherits ScrollView {
     callback copy-text(string, string);
     callback open-in-explorer(string);
     callback ticket-filter-changed(int);
+    callback export-staking-income-csv();
 
     in-out property <int> ticket-filter: 0; // 0=All, 1=Live, 2=Immature, 3=Voted, 4=Revoked, 5=Fees, 6=Stats
     property <bool> show-vsp-picker: false;
+    property <bool> show-staking-hint: false;
     in-out property <string> custom-vsp-input: "";
     in-out property <string> hw-ticket-voting-input: "";
     in-out property <string> hw-ticket-reward-input: "";
@@ -98,7 +104,12 @@ export component StakingView inherits ScrollView {
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 2px;
-                        Text { text: "Auto-Staking"; color: Theme.text-primary; font-size: 16px; font-weight: 700; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Text { text: "Auto-Staking"; color: Theme.text-primary; font-size: 16px; font-weight: 700; vertical-alignment: center; }
+                            InfoHintButton { y: 2px; open <=> root.show-staking-hint; }
+                        }
                         Text {
                             text: root.auto-mix-enabled
                                 ? "Automate Decred PoS ticket purchases from mixed funds via StakeShuffle++ while preserving your liquid reserve."
@@ -138,35 +149,52 @@ export component StakingView inherits ScrollView {
                     }
                 }
 
+                if root.show-staking-hint : InfoHintCard {
+                    title: "How Decred PoS Staking, VSPs & Liquid Reserve work";
+                    body: "Tickets lock DCR to vote on blocks and governance proposals (averaging ~28 days per vote on Mainnet, after a ~21h / 256-block immature period). A VSP keeps a hot voting node online 24/7 for a small fee without ever touching your funds, and Liquid Reserve keeps that exact DCR balance spendable instead of buying tickets.";
+                }
+
                 Rectangle { height: 1px; background: Theme.border-subtle; }
 
                 HorizontalLayout {
                     spacing: 24px;
                     alignment: space-between;
 
-                    // Left: Master Switch
-                    VerticalLayout {
+                    // Left: Master Switch with clean right-pinned toggle inside left block
+                    HorizontalLayout {
                         horizontal-stretch: 1;
-                        spacing: 6px;
-                        alignment: center;
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text { text: "Automatic Ticket Buyer"; color: Theme.text-primary; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                        min-width: 0px;
+                        spacing: 16px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 4px;
+                            alignment: center;
+                            Text { text: "Automatic Ticket Buyer"; color: Theme.text-primary; font-size: 14px; font-weight: 600; }
+                            Text {
+                                text: root.auto-mix-enabled
+                                    ? "Automatically buys tickets from mixed funds via StakeShuffle++ and pays VSP fees."
+                                    : "Automatically buys unmixed tickets from spendable funds and pays VSP fees.";
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
                             KobanToggle {
                                 checked <=> root.auto-staking-enabled;
                                 accent: 0;
                                 toggled => { root.toggle-auto-staking(); }
                             }
                         }
-                        Text {
-                            text: root.auto-mix-enabled
-                                ? "Automatically buys tickets from mixed funds via StakeShuffle++ and pays VSP fees."
-                                : "Automatically buys unmixed tickets from spendable funds and pays VSP fees.";
-                            color: Theme.text-secondary;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                        }
                     }
+
+                    Rectangle { width: 1px; background: Theme.border-subtle; }
 
                     // Right: Single Liquid Reserve input
                     VerticalLayout {
@@ -587,7 +615,11 @@ export component StakingView inherits ScrollView {
                 horizontal-stretch: 1;
                 title: "Live Tickets";
                 value: hide-balances ? "••" : live-tickets-label;
-                subtitle: hide-balances ? "•••• DCR locked" : staked-locked-label;
+                subtitle: hide-balances
+                    ? "•••• DCR locked"
+                    : (root.staking-stats.next-vote-eta-label != ""
+                        ? (staked-locked-label + " · " + root.staking-stats.next-vote-eta-label)
+                        : staked-locked-label);
                 clickable: true;
                 clicked => {
                     root.ticket-filter = 1;
@@ -600,12 +632,19 @@ export component StakingView inherits ScrollView {
                 horizontal-stretch: 1;
                 title: "Ticket Price";
                 value: ticket-price-label;
+                value-whole: ticket-price-whole;
+                value-frac: ticket-price-frac;
+                value-unit: "DCR";
                 subtitle: next-window-label;
             }
             KpiCard {
                 horizontal-stretch: 1;
                 title: "Total Rewards";
                 value: hide-balances ? "+•••• DCR" : total-rewards-label;
+                value-whole: total-rewards-whole;
+                value-frac: total-rewards-frac;
+                value-unit: "DCR";
+                masked: hide-balances;
                 subtitle: est-apy-label;
                 highlight-mint: true;
                 clickable: true;
@@ -720,6 +759,7 @@ export component StakingView inherits ScrollView {
                 if tk.fee-txid != "" : HorizontalLayout {
                     vertical-stretch: 0;
                     spacing: 10px;
+                    alignment: space-between;
 
                     CopyableField {
                         horizontal-stretch: 1;
@@ -729,20 +769,51 @@ export component StakingView inherits ScrollView {
                         clicked => { root.copy-text(tk.fee-txid, "VSP fee transaction hash copied to clipboard"); }
                     }
 
-                    if !root.strict-privacy : VerticalLayout {
+                    if !root.strict-privacy || tk.fee-action-label != "" : HorizontalLayout {
                         horizontal-stretch: 0;
-                        alignment: center;
-                        KobanButton {
-                            label: "View Fee Tx";
-                            trailing-icon: 4;
-                            variant: 1;
-                            compact: true;
-                            clicked => { root.open-in-explorer(tk.fee-txid); }
+                        spacing: 8px;
+                        alignment: end;
+
+                        if !root.strict-privacy : VerticalLayout {
+                            alignment: center;
+                            KobanButton {
+                                label: "View Fee Tx";
+                                trailing-icon: 4;
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.open-in-explorer(tk.fee-txid); }
+                            }
+                        }
+                        if !root.strict-privacy : VerticalLayout {
+                            alignment: center;
+                            KobanButton {
+                                label: "View on " + root.explorer-label;
+                                trailing-icon: 4;
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.open-in-explorer(tk.full-hash); }
+                            }
+                        }
+                        if tk.fee-action-label != "" : VerticalLayout {
+                            alignment: center;
+                            KobanButton {
+                                label: tk.fee-action-label;
+                                variant: 3;
+                                compact: true;
+                                enabled: !root.staking-busy;
+                                clicked => {
+                                    if tk.release-action {
+                                        root.release-unmined-ticket(tk.full-hash);
+                                    } else {
+                                        root.retry-ticket-fee(tk.full-hash);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
 
-                if !root.strict-privacy || tk.fee-action-label != "" : HorizontalLayout {
+                if tk.fee-txid == "" && (!root.strict-privacy || tk.fee-action-label != "") : HorizontalLayout {
                     spacing: 10px;
                     alignment: end;
                     if !root.strict-privacy : KobanButton {
@@ -1715,6 +1786,94 @@ export component StakingView inherits ScrollView {
                                             font-size: 12px;
                                             font-weight: 700;
                                         }
+                                    }
+                                    if root.staking-stats.next-vote-eta-label != "" : HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 8px;
+                                        Text { text: "Expected Next Vote"; color: Theme.text-muted; font-size: 12px; }
+                                        Text {
+                                            text: hide-balances ? "••" : root.staking-stats.next-vote-eta-label;
+                                            color: Theme.accent-gold;
+                                            font-family: Theme.font-mono;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 6-Month PoS Rewards Bar Chart + Staking Income CSV Export
+                    if root.staking-stats.monthly-bars.length > 0 : Rectangle {
+                        border-radius: Theme.radius-md;
+                        background: Theme.glass-track;
+                        border-width: 1px;
+                        border-color: Theme.glass-track-border;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 2px;
+                                    Text { text: "Monthly Staking Rewards (Last 6 Months)"; color: Theme.text-primary; font-size: 13px; font-weight: 600; }
+                                    Text { text: "Realized PoS vote subsidy totals by UTC calendar month."; color: Theme.text-muted; font-size: 11px; }
+                                }
+                                KobanButton {
+                                    label: "Export Staking CSV";
+                                    leading-icon: 8;
+                                    variant: 1;
+                                    compact: true;
+                                    clicked => { root.export-staking-income-csv(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                height: 104px;
+                                alignment: stretch;
+
+                                for mb in root.staking-stats.monthly-bars : VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 5px;
+                                    alignment: end;
+
+                                    Text {
+                                        text: hide-balances ? "••" : mb.amount-label;
+                                        color: mb.height-ratio > 0.0 ? Theme.accent-mint : Theme.text-muted;
+                                        font-family: Theme.font-mono;
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Rectangle {
+                                        height: 58px;
+                                        background: transparent;
+                                        Rectangle {
+                                            x: parent.width * 0.20;
+                                            width: max(8px, parent.width * 0.60);
+                                            height: mb.height-ratio > 0.0 ? max(5px, parent.height * clamp(mb.height-ratio, 0.0, 1.0)) : 2px;
+                                            y: parent.height - self.height;
+                                            border-radius: 4px;
+                                            background: mb.height-ratio > 0.0
+                                                ? @linear-gradient(180deg, Theme.bar-mint-hi 0%, Theme.bar-mint 100%)
+                                                : Theme.border-subtle;
+                                        }
+                                    }
+                                    Text {
+                                        text: mb.month-label;
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                        font-weight: 500;
+                                        horizontal-alignment: center;
                                     }
                                 }
                             }

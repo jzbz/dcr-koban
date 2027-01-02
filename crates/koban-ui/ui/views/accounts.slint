@@ -5,7 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { AccountRow } from "../types.slint";
-import { KobanCard, KobanButton, KobanPill, KobanInput } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput, SplitAmountText } from "../components.slint";
 
 export component AccountsView inherits ScrollView {
     in property <[AccountRow]> accounts;
@@ -14,6 +14,8 @@ export component AccountsView inherits ScrollView {
     callback create-account(string);
     callback rename-account(int, string);
     callback copy-xpub(string, string);
+    callback send-from-account(int);
+    callback receive-to-account(int);
 
     in-out property <string> new-account-name: "";
     property <int> renaming-index: -1;
@@ -91,13 +93,13 @@ export component AccountsView inherits ScrollView {
                         spacing: 6px;
                         HorizontalLayout {
                             spacing: 10px;
+                            alignment: start;
                             Text {
-                                min-width: 0px;
+                                horizontal-stretch: 0;
                                 text: acct.name;
                                 color: Theme.text-primary;
                                 font-size: 16px;
                                 font-weight: 600;
-                                overflow: elide;
                                 vertical-alignment: center;
                             }
                             KobanPill {
@@ -105,7 +107,10 @@ export component AccountsView inherits ScrollView {
                                 tone: acct.role-code == 0 ? 2 : (acct.role-code == 1 ? 1 : 0);
                             }
                             KobanPill { label: "#" + acct.index; tone: 0; }
-                            Rectangle { horizontal-stretch: 1; min-width: 0px; background: transparent; }
+                            if acct.utxo-count > 0 : KobanPill {
+                                label: hide-balances ? "•• UTXOs" : (acct.utxo-count + (acct.utxo-count == 1 ? " UTXO" : " UTXOs"));
+                                tone: 0;
+                            }
                         }
                         Text {
                             text: acct.xpub-full != ""
@@ -116,32 +121,69 @@ export component AccountsView inherits ScrollView {
                             font-size: 11px;
                             overflow: elide;
                         }
+                        // Mini spendable vs locked allocation hairline
+                        if !hide-balances : Rectangle {
+                            height: 4px;
+                            max-width: 240px;
+                            border-radius: 2px;
+                            background: Theme.glass-track;
+                            clip: true;
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width * clamp(acct.spendable-ratio, 0.0, 1.0);
+                                height: parent.height;
+                                border-radius: 2px;
+                                background: acct.role-code == 0 ? Theme.bar-mint : Theme.bar-gold;
+                            }
+                        }
                     }
 
                     HorizontalLayout {
                         horizontal-stretch: 0;
                         alignment: end;
-                        spacing: 12px;
+                        spacing: 8px;
                         VerticalLayout {
                             horizontal-stretch: 0;
                             alignment: center;
                             spacing: 2px;
-                            Text {
-                                text: hide-balances ? "•••• DCR" : acct.total-label;
-                                color: Theme.text-primary;
-                                font-size: 16px;
+                            SplitAmountText {
+                                whole-part: acct.total-whole;
+                                frac-part: acct.total-frac;
+                                fallback-text: acct.total-label;
+                                masked: hide-balances;
+                                masked-label: "•••• DCR";
+                                text-color: Theme.text-primary;
+                                font-size: 15px;
                                 font-weight: 700;
-                                horizontal-alignment: right;
                             }
                             Text {
                                 text: hide-balances ? "Spendable: ••••" : ("Spendable: " + acct.spendable-label);
                                 color: Theme.text-secondary;
-                                font-size: 12px;
+                                font-size: 11.5px;
                                 horizontal-alignment: right;
                             }
                         }
 
-                        if acct.index > 0 && acct.role-code == 2 : KobanButton {
+                        if root.width >= 820px : KobanButton {
+                            label: "Receive";
+                            leading-icon: 3;
+                            variant: 2;
+                            compact: true;
+                            y: 6px;
+                            clicked => { root.receive-to-account(acct.index); }
+                        }
+
+                        if root.width >= 820px : KobanButton {
+                            label: "Send";
+                            leading-icon: 2;
+                            variant: 2;
+                            compact: true;
+                            y: 6px;
+                            clicked => { root.send-from-account(acct.index); }
+                        }
+
+                        if root.width >= 820px && acct.index > 0 && acct.role-code == 2 : KobanButton {
                             label: "Rename";
                             variant: 2;
                             compact: true;
@@ -156,7 +198,7 @@ export component AccountsView inherits ScrollView {
                             }
                         }
 
-                        KobanButton {
+                        if root.width >= 820px : KobanButton {
                             label: "Copy xpub";
                             variant: 1;
                             compact: true;
@@ -164,6 +206,49 @@ export component AccountsView inherits ScrollView {
                             y: 6px;
                             clicked => { root.copy-xpub(acct.name, acct.xpub-full); }
                         }
+                    }
+                }
+
+                if root.width < 820px : HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    KobanButton {
+                        label: "Receive";
+                        leading-icon: 3;
+                        variant: 2;
+                        compact: true;
+                        clicked => { root.receive-to-account(acct.index); }
+                    }
+
+                    KobanButton {
+                        label: "Send";
+                        leading-icon: 2;
+                        variant: 2;
+                        compact: true;
+                        clicked => { root.send-from-account(acct.index); }
+                    }
+
+                    if acct.index > 0 && acct.role-code == 2 : KobanButton {
+                        label: "Rename";
+                        variant: 2;
+                        compact: true;
+                        clicked => {
+                            if root.renaming-index == acct.index {
+                                root.renaming-index = -1;
+                            } else {
+                                root.renaming-index = acct.index;
+                                root.rename-input = acct.name;
+                            }
+                        }
+                    }
+
+                    KobanButton {
+                        label: "Copy xpub";
+                        variant: 1;
+                        compact: true;
+                        enabled: acct.xpub-full != "";
+                        clicked => { root.copy-xpub(acct.name, acct.xpub-full); }
                     }
                 }
 

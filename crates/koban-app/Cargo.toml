@@ -23,7 +23,7 @@ flate2.workspace = true
 koban-core.workspace = true
 koban-ui.workspace = true
 qrcode.workspace = true
-slint.workspace = true
+slint = { workspace = true, features = ["unstable-winit-030"] }
 webbrowser.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]

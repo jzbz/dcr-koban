@@ -5,7 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TimestampRow } from "../types.slint";
-import { KobanCard, KobanButton, KobanPill, KobanInput, KobanSegmentedBar, CopyableField, CopyableMeta } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput, KobanSegmentedBar, CopyableField, CopyableMeta, InfoHintButton, InfoHintCard } from "../components.slint";
 import { SmoothCircle, IconCheck, IconClose } from "../icons.slint";
 
 export component DcrtimeView inherits ScrollView {
@@ -29,6 +29,7 @@ export component DcrtimeView inherits ScrollView {
 
     // Ledger filter: 0 = All, 1 = Anchored, 2 = Pending
     property <int> active-filter: 0;
+    property <bool> show-dcrtime-hint: false;
 
     callback pick-timestamp-file();
     callback pick-verify-file();
@@ -100,15 +101,28 @@ export component DcrtimeView inherits ScrollView {
                     }
                 }
 
-                KobanButton {
-                    y: (parent.height - self.height) / 2;
-                    label: "Refresh Pending";
-                    variant: 1;
-                    compact: true;
-                    enabled: !root.strict-privacy;
-                    clicked => { root.refresh-timestamps(); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    InfoHintButton {
+                        y: (parent.height - self.height) / 2;
+                        open <=> root.show-dcrtime-hint;
+                    }
+                    KobanButton {
+                        y: (parent.height - self.height) / 2;
+                        label: "Refresh Pending";
+                        variant: 1;
+                        compact: true;
+                        enabled: !root.strict-privacy;
+                        clicked => { root.refresh-timestamps(); }
+                    }
                 }
             }
+        }
+
+        if root.show-dcrtime-hint : InfoHintCard {
+            title: "What is dcrtime?";
+            body: "dcrtime hashes your file locally on your device using SHA-256 and submits only the 32-byte digest — never the file itself. Every hour, digests are batched into a Merkle root and anchored permanently on the Decred blockchain for zero DCR fee, giving you cryptographic proof-of-existence verifiable offline forever.";
         }
 
         // Side-by-Side Timestamp & Verify Action Cards

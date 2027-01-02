@@ -9,6 +9,8 @@ export struct TxRow {
     /// 0 = Received, 1 = Sent, 2 = TicketPurchase, 3 = TicketVote, 4 = CoinJoinMix, 5 = Self, 6 = TicketRevocation, 7 = TicketImmature, 8 = VspFee
     kind-code: int,
     amount-label: string,
+    amount-whole: string,
+    amount-frac: string,
     fee-label: string,
     timestamp: string,
     account: string,
@@ -23,6 +25,8 @@ export struct TxRow {
     addr-middle: string,
     addr-suffix: string,
     counterparty: string,
+    contact-label: string,
+    note: string,
     linked-ticket-hash: string,
     short-linked-ticket: string,
 }
@@ -73,6 +77,12 @@ export struct VoteTimeBucketRow {
     height-ratio: float,
 }
 
+export struct MonthlyRewardBarRow {
+    month-label: string,
+    amount-label: string,
+    height-ratio: float,
+}
+
 export struct StakingStatsData {
     has-tickets: bool,
     has-timed-votes: bool,
@@ -109,7 +119,9 @@ export struct StakingStatsData {
     live-ratio: float,
     immature-ratio: float,
     revoked-ratio: float,
+    next-vote-eta-label: string,
     buckets: [VoteTimeBucketRow],
+    monthly-bars: [MonthlyRewardBarRow],
 }
 
 export struct VspRow {
@@ -170,10 +182,40 @@ export struct AccountRow {
     /// 0 = Mixed, 1 = Unmixed, 2 = Standard
     role-code: int,
     total-label: string,
+    total-whole: string,
+    total-frac: string,
     spendable-label: string,
+    spendable-ratio: float,
+    utxo-count: int,
     xpub-preview: string,
     xpub-full: string,
     hidden: bool,
+}
+
+export struct ContactRow {
+    label: string,
+    address: string,
+    short-address: string,
+    addr-prefix: string,
+    addr-middle: string,
+    addr-suffix: string,
+    note: string,
+}
+
+export struct UtxoRow {
+    outpoint-key: string,
+    short-outpoint: string,
+    account-index: int,
+    account-name: string,
+    address: string,
+    short-address: string,
+    amount-label: string,
+    amount-whole: string,
+    amount-frac: string,
+    confirmations-label: string,
+    is-mixed: bool,
+    frozen: bool,
+    selected: bool,
 }
 
 export struct WalletListItem {
@@ -211,6 +253,10 @@ export struct RewardChartSeries {
     label-30d: string,
     label-90d: string,
     label-1y: string,
+    peak-30d: string,
+    peak-90d: string,
+    peak-1y: string,
+    peak-all: string,
     line-30d: string,
     line-90d: string,
     line-1y: string,

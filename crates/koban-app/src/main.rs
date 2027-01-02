@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _, Write as _};
@@ -26,34 +26,39 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crossbeam_channel::{Sender, bounded};
 use koban_core::{
     AccountRole, AppSettings, Atoms, BlockExplorer, CameraPreviewFrame, CompletedPoliteiaVote,
-    DcrtimeDigestReport, GeneratedSeed, HardwareDeviceInfo, HardwareNetwork, HardwareSigner,
-    HardwareVendor, HashedTarget, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT,
-    MixEpochStage, MockWalletEngine, NetworkKind, OpReturnInputMode, PassportBalancePackage,
-    PoliteiaProposal, PreparedKeystoneSendTx, PreparedKeystoneSignMessage, PreparedPassportSendTx,
-    PreparedPassportSignMessage, PreparedVspTicketSync, PreparedVspVoteChoiceSync, ProposalStatus,
-    PurseSession, RecipientValidation, SeedFormat, SendPreview, StakingStatistics,
-    StakingTaskCancel, SyncBackendMode, ThemeMode, TicketPurchaseOutcome, TicketPurchasePreview,
-    TicketStatus, TimestampRecord, TimestampStatus, TorMode, TxKind, TxRecord, UrScanAccumulator,
-    UrScanStep, UtxoConsolidationMode, VoteChoice, VspSyncOutcome, VspVoteChoiceSyncOutcome,
-    WalletEntry, WalletRegistry, WalletSnapshot, WebcamScanUpdate, build_receive_payment_uri,
+    ContactEntry, DcrtimeDigestReport, FiatCurrency, GeneratedSeed, HardwareDeviceInfo,
+    HardwareNetwork, HardwareSigner, HardwareVendor, HashedTarget, MAX_MANUAL_TICKET_COUNT,
+    MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage, MockWalletEngine, NetworkKind, OpReturnInputMode,
+    PassportBalancePackage, PoliteiaProposal, PreparedKeystoneSendTx, PreparedKeystoneSignMessage,
+    PreparedPassportSendTx, PreparedPassportSignMessage, PreparedVspTicketSync,
+    PreparedVspVoteChoiceSync, ProposalStatus, PurseSession, RecipientValidation, SeedFormat,
+    SendPreview, StakingStatistics, StakingTaskCancel, SyncBackendMode, ThemeMode,
+    TicketPurchaseOutcome, TicketPurchasePreview, TicketStatus, TimestampRecord, TimestampStatus,
+    TorMode, TxKind, TxRecord, UrScanAccumulator, UrScanStep, UtxoConsolidationMode, UtxoRecord,
+    VoteChoice, VspSyncOutcome, VspVoteChoiceSyncOutcome, WalletEntry, WalletRegistry,
+    WalletSnapshot, WebcamScanUpdate, build_receive_payment_uri,
+    build_receive_payment_uri_with_memo, compute_monthly_reward_bars,
     decode_qr_strings_from_image_bytes, detect_passport_airlock_dir, discover_devices,
-    enumerate_devices, execute_dcrtime_submit, execute_dcrtime_verify, fetch_dcr_usd_cents,
-    format_byte_size, format_op_return_input_status, format_relative_timestamp,
-    format_timestamps_csv, format_timestamps_json, format_transactions_csv,
-    format_vote_duration_compact, format_vote_duration_long, format_with_commas,
-    matches_wallet_delete_confirmation, normalize_sha256_hex, open_device, parse_birthday_input,
-    parse_decred_uri, parse_formatted_seed_backup, parse_keystone_accounts_input,
-    parse_passport_account_input, parse_ticket_count, random_token_hex_64, resolve_target_digest,
-    resolve_uri_op_return, scan_qr_from_webcam, short_hex_id, split_address_for_display,
-    try_read_proof_json_input, unescape_file_uri, validate_receive_request_amount,
-    verify_digests_chunked, write_private_file,
+    enumerate_devices, execute_dcrtime_submit, execute_dcrtime_verify, fetch_dcr_spot_minor_units,
+    format_byte_size, format_next_vote_eta, format_op_return_input_status,
+    format_relative_timestamp, format_staking_income_csv, format_timestamps_csv,
+    format_timestamps_json, format_transactions_csv_with_notes, format_vote_duration_compact,
+    format_vote_duration_long, format_with_commas, matches_wallet_delete_confirmation,
+    normalize_sha256_hex, open_device, parse_birthday_input, parse_decred_uri,
+    parse_formatted_seed_backup, parse_keystone_accounts_input, parse_passport_account_input,
+    parse_ticket_count, random_token_hex_64, resolve_target_digest, resolve_uri_op_return,
+    scan_qr_from_webcam, short_hex_id, split_address_for_display, try_read_proof_json_input,
+    unescape_file_uri, validate_receive_memo, validate_receive_request_amount,
+    validate_send_amount_input, verify_digests_chunked, write_private_file,
 };
 use koban_ui::{
-    AccountRow, AgendaRow, ChartHoverPoint, CommandItem, HardwareDeviceItem, MainWindow,
-    ProposalRow, RewardChartSeries, SeedWordItem, StakingStatsData, TSpendRow, Theme, TicketRow,
-    TimestampRow, TxRow, VoteTimeBucketRow, VspFeeRow, VspRow, WalletListItem,
+    AccountRow, AgendaRow, ChartHoverPoint, CommandItem, ContactRow, HardwareDeviceItem,
+    MainWindow, MonthlyRewardBarRow, ProposalRow, RewardChartSeries, SeedWordItem,
+    StakingStatsData, TSpendRow, Theme, TicketRow, TimestampRow, TxRow, UtxoRow, VoteTimeBucketRow,
+    VspFeeRow, VspRow, WalletListItem,
 };
 use qrcode::{Color as QrColor, EcLevel, QrCode};
+use slint::winit_030::{EventResult as WinitEventResult, WinitWindowAccessor, winit};
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, VecModel,
 };
@@ -83,12 +88,16 @@ enum CommandPaletteAction {
     ToggleRail,
     SetTheme(ThemeMode),
     OpenLauncher,
+    OpenContacts,
+    ToggleBuiltinTor,
+    ExportStakingCsv,
+    SwitchWallet(i32),
     GoRoute(i32),
 }
 
 struct CommandEntry {
     item: CommandItem,
-    keywords: &'static str,
+    keywords: String,
     action: CommandPaletteAction,
 }
 
@@ -106,11 +115,14 @@ fn looks_like_decred_address_or_uri(raw: &str) -> bool {
         && t.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-fn build_command_palette_entries(
+fn build_command_palette_entries_with_context(
     query: &str,
     snap: Option<&WalletSnapshot>,
     rail_collapsed: bool,
     theme: ThemeMode,
+    contacts: &[ContactEntry],
+    wallets: &[WalletEntry],
+    active_wallet_key: Option<&str>,
 ) -> Vec<(CommandItem, CommandPaletteAction)> {
     let trimmed = query.trim();
     let mut dynamic: Vec<(CommandItem, CommandPaletteAction)> = Vec::new();
@@ -174,6 +186,7 @@ fn build_command_palette_entries(
     );
     let locked = snap.is_some_and(|s| s.locked);
 
+    let tor_is_arti = snap.is_some_and(|s| s.network.tor_mode == TorMode::BuiltInArti);
     let mut catalog = vec![
         CommandEntry {
             item: CommandItem {
@@ -183,7 +196,7 @@ fn build_command_palette_entries(
                 shortcut: "^2".into(),
                 tone: 1,
             },
-            keywords: "send pay transfer composer uri op_return",
+            keywords: "send pay transfer composer uri op_return".to_string(),
             action: CommandPaletteAction::OpenTxSubMode(1),
         },
         CommandEntry {
@@ -194,8 +207,19 @@ fn build_command_palette_entries(
                 shortcut: SharedString::new(),
                 tone: 2,
             },
-            keywords: "receive qr address deposit request uri",
+            keywords: "receive qr address deposit request uri".to_string(),
             action: CommandPaletteAction::OpenTxSubMode(2),
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "contacts".into(),
+                title: "Open Address Book / Contacts".into(),
+                subtitle: format!("{} saved local contacts", contacts.len()).into(),
+                shortcut: SharedString::new(),
+                tone: 1,
+            },
+            keywords: "contacts address book recipient saved labels".to_string(),
+            action: CommandPaletteAction::OpenContacts,
         },
         CommandEntry {
             item: CommandItem {
@@ -205,8 +229,35 @@ fn build_command_palette_entries(
                 shortcut: SharedString::new(),
                 tone: 1,
             },
-            keywords: "stake ticket pos vsp vote buy",
+            keywords: "stake ticket pos vsp vote buy".to_string(),
             action: CommandPaletteAction::BuyTicket,
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "export-staking-csv".into(),
+                title: "Export Staking Income CSV".into(),
+                subtitle: "Export PoS ticket vote rewards with UTC timestamps for accounting"
+                    .into(),
+                shortcut: SharedString::new(),
+                tone: 2,
+            },
+            keywords: "export staking income csv tax rewards vote report".to_string(),
+            action: CommandPaletteAction::ExportStakingCsv,
+        },
+        CommandEntry {
+            item: CommandItem {
+                id: "toggle-tor".into(),
+                title: if tor_is_arti {
+                    "Switch Tor Routing to Direct SPV".into()
+                } else {
+                    "Enable Built-in Tor (Arti)".into()
+                },
+                subtitle: "Toggle privacy routing through embedded Tor (Arti)".into(),
+                shortcut: SharedString::new(),
+                tone: 2,
+            },
+            keywords: "tor arti onion privacy network socks5 direct routing".to_string(),
+            action: CommandPaletteAction::ToggleBuiltinTor,
         },
         CommandEntry {
             item: CommandItem {
@@ -216,7 +267,7 @@ fn build_command_palette_entries(
                 shortcut: SharedString::new(),
                 tone: 2,
             },
-            keywords: "copy fresh new receive address clipboard",
+            keywords: "copy fresh new receive address clipboard".to_string(),
             action: CommandPaletteAction::CopyFreshReceive,
         },
         CommandEntry {
@@ -227,7 +278,7 @@ fn build_command_palette_entries(
                 shortcut: SharedString::new(),
                 tone: 2,
             },
-            keywords: "save export download qr png svg image receive",
+            keywords: "save export download qr png svg image receive".to_string(),
             action: CommandPaletteAction::SaveReceiveQr,
         },
         CommandEntry {
@@ -238,7 +289,7 @@ fn build_command_palette_entries(
                 shortcut: "^H".into(),
                 tone: 0,
             },
-            keywords: "hide mask eye privacy balances tickets",
+            keywords: "hide mask eye privacy balances tickets".to_string(),
             action: CommandPaletteAction::ToggleMask,
         },
         CommandEntry {
@@ -249,7 +300,7 @@ fn build_command_palette_entries(
                 shortcut: SharedString::new(),
                 tone: 2,
             },
-            keywords: "backup snapshot database redb blake verify",
+            keywords: "backup snapshot database redb blake verify".to_string(),
             action: CommandPaletteAction::RunBackup,
         },
         CommandEntry {
@@ -264,7 +315,7 @@ fn build_command_palette_entries(
                 shortcut: "^B".into(),
                 tone: 0,
             },
-            keywords: "collapse expand sidebar rail compact icon",
+            keywords: "collapse expand sidebar rail compact icon".to_string(),
             action: CommandPaletteAction::ToggleRail,
         },
         CommandEntry {
@@ -279,7 +330,7 @@ fn build_command_palette_entries(
                 shortcut: "^L".into(),
                 tone: 0,
             },
-            keywords: "lock unlock passphrase security",
+            keywords: "lock unlock passphrase security".to_string(),
             action: CommandPaletteAction::ToggleLock,
         },
         CommandEntry {
@@ -290,7 +341,7 @@ fn build_command_palette_entries(
                 shortcut: SharedString::new(),
                 tone: 0,
             },
-            keywords: "switch wallet launcher restore trezor ledger",
+            keywords: "switch wallet launcher restore trezor ledger".to_string(),
             action: CommandPaletteAction::OpenLauncher,
         },
         CommandEntry {
@@ -301,7 +352,7 @@ fn build_command_palette_entries(
                 shortcut: "^1".into(),
                 tone: 1,
             },
-            keywords: "overview dashboard home balance chart",
+            keywords: "overview dashboard home balance chart".to_string(),
             action: CommandPaletteAction::GoRoute(0),
         },
         CommandEntry {
@@ -312,7 +363,7 @@ fn build_command_palette_entries(
                 shortcut: "^2".into(),
                 tone: 0,
             },
-            keywords: "transactions history activity ledger csv",
+            keywords: "transactions history activity ledger csv".to_string(),
             action: CommandPaletteAction::OpenTxSubMode(0),
         },
         CommandEntry {
@@ -323,7 +374,7 @@ fn build_command_palette_entries(
                 shortcut: "^3".into(),
                 tone: 2,
             },
-            keywords: "privacy stakeshuffle coinjoin mix mixed unmixed",
+            keywords: "privacy stakeshuffle coinjoin mix mixed unmixed".to_string(),
             action: CommandPaletteAction::GoRoute(2),
         },
         CommandEntry {
@@ -334,7 +385,7 @@ fn build_command_palette_entries(
                 shortcut: "^4".into(),
                 tone: 1,
             },
-            keywords: "staking tickets vsp pos rewards",
+            keywords: "staking tickets vsp pos rewards".to_string(),
             action: CommandPaletteAction::GoRoute(3),
         },
         CommandEntry {
@@ -345,7 +396,7 @@ fn build_command_palette_entries(
                 shortcut: "^5".into(),
                 tone: 3,
             },
-            keywords: "governance politeia proposals agendas treasury vote",
+            keywords: "governance politeia proposals agendas treasury vote".to_string(),
             action: CommandPaletteAction::GoRoute(4),
         },
         CommandEntry {
@@ -356,7 +407,7 @@ fn build_command_palette_entries(
                 shortcut: "^6".into(),
                 tone: 0,
             },
-            keywords: "accounts bip44 xpub rename",
+            keywords: "accounts bip44 xpub rename".to_string(),
             action: CommandPaletteAction::GoRoute(5),
         },
         CommandEntry {
@@ -367,7 +418,7 @@ fn build_command_palette_entries(
                 shortcut: "^7".into(),
                 tone: 3,
             },
-            keywords: "timestamps dcrtime sha256 proof anchor verify",
+            keywords: "timestamps dcrtime sha256 proof anchor verify".to_string(),
             action: CommandPaletteAction::GoRoute(6),
         },
         CommandEntry {
@@ -378,7 +429,7 @@ fn build_command_palette_entries(
                 shortcut: "^8".into(),
                 tone: 0,
             },
-            keywords: "tools security utxo consolidate sign message logs diagnostics",
+            keywords: "tools security utxo consolidate sign message logs diagnostics".to_string(),
             action: CommandPaletteAction::GoRoute(7),
         },
         CommandEntry {
@@ -389,10 +440,63 @@ fn build_command_palette_entries(
                 shortcut: "^9".into(),
                 tone: 0,
             },
-            keywords: "settings tor arti socks5 dcroxide spv rpc explorer",
+            keywords: "settings tor arti socks5 dcroxide spv rpc explorer currency autolock"
+                .to_string(),
             action: CommandPaletteAction::GoRoute(8),
         },
     ];
+
+    for contact in contacts {
+        let sub = if contact.note.is_empty() {
+            format!("Send DCR · {}", short_hash_display(&contact.address))
+        } else {
+            format!(
+                "Send DCR · {} · {}",
+                short_hash_display(&contact.address),
+                contact.note
+            )
+        };
+        catalog.push(CommandEntry {
+            item: CommandItem {
+                id: format!("contact-{}", contact.address).into(),
+                title: format!("Send to {}", contact.label).into(),
+                subtitle: sub.into(),
+                shortcut: SharedString::new(),
+                tone: 1,
+            },
+            keywords: format!(
+                "contact send pay {} {} {}",
+                contact.label.to_ascii_lowercase(),
+                contact.address.to_ascii_lowercase(),
+                contact.note.to_ascii_lowercase()
+            ),
+            action: CommandPaletteAction::PrefillSendUri(contact.address.clone()),
+        });
+    }
+
+    for (idx, w) in wallets.iter().enumerate() {
+        let wk = w.storage_key();
+        if active_wallet_key == Some(wk.as_str()) {
+            continue;
+        }
+        if let Ok(idx_i32) = i32::try_from(idx) {
+            catalog.push(CommandEntry {
+                item: CommandItem {
+                    id: format!("wallet-{wk}").into(),
+                    title: format!("Switch Wallet to {}", w.name).into(),
+                    subtitle: format!("Open {} wallet", w.network.display_name()).into(),
+                    shortcut: SharedString::new(),
+                    tone: 0,
+                },
+                keywords: format!(
+                    "switch open wallet {} {}",
+                    w.name.to_ascii_lowercase(),
+                    w.network.display_name().to_ascii_lowercase()
+                ),
+                action: CommandPaletteAction::SwitchWallet(idx_i32),
+            });
+        }
+    }
 
     for (target, id, title, subtitle, tone, keywords) in [
         (
@@ -445,7 +549,7 @@ fn build_command_palette_entries(
                     shortcut: SharedString::new(),
                     tone,
                 },
-                keywords,
+                keywords: keywords.to_string(),
                 action: CommandPaletteAction::SetTheme(target),
             });
         }
@@ -502,6 +606,7 @@ enum PendingUnlockAction {
         op_return: String,
         op_return_mode: OpReturnInputMode,
         source_account: Option<u32>,
+        selected_utxos: Vec<String>,
     },
 }
 
@@ -533,6 +638,7 @@ enum PoliteiaBgEvent {
         wallet_key: String,
         seq: u64,
         silent: bool,
+        currency: FiatCurrency,
         result: Result<u64, String>,
     },
     TimestampPreviewHashed {
@@ -663,6 +769,7 @@ enum WebcamScanTarget {
     PassportPair,
     KeystonePair,
     AirgapModal,
+    SendComposer,
 }
 
 enum ActivePassportSession {
@@ -727,6 +834,19 @@ struct AppState {
     ticket_model: Rc<VecModel<TicketRow>>,
     vsp_fee_model: Rc<VecModel<VspFeeRow>>,
     receive_request_amount: String,
+    receive_memo: String,
+    receive_fiat_mode: bool,
+    receive_account_override: Option<u32>,
+    send_fiat_mode: bool,
+    fiat_rate_currency: FiatCurrency,
+    fiat_rate_minor: i64,
+    selected_utxos: BTreeSet<String>,
+    cached_utxos: Vec<UtxoRecord>,
+    last_user_activity: Arc<Mutex<Instant>>,
+    window_focused: Arc<AtomicBool>,
+    search_debounce_timer: slint::Timer,
+    pending_search_query: String,
+    route_dirty: [bool; 9],
     last_qr_key: Option<(String, ThemeMode)>,
     airgap_qr_cache: HashMap<(String, i32), Image>,
     last_gauge_key: Option<(u8, ThemeMode)>,
@@ -814,6 +934,19 @@ impl AppState {
             ticket_model: Rc::new(VecModel::default()),
             vsp_fee_model: Rc::new(VecModel::default()),
             receive_request_amount: String::new(),
+            receive_memo: String::new(),
+            receive_fiat_mode: false,
+            receive_account_override: None,
+            send_fiat_mode: false,
+            fiat_rate_currency: FiatCurrency::Usd,
+            fiat_rate_minor: 0,
+            selected_utxos: BTreeSet::new(),
+            cached_utxos: Vec::new(),
+            last_user_activity: Arc::new(Mutex::new(Instant::now())),
+            window_focused: Arc::new(AtomicBool::new(true)),
+            search_debounce_timer: slint::Timer::default(),
+            pending_search_query: String::new(),
+            route_dirty: [false; 9],
             last_qr_key: None,
             airgap_qr_cache: HashMap::new(),
             last_gauge_key: None,
@@ -1393,6 +1526,44 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_external_rpc_cert(s.settings.external_rpc_cert_path.as_str().into());
         ui.set_build_git_hash(BUILD_GIT_HASH.into());
         ui.set_sync_backend_label(sync_backend_display_label(s.settings.sync_mode).into());
+        ui.set_fiat_currency_code(s.settings.fiat_currency.ui_code());
+        ui.set_fiat_currency_label(s.settings.fiat_currency.code().into());
+        ui.set_fiat_available(
+            !s.settings.strict_privacy && s.settings.fiat_currency != FiatCurrency::Off,
+        );
+        ui.set_auto_lock_code(auto_lock_minutes_to_code(s.settings.auto_lock_minutes));
+        ui.set_hide_on_unfocus(s.settings.hide_balances_on_unfocus);
+    }
+    {
+        let ui_weak_win = ui.as_weak();
+        let activity_ref = Arc::clone(&state.borrow().last_user_activity);
+        let focused_ref = Arc::clone(&state.borrow().window_focused);
+        ui.window().on_winit_window_event(move |_winit_win, event| {
+            match event {
+                winit::event::WindowEvent::Focused(is_focused) => {
+                    focused_ref.store(*is_focused, Ordering::Release);
+                    if *is_focused && let Ok(mut g) = activity_ref.lock() {
+                        *g = Instant::now();
+                    }
+                    if let Some(win) = ui_weak_win.upgrade() {
+                        let mask = !*is_focused && win.get_hide_on_unfocus();
+                        if win.get_unfocus_masked() != mask {
+                            win.set_unfocus_masked(mask);
+                        }
+                    }
+                }
+                winit::event::WindowEvent::CursorMoved { .. }
+                | winit::event::WindowEvent::MouseInput { .. }
+                | winit::event::WindowEvent::KeyboardInput { .. }
+                | winit::event::WindowEvent::MouseWheel { .. } => {
+                    if let Ok(mut g) = activity_ref.lock() {
+                        *g = Instant::now();
+                    }
+                }
+                _ => {}
+            }
+            WinitEventResult::Propagate
+        });
     }
     wire_callbacks(&ui, &state);
 
@@ -1534,12 +1705,71 @@ fn main() -> Result<(), slint::PlatformError> {
                 let route = win.get_active_route();
                 let entered_staking = route == 3 && s.last_active_route != 3;
                 let entered_timestamps = route == 6 && s.last_active_route != 6;
+                let route_changed = route != s.last_active_route;
                 s.last_active_route = route;
+                if route_changed
+                    && let Ok(r_idx) = usize::try_from(route)
+                    && r_idx < s.route_dirty.len()
+                    && s.route_dirty[r_idx]
+                    && let Some(snap) = s.last_snapshot.clone()
+                {
+                    flush_dirty_route(&win, &snap, &mut s, r_idx);
+                }
                 if entered_staking {
                     maybe_auto_restore_vsp(&ui_weak, &win, &mut s, true);
                 }
                 maybe_auto_refresh_timestamps(&ui_weak, &mut s, entered_timestamps);
                 maybe_auto_refresh_rate(&ui_weak, &mut s, false);
+
+                // Keep unfocus masking consistent if window is minimized or setting toggled.
+                let is_focused = s.window_focused.load(Ordering::Acquire);
+                let should_mask = s.settings.hide_balances_on_unfocus
+                    && (!is_focused || win.window().is_minimized());
+                if win.get_unfocus_masked() != should_mask {
+                    win.set_unfocus_masked(should_mask);
+                }
+
+                // Idle Auto-Lock: lock Live software wallet after configured inactivity
+                // unless Auto-Mix or Auto-Staking is actively running.
+                let idle_mins = s.settings.auto_lock_minutes;
+                if idle_mins > 0 {
+                    let idle_elapsed = s
+                        .last_user_activity
+                        .lock()
+                        .map(|g| g.elapsed())
+                        .unwrap_or_default();
+                    let can_auto_lock = match &s.backend {
+                        ActiveBackend::Live(live) => {
+                            !live.is_locked()
+                                && !live.is_hardware_wallet()
+                                && !live.entry().watch_only
+                                && !live.is_auto_staking_enabled()
+                                && !s.last_snapshot.as_ref().is_some_and(|sn| sn.mix.enabled)
+                        }
+                        _ => false,
+                    };
+                    if can_auto_lock
+                        && idle_elapsed >= Duration::from_secs(u64::from(idle_mins) * 60)
+                    {
+                        if let ActiveBackend::Live(live) = &mut s.backend {
+                            let _ = live.lock();
+                        }
+                        s.clear_staking_tasks();
+                        s.pending_send = None;
+                        s.pending_ticket_purchase = None;
+                        s.pending_unlock_action = None;
+                        win.set_show_send_confirm(false);
+                        win.set_show_ticket_confirm(false);
+                        if let Some(snap) = s.snapshot() {
+                            sync_ui(&win, &snap, &mut s);
+                        }
+                        show_toast(
+                            &win,
+                            &format!("Wallet auto-locked after {idle_mins}m of inactivity"),
+                            false,
+                        );
+                    }
+                }
             }
             while let Ok(uri) = ipc_uri_rx.try_recv() {
                 if let (Some(win), Some(st)) = (ui_weak.upgrade(), state_weak.upgrade()) {
@@ -1757,6 +1987,9 @@ fn start_webcam_qr_scanner(
         WebcamScanTarget::AirgapModal => {
             "Starting camera — hold the signed hardware wallet QR code steadily in front of your webcam…"
         }
+        WebcamScanTarget::SendComposer => {
+            "Starting camera — hold a Decred address or decred: payment QR in front of your webcam…"
+        }
     };
     w.set_webcam_status_text(start_hint.into());
     w.set_show_webcam_scanner(true);
@@ -1890,6 +2123,9 @@ fn spawn_qr_image_import(
                 WebcamScanTarget::AirgapModal => w.set_passport_modal_error(err.into()),
                 WebcamScanTarget::PassportPair | WebcamScanTarget::KeystonePair => {
                     w.set_launcher_error(err.clone().into());
+                    show_toast(w, &err, true);
+                }
+                WebcamScanTarget::SendComposer => {
                     show_toast(w, &err, true);
                 }
             }
@@ -2400,13 +2636,437 @@ fn default_qr_export_dir(fallback_root: &Path) -> PathBuf {
     fallback_root.join("qr-codes")
 }
 
+fn auto_lock_minutes_to_code(mins: u32) -> i32 {
+    match mins {
+        5 => 1,
+        15 => 2,
+        30 => 3,
+        _ => 0,
+    }
+}
+
+fn auto_lock_code_to_minutes(code: i32) -> u32 {
+    match code {
+        1 => 5,
+        2 => 15,
+        3 => 30,
+        _ => 0,
+    }
+}
+
+fn demo_rate_minor_for(currency: FiatCurrency) -> i64 {
+    match currency {
+        FiatCurrency::Usd => 1_500,
+        FiatCurrency::Eur => 1_380,
+        FiatCurrency::Gbp => 1_180,
+        FiatCurrency::Cad => 2_050,
+        FiatCurrency::Jpy => 2_250,
+        FiatCurrency::Btc => 15_550,
+        FiatCurrency::Off => 0,
+    }
+}
+
+fn active_fiat_rate_minor(s: &AppState, snap: &WalletSnapshot) -> i64 {
+    if snap.network.strict_privacy || s.settings.fiat_currency == FiatCurrency::Off {
+        return 0;
+    }
+    match &s.backend {
+        ActiveBackend::Demo(_) => demo_rate_minor_for(s.settings.fiat_currency),
+        ActiveBackend::Live(_) => {
+            if s.fiat_rate_currency == s.settings.fiat_currency && s.fiat_rate_minor > 0 {
+                s.fiat_rate_minor
+            } else if s.settings.fiat_currency == FiatCurrency::Usd && snap.usd_cents_per_dcr > 0 {
+                snap.usd_cents_per_dcr
+            } else {
+                0
+            }
+        }
+        ActiveBackend::None => 0,
+    }
+}
+
+fn backend_contacts(s: &AppState) -> Vec<ContactEntry> {
+    match &s.backend {
+        ActiveBackend::Demo(mock) => mock.contacts(),
+        ActiveBackend::Live(live) => live.contacts(),
+        ActiveBackend::None => Vec::new(),
+    }
+}
+
+fn backend_tx_notes(s: &AppState) -> BTreeMap<String, String> {
+    match &s.backend {
+        ActiveBackend::Demo(mock) => mock.all_tx_notes(),
+        ActiveBackend::Live(live) => live.all_tx_notes(),
+        ActiveBackend::None => BTreeMap::new(),
+    }
+}
+
+fn backend_contact_map(s: &AppState) -> HashMap<String, String> {
+    backend_contacts(s)
+        .into_iter()
+        .map(|c| (c.address, c.label))
+        .collect()
+}
+
+fn backend_active_receive_address(s: &AppState) -> (String, String, u32) {
+    match &s.backend {
+        ActiveBackend::Demo(mock) => {
+            mock.current_receive_address_for_account(s.receive_account_override)
+        }
+        ActiveBackend::Live(live) => {
+            live.current_receive_address_for_account(s.receive_account_override)
+        }
+        ActiveBackend::None => (String::new(), "Default Account".to_string(), 0),
+    }
+}
+
+fn contact_entry_to_row(c: &ContactEntry) -> ContactRow {
+    let (addr_prefix, addr_middle, addr_suffix) = split_address_for_display(&c.address);
+    ContactRow {
+        label: c.label.clone().into(),
+        address: c.address.clone().into(),
+        short_address: short_hash_display(&c.address).into(),
+        addr_prefix: addr_prefix.into(),
+        addr_middle: addr_middle.into(),
+        addr_suffix: addr_suffix.into(),
+        note: c.note.clone().into(),
+    }
+}
+
+fn sync_contacts_model(ui: &MainWindow, state: &AppState) {
+    let list = backend_contacts(state);
+    let rows: Vec<ContactRow> = list.iter().map(contact_entry_to_row).collect();
+    ui.set_contacts(ModelRc::new(VecModel::from(rows)));
+    let cur = ui.get_send_recipient_input();
+    update_matched_contacts(ui, state, cur.as_str());
+}
+
+fn update_matched_contacts(ui: &MainWindow, state: &AppState, raw_recipient: &str) {
+    let q = raw_recipient.trim().to_ascii_lowercase();
+    if q.is_empty() || q.starts_with("decred:") {
+        ui.set_matched_contacts(ModelRc::new(VecModel::<ContactRow>::default()));
+        return;
+    }
+    let list = backend_contacts(state);
+    // Hide dropdown if the user already entered an exact contact address.
+    if list
+        .iter()
+        .any(|c| c.address.eq_ignore_ascii_case(raw_recipient.trim()))
+    {
+        ui.set_matched_contacts(ModelRc::new(VecModel::<ContactRow>::default()));
+        return;
+    }
+    let matches: Vec<ContactRow> = list
+        .iter()
+        .filter(|c| {
+            c.label.to_ascii_lowercase().contains(&q)
+                || c.address.to_ascii_lowercase().contains(&q)
+                || c.note.to_ascii_lowercase().contains(&q)
+        })
+        .take(5)
+        .map(contact_entry_to_row)
+        .collect();
+    ui.set_matched_contacts(ModelRc::new(VecModel::from(matches)));
+}
+
+fn refresh_cached_utxos(state: &mut AppState) {
+    let utxos = match &state.backend {
+        ActiveBackend::Demo(mock) => mock.list_utxos(),
+        ActiveBackend::Live(live) => live.list_utxos().unwrap_or_default(),
+        ActiveBackend::None => Vec::new(),
+    };
+    let valid_keys: HashSet<String> = utxos
+        .iter()
+        .filter(|u| !u.frozen)
+        .map(|u| u.outpoint_key.to_ascii_lowercase())
+        .collect();
+    state.selected_utxos.retain(|k| valid_keys.contains(k));
+    state.cached_utxos = utxos;
+}
+
+fn sync_utxos_model(ui: &MainWindow, state: &mut AppState) {
+    let src_acct = ui.get_send_source_account();
+    let active_acct = (src_acct >= 0).then_some(src_acct as u32);
+    // Drop selections that belong to a different source account.
+    if let Some(acct_num) = active_acct {
+        let acct_keys: HashSet<String> = state
+            .cached_utxos
+            .iter()
+            .filter(|u| u.account_index == acct_num && !u.frozen)
+            .map(|u| u.outpoint_key.to_ascii_lowercase())
+            .collect();
+        state.selected_utxos.retain(|k| acct_keys.contains(k));
+    }
+    let mut selected_sum = 0i64;
+    let mut selected_count = 0i32;
+    let rows: Vec<UtxoRow> = state
+        .cached_utxos
+        .iter()
+        .filter(|u| active_acct.is_none_or(|a| u.account_index == a))
+        .map(|u| {
+            let key_lower = u.outpoint_key.to_ascii_lowercase();
+            let is_sel = !u.frozen && state.selected_utxos.contains(&key_lower);
+            if is_sel {
+                selected_sum = selected_sum.saturating_add(u.amount.0);
+                selected_count += 1;
+            }
+            let confs_label = if u.confirmations == 0 {
+                "Unconfirmed".to_string()
+            } else {
+                format!("{} confs", format_with_commas(u64::from(u.confirmations)))
+            };
+            let (amt_whole, amt_frac) = u.amount.format_split_precise();
+            UtxoRow {
+                outpoint_key: u.outpoint_key.clone().into(),
+                short_outpoint: u.short_outpoint.clone().into(),
+                account_index: u.account_index as i32,
+                account_name: u.account_name.clone().into(),
+                address: u.address.clone().into(),
+                short_address: short_hash_display(&u.address).into(),
+                amount_label: format!("{} DCR", u.amount.format_precise()).into(),
+                amount_whole: amt_whole.into(),
+                amount_frac: amt_frac.into(),
+                confirmations_label: confs_label.into(),
+                is_mixed: u.is_mixed,
+                frozen: u.frozen,
+                selected: is_sel,
+            }
+        })
+        .collect();
+    ui.set_send_utxos(ModelRc::new(VecModel::from(rows)));
+    ui.set_selected_utxo_count(selected_count);
+    ui.set_selected_utxo_total_label(if selected_count > 0 {
+        format!("{} DCR selected", Atoms(selected_sum).format_precise()).into()
+    } else {
+        SharedString::new()
+    });
+}
+
+fn active_send_account_spendable(ui: &MainWindow, state: &AppState) -> Atoms {
+    let Some(ref snap) = state.last_snapshot else {
+        return Atoms(0);
+    };
+    let idx = ui.get_send_source_account();
+    if idx >= 0
+        && let Some(acct) = snap.accounts.iter().find(|a| a.index == idx as u32)
+    {
+        return acct.spendable;
+    }
+    snap.balances.spendable
+}
+
+fn resolve_send_amount_str_for_backend(state: &AppState, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if state.send_fiat_mode && state.settings.fiat_currency != FiatCurrency::Off {
+        let rate = state
+            .last_snapshot
+            .as_ref()
+            .map_or(0, |sn| active_fiat_rate_minor(state, sn));
+        if rate <= 0 {
+            return Err(format!(
+                "{} exchange rate is unavailable — switch back to DCR input",
+                state.settings.fiat_currency.code()
+            ));
+        }
+        let atoms = state
+            .settings
+            .fiat_currency
+            .parse_input_to_atoms(trimmed, rate)?;
+        Ok(atoms.format_input())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn refresh_send_amount_and_inline_fee(ui: &MainWindow, state: &AppState) {
+    let raw_amt = ui.get_send_amount_input().to_string();
+    let raw_rcp = ui.get_send_recipient_input().to_string();
+    let raw_op = ui.get_send_op_return_input().to_string();
+    let op_mode = OpReturnInputMode::from_ui_code(ui.get_send_op_return_mode());
+    let spendable = active_send_account_spendable(ui, state);
+    let rate = state
+        .last_snapshot
+        .as_ref()
+        .map_or(0, |sn| active_fiat_rate_minor(state, sn));
+    let currency = state.settings.fiat_currency;
+    let fiat_mode = state.send_fiat_mode && rate > 0 && currency != FiatCurrency::Off;
+
+    let (amt_state, amt_status, amt_equiv, parsed_atoms) =
+        validate_send_amount_input(&raw_amt, spendable, fiat_mode, currency, rate);
+    ui.set_send_amount_state(amt_state);
+    ui.set_send_amount_status(amt_status.into());
+    ui.set_send_amount_equiv(amt_equiv.into());
+
+    let selected: Vec<String> = state.selected_utxos.iter().cloned().collect();
+    if raw_rcp.trim().is_empty() || raw_amt.trim().is_empty() || amt_state == 2 {
+        ui.set_inline_send_fee_label(SharedString::new());
+        ui.set_inline_send_fee_is_error(false);
+        return;
+    }
+    let Some(dcr_atoms) = parsed_atoms else {
+        ui.set_inline_send_fee_label(SharedString::new());
+        ui.set_inline_send_fee_is_error(false);
+        return;
+    };
+    let dcr_str = dcr_atoms.format_input();
+    let src = {
+        let idx = ui.get_send_source_account();
+        (idx >= 0).then_some(idx as u32)
+    };
+    let est = match &state.backend {
+        ActiveBackend::Demo(mock) => {
+            mock.estimate_inline_send_fee(&raw_rcp, &dcr_str, &raw_op, op_mode, src, &selected)
+        }
+        ActiveBackend::Live(live) => {
+            live.estimate_inline_send_fee(&raw_rcp, &dcr_str, &raw_op, op_mode, src, &selected)
+        }
+        ActiveBackend::None => return,
+    };
+    match est {
+        Ok((fee, acct_name, change_label)) => {
+            let fee_fiat = currency.format_compact(fee, rate);
+            let fiat_part = if fee_fiat.is_empty() {
+                String::new()
+            } else {
+                format!(" ({fee_fiat})")
+            };
+            let cc_part = if selected.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} selected UTXO(s)", selected.len())
+            };
+            ui.set_inline_send_fee_label(
+                format!(
+                    "Est. fee {} DCR{fiat_part} · From {acct_name} · Change -> {change_label}{cc_part}",
+                    fee.format_precise()
+                )
+                .into(),
+            );
+            ui.set_inline_send_fee_is_error(false);
+        }
+        Err(err) => {
+            ui.set_inline_send_fee_label(err.into());
+            ui.set_inline_send_fee_is_error(true);
+        }
+    }
+}
+
+fn apply_scanned_send_payload(w: &MainWindow, s: &mut AppState, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        show_toast(w, "Scanned QR code was empty", true);
+        return;
+    }
+    let mut handle = w.clone_strong();
+    apply_payment_uri_to_composer(
+        &mut handle,
+        trimmed,
+        "Scanned Decred payment QR into Send DCR",
+    );
+    s.send_fiat_mode = false;
+    w.set_send_fiat_mode(false);
+    let recipient = w.get_send_recipient_input();
+    apply_send_recipient_validation(w, s, recipient.as_str());
+    update_matched_contacts(w, s, recipient.as_str());
+    refresh_send_amount_and_inline_fee(w, s);
+}
+
+fn copy_receive_qr_image_to_clipboard(w: &MainWindow, s: &mut AppState) -> Result<(), String> {
+    let uri = w.get_receive_payment_uri().to_string();
+    let payload = if uri.trim().is_empty() {
+        w.get_receive_address().to_string()
+    } else {
+        uri
+    };
+    if payload.trim().is_empty() {
+        return Err("No Receive address available to copy".to_string());
+    }
+    let theme = ThemeMode::from_ui_code(w.global::<Theme>().get_theme_mode());
+    let svg = build_branded_qr_svg(&payload, theme)?;
+    let img = Image::load_from_svg_data(svg.as_bytes())
+        .map_err(|_| "Failed to rasterize Receive QR image".to_string())?;
+    let rgba = img
+        .to_rgba8()
+        .ok_or_else(|| "Failed to extract RGBA pixels for Receive QR".to_string())?;
+    if s.clipboard.is_none() {
+        s.clipboard = Some(
+            arboard::Clipboard::new()
+                .map_err(|err| format!("Failed to access system clipboard: {err}"))?,
+        );
+    }
+    if let Some(cb) = s.clipboard.as_mut() {
+        cb.set_image(arboard::ImageData {
+            width: rgba.width() as usize,
+            height: rgba.height() as usize,
+            bytes: Cow::Borrowed(rgba.as_bytes()),
+        })
+        .map_err(|err| format!("Clipboard image copy failed: {err}"))?;
+    }
+    Ok(())
+}
+
 fn refresh_receive_qr_and_uri(ui: &MainWindow, receive_address: &str, state: &mut AppState) {
-    let (amt_state, amt_status) = validate_receive_request_amount(&state.receive_request_amount);
-    let uri = build_receive_payment_uri(receive_address, &state.receive_request_amount);
+    let currency = state.settings.fiat_currency;
+    let rate = state
+        .last_snapshot
+        .as_ref()
+        .map_or(0, |sn| active_fiat_rate_minor(state, sn));
+    let fiat_mode = state.receive_fiat_mode && rate > 0 && currency != FiatCurrency::Off;
+
+    let (amt_state, amt_status, amt_equiv, effective_dcr_amt) = if fiat_mode {
+        let trimmed = state.receive_request_amount.trim();
+        if trimmed.is_empty() {
+            (0, String::new(), String::new(), String::new())
+        } else {
+            match currency.parse_input_to_atoms(trimmed, rate) {
+                Ok(atoms) if atoms.0 > 0 && atoms.0 <= koban_core::MAX_DCR_ATOMS => {
+                    let dcr_in = atoms.format_input();
+                    (
+                        1,
+                        "Embedded in QR".to_string(),
+                        format!("~ {} DCR", atoms.format_precise()),
+                        dcr_in,
+                    )
+                }
+                Ok(_) => (
+                    2,
+                    "Amount must be > 0 and <= 21,000,000 DCR".to_string(),
+                    String::new(),
+                    String::new(),
+                ),
+                Err(err) => (2, err.to_string(), String::new(), String::new()),
+            }
+        }
+    } else {
+        let (st, msg) = validate_receive_request_amount(&state.receive_request_amount);
+        let equiv = if st == 1
+            && let Ok(atoms) = Atoms::parse_dcr(state.receive_request_amount.trim())
+        {
+            currency.format_compact(atoms, rate)
+        } else {
+            String::new()
+        };
+        (st, msg, equiv, state.receive_request_amount.clone())
+    };
+
+    let (memo_state, memo_status) = validate_receive_memo(&state.receive_memo);
+    let uri = build_receive_payment_uri_with_memo(
+        receive_address,
+        &effective_dcr_amt,
+        &state.receive_memo,
+    );
     let theme = ThemeMode::from_ui_code(ui.global::<Theme>().get_theme_mode());
     ui.set_receive_request_amount_state(amt_state);
     ui.set_receive_request_amount_status(amt_status.into());
-    ui.set_has_valid_request_amount(uri.contains("?amount="));
+    ui.set_receive_request_amount_equiv(amt_equiv.into());
+    ui.set_receive_memo_state(memo_state);
+    ui.set_receive_memo_status(memo_status.into());
+    ui.set_has_valid_request_amount(
+        uri.contains("?amount=") || uri.contains("?memo=") || uri.contains("&memo="),
+    );
     ui.set_receive_payment_uri(uri.as_str().into());
     let key = (uri.clone(), theme);
     if state.last_qr_key.as_ref() != Some(&key) {
@@ -2422,11 +3082,16 @@ fn refresh_command_palette(ui: &MainWindow, state: &mut AppState, query: &str) {
         state.last_snapshot = Some(snap);
     }
     let current_theme = ThemeMode::from_ui_code(ui.global::<Theme>().get_theme_mode());
-    let entries = build_command_palette_entries(
+    let contacts = backend_contacts(state);
+    let active_wk = state.active_live_wallet_key();
+    let entries = build_command_palette_entries_with_context(
         query,
         state.last_snapshot.as_ref(),
         ui.get_rail_collapsed(),
         current_theme,
+        &contacts,
+        &state.wallets,
+        active_wk.as_deref(),
     );
     let mut items = Vec::with_capacity(entries.len());
     state.command_actions.clear();
@@ -2525,6 +3190,23 @@ fn open_send_confirm_modal(w: &MainWindow, s: &mut AppState, p: SendPreview) {
     w.set_confirm_send_total(format!("{} DCR", total_atoms.format_precise()).into());
     w.set_confirm_send_account(p.source_account_name.as_str().into());
     w.set_confirm_send_account_is_mixed(p.source_account_name.eq_ignore_ascii_case("mixed"));
+    let contact_label = backend_contacts(s)
+        .into_iter()
+        .find(|c| c.address.eq_ignore_ascii_case(&p.recipient))
+        .map(|c| c.label)
+        .unwrap_or_default();
+    w.set_confirm_send_contact_label(contact_label.into());
+    let cc_label = if s.selected_utxos.is_empty() {
+        String::new()
+    } else {
+        let count = s.selected_utxos.len();
+        format!(
+            "Manual Coin Control · {} selected UTXO{}",
+            count,
+            if count == 1 { "" } else { "s" }
+        )
+    };
+    w.set_confirm_send_coin_control(cc_label.into());
     let (op_text_display, op_hex_display) = match (&p.op_return_text, &p.op_return_hex) {
         (Some(text), Some(hex)) => (
             text.clone(),
@@ -2543,6 +3225,12 @@ fn clear_send_composer_inputs(w: &MainWindow) {
     w.set_send_recipient_input(SharedString::new());
     set_send_recipient_validation(w, &RecipientValidation::default());
     w.set_send_amount_input(SharedString::new());
+    w.set_send_amount_state(0);
+    w.set_send_amount_status(SharedString::new());
+    w.set_send_amount_equiv(SharedString::new());
+    w.set_inline_send_fee_label(SharedString::new());
+    w.set_inline_send_fee_is_error(false);
+    w.set_matched_contacts(ModelRc::new(VecModel::<ContactRow>::default()));
     w.set_send_op_return_input(SharedString::new());
     w.set_send_op_return_mode(OpReturnInputMode::Text.to_ui_code());
     let (status, is_err) = format_op_return_input_status("", OpReturnInputMode::Text);
@@ -2558,6 +3246,8 @@ fn clear_session_transient_state(s: &mut AppState, w: &MainWindow) {
     s.passport_session = ActivePassportSession::None;
     s.airgap_qr_cache.clear();
     s.tx_search_query.clear();
+    s.pending_search_query.clear();
+    s.search_debounce_timer.stop();
     s.tx_active_filter = 0;
     s.tx_show_vsp_fees = false;
     s.tx_display_limit = TX_PAGE_SIZE;
@@ -2565,7 +3255,28 @@ fn clear_session_transient_state(s: &mut AppState, w: &MainWindow) {
     s.selected_txid.clear();
     s.ticket_active_filter = 0;
     s.last_liquid_reserve_synced = None;
+    s.send_fiat_mode = false;
+    s.receive_fiat_mode = false;
+    s.receive_request_amount.clear();
+    s.receive_memo.clear();
+    s.receive_account_override = None;
+    s.selected_utxos.clear();
+    s.cached_utxos.clear();
+    s.route_dirty = [false; 9];
     clear_send_composer_inputs(w);
+    w.set_send_fiat_mode(false);
+    w.set_receive_fiat_mode(false);
+    w.set_receive_request_amount(SharedString::new());
+    w.set_receive_request_amount_equiv(SharedString::new());
+    w.set_receive_memo_input(SharedString::new());
+    w.set_receive_memo_state(0);
+    w.set_receive_memo_status(SharedString::new());
+    w.set_receive_target_account(-1);
+    w.set_tx_note_draft(SharedString::new());
+    w.set_selected_utxo_count(0);
+    w.set_selected_utxo_total_label(SharedString::new());
+    w.set_show_contacts_modal(false);
+    w.set_show_sync_popover(false);
     w.set_show_webcam_scanner(false);
     w.set_show_send_confirm(false);
     w.set_show_ticket_confirm(false);
@@ -4541,15 +5252,17 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 op_return,
                                 op_return_mode,
                                 source_account,
+                                selected_utxos,
                             } => {
                                 let preview_res = match &s.backend {
                                     ActiveBackend::Live(live) => live
-                                        .preview_send_from_account_with_mode(
+                                        .preview_send_with_coin_control(
                                             &recipient,
                                             &amount,
                                             &op_return,
                                             op_return_mode,
                                             source_account,
+                                            &selected_utxos,
                                         ),
                                     _ => Err(String::new()),
                                 };
@@ -4603,7 +5316,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_select_send_account(move |acct_idx| {
-            let s = st.borrow();
+            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
@@ -4611,10 +5324,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             if let Some(ref snap) = s.last_snapshot {
                 sync_selected_send_account(&w, snap);
             }
+            sync_utxos_model(&w, &mut s);
+            refresh_send_amount_and_inline_fee(&w, &s);
         });
     }
 
-    // Live recipient address & payment URI validation (valid / invalid / own-wallet / prior history)
+    // Live recipient address & payment URI validation + contact autocomplete + inline fee
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -4624,12 +5339,100 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             let s = st.borrow();
             apply_send_recipient_validation(&w, &s, raw.as_str());
+            update_matched_contacts(&w, &s, raw.as_str());
+            refresh_send_amount_and_inline_fee(&w, &s);
+        });
+    }
+
+    // Live Send DCR amount validation + fiat equivalent + inline pre-flight fee
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_send_amount_changed(move |_raw| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let s = st.borrow();
+            refresh_send_amount_and_inline_fee(&w, &s);
+        });
+    }
+
+    // Toggle DCR <-> Fiat input mode on Send DCR
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_toggle_send_fiat_mode(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            let rate = s
+                .last_snapshot
+                .as_ref()
+                .map_or(0, |sn| active_fiat_rate_minor(&s, sn));
+            let currency = s.settings.fiat_currency;
+            if !s.send_fiat_mode && (currency == FiatCurrency::Off || rate <= 0) {
+                show_toast(&w, "Live fiat exchange rate is unavailable", true);
+                return;
+            }
+            let cur_raw = w.get_send_amount_input().to_string();
+            let trimmed = cur_raw.trim();
+            let converted = if trimmed.is_empty() {
+                String::new()
+            } else if s.send_fiat_mode {
+                currency
+                    .parse_input_to_atoms(trimmed, rate)
+                    .map(|a| a.format_input())
+                    .unwrap_or_default()
+            } else {
+                Atoms::parse_dcr(trimmed)
+                    .map(|a| currency.format_plain_value(a, rate))
+                    .unwrap_or_default()
+            };
+            s.send_fiat_mode = !s.send_fiat_mode;
+            w.set_send_fiat_mode(s.send_fiat_mode);
+            if !trimmed.is_empty() {
+                w.set_send_amount_input(converted.into());
+            }
+            refresh_send_amount_and_inline_fee(&w, &s);
+        });
+    }
+
+    // Quick 25% / 50% fill buttons on Send DCR
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_fill_pct_send(move |pct| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let s = st.borrow();
+            let pct_clamped = i64::from(pct.clamp(1, 99));
+            let spendable = active_send_account_spendable(&w, &s);
+            if spendable.0 <= 0 {
+                show_toast(&w, "No spendable balance in selected account", true);
+                return;
+            }
+            let target = Atoms((i128::from(spendable.0) * i128::from(pct_clamped) / 100) as i64);
+            let rate = s
+                .last_snapshot
+                .as_ref()
+                .map_or(0, |sn| active_fiat_rate_minor(&s, sn));
+            let formatted =
+                if s.send_fiat_mode && rate > 0 && s.settings.fiat_currency != FiatCurrency::Off {
+                    s.settings.fiat_currency.format_plain_value(target, rate)
+                } else {
+                    target.format_input()
+                };
+            w.set_send_amount_input(formatted.into());
+            refresh_send_amount_and_inline_fee(&w, &s);
         });
     }
 
     // Live OP_RETURN byte-length & validation counter
     {
         let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
         ui.on_op_return_changed(move |raw, mode_code| {
             let Some(w) = ui_weak.upgrade() else {
                 return;
@@ -4638,6 +5441,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let (status, is_err) = format_op_return_input_status(raw.as_str(), mode);
             w.set_send_op_return_status(status.into());
             w.set_send_op_return_is_error(is_err);
+            let s = st.borrow();
+            refresh_send_amount_and_inline_fee(&w, &s);
         });
     }
 
@@ -4646,7 +5451,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_fill_max_send(move |addr, op_ret| {
-            let s = st.borrow();
+            let mut s = st.borrow_mut();
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
@@ -4666,7 +5471,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             match res {
                 Ok((max_atoms, fee_atoms, acct_name)) => {
+                    if s.send_fiat_mode {
+                        s.send_fiat_mode = false;
+                        w.set_send_fiat_mode(false);
+                    }
                     w.set_send_amount_input(max_atoms.format_input().into());
+                    refresh_send_amount_and_inline_fee(&w, &s);
                     show_toast(
                         &w,
                         &format!(
@@ -4682,7 +5492,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Preview Send -> Opens Confirm Send Modal with estimated fee
+    // Preview Send -> Opens Confirm Send Modal with estimated fee & Coin Control
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -4691,25 +5501,49 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            let amt_dcr = match resolve_send_amount_str_for_backend(&s, amt.as_str()) {
+                Ok(v) => v,
+                Err(err) => {
+                    show_toast(&w, &err, true);
+                    return;
+                }
+            };
             let src = {
                 let idx = w.get_send_source_account();
                 (idx >= 0).then_some(idx as u32)
             };
             let op_mode = OpReturnInputMode::from_ui_code(w.get_send_op_return_mode());
+            let selected: Vec<String> = s.selected_utxos.iter().cloned().collect();
             let preview_res = match &s.backend {
-                ActiveBackend::Demo(mock) => mock.preview_send_from_account_with_mode(
+                ActiveBackend::Demo(mock) => {
+                    if !selected.is_empty()
+                        && let Err(err) = mock.estimate_inline_send_fee(
+                            addr.as_str(),
+                            &amt_dcr,
+                            op_ret.as_str(),
+                            op_mode,
+                            src,
+                            &selected,
+                        )
+                    {
+                        Err(err)
+                    } else {
+                        mock.preview_send_from_account_with_mode(
+                            addr.as_str(),
+                            &amt_dcr,
+                            op_ret.as_str(),
+                            op_mode,
+                            src,
+                        )
+                    }
+                }
+                ActiveBackend::Live(live) => live.preview_send_with_coin_control(
                     addr.as_str(),
-                    amt.as_str(),
+                    &amt_dcr,
                     op_ret.as_str(),
                     op_mode,
                     src,
-                ),
-                ActiveBackend::Live(live) => live.preview_send_from_account_with_mode(
-                    addr.as_str(),
-                    amt.as_str(),
-                    op_ret.as_str(),
-                    op_mode,
-                    src,
+                    &selected,
                 ),
                 ActiveBackend::None => return,
             };
@@ -4723,10 +5557,11 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             wk,
                             PendingUnlockAction::PreviewSend {
                                 recipient: addr.to_string(),
-                                amount: amt.to_string(),
+                                amount: amt_dcr,
                                 op_return: op_ret.to_string(),
                                 op_return_mode: op_mode,
                                 source_account: src,
+                                selected_utxos: selected,
                             },
                         ));
                         w.set_show_unlock_modal(true);
@@ -4777,6 +5612,8 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     }
                     match res {
                         Ok(msg) => {
+                            s.selected_utxos.clear();
+                            sync_utxos_model(&w, s);
                             clear_send_composer_inputs(&w);
                             show_toast(&w, &msg, false);
                         }
@@ -4960,12 +5797,14 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         return;
                     }
                     let wallet_key = live.entry().storage_key();
-                    let prepared = match live.prepare_send_dcr_from_account(
+                    let selected: Vec<String> = s.selected_utxos.iter().cloned().collect();
+                    let prepared = match live.prepare_send_dcr_with_coin_control(
                         &preview.recipient,
                         &amt_str,
                         op_hex,
                         src_acct,
                         Some(preview.estimated_fee),
+                        &selected,
                     ) {
                         Ok(job) => job,
                         Err(err) => {
@@ -4978,6 +5817,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                         op_return: preview.op_return_hex.unwrap_or_default(),
                                         op_return_mode: OpReturnInputMode::Hex,
                                         source_account: src_acct,
+                                        selected_utxos: selected,
                                     },
                                 ));
                                 w.set_show_unlock_modal(true);
@@ -5022,20 +5862,44 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Live History Search, Filter, Scroll Paging & Stable Selection
+    // Live History Search (80ms debounced), Filter, Scroll Paging & Stable Selection
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_search_changed(move |query| {
             let mut s = st.borrow_mut();
-            s.tx_search_query = query.to_string();
-            s.tx_display_limit = TX_PAGE_SIZE;
-            if let Some(w) = ui_weak.upgrade()
-                && let Some(snap) = s.last_snapshot.take().or_else(|| s.snapshot())
-            {
-                sync_transactions_model(&w, &snap, &mut s);
-                s.last_snapshot = Some(snap);
+            let next_q = query.to_string();
+            s.pending_search_query.clone_from(&next_q);
+            if next_q.trim().is_empty() {
+                s.search_debounce_timer.stop();
+                s.tx_search_query.clear();
+                s.tx_display_limit = TX_PAGE_SIZE;
+                if let Some(w) = ui_weak.upgrade()
+                    && let Some(snap) = s.last_snapshot.take().or_else(|| s.snapshot())
+                {
+                    sync_transactions_model(&w, &snap, &mut s);
+                    s.last_snapshot = Some(snap);
+                }
+                return;
             }
+            let ui_deb = ui_weak.clone();
+            let st_deb = Rc::clone(&st);
+            s.search_debounce_timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(80),
+                move || {
+                    let mut s = st_deb.borrow_mut();
+                    let pending = s.pending_search_query.clone();
+                    s.tx_search_query = pending;
+                    s.tx_display_limit = TX_PAGE_SIZE;
+                    if let Some(w) = ui_deb.upgrade()
+                        && let Some(snap) = s.last_snapshot.take().or_else(|| s.snapshot())
+                    {
+                        sync_transactions_model(&w, &snap, &mut s);
+                        s.last_snapshot = Some(snap);
+                    }
+                },
+            );
         });
     }
     {
@@ -5085,9 +5949,19 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
     {
+        let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
         ui.on_tx_selected(move |txid| {
-            st.borrow_mut().selected_txid = txid.to_string();
+            let mut s = st.borrow_mut();
+            s.selected_txid = txid.to_string();
+            if let Some(w) = ui_weak.upgrade() {
+                let note = match &s.backend {
+                    ActiveBackend::Demo(mock) => mock.tx_note(txid.as_str()).unwrap_or_default(),
+                    ActiveBackend::Live(live) => live.tx_note(txid.as_str()).unwrap_or_default(),
+                    ActiveBackend::None => String::new(),
+                };
+                w.set_tx_note_draft(note.into());
+            }
         });
     }
     {
@@ -5134,7 +6008,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // Receive address rotation & real OS clipboard copy
+    // Receive address rotation & real OS clipboard copy (honors Receive account selector)
     {
         let ui_weak = ui.as_weak();
         let st = Rc::clone(state);
@@ -5143,21 +6017,26 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            let acct = s.receive_account_override;
             let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => Ok(mock.next_receive_address()),
-                ActiveBackend::Live(live) => live.next_receive_address(),
+                ActiveBackend::Demo(mock) => Ok(mock.next_receive_address_for_account(acct)),
+                ActiveBackend::Live(live) => live.next_receive_address_for_account(acct),
                 ActiveBackend::None => return,
             };
             match res {
-                Ok(addr) => {
-                    let displayed = if let Some(snap) = s.snapshot() {
+                Ok((addr, label, resolved_idx)) => {
+                    let (pre, mid, suf) = split_address_for_display(&addr);
+                    w.set_receive_address(addr.as_str().into());
+                    w.set_receive_address_prefix(pre.into());
+                    w.set_receive_address_middle(mid.into());
+                    w.set_receive_address_suffix(suf.into());
+                    w.set_receive_account_label(label.into());
+                    w.set_receive_target_account(resolved_idx as i32);
+                    refresh_receive_qr_and_uri(&w, &addr, &mut s);
+                    if let Some(snap) = s.snapshot() {
                         sync_ui(&w, &snap, &mut s);
-                        Some(snap.receive_address)
-                    } else {
-                        None
-                    };
-                    let shown = displayed.as_deref().unwrap_or(addr.as_str());
-                    show_toast(&w, &format!("Derived fresh address {shown}"), false);
+                    }
+                    show_toast(&w, &format!("Derived fresh address {addr}"), false);
                 }
                 Err(err) => show_toast(&w, &err, true),
             }
@@ -5171,11 +6050,10 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             let mut s = st.borrow_mut();
-            let addr = match &s.backend {
-                ActiveBackend::Live(live) => live.current_receive_address(),
-                ActiveBackend::Demo(mock) => mock.snapshot().receive_address.clone(),
-                ActiveBackend::None => return,
-            };
+            let (addr, _, _) = backend_active_receive_address(&s);
+            if addr.is_empty() {
+                return;
+            }
             match copy_to_clipboard(&w, &mut s, &addr) {
                 Ok(()) => show_toast(&w, "Receive address copied to clipboard", false),
                 Err(err) => show_toast(&w, &err, true),
@@ -5300,6 +6178,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 ActiveBackend::Demo(mock) => {
                     let dir = s.registry.root_dir().join("exports");
                     let txs = mock.snapshot().transactions.clone();
+                    let notes = mock.all_tx_notes();
                     if let Err(err) = thread::Builder::new()
                         .name("koban-export-csv".to_string())
                         .spawn(move || {
@@ -5308,7 +6187,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 .map(|d| d.as_secs())
                                 .unwrap_or(0);
                             let path = dir.join(format!("koban-demo-history-{ts}.csv"));
-                            let csv = format_transactions_csv(&txs);
+                            let csv = format_transactions_csv_with_notes(&txs, &notes);
                             let result = write_private_file(&path, csv.as_bytes()).map(|()| path);
                             if let Ok(mut g) = events.lock() {
                                 g.push(PoliteiaBgEvent::ExportFinished {
@@ -6168,20 +7047,39 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         wallet_key,
                         seq,
                         silent,
+                        currency,
                         result,
                     } => {
                         s.dec_worker(&wallet_key);
                         if seq == s.rate_refresh_seq {
                             s.rate_refresh_wallet = None;
                         }
-                        if strict_now || !s.is_matching_live_wallet(&wallet_key) {
+                        if strict_now
+                            || !s.is_matching_live_wallet(&wallet_key)
+                            || currency != s.settings.fiat_currency
+                        {
                             continue;
                         }
                         match result {
-                            Ok(cents) => {
-                                let msg = match &mut s.backend {
-                                    ActiveBackend::Live(sess) => sess.apply_exchange_rate(cents),
-                                    _ => continue,
+                            Ok(minor_units) => {
+                                s.fiat_rate_currency = currency;
+                                s.fiat_rate_minor = i64::try_from(minor_units).unwrap_or(0);
+                                let msg = if currency == FiatCurrency::Usd {
+                                    match &mut s.backend {
+                                        ActiveBackend::Live(sess) => {
+                                            sess.apply_exchange_rate(minor_units)
+                                        }
+                                        _ => continue,
+                                    }
+                                } else {
+                                    format!(
+                                        "Updated DCR/{} spot rate: {}",
+                                        currency.code(),
+                                        currency.format_compact(
+                                            Atoms(100_000_000),
+                                            s.fiat_rate_minor
+                                        )
+                                    )
                                 };
                                 needs_sync_ui = true;
                                 if !silent {
@@ -6602,6 +7500,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 if let ActiveBackend::Live(sess) = &s.backend {
                                     sess.mark_dirty();
                                 }
+                                s.selected_utxos.clear();
+                                refresh_cached_utxos(&mut s);
+                                sync_utxos_model(&w, &mut s);
                                 clear_send_composer_inputs(&w);
                                 needs_sync_ui = true;
                                 show_toast(&w, &msg, false);
@@ -6797,6 +7698,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     payload.as_bytes(),
                                 );
                             }
+                            WebcamScanTarget::SendComposer => {
+                                apply_scanned_send_payload(&w, &mut s, &payload);
+                            }
                         },
                         Err(err) => match target {
                             WebcamScanTarget::AirgapModal => {
@@ -6804,6 +7708,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                             }
                             WebcamScanTarget::PassportPair | WebcamScanTarget::KeystonePair => {
                                 w.set_launcher_error(err.clone().into());
+                                show_toast(&w, &err, true);
+                            }
+                            WebcamScanTarget::SendComposer => {
                                 show_toast(&w, &err, true);
                             }
                         },
@@ -6882,6 +7789,9 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                     &mut s,
                                     payload.as_bytes(),
                                 );
+                            }
+                            WebcamScanTarget::SendComposer => {
+                                apply_scanned_send_payload(&w, &mut s, &payload);
                             }
                         }
                     }
@@ -8539,15 +9449,33 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let Some(w) = ui_weak.upgrade() else {
                 return;
             };
+            let currency = s.settings.fiat_currency;
+            if currency == FiatCurrency::Off {
+                show_toast(&w, "Fiat display currency is set to Off", false);
+                return;
+            }
             match &s.backend {
                 ActiveBackend::Demo(_) => {
-                    show_toast(&w, "Demo DCR/USD spot rate: $15.00", false);
+                    let rate = demo_rate_minor_for(currency);
+                    show_toast(
+                        &w,
+                        &format!(
+                            "Demo DCR/{} spot rate: {}",
+                            currency.code(),
+                            currency.format_compact(Atoms(100_000_000), rate)
+                        ),
+                        false,
+                    );
                 }
                 ActiveBackend::None => {
                     show_toast(&w, "No wallet open", true);
                 }
                 ActiveBackend::Live(_) => match spawn_bg_rate_refresh(&ui_weak, &mut s, false) {
-                    Ok(true) => show_toast(&w, "Refreshing DCR/USD spot rate…", false),
+                    Ok(true) => show_toast(
+                        &w,
+                        &format!("Refreshing DCR/{} spot rate…", currency.code()),
+                        false,
+                    ),
                     Ok(false) => show_toast(&w, "Rate refresh already in progress…", false),
                     Err(err) => show_toast(&w, &err, true),
                 },
@@ -8609,7 +9537,12 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             let (addr, uri, theme, fallback_root) = {
                 let s = st.borrow();
                 let addr = w.get_receive_address().trim().to_string();
-                let uri = build_receive_payment_uri(&addr, &s.receive_request_amount);
+                let uri_prop = w.get_receive_payment_uri().trim().to_string();
+                let uri = if uri_prop.is_empty() {
+                    build_receive_payment_uri(&addr, &s.receive_request_amount)
+                } else {
+                    uri_prop
+                };
                 let theme = ThemeMode::from_ui_code(w.global::<Theme>().get_theme_mode());
                 let fallback_root = s.registry.root_dir().to_path_buf();
                 (addr, uri, theme, fallback_root)
@@ -8804,9 +9737,651 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                     w.invoke_regenerate_seed();
                     w.set_show_launcher(true);
                 }
+                CommandPaletteAction::OpenContacts => {
+                    w.invoke_open_contacts_modal();
+                }
+                CommandPaletteAction::ToggleBuiltinTor => {
+                    let next_mode = if w.get_tor_mode() == 1 { 0 } else { 1 };
+                    w.invoke_set_tor_mode(next_mode);
+                }
+                CommandPaletteAction::ExportStakingCsv => {
+                    w.invoke_export_staking_income_csv();
+                }
+                CommandPaletteAction::SwitchWallet(wallet_idx) => {
+                    w.invoke_open_wallet(wallet_idx);
+                }
                 CommandPaletteAction::GoRoute(route) => {
                     w.set_active_route(route);
                 }
+            }
+        });
+    }
+
+    // Receive account selector, fiat toggle, memo builder & Copy QR Image
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_select_receive_account(move |acct_idx| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            s.receive_account_override = (acct_idx >= 0).then_some(acct_idx as u32);
+            let (addr, label, resolved) = backend_active_receive_address(&s);
+            let (pre, mid, suf) = split_address_for_display(&addr);
+            w.set_receive_address(addr.as_str().into());
+            w.set_receive_address_prefix(pre.into());
+            w.set_receive_address_middle(mid.into());
+            w.set_receive_address_suffix(suf.into());
+            w.set_receive_account_label(label.into());
+            w.set_receive_target_account(resolved as i32);
+            refresh_receive_qr_and_uri(&w, &addr, &mut s);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_toggle_receive_fiat_mode(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            let rate = s
+                .last_snapshot
+                .as_ref()
+                .map_or(0, |sn| active_fiat_rate_minor(&s, sn));
+            let currency = s.settings.fiat_currency;
+            if !s.receive_fiat_mode && (currency == FiatCurrency::Off || rate <= 0) {
+                show_toast(&w, "Live fiat exchange rate is unavailable", true);
+                return;
+            }
+            let cur_raw = s.receive_request_amount.trim().to_string();
+            let converted = if cur_raw.is_empty() {
+                String::new()
+            } else if s.receive_fiat_mode {
+                currency
+                    .parse_input_to_atoms(&cur_raw, rate)
+                    .map(|a| a.format_input())
+                    .unwrap_or_default()
+            } else {
+                Atoms::parse_dcr(&cur_raw)
+                    .map(|a| currency.format_plain_value(a, rate))
+                    .unwrap_or_default()
+            };
+            s.receive_fiat_mode = !s.receive_fiat_mode;
+            w.set_receive_fiat_mode(s.receive_fiat_mode);
+            if !cur_raw.is_empty() {
+                s.receive_request_amount.clone_from(&converted);
+                w.set_receive_request_amount(converted.into());
+            }
+            let addr = w.get_receive_address().to_string();
+            refresh_receive_qr_and_uri(&w, &addr, &mut s);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_receive_memo_changed(move |memo| {
+            let mut s = st.borrow_mut();
+            s.receive_memo = memo.to_string();
+            if let Some(w) = ui_weak.upgrade() {
+                let addr = w.get_receive_address().to_string();
+                refresh_receive_qr_and_uri(&w, &addr, &mut s);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_copy_receive_qr_image(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            match copy_receive_qr_image_to_clipboard(&w, &mut s) {
+                Ok(()) => show_toast(&w, "Receive QR image copied to clipboard", false),
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+
+    // Send DCR QR Scanner (webcam + QR image file fallback)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_open_send_qr_scanner(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            start_webcam_qr_scanner(&ui_weak, &w, &mut s, WebcamScanTarget::SendComposer);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_pick_send_qr_image(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            s.stop_webcam_scanner();
+            w.set_show_webcam_scanner(false);
+            spawn_qr_image_import(
+                &ui_weak,
+                &w,
+                &s,
+                "Choose Decred Payment QR Image",
+                WebcamScanTarget::SendComposer,
+            );
+        });
+    }
+
+    // Local Address Book / Contacts
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_open_contacts_modal(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let s = st.borrow();
+            sync_contacts_model(&w, &s);
+            w.set_show_contacts_modal(true);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_upsert_contact(move |label, address, note| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => {
+                    mock.upsert_contact(label.as_str(), address.as_str(), note.as_str())
+                }
+                ActiveBackend::Live(live) => {
+                    live.upsert_contact(label.as_str(), address.as_str(), note.as_str())
+                }
+                ActiveBackend::None => return,
+            };
+            match res {
+                Ok(saved) => {
+                    w.set_contact_label_input(SharedString::new());
+                    w.set_contact_address_input(SharedString::new());
+                    w.set_contact_note_input(SharedString::new());
+                    sync_contacts_model(&w, &s);
+                    if let Some(snap) = s.last_snapshot.clone() {
+                        sync_recent_tx_model(&snap, &mut s);
+                        sync_transactions_model(&w, &snap, &mut s);
+                    }
+                    show_toast(&w, &format!("Saved contact \"{}\"", saved.label), false);
+                }
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_delete_contact(move |address| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => Ok(mock.delete_contact(address.as_str())),
+                ActiveBackend::Live(live) => live.delete_contact(address.as_str()),
+                ActiveBackend::None => return,
+            };
+            match res {
+                Ok(true) => {
+                    sync_contacts_model(&w, &s);
+                    if let Some(snap) = s.last_snapshot.clone() {
+                        sync_recent_tx_model(&snap, &mut s);
+                        sync_transactions_model(&w, &snap, &mut s);
+                    }
+                    show_toast(&w, "Removed contact from local address book", false);
+                }
+                Ok(false) => {}
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_pick_contact_recipient(move |address| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            w.set_send_recipient_input(address.clone());
+            w.set_tx_sub_mode(1);
+            w.set_active_route(1);
+            w.set_matched_contacts(ModelRc::new(VecModel::<ContactRow>::default()));
+            let s = st.borrow();
+            apply_send_recipient_validation(&w, &s, address.as_str());
+            refresh_send_amount_and_inline_fee(&w, &s);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_save_address_as_contact(move |address| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let s = st.borrow();
+            let existing = backend_contacts(&s)
+                .into_iter()
+                .find(|c| c.address.eq_ignore_ascii_case(address.as_str()));
+            if let Some(c) = existing {
+                w.set_contact_label_input(c.label.into());
+                w.set_contact_note_input(c.note.into());
+            } else {
+                w.set_contact_label_input(SharedString::new());
+                w.set_contact_note_input(SharedString::new());
+            }
+            w.set_contact_address_input(address);
+            sync_contacts_model(&w, &s);
+            w.set_show_contacts_modal(true);
+        });
+    }
+
+    // Coin Control UTXO Selection & Freeze
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_toggle_select_utxo(move |outpoint_key| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            let key = outpoint_key.to_ascii_lowercase();
+            let is_frozen = s
+                .cached_utxos
+                .iter()
+                .any(|u| u.outpoint_key.eq_ignore_ascii_case(&key) && u.frozen);
+            if is_frozen {
+                show_toast(&w, "Unfreeze this UTXO before selecting it to spend", true);
+                return;
+            }
+            if !s.selected_utxos.remove(&key) {
+                s.selected_utxos.insert(key);
+            }
+            sync_utxos_model(&w, &mut s);
+            refresh_send_amount_and_inline_fee(&w, &s);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_toggle_freeze_utxo(move |outpoint_key| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => Ok(mock.toggle_freeze_utxo(outpoint_key.as_str())),
+                ActiveBackend::Live(live) => live.toggle_freeze_utxo(outpoint_key.as_str()),
+                ActiveBackend::None => return,
+            };
+            match res {
+                Ok(now_frozen) => {
+                    if now_frozen {
+                        s.selected_utxos.remove(&outpoint_key.to_ascii_lowercase());
+                    }
+                    refresh_cached_utxos(&mut s);
+                    sync_utxos_model(&w, &mut s);
+                    refresh_send_amount_and_inline_fee(&w, &s);
+                    show_toast(
+                        &w,
+                        if now_frozen {
+                            "UTXO frozen — excluded from spending until unfrozen"
+                        } else {
+                            "UTXO unfrozen — available for spending"
+                        },
+                        false,
+                    );
+                }
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_clear_coin_control(move || {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            s.selected_utxos.clear();
+            sync_utxos_model(&w, &mut s);
+            refresh_send_amount_and_inline_fee(&w, &s);
+        });
+    }
+
+    // Local Private Transaction Notes & Clickable Overview Activity -> Tx Detail
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_save_tx_note(move |txid, note| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            let res = match &mut s.backend {
+                ActiveBackend::Demo(mock) => Ok(mock.set_tx_note(txid.as_str(), note.as_str())),
+                ActiveBackend::Live(live) => live.set_tx_note(txid.as_str(), note.as_str()),
+                ActiveBackend::None => return,
+            };
+            match res {
+                Ok(saved) => {
+                    w.set_tx_note_draft(saved.as_str().into());
+                    if let Some(snap) = s.last_snapshot.clone() {
+                        sync_recent_tx_model(&snap, &mut s);
+                        sync_transactions_model(&w, &snap, &mut s);
+                    }
+                    show_toast(
+                        &w,
+                        if saved.is_empty() {
+                            "Cleared private transaction note"
+                        } else {
+                            "Saved private local transaction note"
+                        },
+                        false,
+                    );
+                }
+                Err(err) => show_toast(&w, &err, true),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_open_tx_detail(move |txid| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            s.selected_txid = txid.to_string();
+            s.tx_search_query.clear();
+            s.pending_search_query.clear();
+            s.search_debounce_timer.stop();
+            s.tx_active_filter = 0;
+            w.set_tx_active_filter(0);
+            w.set_selected_txid(txid.clone());
+            w.set_tx_sub_mode(0);
+            w.set_active_route(1);
+            let note = match &s.backend {
+                ActiveBackend::Demo(mock) => mock.tx_note(txid.as_str()).unwrap_or_default(),
+                ActiveBackend::Live(live) => live.tx_note(txid.as_str()).unwrap_or_default(),
+                ActiveBackend::None => String::new(),
+            };
+            w.set_tx_note_draft(note.into());
+            if let Some(snap) = s.last_snapshot.clone() {
+                sync_transactions_model(&w, &snap, &mut s);
+            }
+        });
+    }
+
+    // Overview "First 5 Minutes" onboarding dismiss
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_dismiss_onboarding(move || {
+            let mut s = st.borrow_mut();
+            s.settings.onboarding_dismissed = true;
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_show_onboarding(false);
+                s.save_settings_or_toast(&w);
+            }
+        });
+    }
+
+    // Governance proposal link on proposals.decred.org
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_open_proposal_web(move |token| {
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let strict = st.borrow().settings.strict_privacy;
+            if strict {
+                show_toast(
+                    &w,
+                    "External Politeia links are disabled in Strict Privacy Mode",
+                    true,
+                );
+                return;
+            }
+            let clean = token.trim();
+            if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                show_toast(&w, "Invalid Politeia proposal token", true);
+                return;
+            }
+            let url = format!("https://proposals.decred.org/record/{clean}");
+            match webbrowser::open(&url) {
+                Ok(()) => show_toast(&w, "Opened proposal on proposals.decred.org", false),
+                Err(err) => show_toast(&w, &format!("Could not open browser: {err}"), true),
+            }
+        });
+    }
+
+    // Staking Income CSV Export (off-thread)
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_export_staking_income_csv(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            let currency = s.settings.fiat_currency;
+            let rate = s
+                .last_snapshot
+                .as_ref()
+                .map_or(0, |sn| active_fiat_rate_minor(&s, sn));
+            let events = Arc::clone(&s.politeia_events);
+            let ui_cb = ui_weak.clone();
+            match &s.backend {
+                ActiveBackend::Live(live) => {
+                    let wallet_key = live.entry().storage_key();
+                    let job = live.prepare_export_staking_income_csv(currency, rate);
+                    s.inc_worker(&wallet_key);
+                    let wk_spawn = wallet_key.clone();
+                    if let Err(err) = thread::Builder::new()
+                        .name("koban-export-staking-csv".to_string())
+                        .spawn(move || {
+                            let result = job.execute();
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::ExportFinished {
+                                    wallet_key: Some(wk_spawn),
+                                    label: "Staking Income CSV",
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_cb.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        })
+                    {
+                        s.dec_worker(&wallet_key);
+                        show_toast(
+                            &w,
+                            &format!("Failed to start Staking CSV export worker: {err}"),
+                            true,
+                        );
+                    }
+                }
+                ActiveBackend::Demo(mock) => {
+                    let dir = s.registry.root_dir().join("exports");
+                    let txs = mock.snapshot().transactions.clone();
+                    if let Err(err) = thread::Builder::new()
+                        .name("koban-export-staking-csv".to_string())
+                        .spawn(move || {
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let path = dir.join(format!("koban-demo-staking-income-{ts}.csv"));
+                            let csv = format_staking_income_csv(&txs, currency, rate);
+                            let result = write_private_file(&path, csv.as_bytes()).map(|()| path);
+                            if let Ok(mut g) = events.lock() {
+                                g.push(PoliteiaBgEvent::ExportFinished {
+                                    wallet_key: None,
+                                    label: "Staking Income CSV",
+                                    result,
+                                });
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = ui_cb.upgrade() {
+                                    win.invoke_drain_politeia_events();
+                                }
+                            });
+                        })
+                    {
+                        show_toast(
+                            &w,
+                            &format!("Failed to start Staking CSV export worker: {err}"),
+                            true,
+                        );
+                    }
+                }
+                ActiveBackend::None => {}
+            }
+        });
+    }
+
+    // Quick Send / Receive shortcuts from Accounts cards
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_send_from_account(move |acct_idx| {
+            if let Some(w) = ui_weak.upgrade() {
+                w.invoke_select_send_account(acct_idx);
+                w.set_tx_sub_mode(1);
+                w.set_active_route(1);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_receive_to_account(move |acct_idx| {
+            if let Some(w) = ui_weak.upgrade() {
+                w.invoke_select_receive_account(acct_idx);
+                w.set_tx_sub_mode(2);
+                w.set_active_route(1);
+            }
+        });
+    }
+
+    // Settings: Display Currency, Idle Auto-Lock, Hide on Unfocus, User Activity
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_set_fiat_currency(move |code| {
+            let currency = FiatCurrency::from_ui_code(code);
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            s.settings.fiat_currency = currency;
+            if currency == FiatCurrency::Off {
+                s.send_fiat_mode = false;
+                s.receive_fiat_mode = false;
+                w.set_send_fiat_mode(false);
+                w.set_receive_fiat_mode(false);
+            }
+            if s.fiat_rate_currency != currency {
+                s.fiat_rate_currency = currency;
+                s.fiat_rate_minor = 0;
+            }
+            w.set_fiat_currency_code(currency.ui_code());
+            w.set_fiat_currency_label(currency.code().into());
+            s.save_settings_or_toast(&w);
+            if currency != FiatCurrency::Off && !s.settings.strict_privacy {
+                maybe_auto_refresh_rate(&ui_weak, &mut s, true);
+            }
+            if let Some(snap) = s.last_snapshot.clone() {
+                sync_ui(&w, &snap, &mut s);
+            }
+            refresh_send_amount_and_inline_fee(&w, &s);
+            let addr = w.get_receive_address().to_string();
+            refresh_receive_qr_and_uri(&w, &addr, &mut s);
+            show_toast(
+                &w,
+                if currency == FiatCurrency::Off {
+                    "Display currency set to DCR only (fiat hidden)"
+                } else {
+                    "Updated display currency"
+                },
+                false,
+            );
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_set_auto_lock(move |code| {
+            let mins = auto_lock_code_to_minutes(code);
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            s.settings.auto_lock_minutes = mins;
+            if let Ok(mut g) = s.last_user_activity.lock() {
+                *g = Instant::now();
+            }
+            w.set_auto_lock_code(auto_lock_minutes_to_code(mins));
+            s.save_settings_or_toast(&w);
+            show_toast(
+                &w,
+                &if mins == 0 {
+                    "Idle auto-lock disabled".to_string()
+                } else {
+                    format!("Idle auto-lock set to {mins} minutes")
+                },
+                false,
+            );
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let st = Rc::clone(state);
+        ui.on_toggle_hide_on_unfocus(move || {
+            let mut s = st.borrow_mut();
+            let Some(w) = ui_weak.upgrade() else {
+                return;
+            };
+            s.settings.hide_balances_on_unfocus = !s.settings.hide_balances_on_unfocus;
+            let enabled = s.settings.hide_balances_on_unfocus;
+            w.set_hide_on_unfocus(enabled);
+            if !enabled {
+                w.set_unfocus_masked(false);
+            }
+            s.save_settings_or_toast(&w);
+            show_toast(
+                &w,
+                if enabled {
+                    "Balances will automatically mask when Koban loses window focus"
+                } else {
+                    "Auto-mask on window unfocus disabled"
+                },
+                false,
+            );
+        });
+    }
+    {
+        let activity_ref = Arc::clone(&state.borrow().last_user_activity);
+        ui.on_note_user_activity(move || {
+            if let Ok(mut g) = activity_ref.lock() {
+                *g = Instant::now();
             }
         });
     }
@@ -9231,6 +10806,10 @@ fn spawn_bg_rate_refresh(
     s: &mut AppState,
     silent: bool,
 ) -> Result<bool, String> {
+    let currency = s.settings.fiat_currency;
+    let Some(api_code) = currency.api_code() else {
+        return Ok(false);
+    };
     let (wallet_key, dial) = {
         let ActiveBackend::Live(live) = &s.backend else {
             return Err("No wallet open".to_string());
@@ -9257,12 +10836,13 @@ fn spawn_bg_rate_refresh(
     if let Err(err) = thread::Builder::new()
         .name("koban-rate-refresh".to_string())
         .spawn(move || {
-            let result = fetch_dcr_usd_cents(dial.as_ref());
+            let result = fetch_dcr_spot_minor_units(api_code, dial.as_ref());
             if let Ok(mut g) = events.lock() {
                 g.push(PoliteiaBgEvent::RateFinished {
                     wallet_key: wk_spawn,
                     seq,
                     silent,
+                    currency,
                     result,
                 });
             }
@@ -9282,7 +10862,7 @@ fn spawn_bg_rate_refresh(
     Ok(true)
 }
 
-/// Quietly fetches and refreshes the DCR/USD spot price in the background on
+/// Quietly fetches and refreshes the active DCR/fiat spot price in the background on
 /// wallet open and on a periodic interval, honoring Strict Privacy Mode and
 /// waiting for built-in Arti Tor readiness when Tor is enabled.
 fn maybe_auto_refresh_rate(ui_weak: &slint::Weak<MainWindow>, s: &mut AppState, force: bool) {
@@ -9290,7 +10870,10 @@ fn maybe_auto_refresh_rate(ui_weak: &slint::Weak<MainWindow>, s: &mut AppState, 
         let ActiveBackend::Live(live) = &s.backend else {
             return;
         };
-        if s.settings.strict_privacy || !live.is_tor_ready() {
+        if s.settings.strict_privacy
+            || s.settings.fiat_currency == FiatCurrency::Off
+            || !live.is_tor_ready()
+        {
             return;
         }
         let entry = live.entry();
@@ -9302,10 +10885,13 @@ fn maybe_auto_refresh_rate(ui_weak: &slint::Weak<MainWindow>, s: &mut AppState, 
         {
             return;
         }
+        let has_current_rate = (s.fiat_rate_currency == s.settings.fiat_currency
+            && s.fiat_rate_minor > 0)
+            || (s.settings.fiat_currency == FiatCurrency::Usd && live.has_exchange_rate());
         if force {
             true
         } else {
-            let min_interval = if live.has_exchange_rate() {
+            let min_interval = if has_current_rate {
                 AUTO_RATE_REFRESH_INTERVAL
             } else {
                 AUTO_RATE_RETRY_INTERVAL
@@ -9614,11 +11200,13 @@ fn format_fee_atoms_dcr(a: Atoms) -> String {
     }
 }
 
-fn tx_matches_activity_filter(
+fn tx_matches_activity_filter_with_meta(
     t: &TxRecord,
     filter: i32,
     show_vsp_fees: bool,
     query_lower: &str,
+    contact_label: Option<&str>,
+    note: Option<&str>,
 ) -> bool {
     let matches_filter = match filter {
         1 => t.kind == TxKind::Sent,
@@ -9638,6 +11226,8 @@ fn tx_matches_activity_filter(
             || t.account.to_ascii_lowercase().contains(query_lower)
             || t.address.to_ascii_lowercase().contains(query_lower)
             || t.counterparty.to_ascii_lowercase().contains(query_lower)
+            || contact_label.is_some_and(|l| l.to_ascii_lowercase().contains(query_lower))
+            || note.is_some_and(|n| n.to_ascii_lowercase().contains(query_lower))
             || t.vsp_ticket_hash
                 .as_deref()
                 .is_some_and(|h| h.to_ascii_lowercase().contains(query_lower)))
@@ -9679,11 +11269,19 @@ fn ticket_matches_filter(status: TicketStatus, filter: i32) -> bool {
     }
 }
 
-fn tx_record_to_row(t: &TxRecord) -> TxRow {
-    tx_record_to_row_with_ts(t, false)
+fn split_amount_string(s: &str) -> (String, String) {
+    match s.split_once('.') {
+        Some((w, f)) => (w.to_string(), format!(".{f}")),
+        None => (s.to_string(), String::new()),
+    }
 }
 
-fn tx_record_to_row_with_ts(t: &TxRecord, refresh_live_timestamp: bool) -> TxRow {
+fn tx_record_to_row_with_meta(
+    t: &TxRecord,
+    refresh_live_timestamp: bool,
+    contact_label: Option<&str>,
+    note: Option<&str>,
+) -> TxRow {
     let (kind_label, kind_code, address_label) = match t.kind {
         TxKind::Received => ("Received", 0, "Received On Address"),
         TxKind::Sent => ("Sent", 1, "Sent To (Recipient Address)"),
@@ -9697,13 +11295,41 @@ fn tx_record_to_row_with_ts(t: &TxRecord, refresh_live_timestamp: bool) -> TxRow
         TxKind::TicketRevocation => ("Ticket Revoked", 6, "Revocation Refund Address"),
         TxKind::VspFee => ("VSP Fee", 8, "VSP Fee Address"),
     };
-    let amount_label = match t.kind {
-        TxKind::CoinJoinMix => format!("CoinJoin · {} DCR", t.amount.format_short()),
-        TxKind::SelfTransfer | TxKind::VspFee => format!("{} DCR", t.amount.format_precise()),
-        _ if t.amount.0 > 0 && t.amount.0 < 10_000 => format!("+{} DCR", t.amount.format_precise()),
-        _ if t.amount.0 > 0 => format!("+{} DCR", t.amount.format_ledger()),
-        _ if t.amount.0 < 0 && t.amount.0 > -10_000 => format!("{} DCR", t.amount.format_precise()),
-        _ => format!("{} DCR", t.amount.format_ledger()),
+    let (amount_label, amount_whole, amount_frac) = match t.kind {
+        TxKind::CoinJoinMix => {
+            let num = t.amount.format_short();
+            let (w, f) = split_amount_string(&num);
+            (
+                format!("CoinJoin · {num} DCR"),
+                format!("CoinJoin · {w}"),
+                f,
+            )
+        }
+        TxKind::SelfTransfer | TxKind::VspFee => {
+            let num = t.amount.format_precise();
+            let (w, f) = split_amount_string(&num);
+            (format!("{num} DCR"), w, f)
+        }
+        _ if t.amount.0 > 0 && t.amount.0 < 10_000 => {
+            let num = t.amount.format_precise();
+            let (w, f) = split_amount_string(&num);
+            (format!("+{num} DCR"), format!("+{w}"), f)
+        }
+        _ if t.amount.0 > 0 => {
+            let num = t.amount.format_ledger();
+            let (w, f) = split_amount_string(&num);
+            (format!("+{num} DCR"), format!("+{w}"), f)
+        }
+        _ if t.amount.0 < 0 && t.amount.0 > -10_000 => {
+            let num = t.amount.format_precise();
+            let (w, f) = split_amount_string(&num);
+            (format!("{num} DCR"), w, f)
+        }
+        _ => {
+            let num = t.amount.format_ledger();
+            let (w, f) = split_amount_string(&num);
+            (format!("{num} DCR"), w, f)
+        }
     };
     let status_label = if t.confirmations == 0 {
         "Pending (mempool)".to_string()
@@ -9748,6 +11374,8 @@ fn tx_record_to_row_with_ts(t: &TxRecord, refresh_live_timestamp: bool) -> TxRow
         kind_label: kind_label.into(),
         kind_code,
         amount_label: amount_label.into(),
+        amount_whole: amount_whole.into(),
+        amount_frac: amount_frac.into(),
         fee_label: format!("{} DCR", t.fee.format_precise()).into(),
         timestamp: timestamp.into(),
         account: t.account.clone().into(),
@@ -9768,9 +11396,31 @@ fn tx_record_to_row_with_ts(t: &TxRecord, refresh_live_timestamp: bool) -> TxRow
         addr_middle: addr_middle.into(),
         addr_suffix: addr_suffix.into(),
         counterparty: t.counterparty.clone().into(),
+        contact_label: contact_label.unwrap_or_default().into(),
+        note: note.unwrap_or_default().into(),
         linked_ticket_hash: linked_ticket_hash.into(),
         short_linked_ticket: short_linked_ticket.into(),
     }
+}
+
+fn sync_recent_tx_model(snap: &WalletSnapshot, state: &mut AppState) {
+    let contacts = backend_contact_map(state);
+    let notes = backend_tx_notes(state);
+    let recent_rows: Vec<TxRow> = snap
+        .transactions
+        .iter()
+        .filter(|t| t.kind != TxKind::VspFee)
+        .take(5)
+        .map(|t| {
+            tx_record_to_row_with_meta(
+                t,
+                false,
+                contacts.get(&t.address).map(String::as_str),
+                notes.get(&t.txid).map(String::as_str),
+            )
+        })
+        .collect();
+    sync_vec_model_in_place(&state.recent_tx_model, recent_rows);
 }
 
 fn sync_transactions_model(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
@@ -9796,14 +11446,18 @@ fn sync_transactions_model(ui: &MainWindow, snap: &WalletSnapshot, state: &mut A
         None => snap.transactions.as_slice(),
     };
     let refresh_ts = full_arc.is_some() && matches!(state.backend, ActiveBackend::Live(_));
+    let contacts = backend_contact_map(state);
+    let notes = backend_tx_notes(state);
 
     let mut total_matching = 0usize;
     let mut tx_rows = Vec::with_capacity(limit.min(source.len()));
     for t in source {
-        if tx_matches_activity_filter(t, filter, show_vsp_fees, &q) {
+        let ct = contacts.get(&t.address).map(String::as_str);
+        let nt = notes.get(&t.txid).map(String::as_str);
+        if tx_matches_activity_filter_with_meta(t, filter, show_vsp_fees, &q, ct, nt) {
             total_matching += 1;
             if tx_rows.len() < limit {
-                tx_rows.push(tx_record_to_row_with_ts(t, refresh_ts));
+                tx_rows.push(tx_record_to_row_with_meta(t, refresh_ts, ct, nt));
             }
         }
     }
@@ -9951,7 +11605,11 @@ fn sync_selected_send_account(ui: &MainWindow, snap: &WalletSnapshot) {
     }
 }
 
-fn build_staking_stats_data(stats: &StakingStatistics, est_apy: &str) -> StakingStatsData {
+fn build_staking_stats_data(
+    stats: &StakingStatistics,
+    est_apy: &str,
+    txs: &[TxRecord],
+) -> StakingStatsData {
     let fmt_dcr = |a: Atoms| -> String {
         if a.0 > 0 && a.0 < 1_000_000 {
             a.format_ledger()
@@ -10134,6 +11792,27 @@ fn build_staking_stats_data(stats: &StakingStatistics, est_apy: &str) -> Staking
         "0.00 DCR".to_string()
     };
 
+    let next_vote_eta_label = format_next_vote_eta(stats.live_tickets, stats.expected_vote_secs);
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0);
+    let monthly_rows: Vec<MonthlyRewardBarRow> = compute_monthly_reward_bars(txs, now_unix)
+        .into_iter()
+        .map(|b| {
+            let amt_label = if b.amount.0 > 0 {
+                format!("+{}", b.amount.format_short())
+            } else {
+                "0".to_string()
+            };
+            MonthlyRewardBarRow {
+                month_label: b.month_label.into(),
+                amount_label: amt_label.into(),
+                height_ratio: (f32::from(b.height_milli) / 1000.0).clamp(0.0, 1.0),
+            }
+        })
+        .collect();
+
     StakingStatsData {
         has_tickets: stats.total_tickets > 0,
         has_timed_votes: stats.timed_votes > 0,
@@ -10168,7 +11847,310 @@ fn build_staking_stats_data(stats: &StakingStatistics, est_apy: &str) -> Staking
         live_ratio,
         immature_ratio,
         revoked_ratio,
+        next_vote_eta_label: next_vote_eta_label.into(),
         buckets: ModelRc::new(VecModel::from(bucket_rows)),
+        monthly_bars: ModelRc::new(VecModel::from(monthly_rows)),
+    }
+}
+
+fn sync_vsp_fees_model(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
+    let total_vsp_fees = snap.staking.total_vsp_fee_count as usize;
+    let shown_vsp_fees = snap.staking.vsp_fees.len();
+    let paid_str = if snap.staking.statistics.total_vsp_fees_paid.0 > 0 {
+        format_fee_atoms_dcr(snap.staking.statistics.total_vsp_fees_paid)
+    } else {
+        String::new()
+    };
+    let vsp_fee_list_note = if total_vsp_fees > shown_vsp_fees {
+        if paid_str.is_empty() {
+            format!(
+                "Showing {} of {} VSP fees",
+                format_with_commas(shown_vsp_fees as u64),
+                format_with_commas(total_vsp_fees as u64)
+            )
+        } else {
+            format!(
+                "Showing {} of {} VSP fees · {paid_str} total",
+                format_with_commas(shown_vsp_fees as u64),
+                format_with_commas(total_vsp_fees as u64)
+            )
+        }
+    } else if shown_vsp_fees > 0 {
+        let noun = if shown_vsp_fees == 1 {
+            "VSP fee"
+        } else {
+            "VSP fees"
+        };
+        if paid_str.is_empty() {
+            format!("{} {noun}", format_with_commas(shown_vsp_fees as u64))
+        } else {
+            format!(
+                "{} {noun} · {paid_str} total",
+                format_with_commas(shown_vsp_fees as u64)
+            )
+        }
+    } else {
+        String::new()
+    };
+    ui.set_vsp_fee_list_note(vsp_fee_list_note.into());
+
+    let vsp_fee_rows: Vec<VspFeeRow> = snap
+        .staking
+        .vsp_fees
+        .iter()
+        .map(|vf| {
+            let status_label = if vf.confirmations == 0 {
+                "Pending".to_string()
+            } else {
+                format!("{} confs", format_with_commas(u64::from(vf.confirmations)))
+            };
+            let (fee_addr_prefix, fee_addr_middle, fee_addr_suffix) =
+                split_address_for_display(&vf.fee_address);
+            VspFeeRow {
+                fee_txid: vf.fee_txid.clone().into(),
+                short_fee_txid: vf.short_fee_txid.clone().into(),
+                ticket_hash: vf.ticket_hash.clone().into(),
+                short_ticket_hash: vf.short_ticket_hash.clone().into(),
+                vsp_host: vf.vsp_host.clone().into(),
+                amount_label: format_fee_atoms_dcr(vf.amount).into(),
+                mining_fee_label: format!("{} DCR", vf.mining_fee.format_precise()).into(),
+                status_label: status_label.into(),
+                confirmed: vf.confirmations > 0,
+                block_label: vf
+                    .block_height
+                    .map_or_else(
+                        || "Unmined".to_string(),
+                        |h| format!("Block #{}", format_with_commas(u64::from(h))),
+                    )
+                    .into(),
+                age: vf.age.clone().into(),
+                fee_address: vf.fee_address.clone().into(),
+                fee_addr_prefix: fee_addr_prefix.into(),
+                fee_addr_middle: fee_addr_middle.into(),
+                fee_addr_suffix: fee_addr_suffix.into(),
+                account: vf.account.clone().into(),
+            }
+        })
+        .collect();
+    if ui.get_selected_vsp_fee_index() >= vsp_fee_rows.len() as i32 {
+        ui.set_selected_vsp_fee_index(-1);
+    }
+    sync_vec_model_in_place(&state.vsp_fee_model, vsp_fee_rows);
+}
+
+fn sync_governance_models(ui: &MainWindow, snap: &WalletSnapshot) {
+    let prop_rows: Vec<ProposalRow> = snap
+        .proposals
+        .iter()
+        .map(|p| {
+            let (status_label, status_code) = match p.status {
+                ProposalStatus::VotingActive => ("Voting Active", 0),
+                ProposalStatus::Approved => ("Approved", 1),
+                ProposalStatus::Rejected => ("Rejected", 2),
+                ProposalStatus::PreVote => ("Pre-Vote", 3),
+                ProposalStatus::Finished => ("Finished", 4),
+                ProposalStatus::Unknown => ("Unknown", 5),
+            };
+            let yes_pct = (f32::from(p.yes_tenths) / 1000.0).clamp(0.0, 1.0);
+            let no_tenths = if p.quorum_tenths == 0 && p.yes_tenths == 0 {
+                0
+            } else {
+                1000u16.saturating_sub(p.yes_tenths)
+            };
+            let quorum_pct = (f32::from(p.quorum_tenths) / 1000.0).clamp(0.0, 1.0);
+            let quorum_met = p.quorum_tenths >= p.quorum_required_tenths;
+            ProposalRow {
+                token: p.token.clone().into(),
+                title: p.title.clone().into(),
+                author: p.author.clone().into(),
+                budget: p.budget.clone().into(),
+                status_label: status_label.into(),
+                status_code,
+                time_label: p.time_label.clone().into(),
+                summary: p.summary.clone().into(),
+                yes_pct,
+                yes_label: format!("{:.1}% Yes", f32::from(p.yes_tenths) / 10.0).into(),
+                no_label: format!("{:.1}% No", f32::from(no_tenths) / 10.0).into(),
+                quorum_pct,
+                quorum_label: format!(
+                    "{} · {:.1}% of {:.0}% required",
+                    if quorum_met {
+                        "Quorum Met"
+                    } else {
+                        "Pending Quorum"
+                    },
+                    f32::from(p.quorum_tenths) / 10.0,
+                    f32::from(p.quorum_required_tenths) / 10.0
+                )
+                .into(),
+                eligible_tickets: p.eligible_tickets as i32,
+                eligible_tickets_label: format_with_commas(u64::from(p.eligible_tickets)).into(),
+                user_vote: match p.user_vote {
+                    VoteChoice::Abstain => 0,
+                    VoteChoice::Yes => 1,
+                    VoteChoice::No => 2,
+                },
+            }
+        })
+        .collect();
+    ui.set_proposals(ModelRc::new(VecModel::from(prop_rows)));
+
+    let agenda_rows: Vec<AgendaRow> = snap
+        .agendas
+        .iter()
+        .map(|a| AgendaRow {
+            id: a.id.clone().into(),
+            title: a.title.clone().into(),
+            description: a.description.clone().into(),
+            status: a.status.clone().into(),
+            choice: match a.choice {
+                VoteChoice::Abstain => 0,
+                VoteChoice::Yes => 1,
+                VoteChoice::No => 2,
+            },
+        })
+        .collect();
+    ui.set_agendas(ModelRc::new(VecModel::from(agenda_rows)));
+
+    let tspend_rows: Vec<TSpendRow> = snap
+        .tspends
+        .iter()
+        .map(|ts| TSpendRow {
+            hash: ts.hash.clone().into(),
+            full_hash: ts.full_hash.clone().into(),
+            label: ts.label.clone().into(),
+            amount_label: format!("{} DCR", ts.amount.format_short()).into(),
+            expires_in: ts.expires_in.clone().into(),
+            choice: match ts.choice {
+                VoteChoice::Abstain => 0,
+                VoteChoice::Yes => 1,
+                VoteChoice::No => 2,
+            },
+        })
+        .collect();
+    ui.set_tspends(ModelRc::new(VecModel::from(tspend_rows)));
+}
+
+fn sync_accounts_models(ui: &MainWindow, snap: &WalletSnapshot, state: &AppState) {
+    let mut utxo_counts: HashMap<u32, i32> = HashMap::new();
+    for u in &state.cached_utxos {
+        *utxo_counts.entry(u.account_index).or_insert(0) += 1;
+    }
+    let acct_rows: Vec<AccountRow> = snap
+        .accounts
+        .iter()
+        .map(|a| {
+            let (role_label, role_code) = match a.role {
+                AccountRole::Mixed => ("Mixed · Private", 0),
+                AccountRole::Unmixed => ("Unmixed · Queue", 1),
+                AccountRole::Standard => ("Standard", 2),
+            };
+            let (tot_w, tot_f) = a.total.format_split_precise();
+            let spendable_ratio = if a.total.0 <= 0 {
+                0.0
+            } else {
+                (a.spendable.0.max(0) as f32 / a.total.0 as f32).clamp(0.0, 1.0)
+            };
+            AccountRow {
+                index: a.index as i32,
+                name: a.name.clone().into(),
+                role_label: role_label.into(),
+                role_code,
+                total_label: format!("{} DCR", a.total.format_precise()).into(),
+                total_whole: tot_w.into(),
+                total_frac: tot_f.into(),
+                spendable_label: format!("{} DCR", a.spendable.format_precise()).into(),
+                spendable_ratio,
+                utxo_count: utxo_counts.get(&a.index).copied().unwrap_or(0),
+                xpub_preview: a.xpub_preview.clone().into(),
+                xpub_full: a.xpub_full.clone().into(),
+                hidden: a.hidden,
+            }
+        })
+        .collect();
+    let send_acct_rows: Vec<AccountRow> = acct_rows
+        .iter()
+        .filter(|a| !a.hidden && !a.name.as_str().eq_ignore_ascii_case("voting"))
+        .cloned()
+        .collect();
+    ui.set_accounts(ModelRc::new(VecModel::from(acct_rows)));
+    ui.set_send_accounts(ModelRc::new(VecModel::from(send_acct_rows)));
+    sync_selected_send_account(ui, snap);
+}
+
+fn sync_timestamps_model(ui: &MainWindow, snap: &WalletSnapshot) {
+    let ts_rows: Vec<TimestampRow> = snap
+        .timestamps
+        .iter()
+        .map(timestamp_record_to_row)
+        .collect();
+    ui.set_timestamps(ModelRc::new(VecModel::from(ts_rows)));
+}
+
+fn flush_dirty_route(
+    ui: &MainWindow,
+    snap: &WalletSnapshot,
+    state: &mut AppState,
+    route_idx: usize,
+) {
+    if route_idx >= state.route_dirty.len() {
+        return;
+    }
+    state.route_dirty[route_idx] = false;
+    match route_idx {
+        0 => {
+            sync_recent_tx_model(snap, state);
+        }
+        1 => {
+            sync_transactions_model(ui, snap, state);
+            refresh_cached_utxos(state);
+            sync_accounts_models(ui, snap, state);
+            sync_utxos_model(ui, state);
+            sync_contacts_model(ui, state);
+            refresh_send_amount_and_inline_fee(ui, state);
+        }
+        2 => {
+            let contacts = backend_contact_map(state);
+            let notes = backend_tx_notes(state);
+            let mix_rows: Vec<TxRow> = snap
+                .transactions
+                .iter()
+                .filter(|t| t.kind == TxKind::CoinJoinMix)
+                .map(|t| {
+                    tx_record_to_row_with_meta(
+                        t,
+                        false,
+                        contacts.get(&t.address).map(String::as_str),
+                        notes.get(&t.txid).map(String::as_str),
+                    )
+                })
+                .collect();
+            sync_vec_model_in_place(&state.mix_tx_model, mix_rows);
+        }
+        3 => {
+            sync_tickets_model(ui, snap, state);
+            sync_vsp_fees_model(ui, snap, state);
+            let all_txs = state.all_transactions();
+            let stats_txs: &[TxRecord] = all_txs
+                .as_deref()
+                .map_or(snap.transactions.as_slice(), Vec::as_slice);
+            ui.set_staking_stats(build_staking_stats_data(
+                &snap.staking.statistics,
+                &snap.staking.est_apy,
+                stats_txs,
+            ));
+        }
+        4 => {
+            sync_governance_models(ui, snap);
+        }
+        5 => {
+            refresh_cached_utxos(state);
+            sync_accounts_models(ui, snap, state);
+        }
+        6 => {
+            sync_timestamps_model(ui, snap);
+        }
+        _ => {}
     }
 }
 
@@ -10241,15 +12223,25 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         ActiveBackend::None => (false, "Default Account".to_string()),
     };
     ui.set_watch_only_no_hw(watch_only_no_hw);
-    ui.set_receive_account_label(receive_acct_label.into());
 
     let total = snap.balances.total();
     let (tot_w, tot_f) = total.format_split_precise();
     ui.set_total_whole(tot_w.into());
     ui.set_total_frac(tot_f.into());
+    let currency = state.settings.fiat_currency;
+    let rate_minor = active_fiat_rate_minor(state, snap);
+    ui.set_fiat_currency_code(currency.ui_code());
+    ui.set_fiat_currency_label(currency.code().into());
+    ui.set_fiat_available(
+        !snap.network.strict_privacy && currency != FiatCurrency::Off && rate_minor > 0,
+    );
+    ui.set_auto_lock_code(auto_lock_minutes_to_code(state.settings.auto_lock_minutes));
+    ui.set_hide_on_unfocus(state.settings.hide_balances_on_unfocus);
     if snap.network.strict_privacy {
         ui.set_fiat_balance("Fiat rate hidden".into());
-    } else if snap.usd_cents_per_dcr == 0 {
+    } else if currency == FiatCurrency::Off {
+        ui.set_fiat_balance(SharedString::new());
+    } else if rate_minor <= 0 {
         let fetching = match &state.backend {
             ActiveBackend::Live(live) => {
                 let entry = live.entry();
@@ -10261,17 +12253,29 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         };
         ui.set_fiat_balance(
             if fetching {
-                "Fetching USD rate…"
+                format!("Fetching {} rate…", currency.code())
             } else {
-                "USD rate unavailable"
+                format!("{} rate unavailable", currency.code())
             }
             .into(),
         );
     } else {
-        ui.set_fiat_balance(
-            format!("~ {}", total.format_usd_approx(snap.usd_cents_per_dcr)).into(),
-        );
+        ui.set_fiat_balance(currency.format_hero_balance(total, rate_minor).into());
     }
+
+    // Overview "First 5 Minutes" onboarding banner for newly created empty wallets
+    let has_funds = total.0 > 0 || !snap.transactions.is_empty();
+    let has_backup = !snap.last_backup_label.is_empty()
+        && !snap
+            .last_backup_label
+            .to_ascii_lowercase()
+            .contains("never");
+    let show_onboarding = !state.settings.onboarding_dismissed
+        && !matches!(state.backend, ActiveBackend::Demo(_))
+        && !has_funds;
+    ui.set_show_onboarding(show_onboarding);
+    ui.set_onboarding_has_backup(has_backup);
+    ui.set_onboarding_has_funds(has_funds);
     let (sp_w, sp_f) = snap.balances.spendable.format_split_short();
     ui.set_spendable_whole(sp_w.into());
     ui.set_spendable_frac(sp_f.into());
@@ -10323,6 +12327,22 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         )
         .into(),
     );
+    let block_height_label = if snap.network.block_height > 0 {
+        format!(
+            "#{}",
+            format_with_commas(u64::from(snap.network.block_height))
+        )
+    } else {
+        "Syncing…".to_string()
+    };
+    let last_block_age = match &state.backend {
+        ActiveBackend::Live(live) => live.last_block_time_label(),
+        ActiveBackend::Demo(mock) => mock.last_block_time_label(),
+        ActiveBackend::None => "—".to_string(),
+    };
+    ui.set_sync_block_height_label(block_height_label.into());
+    ui.set_sync_last_block_age(last_block_age.into());
+    ui.set_sync_stage_detail(snap.network.sync_stage.clone().into());
 
     // Privacy
     ui.set_auto_mix_enabled(snap.mix.enabled);
@@ -10433,10 +12453,16 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_ticket_price_label(
         format!("{} DCR", snap.staking.current_ticket_price.format_short()).into(),
     );
+    let (tp_w, tp_f) = snap.staking.current_ticket_price.format_split_short();
+    ui.set_ticket_price_whole(tp_w.into());
+    ui.set_ticket_price_frac(tp_f.into());
     ui.set_next_window_label(format!("Next window: {}", snap.staking.next_window_in).into());
     ui.set_total_rewards_label(
         format!("+{} DCR", snap.staking.total_rewards.format_short()).into(),
     );
+    let (tr_w, tr_f) = snap.staking.total_rewards.format_split_short();
+    ui.set_total_rewards_whole(format!("+{tr_w}").into());
+    ui.set_total_rewards_frac(tr_f.into());
     if prev.is_none_or(|p| p.staking.reward_series != snap.staking.reward_series) {
         let r = &snap.staking.reward_series.ranges;
         let to_hover_model =
@@ -10451,10 +12477,21 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
                     .collect();
                 ModelRc::new(VecModel::from(rows))
             };
+        let peak_label = |earned: Atoms| -> SharedString {
+            if earned.0 > 0 {
+                format!("+{} DCR", earned.format_short()).into()
+            } else {
+                "0.00 DCR".into()
+            }
+        };
         ui.set_reward_chart(RewardChartSeries {
             label_30d: format!("+{} DCR", r[0].earned.format_short()).into(),
             label_90d: format!("+{} DCR", r[1].earned.format_short()).into(),
             label_1y: format!("+{} DCR", r[2].earned.format_short()).into(),
+            peak_30d: peak_label(r[0].earned),
+            peak_90d: peak_label(r[1].earned),
+            peak_1y: peak_label(r[2].earned),
+            peak_all: peak_label(r[3].earned),
             line_30d: r[0].line_svg.clone().into(),
             line_90d: r[1].line_svg.clone().into(),
             line_1y: r[2].line_svg.clone().into(),
@@ -10512,23 +12549,60 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         String::new()
     };
     ui.set_ticket_list_note(ticket_list_note.into());
+    let active_route = ui.get_active_route();
+    let sync_all_routes = wallet_changed || prev.is_none();
+
     if prev.is_none_or(|p| {
-        p.staking.statistics != snap.staking.statistics || p.staking.est_apy != snap.staking.est_apy
+        p.staking.statistics != snap.staking.statistics
+            || p.staking.est_apy != snap.staking.est_apy
+            || p.transactions != snap.transactions
     }) {
-        ui.set_staking_stats(build_staking_stats_data(
-            &snap.staking.statistics,
-            &snap.staking.est_apy,
-        ));
+        if sync_all_routes || active_route == 3 {
+            let all_txs = state.all_transactions();
+            let stats_txs: &[TxRecord] = all_txs
+                .as_deref()
+                .map_or(snap.transactions.as_slice(), Vec::as_slice);
+            ui.set_staking_stats(build_staking_stats_data(
+                &snap.staking.statistics,
+                &snap.staking.est_apy,
+                stats_txs,
+            ));
+        } else {
+            state.route_dirty[3] = true;
+        }
     }
     sync_staking_status(ui, state);
 
-    // Receive address + live QR code & optional ?amount= URI generation
-    let (recv_pre, recv_mid, recv_suf) = split_address_for_display(&snap.receive_address);
-    ui.set_receive_address(snap.receive_address.clone().into());
+    // Receive address + live QR code & optional ?amount= / ?memo= URI generation
+    let (active_recv_addr, active_recv_label, active_recv_idx) =
+        if state.receive_account_override.is_some() {
+            backend_active_receive_address(state)
+        } else {
+            let default_idx = snap
+                .accounts
+                .iter()
+                .find(|a| {
+                    if snap.mix.enabled {
+                        a.name.eq_ignore_ascii_case("unmixed")
+                    } else {
+                        a.index == 0
+                    }
+                })
+                .map_or(0, |a| a.index);
+            (
+                snap.receive_address.clone(),
+                receive_acct_label,
+                default_idx,
+            )
+        };
+    let (recv_pre, recv_mid, recv_suf) = split_address_for_display(&active_recv_addr);
+    ui.set_receive_account_label(active_recv_label.into());
+    ui.set_receive_target_account(active_recv_idx as i32);
+    ui.set_receive_address(active_recv_addr.as_str().into());
     ui.set_receive_address_prefix(recv_pre.into());
     ui.set_receive_address_middle(recv_mid.into());
     ui.set_receive_address_suffix(recv_suf.into());
-    refresh_receive_qr_and_uri(ui, &snap.receive_address, state);
+    refresh_receive_qr_and_uri(ui, &active_recv_addr, state);
 
     // Governance & Settings
     ui.set_open_proposals(snap.proposals_needing_vote() as i32);
@@ -10559,9 +12633,12 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
     ui.set_last_backup_label(snap.last_backup_label.clone().into());
     ui.set_rescan_busy(state.rescan_in_flight);
 
-    // Transactions models: unfiltered recent (Overview, excluding VSP fee micro-txs),
-    // unfiltered mixes (Privacy), and Rust-filtered Activity ledger (Transactions),
-    // patched in-place on persistent `Rc<VecModel<_>>` instances.
+    // Route-gated list models: rebuild active route immediately, mark off-screen
+    // changed routes dirty so they flush lazily when visited.
+    if sync_all_routes {
+        sync_contacts_model(ui, state);
+    }
+
     if prev.is_none_or(|p| {
         p.transactions != snap.transactions
             || p.staking.total_vsp_fee_count != snap.staking.total_vsp_fee_count
@@ -10577,24 +12654,38 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
         );
         ui.set_vsp_fee_count(i32::try_from(vsp_fee_count).unwrap_or(i32::MAX));
 
-        let recent_rows: Vec<TxRow> = snap
-            .transactions
-            .iter()
-            .filter(|t| t.kind != TxKind::VspFee)
-            .take(4)
-            .map(tx_record_to_row)
-            .collect();
-        sync_vec_model_in_place(&state.recent_tx_model, recent_rows);
+        if sync_all_routes || active_route == 0 {
+            sync_recent_tx_model(snap, state);
+        } else {
+            state.route_dirty[0] = true;
+        }
 
-        let mix_rows: Vec<TxRow> = snap
-            .transactions
-            .iter()
-            .filter(|t| t.kind == TxKind::CoinJoinMix)
-            .map(tx_record_to_row)
-            .collect();
-        sync_vec_model_in_place(&state.mix_tx_model, mix_rows);
+        if sync_all_routes || active_route == 2 {
+            let contacts = backend_contact_map(state);
+            let notes = backend_tx_notes(state);
+            let mix_rows: Vec<TxRow> = snap
+                .transactions
+                .iter()
+                .filter(|t| t.kind == TxKind::CoinJoinMix)
+                .map(|t| {
+                    tx_record_to_row_with_meta(
+                        t,
+                        false,
+                        contacts.get(&t.address).map(String::as_str),
+                        notes.get(&t.txid).map(String::as_str),
+                    )
+                })
+                .collect();
+            sync_vec_model_in_place(&state.mix_tx_model, mix_rows);
+        } else {
+            state.route_dirty[2] = true;
+        }
 
-        sync_transactions_model(ui, snap, state);
+        if sync_all_routes || active_route == 1 {
+            sync_transactions_model(ui, snap, state);
+        } else {
+            state.route_dirty[1] = true;
+        }
     }
 
     // VSP Fees ledger model (Staking -> Fees tab)
@@ -10604,243 +12695,59 @@ fn sync_ui(ui: &MainWindow, snap: &WalletSnapshot, state: &mut AppState) {
             || p.staking.statistics.total_vsp_fees_paid
                 != snap.staking.statistics.total_vsp_fees_paid
     }) {
-        let total_vsp_fees = snap.staking.total_vsp_fee_count as usize;
-        let shown_vsp_fees = snap.staking.vsp_fees.len();
-        let paid_str = if snap.staking.statistics.total_vsp_fees_paid.0 > 0 {
-            format_fee_atoms_dcr(snap.staking.statistics.total_vsp_fees_paid)
+        if sync_all_routes || active_route == 3 {
+            sync_vsp_fees_model(ui, snap, state);
         } else {
-            String::new()
-        };
-        let vsp_fee_list_note = if total_vsp_fees > shown_vsp_fees {
-            if paid_str.is_empty() {
-                format!(
-                    "Showing {} of {} VSP fees",
-                    format_with_commas(shown_vsp_fees as u64),
-                    format_with_commas(total_vsp_fees as u64)
-                )
-            } else {
-                format!(
-                    "Showing {} of {} VSP fees · {paid_str} total",
-                    format_with_commas(shown_vsp_fees as u64),
-                    format_with_commas(total_vsp_fees as u64)
-                )
-            }
-        } else if shown_vsp_fees > 0 {
-            let noun = if shown_vsp_fees == 1 {
-                "VSP fee"
-            } else {
-                "VSP fees"
-            };
-            if paid_str.is_empty() {
-                format!("{} {noun}", format_with_commas(shown_vsp_fees as u64))
-            } else {
-                format!(
-                    "{} {noun} · {paid_str} total",
-                    format_with_commas(shown_vsp_fees as u64)
-                )
-            }
-        } else {
-            String::new()
-        };
-        ui.set_vsp_fee_list_note(vsp_fee_list_note.into());
-
-        let vsp_fee_rows: Vec<VspFeeRow> = snap
-            .staking
-            .vsp_fees
-            .iter()
-            .map(|vf| {
-                let status_label = if vf.confirmations == 0 {
-                    "Pending".to_string()
-                } else {
-                    format!("{} confs", format_with_commas(u64::from(vf.confirmations)))
-                };
-                let (fee_addr_prefix, fee_addr_middle, fee_addr_suffix) =
-                    split_address_for_display(&vf.fee_address);
-                VspFeeRow {
-                    fee_txid: vf.fee_txid.clone().into(),
-                    short_fee_txid: vf.short_fee_txid.clone().into(),
-                    ticket_hash: vf.ticket_hash.clone().into(),
-                    short_ticket_hash: vf.short_ticket_hash.clone().into(),
-                    vsp_host: vf.vsp_host.clone().into(),
-                    amount_label: format_fee_atoms_dcr(vf.amount).into(),
-                    mining_fee_label: format!("{} DCR", vf.mining_fee.format_precise()).into(),
-                    status_label: status_label.into(),
-                    confirmed: vf.confirmations > 0,
-                    block_label: vf
-                        .block_height
-                        .map_or_else(
-                            || "Unmined".to_string(),
-                            |h| format!("Block #{}", format_with_commas(u64::from(h))),
-                        )
-                        .into(),
-                    age: vf.age.clone().into(),
-                    fee_address: vf.fee_address.clone().into(),
-                    fee_addr_prefix: fee_addr_prefix.into(),
-                    fee_addr_middle: fee_addr_middle.into(),
-                    fee_addr_suffix: fee_addr_suffix.into(),
-                    account: vf.account.clone().into(),
-                }
-            })
-            .collect();
-        if ui.get_selected_vsp_fee_index() >= vsp_fee_rows.len() as i32 {
-            ui.set_selected_vsp_fee_index(-1);
+            state.route_dirty[3] = true;
         }
-        sync_vec_model_in_place(&state.vsp_fee_model, vsp_fee_rows);
     }
 
     // Tickets model (filtered in Rust and patched in-place for Staking's ListView)
     if prev.is_none_or(|p| p.tickets != snap.tickets) {
-        sync_tickets_model(ui, snap, state);
+        if sync_all_routes || active_route == 3 {
+            sync_tickets_model(ui, snap, state);
+        } else {
+            state.route_dirty[3] = true;
+        }
     }
 
-    // Governance Proposals model
-    if prev.is_none_or(|p| p.proposals != snap.proposals) {
-        let prop_rows: Vec<ProposalRow> = snap
-            .proposals
-            .iter()
-            .map(|p| {
-                let (status_label, status_code) = match p.status {
-                    ProposalStatus::VotingActive => ("Voting Active", 0),
-                    ProposalStatus::Approved => ("Approved", 1),
-                    ProposalStatus::Rejected => ("Rejected", 2),
-                    ProposalStatus::PreVote => ("Pre-Vote", 3),
-                    ProposalStatus::Finished => ("Finished", 4),
-                    ProposalStatus::Unknown => ("Unknown", 5),
-                };
-                let yes_pct = (f32::from(p.yes_tenths) / 1000.0).clamp(0.0, 1.0);
-                let no_tenths = if p.quorum_tenths == 0 && p.yes_tenths == 0 {
-                    0
-                } else {
-                    1000u16.saturating_sub(p.yes_tenths)
-                };
-                let quorum_pct = (f32::from(p.quorum_tenths) / 1000.0).clamp(0.0, 1.0);
-                let quorum_met = p.quorum_tenths >= p.quorum_required_tenths;
-                ProposalRow {
-                    token: p.token.clone().into(),
-                    title: p.title.clone().into(),
-                    author: p.author.clone().into(),
-                    budget: p.budget.clone().into(),
-                    status_label: status_label.into(),
-                    status_code,
-                    time_label: p.time_label.clone().into(),
-                    summary: p.summary.clone().into(),
-                    yes_pct,
-                    yes_label: format!("{:.1}% Yes", f32::from(p.yes_tenths) / 10.0).into(),
-                    no_label: format!("{:.1}% No", f32::from(no_tenths) / 10.0).into(),
-                    quorum_pct,
-                    quorum_label: format!(
-                        "{} · {:.1}% of {:.0}% required",
-                        if quorum_met {
-                            "Quorum Met"
-                        } else {
-                            "Pending Quorum"
-                        },
-                        f32::from(p.quorum_tenths) / 10.0,
-                        f32::from(p.quorum_required_tenths) / 10.0
-                    )
-                    .into(),
-                    eligible_tickets: p.eligible_tickets as i32,
-                    eligible_tickets_label: format_with_commas(u64::from(p.eligible_tickets))
-                        .into(),
-                    user_vote: match p.user_vote {
-                        VoteChoice::Abstain => 0,
-                        VoteChoice::Yes => 1,
-                        VoteChoice::No => 2,
-                    },
-                }
-            })
-            .collect();
-        ui.set_proposals(ModelRc::new(VecModel::from(prop_rows)));
+    // Governance models (Proposals, Agendas, TSpends)
+    if prev.is_none_or(|p| {
+        p.proposals != snap.proposals || p.agendas != snap.agendas || p.tspends != snap.tspends
+    }) {
+        if sync_all_routes || active_route == 4 {
+            sync_governance_models(ui, snap);
+        } else {
+            state.route_dirty[4] = true;
+        }
     }
 
-    // Agendas model
-    if prev.is_none_or(|p| p.agendas != snap.agendas) {
-        let agenda_rows: Vec<AgendaRow> = snap
-            .agendas
-            .iter()
-            .map(|a| AgendaRow {
-                id: a.id.clone().into(),
-                title: a.title.clone().into(),
-                description: a.description.clone().into(),
-                status: a.status.clone().into(),
-                choice: match a.choice {
-                    VoteChoice::Abstain => 0,
-                    VoteChoice::Yes => 1,
-                    VoteChoice::No => 2,
-                },
-            })
-            .collect();
-        ui.set_agendas(ModelRc::new(VecModel::from(agenda_rows)));
-    }
-
-    // TSpends model
-    if prev.is_none_or(|p| p.tspends != snap.tspends) {
-        let tspend_rows: Vec<TSpendRow> = snap
-            .tspends
-            .iter()
-            .map(|ts| TSpendRow {
-                hash: ts.hash.clone().into(),
-                full_hash: ts.full_hash.clone().into(),
-                label: ts.label.clone().into(),
-                amount_label: format!("{} DCR", ts.amount.format_short()).into(),
-                expires_in: ts.expires_in.clone().into(),
-                choice: match ts.choice {
-                    VoteChoice::Abstain => 0,
-                    VoteChoice::Yes => 1,
-                    VoteChoice::No => 2,
-                },
-            })
-            .collect();
-        ui.set_tspends(ModelRc::new(VecModel::from(tspend_rows)));
-    }
-
-    // Accounts model
+    // Accounts + Coin Control UTXO models (shared across Transactions & Accounts)
     if prev.is_none_or(|p| {
         p.accounts != snap.accounts
             || p.default_send_account != snap.default_send_account
+            || p.transactions != snap.transactions
             || (snap.accounts.is_empty() && p.balances.spendable != snap.balances.spendable)
     }) {
-        let acct_rows: Vec<AccountRow> = snap
-            .accounts
-            .iter()
-            .map(|a| {
-                let (role_label, role_code) = match a.role {
-                    AccountRole::Mixed => ("Mixed · Private", 0),
-                    AccountRole::Unmixed => ("Unmixed · Queue", 1),
-                    AccountRole::Standard => ("Standard", 2),
-                };
-                AccountRow {
-                    index: a.index as i32,
-                    name: a.name.clone().into(),
-                    role_label: role_label.into(),
-                    role_code,
-                    total_label: format!("{} DCR", a.total.format_precise()).into(),
-                    spendable_label: format!("{} DCR", a.spendable.format_precise()).into(),
-                    xpub_preview: a.xpub_preview.clone().into(),
-                    xpub_full: a.xpub_full.clone().into(),
-                    hidden: a.hidden,
-                }
-            })
-            .collect();
-        let send_acct_rows: Vec<AccountRow> = acct_rows
-            .iter()
-            .filter(|a| !a.hidden && !a.name.as_str().eq_ignore_ascii_case("voting"))
-            .cloned()
-            .collect();
-        ui.set_accounts(ModelRc::new(VecModel::from(acct_rows)));
-        ui.set_send_accounts(ModelRc::new(VecModel::from(send_acct_rows)));
-        sync_selected_send_account(ui, snap);
+        if sync_all_routes || active_route == 1 || active_route == 5 {
+            refresh_cached_utxos(state);
+            sync_accounts_models(ui, snap, state);
+            sync_utxos_model(ui, state);
+            refresh_send_amount_and_inline_fee(ui, state);
+        } else {
+            state.route_dirty[1] = true;
+            state.route_dirty[5] = true;
+        }
     }
 
     // dcrtime Timestamps model
     ui.set_dcrtime_server(snap.dcrtime_server.clone().into());
     if prev.is_none_or(|p| p.timestamps != snap.timestamps) {
-        let ts_rows: Vec<TimestampRow> = snap
-            .timestamps
-            .iter()
-            .map(timestamp_record_to_row)
-            .collect();
-        ui.set_timestamps(ModelRc::new(VecModel::from(ts_rows)));
+        if sync_all_routes || active_route == 6 {
+            sync_timestamps_model(ui, snap);
+        } else {
+            state.route_dirty[6] = true;
+        }
     }
 }
 
@@ -11306,6 +13213,43 @@ fn activate_live_session(session: &mut PurseSession, settings: &AppSettings) -> 
 
 #[cfg(test)]
 mod tests {
+    fn build_command_palette_entries(
+        query: &str,
+        snap: Option<&super::WalletSnapshot>,
+        rail_collapsed: bool,
+        theme: super::ThemeMode,
+    ) -> Vec<(super::CommandItem, super::CommandPaletteAction)> {
+        super::build_command_palette_entries_with_context(
+            query,
+            snap,
+            rail_collapsed,
+            theme,
+            &[],
+            &[],
+            None,
+        )
+    }
+
+    fn tx_matches_activity_filter(
+        t: &super::TxRecord,
+        filter: i32,
+        show_vsp_fees: bool,
+        query_lower: &str,
+    ) -> bool {
+        super::tx_matches_activity_filter_with_meta(
+            t,
+            filter,
+            show_vsp_fees,
+            query_lower,
+            None,
+            None,
+        )
+    }
+
+    fn tx_record_to_row(t: &super::TxRecord) -> super::TxRow {
+        super::tx_record_to_row_with_meta(t, false, None, None)
+    }
+
     #[test]
     fn all_wallet_constructors_apply_settings_before_starting_sync() {
         let src = include_str!("main.rs");
@@ -12130,7 +14074,7 @@ mod tests {
         // #3 & #4: Horizontal CoinJoin routing pipeline & sub-tabbed Tools
         let privacy = include_str!("../../koban-ui/ui/views/privacy.slint");
         assert!(
-            privacy.contains("LIVE COINJOIN ROUTING PIPELINE") && privacy.contains("Unmixed #2"),
+            privacy.contains("COINJOIN ROUTING") && privacy.contains("Unmixed #2"),
             "PrivacyView must render the horizontal CoinJoin routing pipeline"
         );
         let tools = include_str!("../../koban-ui/ui/views/tools.slint");
@@ -12141,44 +14085,40 @@ mod tests {
 
         // #5: Command Palette filtering, Decred Blue theme switching, URI detection, and SHA-256 detection
         let all_cmds =
-            super::build_command_palette_entries("", None, false, super::ThemeMode::ObsidianGold);
+            build_command_palette_entries("", None, false, super::ThemeMode::ObsidianGold);
         assert!(all_cmds.len() >= 15);
-        let blue_cmds = super::build_command_palette_entries(
+        let blue_cmds = build_command_palette_entries(
             "decred blue",
             None,
             false,
             super::ThemeMode::ObsidianGold,
         );
         assert_eq!(blue_cmds[0].0.id.as_str(), "theme-decred-blue");
-        let modern_cmds = super::build_command_palette_entries(
+        let modern_cmds = build_command_palette_entries(
             "decred modern",
             None,
             false,
             super::ThemeMode::ObsidianGold,
         );
         assert_eq!(modern_cmds[0].0.id.as_str(), "theme-decred-modern");
-        let stealth_cmds = super::build_command_palette_entries(
-            "stealth",
-            None,
-            false,
-            super::ThemeMode::ObsidianGold,
-        );
+        let stealth_cmds =
+            build_command_palette_entries("stealth", None, false, super::ThemeMode::ObsidianGold);
         assert_eq!(stealth_cmds[0].0.id.as_str(), "theme-stealth");
-        let ticket_cmds = super::build_command_palette_entries(
+        let ticket_cmds = build_command_palette_entries(
             "ticket buy",
             None,
             false,
             super::ThemeMode::ObsidianGold,
         );
         assert_eq!(ticket_cmds[0].0.id.as_str(), "buy-ticket");
-        let uri_cmds = super::build_command_palette_entries(
+        let uri_cmds = build_command_palette_entries(
             "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=12.5",
             None,
             false,
             super::ThemeMode::ObsidianGold,
         );
         assert_eq!(uri_cmds[0].0.id.as_str(), "uri-send");
-        let hash_cmds = super::build_command_palette_entries(
+        let hash_cmds = build_command_palette_entries(
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             None,
             false,
@@ -12188,11 +14128,78 @@ mod tests {
         assert_eq!(hash_cmds[1].0.id.as_str(), "hash-dcrtime");
 
         let settings_slint = include_str!("../../koban-ui/ui/views/settings.slint");
+        let p_obs = settings_slint
+            .find("\"Obsidian & Gold\"")
+            .expect("Obsidian & Gold swatch");
+        let p_washi = settings_slint
+            .find("\"Washi & Ink\"")
+            .expect("Washi & Ink swatch");
+        let p_modern = settings_slint
+            .find("\"Decred Modern\"")
+            .expect("Decred Modern swatch");
+        let p_blue = settings_slint
+            .find("\"Decred Blue\"")
+            .expect("Decred Blue swatch");
+        let p_stealth = settings_slint.find("\"Stealth\"").expect("Stealth swatch");
         assert!(
-            settings_slint.contains(
-                "\"Obsidian & Gold\", \"Washi & Ink\", \"Decred Modern\", \"Decred Blue\", \"Stealth\""
-            ),
-            "SettingsView must expose all five themes in display order"
+            settings_slint.contains("ThemeSwatchCard")
+                && p_obs < p_washi
+                && p_washi < p_modern
+                && p_modern < p_blue
+                && p_blue < p_stealth,
+            "SettingsView must expose all five theme swatch cards in display order"
+        );
+
+        let demo_contacts = vec![koban_core::ContactEntry {
+            label: "Cold Vault".to_string(),
+            address: "Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx".to_string(),
+            note: "Hardware".to_string(),
+            created_at: 1,
+        }];
+        let contact_cmds = super::build_command_palette_entries_with_context(
+            "cold vault",
+            None,
+            false,
+            super::ThemeMode::ObsidianGold,
+            &demo_contacts,
+            &[],
+            None,
+        );
+        assert!(
+            contact_cmds
+                .iter()
+                .any(|(item, _)| item.title.as_str().contains("Cold Vault")),
+            "Command palette must surface matching local address book contacts"
+        );
+        let tor_cmds = super::build_command_palette_entries_with_context(
+            "arti",
+            None,
+            false,
+            super::ThemeMode::ObsidianGold,
+            &[],
+            &[],
+            None,
+        );
+        assert!(
+            tor_cmds
+                .iter()
+                .any(|(item, _)| item.id.as_str() == "toggle-tor"),
+            "Command palette must include built-in Tor toggle action"
+        );
+        let csv_cmds = super::build_command_palette_entries_with_context(
+            "staking income",
+            None,
+            false,
+            super::ThemeMode::ObsidianGold,
+            &[],
+            &[],
+            None,
+        );
+        assert!(
+            csv_cmds
+                .iter()
+                .any(|(item, _)| item.id.as_str() == "export-staking-csv"),
+            "Command palette must include Staking Income CSV export action"
         );
 
         // Paired hardware vendor selection must never fall back to a different vendor's device
@@ -12577,8 +14584,8 @@ mod tests {
         let scrim_sections: Vec<&str> = app.split("background: Theme.bg-scrim;").skip(1).collect();
         assert_eq!(
             scrim_sections.len(),
-            7,
-            "expected 7 modal scrim overlays in app.slint (send confirm, air-gapped exchange, webcam scanner, ticket confirm, unlock, delete wallet, command palette)"
+            8,
+            "expected 8 modal scrim overlays in app.slint (send confirm, air-gapped exchange, webcam scanner, contacts, ticket confirm, unlock, delete wallet, command palette)"
         );
         for (idx, section) in scrim_sections.iter().enumerate() {
             let Some((_, after_card)) = section.split_once("KobanCard {") else {
@@ -12830,7 +14837,7 @@ mod tests {
         );
 
         let empty =
-            super::build_staking_stats_data(&koban_core::StakingStatistics::empty(), "6.4%");
+            super::build_staking_stats_data(&koban_core::StakingStatistics::empty(), "6.4%", &[]);
         assert!(!empty.has_tickets);
         assert!(!empty.has_timed_votes);
         assert_eq!(empty.vote_success_label.as_str(), "Pending");
@@ -12839,8 +14846,13 @@ mod tests {
 
         let demo = koban_core::MockWalletEngine::new();
         let snap = demo.snapshot();
-        let ui_stats =
-            super::build_staking_stats_data(&snap.staking.statistics, &snap.staking.est_apy);
+        let ui_stats = super::build_staking_stats_data(
+            &snap.staking.statistics,
+            &snap.staking.est_apy,
+            &snap.transactions,
+        );
+        assert!(!ui_stats.next_vote_eta_label.is_empty());
+        assert_eq!(slint::Model::row_count(&ui_stats.monthly_bars), 6);
         assert!(ui_stats.has_tickets);
         assert!(ui_stats.has_timed_votes);
         assert_eq!(ui_stats.voted_tickets_label.as_str(), "72");
@@ -13091,7 +15103,8 @@ mod tests {
         assert!(
             overview.contains("row-box := Rectangle")
                 && overview.contains("clip: true;")
-                && overview.contains("max-width: max(90px, row-box.width * 0.48);")
+                && (overview.contains("max-width: max(90px, row-box.width * 0.48);")
+                    || overview.contains("max-width: max(96px, row-box.width * 0.48);"))
                 && overview.contains("max(276px, (root.visible-width - 72px) * 0.50)")
                 && overview.matches("min-width: 0px;").count() >= 14,
             "OverviewView bento cards and Recent Activity rows must shrink, clip, elide, and scale 50/50 cleanly across narrow and wide windows"
@@ -13150,12 +15163,12 @@ mod tests {
             };
 
         let imm_row =
-            super::tx_record_to_row(&mk_tx(super::TxKind::TicketPurchase, -22_435_000_000, true));
+            tx_record_to_row(&mk_tx(super::TxKind::TicketPurchase, -22_435_000_000, true));
         assert_eq!(imm_row.kind_label.as_str(), "Ticket Immature");
         assert_eq!(imm_row.kind_code, 7);
         assert_eq!(imm_row.address_label.as_str(), "Ticket Voting Address");
 
-        let live_row = super::tx_record_to_row(&mk_tx(
+        let live_row = tx_record_to_row(&mk_tx(
             super::TxKind::TicketPurchase,
             -22_435_000_000,
             false,
@@ -13163,13 +15176,12 @@ mod tests {
         assert_eq!(live_row.kind_label.as_str(), "Ticket Purchased");
         assert_eq!(live_row.kind_code, 2);
 
-        let vote_row =
-            super::tx_record_to_row(&mk_tx(super::TxKind::TicketVote, 14_250_000, false));
+        let vote_row = tx_record_to_row(&mk_tx(super::TxKind::TicketVote, 14_250_000, false));
         assert_eq!(vote_row.kind_label.as_str(), "Ticket Vote");
         assert_eq!(vote_row.kind_code, 3);
         assert!(vote_row.amount_label.as_str().starts_with('+'));
 
-        let rev_row = super::tx_record_to_row(&mk_tx(
+        let rev_row = tx_record_to_row(&mk_tx(
             super::TxKind::TicketRevocation,
             22_434_970_100,
             false,
@@ -13179,7 +15191,7 @@ mod tests {
         assert_eq!(rev_row.address_label.as_str(), "Revocation Refund Address");
         assert!(rev_row.amount_label.as_str().starts_with('+'));
 
-        let self_row = super::tx_record_to_row(&mk_tx(super::TxKind::SelfTransfer, -2_530, false));
+        let self_row = tx_record_to_row(&mk_tx(super::TxKind::SelfTransfer, -2_530, false));
         assert_eq!(self_row.kind_label.as_str(), "Internal Transfer");
         assert_eq!(self_row.kind_code, 5);
         assert_eq!(self_row.amount_label.as_str(), "-0.0000253 DCR");
@@ -13270,7 +15282,7 @@ mod tests {
         let sent = mk_tx(super::TxKind::Sent, -500_000_000);
         let ticket = mk_tx(super::TxKind::TicketPurchase, -5_973_180_000);
 
-        let vsp_row = super::tx_record_to_row(&vsp_fee);
+        let vsp_row = tx_record_to_row(&vsp_fee);
         assert_eq!(vsp_row.kind_label.as_str(), "VSP Fee");
         assert_eq!(vsp_row.kind_code, 8);
         assert_eq!(vsp_row.amount_label.as_str(), "-0.00002654 DCR");
@@ -13282,28 +15294,19 @@ mod tests {
         assert_eq!(vsp_row.short_linked_ticket.as_str(), "91a16c...6068");
 
         // Hidden by default in All & Staking, never shown in Sent, revealed by toggle or search.
-        assert!(!super::tx_matches_activity_filter(&vsp_fee, 0, false, ""));
-        assert!(super::tx_matches_activity_filter(&sent, 0, false, ""));
-        assert!(super::tx_matches_activity_filter(&ticket, 0, false, ""));
-        assert!(super::tx_matches_activity_filter(&vsp_fee, 0, true, ""));
-        assert!(!super::tx_matches_activity_filter(&vsp_fee, 1, false, ""));
-        assert!(!super::tx_matches_activity_filter(&vsp_fee, 1, true, ""));
-        assert!(!super::tx_matches_activity_filter(&vsp_fee, 3, false, ""));
-        assert!(super::tx_matches_activity_filter(&vsp_fee, 3, true, ""));
-        assert!(super::tx_matches_activity_filter(&ticket, 3, false, ""));
+        assert!(!tx_matches_activity_filter(&vsp_fee, 0, false, ""));
+        assert!(tx_matches_activity_filter(&sent, 0, false, ""));
+        assert!(tx_matches_activity_filter(&ticket, 0, false, ""));
+        assert!(tx_matches_activity_filter(&vsp_fee, 0, true, ""));
+        assert!(!tx_matches_activity_filter(&vsp_fee, 1, false, ""));
+        assert!(!tx_matches_activity_filter(&vsp_fee, 1, true, ""));
+        assert!(!tx_matches_activity_filter(&vsp_fee, 3, false, ""));
+        assert!(tx_matches_activity_filter(&vsp_fee, 3, true, ""));
+        assert!(tx_matches_activity_filter(&ticket, 3, false, ""));
         // Search finds VSP fees by fee txid, VSP host, or linked ticket hash even when hidden.
-        assert!(super::tx_matches_activity_filter(
-            &vsp_fee, 0, false, "feef01"
-        ));
-        assert!(super::tx_matches_activity_filter(
-            &vsp_fee,
-            0,
-            false,
-            "jholdstock"
-        ));
-        assert!(super::tx_matches_activity_filter(
-            &vsp_fee, 0, false, "91a16c"
-        ));
+        assert!(tx_matches_activity_filter(&vsp_fee, 0, false, "feef01"));
+        assert!(tx_matches_activity_filter(&vsp_fee, 0, false, "jholdstock"));
+        assert!(tx_matches_activity_filter(&vsp_fee, 0, false, "91a16c"));
 
         let overview = include_str!("../../koban-ui/ui/views/overview.slint");
         let transactions = include_str!("../../koban-ui/ui/views/transactions.slint");
@@ -13497,6 +15500,8 @@ mod tests {
                 kind_label: "Received".into(),
                 kind_code: 0,
                 amount_label: "+0.1000 DCR".into(),
+                amount_whole: "+0".into(),
+                amount_frac: ".1000".into(),
                 timestamp: "3h ago".into(),
                 confirmed: true,
                 ..Default::default()
@@ -13507,6 +15512,8 @@ mod tests {
                 kind_label: "StakeShuffle Mix".into(),
                 kind_code: 4,
                 amount_label: "CoinJoin · 0.08 DCR".into(),
+                amount_whole: "CoinJoin · 0".into(),
+                amount_frac: ".08".into(),
                 timestamp: "1d ago".into(),
                 confirmed: true,
                 ..Default::default()
@@ -13647,6 +15654,25 @@ mod tests {
                 &mut tick_ms,
             );
         }
+
+        // Capture Staking Stats tab, Accounts desktop, Settings theme swatches, and Contacts modal
+        ui.set_active_route(3);
+        ui.set_selected_ticket_index(-1);
+        ui.set_ticket_active_filter(6);
+        render_snap("staking_stats_1400x900.png", 1400, 900, &mut tick_ms);
+
+        ui.set_active_route(5);
+        render_snap("accounts_1400x820.png", 1400, 820, &mut tick_ms);
+
+        ui.set_active_route(8);
+        render_snap("settings_1400x900.png", 1400, 900, &mut tick_ms);
+
+        ui.set_active_route(0);
+        ui.set_show_contacts_modal(true);
+        render_snap("contacts_modal_1400x820.png", 1400, 820, &mut tick_ms);
+        ui.set_show_contacts_modal(false);
+        ui.set_show_sync_popover(true);
+        render_snap("sync_popover_1400x820.png", 1400, 820, &mut tick_ms);
     }
 
     #[test]

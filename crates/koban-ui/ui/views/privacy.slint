@@ -6,7 +6,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TxRow } from "../types.slint";
 import { SmoothCircle, SmoothRing, IconCheck, IconChevronUp, IconChevronDown, IconArrowRight } from "../icons.slint";
-import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanRingGauge, PulsingDot, SplitBalanceText } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, KobanToggle, KobanRingGauge, PulsingDot, SplitBalanceText, InfoHintButton, InfoHintCard } from "../components.slint";
 
 component MixEpochStep inherits VerticalLayout {
     in property <string> title;
@@ -117,6 +117,7 @@ export component PrivacyView inherits ScrollView {
     callback toggle-pause();
 
     property <bool> show-mapping: false;
+    property <bool> show-stakeshuffle-hint: false;
 
     horizontal-scrollbar-policy: always-off;
     content-width: self.visible-width;
@@ -145,11 +146,20 @@ export component PrivacyView inherits ScrollView {
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 3px;
-                        Text {
-                            text: "Automatic StakeShuffle Privacy";
-                            color: Theme.text-primary;
-                            font-size: 16px;
-                            font-weight: 700;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Text {
+                                text: "Automatic StakeShuffle Privacy";
+                                color: Theme.text-primary;
+                                font-size: 16px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            InfoHintButton {
+                                y: 2px;
+                                open <=> root.show-stakeshuffle-hint;
+                            }
                         }
                         Text {
                             text: "Quantum-resistant P2P CoinJoin (sntrup4591761 + purse-mixsolver) with automatic account routing.";
@@ -188,6 +198,11 @@ export component PrivacyView inherits ScrollView {
                             }
                         }
                     }
+                }
+
+                if root.show-stakeshuffle-hint : InfoHintCard {
+                    title: "How StakeShuffle++ protects your privacy";
+                    body: "Incoming deposits and spend change route automatically to your Unmixed account, then join decentralized peer-to-peer CoinJoin epochs with equal power-of-two denominations before landing in Mixed. No central coordinator ever learns which inputs match which outputs.";
                 }
 
                 Rectangle { height: 1px; background: Theme.border-subtle; }
@@ -289,7 +304,7 @@ export component PrivacyView inherits ScrollView {
                             Text {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
-                                text: "LIVE COINJOIN ROUTING PIPELINE";
+                                text: "COINJOIN ROUTING";
                                 color: Theme.text-muted;
                                 font-size: 10px;
                                 font-weight: 700;
@@ -328,7 +343,8 @@ export component PrivacyView inherits ScrollView {
                             }
                         }
 
-                        HorizontalLayout {
+                        // Wide desktop: single-line 4-stage pipeline
+                        if root.visible-width >= 960px : HorizontalLayout {
                             spacing: 6px;
                             alignment: stretch;
 
@@ -419,6 +435,75 @@ export component PrivacyView inherits ScrollView {
                                     spacing: 2px;
                                     Text { text: "Mixed #1"; color: Theme.accent-mint; font-size: 12px; font-weight: 700; horizontal-alignment: center; overflow: elide; }
                                     Text { text: "Spend & Stake"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; overflow: elide; }
+                                }
+                            }
+                        }
+
+                        // Compact/narrow widths: clean 2x2 grid so every stage label stays 100% readable
+                        if root.visible-width < 960px : VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    height: 46px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.bg-elevated;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    VerticalLayout {
+                                        padding-left: 8px; padding-right: 8px; alignment: center; spacing: 1px;
+                                        Text { text: "1. Incoming"; color: Theme.text-primary; font-size: 11.5px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
+                                        Text { text: "Fresh Addr"; color: Theme.text-muted; font-size: 10px; horizontal-alignment: center; overflow: elide; }
+                                    }
+                                }
+                                IconArrowRight { width: 13px; height: 13px; y: 16.5px; icon-color: Theme.accent-gold; }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    height: 46px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.accent-gold-soft;
+                                    border-width: 1px;
+                                    border-color: Theme.border-gold;
+                                    VerticalLayout {
+                                        padding-left: 8px; padding-right: 8px; alignment: center; spacing: 1px;
+                                        Text { text: "2. Unmixed #2"; color: Theme.accent-gold; font-size: 11.5px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
+                                        Text { text: "+ Spend Change"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; overflow: elide; }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    height: 46px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.accent-mint-soft;
+                                    border-width: 1px;
+                                    border-color: Theme.border-mint;
+                                    VerticalLayout {
+                                        padding-left: 8px; padding-right: 8px; alignment: center; spacing: 1px;
+                                        Text { text: "3. StakeShuffle"; color: Theme.accent-mint; font-size: 11.5px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
+                                        Text { text: "P2P Epoch"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; overflow: elide; }
+                                    }
+                                }
+                                IconArrowRight { width: 13px; height: 13px; y: 16.5px; icon-color: Theme.accent-mint; }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    height: 46px;
+                                    border-radius: Theme.radius-md;
+                                    background: Theme.accent-mint-soft;
+                                    border-width: 1px;
+                                    border-color: Theme.accent-mint;
+                                    VerticalLayout {
+                                        padding-left: 8px; padding-right: 8px; alignment: center; spacing: 1px;
+                                        Text { text: "4. Mixed #1"; color: Theme.accent-mint; font-size: 11.5px; font-weight: 700; horizontal-alignment: center; overflow: elide; }
+                                        Text { text: "Spend & Stake"; color: Theme.text-secondary; font-size: 10px; horizontal-alignment: center; overflow: elide; }
+                                    }
                                 }
                             }
                         }

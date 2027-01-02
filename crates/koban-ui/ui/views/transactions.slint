@@ -4,9 +4,9 @@
 
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
-import { TxRow, AccountRow } from "../types.slint";
-import { KobanLogo, SmoothCircle, IconCheck, IconClose, IconChevronUp, IconChevronDown, IconArrowRight, IconReceived, IconSent, IconShuffle, IconTicket, IconTicketVoted, IconTicketImmature, IconTicketRevoked } from "../icons.slint";
-import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip, KobanSegmentedBar, CopyableField, CopyableMeta, ChunkedAddress } from "../components.slint";
+import { TxRow, AccountRow, ContactRow, UtxoRow } from "../types.slint";
+import { KobanLogo, SmoothCircle, IconCheck, IconClose, IconChevronUp, IconChevronDown, IconArrowRight, IconReceived, IconSent, IconShuffle, IconTicket, IconTicketVoted, IconTicketImmature, IconTicketRevoked, IconFreeze, IconNote, IconContacts, IconQrCode, IconSliders } from "../icons.slint";
+import { KobanCard, KobanButton, KobanPill, KobanInput, FilterChip, KobanSegmentedBar, CopyableField, CopyableMeta, ChunkedAddress, SplitAmountText } from "../components.slint";
 
 export component TransactionsView inherits Rectangle {
     background: transparent;
@@ -22,15 +22,34 @@ export component TransactionsView inherits Rectangle {
     /// Request amount live validation state: 0 = Neutral, 1 = Valid, 2 = Invalid
     in property <int> request-amount-state: 0;
     in property <string> request-amount-status: "";
+    in property <string> request-amount-equiv: "";
+    in-out property <bool> receive-fiat-mode: false;
+    in-out property <string> receive-memo-input: "";
+    in property <int> receive-memo-state: 0;
+    in property <string> receive-memo-status: "";
     in property <string> receive-payment-uri: "";
     in property <bool> has-valid-request-amount: false;
     in property <string> receive-account-label: "Default Account";
+    in-out property <int> selected-receive-account: -1;
     in property <bool> watch-only-no-hw: false;
     in property <[AccountRow]> send-accounts;
     in-out property <int> selected-send-account: -1;
     in property <string> send-account-name: "default";
     in property <string> send-account-spendable: "0.0000";
     in property <bool> send-account-is-mixed: false;
+    in property <string> fiat-currency-code: "USD";
+    in property <bool> fiat-available: true;
+    in-out property <bool> send-fiat-mode: false;
+    in property <int> send-amount-state: 0;
+    in property <string> send-amount-status: "";
+    in property <string> send-amount-equiv: "";
+    in property <string> inline-send-fee-label: "";
+    in property <bool> inline-send-fee-is-error: false;
+    in property <[ContactRow]> matched-contacts;
+    in property <int> total-contact-count: 0;
+    in property <[UtxoRow]> send-utxos;
+    in property <int> selected-utxo-count: 0;
+    in property <string> selected-utxo-total-label: "";
     in property <bool> auto-mix-active: true;
     in property <bool> hide-balances: false;
     in property <bool> strict-privacy: false;
@@ -41,14 +60,30 @@ export component TransactionsView inherits Rectangle {
     in property <string> tx-list-note: "";
     in property <bool> tx-has-more: false;
     in property <[TxRow]> transactions;
+    in-out property <string> tx-note-draft: "";
 
     callback preview-send(string, string, string);
     callback select-send-account(int);
+    callback select-receive-account(int);
     callback fill-max-send(string, string);
+    callback fill-pct-send(int);
     callback recipient-changed(string);
+    callback send-amount-changed(string);
+    callback toggle-send-fiat-mode();
+    callback toggle-receive-fiat-mode();
+    callback receive-memo-changed(string);
     callback op-return-changed(string, int);
+    callback open-contacts-modal();
+    callback open-send-qr-scanner();
+    callback pick-contact-recipient(string);
+    callback toggle-select-utxo(string);
+    callback toggle-freeze-utxo(string);
+    callback clear-coin-control();
+    callback save-tx-note(string, string);
+    callback save-address-as-contact(string);
     callback new-receive-address();
     callback copy-address();
+    callback copy-receive-qr-image();
     callback save-receive-qr();
     callback request-amount-changed(string);
     callback verify-receive-on-device();
@@ -115,7 +150,7 @@ export component TransactionsView inherits Rectangle {
                     horizontal-stretch: 1;
                     height: 34px;
                     text <=> root.search-query;
-                    placeholder: "Search txid, address, or account...";
+                    placeholder: "Search txid, address, contact, note...";
                     edited(q) => { root.search-changed(q); }
                 }
                 KobanButton {
@@ -176,12 +211,31 @@ export component TransactionsView inherits Rectangle {
                             font-size: 12px;
                         }
                     }
-                    KobanButton {
-                        label: "View History";
-                        trailing-icon: 3;
-                        variant: 2;
-                        compact: true;
-                        clicked => { root.sub-mode = 0; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        KobanButton {
+                            label: root.total-contact-count > 0
+                                ? ("Contacts (" + root.total-contact-count + ")")
+                                : "Contacts";
+                            leading-icon: 7;
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.open-contacts-modal(); }
+                        }
+                        KobanButton {
+                            label: "Scan QR";
+                            leading-icon: 5;
+                            variant: 1;
+                            compact: true;
+                            clicked => { root.open-send-qr-scanner(); }
+                        }
+                        KobanButton {
+                            label: "View History";
+                            trailing-icon: 3;
+                            variant: 2;
+                            compact: true;
+                            clicked => { root.sub-mode = 0; }
+                        }
                     }
                 }
 
@@ -258,6 +312,40 @@ export component TransactionsView inherits Rectangle {
                             : ((root.recipient-state == 1 || root.recipient-state == 3) ? 1 : 0);
                         placeholder: "Ds... or decred:<addr>?amount=...&memo=...";
                         edited(v) => { root.recipient-changed(v); }
+                        accepted(_) => {
+                            if !root.watch-only-no-hw && !root.op-return-is-error {
+                                root.preview-send(root.recipient-input, root.amount-input, root.op-return-input);
+                            }
+                        }
+                    }
+                    if root.matched-contacts.length > 0 : Rectangle {
+                        vertical-stretch: 0;
+                        border-radius: Theme.radius-sm;
+                        background: Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+
+                        VerticalLayout {
+                            padding: 6px;
+                            spacing: 4px;
+                            for ct in root.matched-contacts : Rectangle {
+                                height: 30px;
+                                border-radius: Theme.radius-sm;
+                                background: ct-ta.has-hover ? Theme.bg-hover : transparent;
+                                ct-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.pick-contact-recipient(ct.address); }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 8px;
+                                    IconContacts { width: 13px; height: 13px; y: 8.5px; icon-color: Theme.accent-gold; }
+                                    Text { text: ct.label; color: Theme.text-primary; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                                    Text { horizontal-stretch: 1; min-width: 0px; text: ct.short-address; color: Theme.text-muted; font-family: Theme.font-mono; font-size: 11px; vertical-alignment: center; overflow: elide; }
+                                }
+                            }
+                        }
                     }
                     if (root.recipient-state == 1 || root.recipient-state == 3)
                         && (root.recipient-addr-prefix != "" || root.recipient-notice != "") : Rectangle {
@@ -329,13 +417,56 @@ export component TransactionsView inherits Rectangle {
                     spacing: 6px;
                     HorizontalLayout {
                         alignment: space-between;
-                        Text { text: "Amount (DCR)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
-                        Text {
-                            text: hide-balances
-                                ? "Available: ••••"
-                                : ("Available (" + send-account-name + "): " + send-account-spendable + " DCR");
-                            color: Theme.text-muted;
-                            font-size: 12px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: root.send-fiat-mode && root.fiat-available
+                                    ? ("Amount (" + root.fiat-currency-code + ")")
+                                    : "Amount (DCR)";
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                            }
+                            if !root.strict-privacy && root.fiat-available && root.fiat-currency-code != "OFF" : FilterChip {
+                                label: root.send-fiat-mode ? "Use DCR" : ("Use " + root.fiat-currency-code);
+                                active: root.send-fiat-mode;
+                                compact: true;
+                                clicked => { root.toggle-send-fiat-mode(); }
+                            }
+                            if root.send-amount-equiv != "" && !root.hide-balances : Text {
+                                text: root.send-amount-equiv;
+                                color: Theme.accent-gold;
+                                font-family: Theme.font-mono;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 8px;
+                            alignment: end;
+                            if root.send-amount-state == 2 && root.send-amount-status != "" : Text {
+                                min-width: 0px;
+                                text: root.send-amount-status;
+                                color: Theme.accent-danger;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                horizontal-stretch: 0;
+                                text: hide-balances
+                                    ? "Available: ••••"
+                                    : ("Available (" + send-account-name + "): " + send-account-spendable + " DCR");
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
                         }
                     }
 
@@ -344,9 +475,33 @@ export component TransactionsView inherits Rectangle {
                         KobanInput {
                             horizontal-stretch: 1;
                             text <=> root.amount-input;
-                            placeholder: "0.00";
+                            validation-state: root.send-amount-state;
+                            placeholder: root.send-fiat-mode && root.fiat-available
+                                ? ("0.00 " + root.fiat-currency-code)
+                                : "0.00";
+                            edited(v) => { root.send-amount-changed(v); }
+                            accepted(_) => {
+                                if !root.watch-only-no-hw && !root.op-return-is-error {
+                                    root.preview-send(root.recipient-input, root.amount-input, root.op-return-input);
+                                }
+                            }
                         }
                         KobanButton {
+                            horizontal-stretch: 0;
+                            label: "25%";
+                            variant: 1;
+                            enabled: !root.watch-only-no-hw;
+                            clicked => { root.fill-pct-send(25); }
+                        }
+                        KobanButton {
+                            horizontal-stretch: 0;
+                            label: "50%";
+                            variant: 1;
+                            enabled: !root.watch-only-no-hw;
+                            clicked => { root.fill-pct-send(50); }
+                        }
+                        KobanButton {
+                            horizontal-stretch: 0;
                             label: "Max";
                             variant: 1;
                             enabled: !root.watch-only-no-hw;
@@ -371,11 +526,15 @@ export component TransactionsView inherits Rectangle {
                             spacing: 12px;
                             Text {
                                 horizontal-stretch: 1;
-                                text: send-account-is-mixed
-                                    ? "Spending from Mixed (Private) · Live fee preview before broadcast"
-                                    : ("Spending from " + send-account-name + " · Live fee preview before broadcast");
-                                color: Theme.text-secondary;
+                                text: root.inline-send-fee-label != ""
+                                    ? root.inline-send-fee-label
+                                    : (send-account-is-mixed
+                                        ? "Spending from Mixed (Private) · Live fee preview before broadcast"
+                                        : ("Spending from " + send-account-name + " · Live fee preview before broadcast"));
+                                color: root.inline-send-fee-is-error ? Theme.accent-danger
+                                    : (root.inline-send-fee-label != "" ? Theme.accent-mint : Theme.text-secondary);
                                 font-size: 12px;
+                                font-weight: root.inline-send-fee-label != "" ? 600 : 400;
                                 wrap: word-wrap;
                                 vertical-alignment: center;
                             }
@@ -471,11 +630,113 @@ export component TransactionsView inherits Rectangle {
                             }
                         }
 
-                        if show-advanced : Text {
-                            text: "Supports decred: payment URIs (parsed on Review & Send, or auto-filled from OS deep links and Quick Actions), automatic change routing to Unmixed whenever that account exists, and pre-sign fee estimation.";
-                            color: Theme.text-muted;
-                            font-size: 11px;
-                            wrap: word-wrap;
+                        if show-advanced : VerticalLayout {
+                            spacing: 8px;
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    IconSliders { width: 13px; height: 13px; y: 2px; icon-color: Theme.accent-gold; }
+                                    Text {
+                                        text: root.selected-utxo-count > 0
+                                            ? ("Coin Control · " + root.selected-utxo-count + " selected (" + (hide-balances ? "••••" : root.selected-utxo-total-label) + ")")
+                                            : ("Coin Control · Automatic (" + root.send-utxos.length + " UTXOs in " + root.send-account-name + ")");
+                                        color: root.selected-utxo-count > 0 ? Theme.accent-gold : Theme.text-secondary;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                if root.selected-utxo-count > 0 : KobanButton {
+                                    label: "Reset Auto";
+                                    variant: 2;
+                                    compact: true;
+                                    clicked => { root.clear-coin-control(); }
+                                }
+                            }
+                            if root.send-utxos.length > 0 : ListView {
+                                height: min(176px, max(40px, root.send-utxos.length * 40px));
+                                horizontal-scrollbar-policy: always-off;
+                                for u in root.send-utxos : Rectangle {
+                                    height: 40px;
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 2px;
+                                        width: parent.width;
+                                        height: 36px;
+                                        border-radius: Theme.radius-sm;
+                                        background: u.selected
+                                            ? Theme.accent-gold-soft
+                                            : (u.frozen ? Theme.accent-cobalt-soft : (utxo-ta.has-hover ? Theme.bg-hover : Theme.bg-surface));
+                                        border-width: 1px;
+                                        border-color: u.selected ? Theme.border-gold : (u.frozen ? Theme.border-cobalt : Theme.border-subtle);
+                                        utxo-ta := TouchArea {
+                                            enabled: !u.frozen;
+                                            mouse-cursor: u.frozen ? default : pointer;
+                                            clicked => { root.toggle-select-utxo(u.outpoint-key); }
+                                        }
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 8px;
+                                            spacing: 8px;
+                                            Rectangle {
+                                                width: 14px;
+                                                height: 14px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 4px;
+                                                background: u.selected ? Theme.accent-gold : transparent;
+                                                border-width: 1px;
+                                                border-color: u.selected ? Theme.accent-gold : Theme.border-strong;
+                                                if u.selected : IconCheck { x: 1px; y: 1px; width: 12px; height: 12px; icon-color: Theme.text-on-gold; }
+                                            }
+                                            Text {
+                                                text: u.short-outpoint;
+                                                color: u.frozen ? Theme.text-muted : Theme.text-secondary;
+                                                font-family: Theme.font-mono;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                            }
+                                            KobanPill {
+                                                y: (parent.height - self.height) / 2;
+                                                label: u.frozen ? "Frozen" : u.confirmations-label;
+                                                tone: u.frozen ? 3 : (u.is-mixed ? 2 : 0);
+                                            }
+                                            Rectangle { horizontal-stretch: 1; min-width: 0px; background: transparent; }
+                                            SplitAmountText {
+                                                whole-part: u.amount-whole;
+                                                frac-part: u.amount-frac;
+                                                fallback-text: u.amount-label;
+                                                masked: root.hide-balances;
+                                                text-color: u.frozen ? Theme.text-muted : Theme.text-primary;
+                                                font-size: 12px;
+                                            }
+                                            Rectangle {
+                                                width: 24px;
+                                                height: 24px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: Theme.radius-sm;
+                                                background: frz-ta.has-hover ? Theme.bg-hover : transparent;
+                                                frz-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.toggle-freeze-utxo(u.outpoint-key); }
+                                                }
+                                                IconFreeze {
+                                                    x: 5px; y: 5px; width: 14px; height: 14px;
+                                                    icon-color: u.frozen ? Theme.accent-cobalt : Theme.text-muted;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Text {
+                                text: "Supports decred: payment URIs, automatic change routing to Unmixed, Coin Control UTXO selection/freezing, and pre-sign fee estimation.";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
                         }
                     }
                 }
@@ -610,7 +871,21 @@ export component TransactionsView inherits Rectangle {
 
                     VerticalLayout {
                         spacing: 6px;
-                        Text { text: "Receive Address"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 8px;
+                            Text { text: "Receive Address"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; vertical-alignment: center; }
+                            if root.send-accounts.length > 1 : HorizontalLayout {
+                                spacing: 5px;
+                                alignment: end;
+                                for acct in root.send-accounts : FilterChip {
+                                    label: acct.name;
+                                    active: acct.index == root.selected-receive-account;
+                                    compact: true;
+                                    clicked => { root.select-receive-account(acct.index); }
+                                }
+                            }
+                        }
                         CopyableField {
                             value: root.receive-address;
                             display-prefix: root.receive-address-prefix;
@@ -627,12 +902,31 @@ export component TransactionsView inherits Rectangle {
                         HorizontalLayout {
                             alignment: space-between;
                             spacing: 10px;
-                            Text {
-                                text: "Request Amount (Optional DCR)";
-                                color: Theme.text-secondary;
-                                font-size: 12px;
-                                font-weight: 500;
-                                vertical-alignment: center;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: root.receive-fiat-mode && root.fiat-available
+                                        ? ("Request Amount (" + root.fiat-currency-code + ")")
+                                        : "Request Amount (Optional DCR)";
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                                if !root.strict-privacy && root.fiat-available && root.fiat-currency-code != "OFF" : FilterChip {
+                                    label: root.receive-fiat-mode ? "Use DCR" : ("Use " + root.fiat-currency-code);
+                                    active: root.receive-fiat-mode;
+                                    compact: true;
+                                    clicked => { root.toggle-receive-fiat-mode(); }
+                                }
+                                if root.request-amount-equiv != "" && !root.hide-balances : Text {
+                                    text: root.request-amount-equiv;
+                                    color: Theme.accent-gold;
+                                    font-family: Theme.font-mono;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
                             }
                             HorizontalLayout {
                                 horizontal-stretch: 1;
@@ -698,8 +992,32 @@ export component TransactionsView inherits Rectangle {
                         KobanInput {
                             text <=> root.request-amount-input;
                             validation-state: root.request-amount-state;
-                            placeholder: "0.00 (embeds ?amount= directly into QR & URI)";
+                            placeholder: root.receive-fiat-mode && root.fiat-available
+                                ? ("0.00 " + root.fiat-currency-code + " (auto-converts to DCR in QR)")
+                                : "0.00 (embeds ?amount= directly into QR & URI)";
                             edited(v) => { root.request-amount-changed(v); }
+                        }
+                    }
+
+                    // Optional Memo / Label embedded as ?memo= in Payment URI & QR
+                    VerticalLayout {
+                        spacing: 5px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text { text: "Memo / Label (Optional)"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; }
+                            if root.receive-memo-status != "" : Text {
+                                text: root.receive-memo-status;
+                                color: root.receive-memo-state == 2 ? Theme.accent-danger : Theme.text-muted;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                            }
+                        }
+                        KobanInput {
+                            height: 36px;
+                            text <=> root.receive-memo-input;
+                            validation-state: root.receive-memo-state;
+                            placeholder: "e.g. Invoice #1042 (embeds ?memo= into QR & URI)";
+                            edited(v) => { root.receive-memo-changed(v); }
                         }
                     }
 
@@ -724,8 +1042,17 @@ export component TransactionsView inherits Rectangle {
                         spacing: 8px;
                         KobanButton {
                             horizontal-stretch: 1;
-                            label: "Save QR…";
+                            label: "Copy QR Image";
+                            leading-icon: 6;
                             variant: 0;
+                            compact: true;
+                            clicked => { root.copy-receive-qr-image(); }
+                        }
+                        KobanButton {
+                            horizontal-stretch: 1;
+                            label: "Save QR…";
+                            leading-icon: 8;
+                            variant: 1;
                             compact: true;
                             clicked => { root.save-receive-qr(); }
                         }
@@ -849,11 +1176,21 @@ export component TransactionsView inherits Rectangle {
                         clicked => { root.copy-text(tx.address, "Address copied to clipboard"); }
                     }
 
-                    if !root.strict-privacy || !tx.confirmed : HorizontalLayout {
+                    if !root.strict-privacy || !tx.confirmed || (tx.address != "" && tx.contact-label == "") : HorizontalLayout {
                         horizontal-stretch: 0;
-                        spacing: 10px;
+                        spacing: 8px;
                         alignment: end;
 
+                        if tx.address != "" && tx.contact-label == "" : VerticalLayout {
+                            alignment: center;
+                            KobanButton {
+                                label: "Save Contact";
+                                leading-icon: 7;
+                                variant: 1;
+                                compact: true;
+                                clicked => { root.save-address-as-contact(tx.address); }
+                            }
+                        }
                         if !root.strict-privacy : VerticalLayout {
                             alignment: center;
                             KobanButton {
@@ -877,6 +1214,25 @@ export component TransactionsView inherits Rectangle {
                                 }
                             }
                         }
+                    }
+                }
+
+                // Private Local Transaction Note (stored only on this device, included in CSV export)
+                HorizontalLayout {
+                    spacing: 8px;
+                    KobanInput {
+                        horizontal-stretch: 1;
+                        height: 34px;
+                        text <=> root.tx-note-draft;
+                        show-paste: false;
+                        placeholder: "Add private local note (searchable & exported to CSV)...";
+                        accepted(v) => { root.save-tx-note(tx.txid, v); }
+                    }
+                    KobanButton {
+                        label: "Save Note";
+                        variant: 1;
+                        compact: true;
+                        clicked => { root.save-tx-note(tx.txid, root.tx-note-draft); }
                     }
                 }
 
@@ -1095,11 +1451,38 @@ export component TransactionsView inherits Rectangle {
                                     horizontal-stretch: 1;
                                     min-width: 0px;
                                     alignment: center;
-                                    Text { text: tx.kind-label; color: Theme.text-primary; font-size: 13px; font-weight: 600; overflow: elide; }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Text {
+                                            horizontal-stretch: 0;
+                                            text: tx.contact-label != ""
+                                                ? (tx.kind-label + " · " + tx.contact-label)
+                                                : tx.kind-label;
+                                            color: Theme.text-primary;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+                                        if tx.note != "" : IconNote {
+                                            width: 11px;
+                                            height: 11px;
+                                            y: 3px;
+                                            icon-color: Theme.accent-gold;
+                                        }
+                                    }
                                     HorizontalLayout {
                                         spacing: 4px;
                                         alignment: start;
-                                        Text {
+                                        if tx.note != "" : Text {
+                                            horizontal-stretch: 1;
+                                            text: tx.note;
+                                            color: Theme.text-secondary;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        if tx.note == "" : Text {
                                             text: tx.kind-code == 8 && tx.counterparty != ""
                                                 ? (tx.short-txid + " · " + tx.counterparty)
                                                 : tx.short-txid;
@@ -1109,13 +1492,13 @@ export component TransactionsView inherits Rectangle {
                                             overflow: elide;
                                             vertical-alignment: center;
                                         }
-                                        if tx.kind-code == 1 && tx.short-address != "" : IconArrowRight {
+                                        if tx.note == "" && tx.kind-code == 1 && tx.short-address != "" : IconArrowRight {
                                             width: 11px;
                                             height: 11px;
                                             y: (parent.height - self.height) / 2;
                                             icon-color: Theme.text-muted;
                                         }
-                                        if tx.kind-code == 1 && tx.short-address != "" : Text {
+                                        if tx.note == "" && tx.kind-code == 1 && tx.short-address != "" : Text {
                                             horizontal-stretch: 1;
                                             text: tx.short-address;
                                             color: Theme.text-muted;
@@ -1171,24 +1554,24 @@ export component TransactionsView inherits Rectangle {
                                 vertical-alignment: center;
                             }
 
-                            Text {
+                            SplitAmountText {
                                 x: 12px + parent.w * 0.78;
                                 y: 0px;
                                 width: parent.w * 0.22;
                                 height: parent.height;
-                                text: hide-balances ? "••••" : tx.amount-label;
-                                color: tx.kind-code == 0 || tx.kind-code == 4 ? Theme.accent-mint
+                                whole-part: tx.amount-whole;
+                                frac-part: tx.amount-frac;
+                                fallback-text: tx.amount-label;
+                                masked: hide-balances;
+                                text-color: tx.kind-code == 0 || tx.kind-code == 4 ? Theme.accent-mint
                                     : tx.kind-code == 1 ? Theme.accent-danger
                                     : tx.kind-code == 3 ? Theme.ticket-voted
                                     : tx.kind-code == 6 ? Theme.ticket-revoked
                                     : tx.kind-code == 7 ? Theme.ticket-immature
                                     : tx.kind-code == 8 ? Theme.text-secondary
                                     : Theme.text-primary;
-                                font-size: 13px;
+                                font-size: 12.5px;
                                 font-weight: 600;
-                                overflow: elide;
-                                horizontal-alignment: right;
-                                vertical-alignment: center;
                             }
                         }
                     }

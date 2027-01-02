@@ -6,7 +6,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../tokens.slint";
 import { TxRow, ChartHoverPoint, RewardChartSeries } from "../types.slint";
 import { IconReceived, IconSent, IconShuffle, IconTicket, IconTicketVoted, IconTicketImmature, IconTicketRevoked, IconArrowRight, IconCheck, KobanWatermark, SmoothCircle } from "../icons.slint";
-import { KobanCard, KobanButton, KobanPill, AllocationBar, KobanRingGauge, KobanSegmentedBar, SplitBalanceText } from "../components.slint";
+import { KobanCard, KobanButton, KobanPill, AllocationBar, KobanRingGauge, KobanSegmentedBar, SplitBalanceText, SplitAmountText } from "../components.slint";
 
 component BalanceLegendItem inherits HorizontalLayout {
     in property <color> dot-color;
@@ -73,6 +73,10 @@ export component OverviewView inherits ScrollView {
         label-30d: "+0.00 DCR",
         label-90d: "+0.00 DCR",
         label-1y: "+0.00 DCR",
+        peak-30d: "+0.00",
+        peak-90d: "+0.00",
+        peak-1y: "+0.00",
+        peak-all: "+0.00",
         line-30d: "M 0.0 108.0 L 294.0 108.0",
         line-90d: "M 0.0 108.0 L 294.0 108.0",
         line-1y: "M 0.0 108.0 L 294.0 108.0",
@@ -94,9 +98,14 @@ export component OverviewView inherits ScrollView {
     in property <int> total-proposals: 0;
 
     in property <[TxRow]> recent-txs;
+    in property <bool> show-onboarding: false;
+    in property <bool> onboarding-has-backup: false;
+    in property <bool> onboarding-has-funds: false;
 
     callback navigate-to(int);
     callback open-tx-mode(int);
+    callback open-tx-detail(string);
+    callback dismiss-onboarding();
 
     in-out property <int> chart-range: 1; // 0=30D, 1=90D (default), 2=1Y, 3=ALL
 
@@ -174,18 +183,21 @@ export component OverviewView inherits ScrollView {
 
                         KobanButton {
                             label: "Send";
+                            leading-icon: 2;
                             variant: 0;
                             y: 12px;
                             clicked => { root.open-tx-mode(1); }
                         }
                         KobanButton {
                             label: "Receive";
+                            leading-icon: 3;
                             variant: 1;
                             y: 12px;
                             clicked => { root.open-tx-mode(2); }
                         }
                         KobanButton {
                             label: "Buy Tickets";
+                            leading-icon: 4;
                             variant: 1;
                             y: 12px;
                             clicked => { root.navigate-to(3); }
@@ -223,6 +235,126 @@ export component OverviewView inherits ScrollView {
                         whole-part: root.mixing-whole;
                         frac-part: root.mixing-frac;
                         masked: root.hide-balances;
+                    }
+                }
+            }
+        }
+
+        // Calm "First 5 Minutes" Onboarding Strip for freshly created 0-balance wallets
+        if root.show-onboarding : KobanCard {
+            gold-accent: true;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 2px;
+                        Text { text: "Getting Started with Decred Koban"; color: Theme.text-primary; font-size: 14px; font-weight: 700; }
+                        Text { text: "Complete these quick steps to secure, fund, mix, and stake your DCR."; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; }
+                    }
+                    KobanButton {
+                        label: "Dismiss";
+                        variant: 2;
+                        compact: true;
+                        clicked => { root.dismiss-onboarding(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    // Step 1: Backup
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        border-radius: Theme.radius-md;
+                        background: ob1-ta.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: root.onboarding-has-backup ? Theme.border-mint : Theme.border-subtle;
+                        animate background, border-color { duration: 150ms; }
+                        ob1-ta := TouchArea { mouse-cursor: pointer; clicked => { root.navigate-to(7); } }
+                        VerticalLayout {
+                            padding: 11px;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                if root.onboarding-has-backup : IconCheck { width: 13px; height: 13px; y: 1px; icon-color: Theme.accent-mint; }
+                                Text { text: "1. Backup Wallet"; color: root.onboarding-has-backup ? Theme.accent-mint : Theme.text-primary; font-size: 12px; font-weight: 600; overflow: elide; }
+                            }
+                            Text { text: "Verify seed & .redb snapshot"; color: Theme.text-muted; font-size: 11px; overflow: elide; }
+                        }
+                    }
+
+                    // Step 2: Receive
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        border-radius: Theme.radius-md;
+                        background: ob2-ta.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: root.onboarding-has-funds ? Theme.border-mint : Theme.border-gold;
+                        animate background, border-color { duration: 150ms; }
+                        ob2-ta := TouchArea { mouse-cursor: pointer; clicked => { root.open-tx-mode(2); } }
+                        VerticalLayout {
+                            padding: 11px;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                if root.onboarding-has-funds : IconCheck { width: 13px; height: 13px; y: 1px; icon-color: Theme.accent-mint; }
+                                Text { text: "2. Receive DCR"; color: root.onboarding-has-funds ? Theme.accent-mint : Theme.accent-gold; font-size: 12px; font-weight: 600; overflow: elide; }
+                            }
+                            Text { text: "Share address or QR code"; color: Theme.text-muted; font-size: 11px; overflow: elide; }
+                        }
+                    }
+
+                    // Step 3: StakeShuffle
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        border-radius: Theme.radius-md;
+                        background: ob3-ta.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: root.auto-mix-enabled ? Theme.border-mint : Theme.border-subtle;
+                        animate background, border-color { duration: 150ms; }
+                        ob3-ta := TouchArea { mouse-cursor: pointer; clicked => { root.navigate-to(2); } }
+                        VerticalLayout {
+                            padding: 11px;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                if root.auto-mix-enabled : IconCheck { width: 13px; height: 13px; y: 1px; icon-color: Theme.accent-mint; }
+                                Text { text: "3. StakeShuffle"; color: root.auto-mix-enabled ? Theme.accent-mint : Theme.text-primary; font-size: 12px; font-weight: 600; overflow: elide; }
+                            }
+                            Text { text: "Auto-mix coins privately"; color: Theme.text-muted; font-size: 11px; overflow: elide; }
+                        }
+                    }
+
+                    // Step 4: Auto-Staking
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        border-radius: Theme.radius-md;
+                        background: ob4-ta.has-hover ? Theme.bg-hover : Theme.bg-elevated;
+                        border-width: 1px;
+                        border-color: root.auto-staking-active ? Theme.border-mint : Theme.border-subtle;
+                        animate background, border-color { duration: 150ms; }
+                        ob4-ta := TouchArea { mouse-cursor: pointer; clicked => { root.navigate-to(3); } }
+                        VerticalLayout {
+                            padding: 11px;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                if root.auto-staking-active : IconCheck { width: 13px; height: 13px; y: 1px; icon-color: Theme.accent-mint; }
+                                Text { text: "4. Stake & Vote"; color: root.auto-staking-active ? Theme.accent-mint : Theme.text-primary; font-size: 12px; font-weight: 600; overflow: elide; }
+                            }
+                            Text { text: "Earn PoS rewards via VSP"; color: Theme.text-muted; font-size: 11px; overflow: elide; }
+                        }
                     }
                 }
             }
@@ -514,7 +646,7 @@ export component OverviewView inherits ScrollView {
 
                                 row-ta := TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => { root.open-tx-mode(0); }
+                                    clicked => { root.open-tx-detail(tx.txid); }
                                 }
 
                                 HorizontalLayout {
@@ -584,17 +716,24 @@ export component OverviewView inherits ScrollView {
                                             min-width: 0px;
                                             alignment: center;
                                             spacing: 2px;
-                                            Text {
-                                                text: tx.kind-label;
-                                                color: Theme.text-primary;
-                                                font-size: 13px;
-                                                font-weight: 600;
-                                                overflow: elide;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                Text {
+                                                    text: tx.contact-label != ""
+                                                        ? (tx.kind-label + " · " + tx.contact-label)
+                                                        : tx.kind-label;
+                                                    color: Theme.text-primary;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    overflow: elide;
+                                                }
                                             }
                                             Text {
-                                                text: tx.confirmed
-                                                    ? (tx.timestamp + " · " + tx.short-txid)
-                                                    : ("Pending · " + tx.timestamp + " · " + tx.short-txid);
+                                                text: tx.note != ""
+                                                    ? (tx.timestamp + " · " + tx.note)
+                                                    : (tx.confirmed
+                                                        ? (tx.timestamp + " · " + tx.short-txid)
+                                                        : ("Pending · " + tx.timestamp + " · " + tx.short-txid));
                                                 color: tx.confirmed ? Theme.text-muted : Theme.accent-gold;
                                                 font-size: 11px;
                                                 overflow: elide;
@@ -602,23 +741,22 @@ export component OverviewView inherits ScrollView {
                                         }
                                     }
 
-                                    Text {
+                                    SplitAmountText {
                                         horizontal-stretch: 0;
-                                        min-width: 0px;
-                                        max-width: max(90px, row-box.width * 0.48);
-                                        text: hide-balances ? "••••" : tx.amount-label;
-                                        color: tx.kind-code == 0 || tx.kind-code == 4 ? Theme.accent-mint
+                                        max-width: max(96px, row-box.width * 0.48);
+                                        whole-part: tx.amount-whole;
+                                        frac-part: tx.amount-frac;
+                                        fallback-text: tx.amount-label;
+                                        masked: hide-balances;
+                                        text-color: tx.kind-code == 0 || tx.kind-code == 4 ? Theme.accent-mint
                                             : tx.kind-code == 1 ? Theme.accent-danger
                                             : tx.kind-code == 3 ? Theme.ticket-voted
                                             : tx.kind-code == 6 ? Theme.ticket-revoked
                                             : tx.kind-code == 7 ? Theme.ticket-immature
                                             : tx.kind-code == 8 ? Theme.text-secondary
                                             : Theme.text-primary;
-                                        font-size: 13px;
+                                        font-size: 12.5px;
                                         font-weight: 600;
-                                        horizontal-alignment: right;
-                                        overflow: elide;
-                                        vertical-alignment: center;
                                     }
                                 }
                             }
@@ -717,10 +855,33 @@ export component OverviewView inherits ScrollView {
                         height: 152px;
                         background: transparent;
 
-                        // Subtle horizontal gridlines
-                        Rectangle { y: 26px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.45; }
-                        Rectangle { y: 72px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.45; }
-                        Rectangle { y: 116px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.45; }
+                        // Subtle horizontal gridlines + crisp Y-axis peak/zero reference labels
+                        Rectangle { y: 26px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.50; }
+                        Rectangle { y: 72px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.38; }
+                        Rectangle { y: 116px; width: parent.width; height: 1px; background: Theme.border-subtle; opacity: 0.50; }
+
+                        Text {
+                            x: 0px;
+                            y: 9px;
+                            text: hide-balances ? "••••"
+                                : (chart-range == 0 ? reward-chart.peak-30d
+                                    : chart-range == 1 ? reward-chart.peak-90d
+                                    : chart-range == 2 ? reward-chart.peak-1y
+                                    : reward-chart.peak-all);
+                            color: Theme.text-muted;
+                            opacity: 0.72;
+                            font-family: Theme.font-mono;
+                            font-size: 10px;
+                        }
+                        Text {
+                            x: 0px;
+                            y: 120px;
+                            text: "0 DCR";
+                            color: Theme.text-muted;
+                            opacity: 0.62;
+                            font-family: Theme.font-mono;
+                            font-size: 10px;
+                        }
 
                         Path {
                             width: parent.width;

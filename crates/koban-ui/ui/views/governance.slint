@@ -20,6 +20,7 @@ export component GovernanceView inherits ScrollView {
     callback vote-agenda(string, int);   // (agenda id, 0=Abstain | 1=Yes | 2=No)
     callback vote-tspend(string, int);   // (full tspend hash, 0=Abstain | 1=Yes | 2=No)
     callback refresh-governance();
+    callback open-proposal-web(string);
 
     property <int> sub-tab: 0; // 0=Politeia, 1=Consensus Agendas, 2=Treasury Spends
     in-out property <int> selected-proposal: 0;
@@ -214,6 +215,13 @@ export component GovernanceView inherits ScrollView {
                             }
                             KobanPill { label: "Budget: " + p.budget; tone: 0; }
                             Rectangle { horizontal-stretch: 1; min-width: 0px; background: transparent; }
+                            if !root.strict-privacy && p.token != "" : KobanButton {
+                                label: "proposals.decred.org";
+                                trailing-icon: 4;
+                                variant: 2;
+                                compact: true;
+                                clicked => { root.open-proposal-web(p.token); }
+                            }
                         }
 
                         Text {
@@ -277,6 +285,7 @@ export component GovernanceView inherits ScrollView {
                                     KobanProgressBar {
                                         bar-height: 9px;
                                         progress: p.yes-pct;
+                                        marker-pos: 0.60;
                                         tone: 3;
                                         split-empty: p.quorum-pct <= 0.0 && p.yes-pct <= 0.0;
                                     }
@@ -308,6 +317,7 @@ export component GovernanceView inherits ScrollView {
                                     KobanProgressBar {
                                         bar-height: 9px;
                                         progress: p.quorum-pct;
+                                        marker-pos: 0.20;
                                         tone: 2;
                                     }
                                 }
