@@ -79,7 +79,7 @@ use purse_spv::{
 };
 use purse_store::{BackupInfo, BirthState, Hash32};
 use purse_ticketbuyer::{Config as TicketBuyerConfig, TB, WindowState};
-use purse_txauthor::{AuthoredTx, ChangeSource};
+use purse_txauthor::{AuthoredTx, ChangeSource, InputDetail, InputSource};
 use purse_udb::addrmgr::{EXTERNAL_BRANCH, IMPORTED_ADDR_ACCOUNT, INTERNAL_BRANCH};
 use purse_udb::txstore::verify_backup as verify_udb_backup;
 use purse_udb::vsp::{
@@ -97,19 +97,21 @@ use purse_wallet::{
 use purse_wsrpc::DialFn;
 use zeroize::Zeroizing;
 
+use crate::metadata::WalletMetadataStore;
 use crate::settings::{AppSettings, atomic_write_private, ensure_private_dir};
 
 use crate::types::{
     AccountRole, AccountSummary, AddressHistorySummary, Atoms, BalanceSummary, BlockExplorer,
-    ConsensusAgenda, GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT,
-    MixEpochStage, MixStatus, NetworkPrivacyConfig, OpReturnInputMode, ProposalStatus,
-    RecipientValidation, SendPreview, StakingConfig, StakingRewardSeries, StakingStatistics,
-    StakingStatisticsInput, SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketRecord,
-    TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord,
-    UtxoConsolidationMode, VoteChoice, VspFeeRecord, VspOption, WalletSnapshot,
-    build_op_return_script, decode_printable_op_return_utf8, encode_hex_lower,
-    extract_op_return_payload, format_external_address_validation, format_own_address_validation,
-    format_timestamps_csv, format_timestamps_json, format_transactions_csv, format_with_commas,
+    ConsensusAgenda, ContactEntry, FiatCurrency, GovernanceProposal, MAX_MANUAL_TICKET_COUNT,
+    MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage, MixStatus, NetworkPrivacyConfig,
+    OpReturnInputMode, ProposalStatus, RecipientValidation, SendPreview, StakingConfig,
+    StakingRewardSeries, StakingStatistics, StakingStatisticsInput, SyncBackendMode, ThemeMode,
+    TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode,
+    TreasurySpend, TxKind, TxRecord, UtxoConsolidationMode, UtxoRecord, VoteChoice, VspFeeRecord,
+    VspOption, WalletSnapshot, build_op_return_script, decode_printable_op_return_utf8,
+    encode_hex_lower, extract_op_return_payload, format_external_address_validation,
+    format_own_address_validation, format_staking_income_csv, format_timestamps_csv,
+    format_timestamps_json, format_transactions_csv_with_notes, format_with_commas,
     is_payment_uri_syntax, parse_decred_uri, resolve_op_return_payload_with_mode,
     resolve_send_amount, validate_payment_uri_extras,
 };
@@ -1795,6 +1797,7 @@ pub struct PurseSession {
     external_rpc_cert_path: String,
     usd_cents_per_dcr: u64,
     timestamps: Vec<TimestampRecord>,
+    metadata: Mutex<WalletMetadataStore>,
     last_backup_label: String,
     snapshot_gen: Arc<AtomicU64>,
     snapshot_cache: Mutex<Option<CachedSnapshot>>,
@@ -2427,6 +2430,7 @@ pub struct PreparedHistoryCsvExport {
     wallet: Arc<Wallet>,
     params: Params,
     exports_dir: PathBuf,
+    tx_notes: BTreeMap<String, String>,
 }
 
 impl PreparedHistoryCsvExport {
@@ -2435,7 +2439,37 @@ impl PreparedHistoryCsvExport {
     /// # Errors
     /// Returns an error if writing the CSV file fails.
     pub fn execute(self) -> Result<PathBuf, String> {
-        export_history_csv_from_wallet(&self.wallet, &self.params, &self.exports_dir)
+        export_history_csv_from_wallet(
+            &self.wallet,
+            &self.params,
+            &self.exports_dir,
+            &self.tx_notes,
+        )
+    }
+}
+
+/// `Send`-safe off-thread staking income CSV export job.
+pub struct PreparedStakingCsvExport {
+    wallet: Arc<Wallet>,
+    params: Params,
+    exports_dir: PathBuf,
+    currency: FiatCurrency,
+    rate_minor_units: i64,
+}
+
+impl PreparedStakingCsvExport {
+    /// Scans all wallet PoS vote transactions and writes an RFC-4180 staking income CSV.
+    ///
+    /// # Errors
+    /// Returns an error if writing the CSV file fails.
+    pub fn execute(self) -> Result<PathBuf, String> {
+        export_staking_income_csv_from_wallet(
+            &self.wallet,
+            &self.params,
+            &self.exports_dir,
+            self.currency,
+            self.rate_minor_units,
+        )
     }
 }
 
@@ -3410,6 +3444,7 @@ impl PurseSession {
         let liquid_reserve = Atoms(entry.liquid_reserve_atoms.max(0));
         let auto_vsp = entry.preferred_vsp_url.is_none();
         let timestamps = Self::load_timestamps(&entry.dir_path);
+        let metadata = WalletMetadataStore::load(&entry.dir_path);
         Self {
             entry,
             params,
@@ -3460,6 +3495,7 @@ impl PurseSession {
             external_rpc_cert_path: String::new(),
             usd_cents_per_dcr: 0,
             timestamps,
+            metadata: Mutex::new(metadata),
             last_backup_label: "Not yet backed up".to_string(),
             snapshot_gen,
             snapshot_cache: Mutex::new(None),
@@ -3557,18 +3593,50 @@ impl PurseSession {
     /// Returns the currently displayed receive address without rebuilding a full snapshot.
     #[must_use]
     pub fn current_receive_address(&self) -> String {
-        let receive_acct = self.default_receive_account();
-        self.wallet
-            .current_address(receive_acct)
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| "Syncing address...".to_string())
+        self.current_receive_address_for_account(None).0
     }
 
-    /// Returns a human-readable description of the account that incoming funds
-    /// on the current receive address actually route into.
+    /// Returns `(address, account_display_label, resolved_account_index)` for an
+    /// explicit `account` (or the default receive account when `None`).
     #[must_use]
-    pub fn receive_account_display(&self) -> String {
-        let recv_acct = self.default_receive_account();
+    pub fn current_receive_address_for_account(
+        &self,
+        account: Option<u32>,
+    ) -> (String, String, u32) {
+        let receive_acct = account.unwrap_or_else(|| self.default_receive_account());
+        let addr = self
+            .wallet
+            .current_address(receive_acct)
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "Syncing address...".to_string());
+        let label = self.account_receive_label(receive_acct);
+        (addr, label, receive_acct)
+    }
+
+    /// Generates and persists a fresh external receive address for `account`
+    /// (or the default receive account when `None`).
+    ///
+    /// # Errors
+    /// Returns an error if address derivation fails.
+    pub fn next_receive_address_for_account(
+        &self,
+        account: Option<u32>,
+    ) -> Result<(String, String, u32), String> {
+        let acct = account.unwrap_or_else(|| self.default_receive_account());
+        let ctx = Ctx::background();
+        let addr = self
+            .wallet
+            .new_external_address(&ctx, acct, GapPolicy::Wrap)
+            .map_err(|err| format!("Failed to derive new address: {err}"))?;
+        self.invalidate_snapshot();
+        Ok((
+            addr.address().to_string(),
+            self.account_receive_label(acct),
+            acct,
+        ))
+    }
+
+    fn account_receive_label(&self, recv_acct: u32) -> String {
         if let Ok(ar) = self.wallet.accounts()
             && let Some(acct) = ar
                 .accounts
@@ -3588,6 +3656,569 @@ impl PurseSession {
             }
         }
         "Default Account".to_string()
+    }
+
+    /// Returns a human-readable relative age of the latest synced block header.
+    #[must_use]
+    pub fn last_block_time_label(&self) -> String {
+        let (tip_hash, tip_height) = self.wallet.main_chain_tip();
+        if tip_height <= 0 {
+            return "Syncing...".to_string();
+        }
+        if let Ok(hdr) = self.wallet.block_header(&tip_hash) {
+            return format_relative_timestamp(i64::from(hdr.timestamp));
+        }
+        "—".to_string()
+    }
+
+    /// Returns all locally saved contacts for this wallet.
+    #[must_use]
+    pub fn contacts(&self) -> Vec<ContactEntry> {
+        self.metadata
+            .lock()
+            .map(|g| g.contacts.clone())
+            .unwrap_or_default()
+    }
+
+    /// Creates or updates a local address book contact after validating the address
+    /// against this wallet's active network.
+    ///
+    /// # Errors
+    /// Returns an error if the label is empty, the address is invalid, or saving fails.
+    pub fn upsert_contact(
+        &self,
+        label: &str,
+        address: &str,
+        note: &str,
+    ) -> Result<ContactEntry, String> {
+        let trimmed_addr = address.trim();
+        decode_address(trimmed_addr, &self.params).map_err(|_| {
+            format!(
+                "Invalid {} address for contact",
+                self.entry.network.display_name()
+            )
+        })?;
+        let mut guard = self
+            .metadata
+            .lock()
+            .map_err(|_| "Metadata lock poisoned".to_string())?;
+        let entry = guard.upsert_contact(label, trimmed_addr, note)?;
+        guard.save(&self.entry.dir_path)?;
+        Ok(entry)
+    }
+
+    /// Removes a saved contact by exact address.
+    ///
+    /// # Errors
+    /// Returns an error if saving metadata fails.
+    pub fn delete_contact(&self, address: &str) -> Result<bool, String> {
+        let mut guard = self
+            .metadata
+            .lock()
+            .map_err(|_| "Metadata lock poisoned".to_string())?;
+        let removed = guard.remove_contact(address);
+        if removed {
+            guard.save(&self.entry.dir_path)?;
+        }
+        Ok(removed)
+    }
+
+    /// Returns the local private note attached to `txid`, if any.
+    #[must_use]
+    pub fn tx_note(&self, txid: &str) -> Option<String> {
+        self.metadata
+            .lock()
+            .ok()
+            .and_then(|g| g.tx_note(txid).map(str::to_string))
+    }
+
+    /// Returns a snapshot of all local private transaction notes.
+    #[must_use]
+    pub fn all_tx_notes(&self) -> BTreeMap<String, String> {
+        self.metadata
+            .lock()
+            .map(|g| g.tx_notes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Sets or clears a local private note for `txid` and persists it atomically.
+    ///
+    /// # Errors
+    /// Returns an error if persisting metadata fails.
+    pub fn set_tx_note(&self, txid: &str, note: &str) -> Result<String, String> {
+        let mut guard = self
+            .metadata
+            .lock()
+            .map_err(|_| "Metadata lock poisoned".to_string())?;
+        let saved = guard.set_tx_note(txid, note);
+        guard.save(&self.entry.dir_path)?;
+        Ok(saved)
+    }
+
+    /// Returns the set of locally frozen UTXO outpoint keys (`"<txid>:<vout>"`).
+    #[must_use]
+    pub fn frozen_outpoints(&self) -> std::collections::BTreeSet<String> {
+        self.metadata
+            .lock()
+            .map(|g| g.frozen_outpoints.clone())
+            .unwrap_or_default()
+    }
+
+    /// Toggles freeze state on a UTXO outpoint key (`"<txid>:<vout>"`).
+    ///
+    /// # Errors
+    /// Returns an error if persisting metadata fails.
+    pub fn toggle_freeze_utxo(&self, outpoint_key: &str) -> Result<bool, String> {
+        let mut guard = self
+            .metadata
+            .lock()
+            .map_err(|_| "Metadata lock poisoned".to_string())?;
+        let now_frozen = guard.toggle_freeze_outpoint(outpoint_key);
+        guard.save(&self.entry.dir_path)?;
+        Ok(now_frozen)
+    }
+
+    /// Lists all unspent eligible UTXOs across non-imported accounts, annotated
+    /// with confirmations, address, mixed status, and local freeze state.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet database cannot be read.
+    pub fn list_utxos(&self) -> Result<Vec<UtxoRecord>, String> {
+        let accounts_res = self
+            .wallet
+            .accounts()
+            .map_err(|err| format!("Failed to list accounts: {err}"))?;
+        let frozen = self.frozen_outpoints();
+        let held = self.wallet.hold_outpoints();
+        let mut out = Vec::new();
+        let res = self.wallet.store().view(|rtx| {
+            let mut r = rtx;
+            let (_, tip) = self.wallet.tx_store().main_chain_tip(&mut r)?;
+            for acct in &accounts_res.accounts {
+                let acct_num = acct.properties.account_number;
+                if acct_num == IMPORTED_ADDR_ACCOUNT {
+                    continue;
+                }
+                let acct_name = String::from_utf8_lossy(&acct.properties.account_name).into_owned();
+                let is_mixed = acct_name.eq_ignore_ascii_case("mixed");
+                let inputs = self
+                    .wallet
+                    .find_eligible_outputs(&mut r, &held, acct_num, 0, tip)?;
+                for inp in inputs {
+                    let txid = inp.outpoint.hash.to_string();
+                    let vout = inp.outpoint.index;
+                    let key = format!("{txid}:{vout}");
+                    let short_outpoint = format!("{}:{vout}", truncate_middle(&txid, 8, 6));
+                    let address =
+                        extract_addrs(inp.prev_out.version, &inp.prev_out.pk_script, &self.params)
+                            .1
+                            .into_iter()
+                            .next()
+                            .map(|a| a.to_string())
+                            .unwrap_or_default();
+                    let confs = self
+                        .wallet
+                        .tx_store()
+                        .tx_details(&mut r, &Hash32(inp.outpoint.hash.0))
+                        .ok()
+                        .map_or(0, |d| {
+                            let h = d.height();
+                            if h >= 0 && tip >= h {
+                                u32::try_from(tip - h + 1).unwrap_or(0)
+                            } else {
+                                0
+                            }
+                        });
+                    out.push(UtxoRecord {
+                        frozen: frozen.contains(&key.to_ascii_lowercase()),
+                        outpoint_key: key,
+                        txid,
+                        short_outpoint,
+                        vout,
+                        account_index: acct_num,
+                        account_name: acct_name.clone(),
+                        address,
+                        amount: Atoms(inp.prev_out.value),
+                        confirmations: confs,
+                        is_mixed,
+                    });
+                }
+            }
+            Ok::<(), PurseAnyError>(())
+        });
+        drop(held);
+        res.map_err(|err| format!("Failed to inspect UTXOs: {err}"))?;
+        out.sort_by(|a, b| {
+            b.amount
+                .cmp(&a.amount)
+                .then_with(|| b.confirmations.cmp(&a.confirmations))
+                .then_with(|| a.outpoint_key.cmp(&b.outpoint_key))
+        });
+        Ok(out)
+    }
+
+    /// Lightweight lock-independent inline fee and change-routing preview for Send DCR.
+    ///
+    /// # Errors
+    /// Returns a brief diagnostic if inputs are incomplete, invalid, or exceed available UTXOs.
+    pub fn estimate_inline_send_fee(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        op_return_mode: OpReturnInputMode,
+        source_account: Option<u32>,
+        selected_outpoints: &[String],
+    ) -> Result<(Atoms, String, String), String> {
+        let parsed = parse_decred_uri(recipient_raw);
+        let addr = decode_address(&parsed.address, &self.params)
+            .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
+        let amount = resolve_send_amount(parsed.amount.as_deref(), amount_str)?;
+        if amount.0 <= 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        let relay_fee = self.wallet.relay_fee();
+        let (version, pk_script) = addr.payment_script();
+        if is_dust_p2pkh_like(amount.0, pk_script.len(), relay_fee) {
+            return Err("Below network dust threshold".to_string());
+        }
+        let op_return_bytes = resolve_op_return_payload_with_mode(
+            parsed.op_return_hex.as_deref(),
+            parsed.memo.as_deref(),
+            op_return_raw,
+            op_return_mode,
+        )?;
+        let mut outputs = vec![TxOut {
+            value: amount.0,
+            version,
+            pk_script,
+        }];
+        if let Some(ref data) = op_return_bytes {
+            let op_script = build_op_return_script(data)?;
+            outputs.push(TxOut {
+                value: 0,
+                version: 0,
+                pk_script: op_script,
+            });
+        }
+        let (acct_idx, acct_name) = self.resolve_spend_account(source_account)?;
+        let change_acct = self.default_change_account(acct_idx);
+        let change_label = self.account_receive_label(change_acct);
+        let authored = self.author_unsigned_with_coin_control(
+            &outputs,
+            relay_fee,
+            acct_idx,
+            selected_outpoints,
+            None,
+        )?;
+        let total_out: i64 = authored.tx.tx_out.iter().map(|o| o.value).sum();
+        let fee = Atoms(authored.total_input.0.saturating_sub(total_out).max(0));
+        Ok((fee, acct_name, change_label))
+    }
+
+    fn author_unsigned_with_coin_control(
+        &self,
+        outputs: &[TxOut],
+        relay_fee: Amount,
+        acct_idx: u32,
+        selected_outpoints: &[String],
+        change_override: Option<&mut dyn ChangeSource>,
+    ) -> Result<AuthoredTx, String> {
+        let frozen = self.frozen_outpoints();
+        let use_custom_source = !selected_outpoints.is_empty() || !frozen.is_empty();
+        let mut rng = ProcessRandom;
+        let mut placeholder_change = StaticScriptChangeSource::p2pkh_placeholder();
+        let change_src: Option<&mut dyn ChangeSource> = match change_override {
+            Some(cs) => Some(cs),
+            None => Some(&mut placeholder_change),
+        };
+        if !use_custom_source {
+            return self
+                .wallet
+                .new_unsigned_transaction(
+                    outputs,
+                    relay_fee,
+                    acct_idx,
+                    1,
+                    OutputSelectionAlgorithm::Default,
+                    change_src,
+                    None,
+                    &mut rng,
+                )
+                .map_err(|err| sanitize_wallet_error(&err.to_string()));
+        }
+
+        let eligible = unlocked_eligible_inputs_for_wallet(&self.wallet, acct_idx, 1)?;
+        let pool: Vec<PurseInput> = if !selected_outpoints.is_empty() {
+            let wanted: std::collections::HashSet<String> = selected_outpoints
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect();
+            let chosen: Vec<PurseInput> = eligible
+                .into_iter()
+                .filter(|inp| {
+                    let key = format!("{}:{}", inp.outpoint.hash, inp.outpoint.index)
+                        .to_ascii_lowercase();
+                    wanted.contains(&key)
+                })
+                .collect();
+            if chosen.is_empty() {
+                return Err(
+                    "Selected Coin Control UTXOs are unavailable or no longer spendable"
+                        .to_string(),
+                );
+            }
+            chosen
+        } else {
+            eligible
+                .into_iter()
+                .filter(|inp| {
+                    let key = format!("{}:{}", inp.outpoint.hash, inp.outpoint.index)
+                        .to_ascii_lowercase();
+                    !frozen.contains(&key)
+                })
+                .collect()
+        };
+
+        let is_exact_selection = !selected_outpoints.is_empty();
+        let mut sorted_pool = pool;
+        sorted_pool.sort_by_key(|a| std::cmp::Reverse(a.prev_out.value));
+        let mut source = move |target: Amount| -> Result<InputDetail, PurseAnyError> {
+            const REDEEM_P2PKH_SIG_SCRIPT_SIZE: i64 = 1 + 73 + 1 + 33;
+            let mut detail = InputDetail::default();
+            for inp in &sorted_pool {
+                detail.amount = Amount(detail.amount.0.saturating_add(inp.prev_out.value));
+                detail.inputs.push(TxIn {
+                    previous_out_point: inp.outpoint,
+                    sequence: u32::MAX,
+                    value_in: inp.prev_out.value,
+                    block_height: 0,
+                    block_index: u32::MAX,
+                    signature_script: Vec::new(),
+                });
+                detail.scripts.push(inp.prev_out.pk_script.clone());
+                detail
+                    .redeem_script_sizes
+                    .push(REDEEM_P2PKH_SIG_SCRIPT_SIZE);
+                if !is_exact_selection && detail.amount >= target {
+                    break;
+                }
+            }
+            Ok(detail)
+        };
+        self.wallet
+            .new_unsigned_transaction(
+                outputs,
+                relay_fee,
+                acct_idx,
+                1,
+                OutputSelectionAlgorithm::Default,
+                change_src,
+                Some(&mut source as &mut dyn InputSource),
+                &mut rng,
+            )
+            .map_err(|err| sanitize_wallet_error(&err.to_string()))
+    }
+
+    /// Authors a send preview honoring optional Coin Control UTXO selections and
+    /// frozen outpoint exclusions.
+    ///
+    /// # Errors
+    /// Returns an actionable error if locked, watch-only, invalid, or selected
+    /// UTXOs cannot cover the target amount + fee.
+    pub fn preview_send_with_coin_control(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        op_return_mode: OpReturnInputMode,
+        source_account: Option<u32>,
+        selected_outpoints: &[String],
+    ) -> Result<SendPreview, String> {
+        if selected_outpoints.is_empty() && self.frozen_outpoints().is_empty() {
+            return self.preview_send_from_account_with_mode(
+                recipient_raw,
+                amount_str,
+                op_return_raw,
+                op_return_mode,
+                source_account,
+            );
+        }
+        if self.wallet.watching_only() && !self.is_hardware_wallet() {
+            return Err("Watch-only wallets cannot sign or send transactions".to_string());
+        }
+        if !self.is_hardware_wallet() && self.wallet.locked() {
+            return Err("Unlock wallet before sending DCR".to_string());
+        }
+        let parsed = parse_decred_uri(recipient_raw);
+        let addr = decode_address(&parsed.address, &self.params)
+            .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
+        let amount = resolve_send_amount(parsed.amount.as_deref(), amount_str)?;
+        if amount.0 <= 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        let relay_fee = self.wallet.relay_fee();
+        let (version, pk_script) = addr.payment_script();
+        if is_dust_p2pkh_like(amount.0, pk_script.len(), relay_fee) {
+            return Err("Amount is below the Decred network dust threshold".to_string());
+        }
+        let op_return_bytes = resolve_op_return_payload_with_mode(
+            parsed.op_return_hex.as_deref(),
+            parsed.memo.as_deref(),
+            op_return_raw,
+            op_return_mode,
+        )?;
+        let mut outputs = vec![TxOut {
+            value: amount.0,
+            version,
+            pk_script,
+        }];
+        let (op_return_hex, op_return_text) = if let Some(ref data) = op_return_bytes {
+            let op_script = build_op_return_script(data)?;
+            outputs.push(TxOut {
+                value: 0,
+                version: 0,
+                pk_script: op_script,
+            });
+            (
+                Some(encode_hex_lower(data)),
+                decode_printable_op_return_utf8(data),
+            )
+        } else {
+            (None, None)
+        };
+        let (acct_idx, acct_name) = self.resolve_spend_account(source_account)?;
+        let authored = self.author_unsigned_with_coin_control(
+            &outputs,
+            relay_fee,
+            acct_idx,
+            selected_outpoints,
+            None,
+        )?;
+        let total_out: i64 = authored.tx.tx_out.iter().map(|o| o.value).sum();
+        let fee = authored.total_input.0.saturating_sub(total_out).max(0);
+        Ok(SendPreview {
+            recipient: parsed.address,
+            amount,
+            estimated_fee: Atoms(fee),
+            source_account: acct_idx,
+            source_account_name: acct_name,
+            op_return_hex,
+            op_return_text,
+        })
+    }
+
+    /// Builds a `Send`-safe [`PreparedSendTx`] honoring optional Coin Control
+    /// UTXO selections and frozen outpoint exclusions.
+    ///
+    /// # Errors
+    /// Returns an actionable error if locked, watch-only, invalid, or insufficient.
+    pub fn prepare_send_dcr_with_coin_control(
+        &self,
+        recipient_raw: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        source_account: Option<u32>,
+        previewed_fee: Option<Atoms>,
+        selected_outpoints: &[String],
+    ) -> Result<PreparedSendTx, String> {
+        if selected_outpoints.is_empty() && self.frozen_outpoints().is_empty() {
+            return self.prepare_send_dcr_from_account(
+                recipient_raw,
+                amount_str,
+                op_return_raw,
+                source_account,
+                previewed_fee,
+            );
+        }
+        if self.wallet.watching_only() {
+            return Err("Watch-only wallets cannot send transactions".to_string());
+        }
+        if self.wallet.locked() {
+            return Err("Unlock wallet before sending DCR".to_string());
+        }
+        let parsed = parse_decred_uri(recipient_raw);
+        let addr = decode_address(&parsed.address, &self.params)
+            .map_err(|_| format!("Invalid {} address", self.entry.network.display_name()))?;
+        let amount = resolve_send_amount(parsed.amount.as_deref(), amount_str)?;
+        if amount.0 <= 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        let relay_fee = self.wallet.relay_fee();
+        let (version, pk_script) = addr.payment_script();
+        if is_dust_p2pkh_like(amount.0, pk_script.len(), relay_fee) {
+            return Err("Amount is below the Decred network dust threshold".to_string());
+        }
+        let op_return_bytes = resolve_op_return_payload_with_mode(
+            parsed.op_return_hex.as_deref(),
+            parsed.memo.as_deref(),
+            op_return_raw,
+            OpReturnInputMode::Hex,
+        )?;
+        let mut outputs = vec![TxOut {
+            value: amount.0,
+            version,
+            pk_script,
+        }];
+        if let Some(ref data) = op_return_bytes {
+            let op_script = build_op_return_script(data)?;
+            outputs.push(TxOut {
+                value: 0,
+                version: 0,
+                pk_script: op_script,
+            });
+        }
+        let (acct_idx, acct_name) = self.resolve_spend_account(source_account)?;
+        let change_acct = self.default_change_account(acct_idx);
+        let mut authored = self.author_unsigned_with_coin_control(
+            &outputs,
+            relay_fee,
+            acct_idx,
+            selected_outpoints,
+            None,
+        )?;
+        if authored.change_index >= 0 {
+            let chg_idx = usize::try_from(authored.change_index)
+                .map_err(|_| "Invalid change output index".to_string())?;
+            let ctx = Ctx::background();
+            let change_addr = self
+                .wallet
+                .new_change_address(&ctx, change_acct)
+                .map_err(|err| format!("Failed to derive change address: {err}"))?;
+            let (chg_ver, chg_script) = change_addr.payment_script();
+            if let Some(out) = authored.tx.tx_out.get_mut(chg_idx) {
+                out.pk_script = chg_script;
+                out.version = chg_ver;
+            }
+        }
+        if let Some(expected_fee) = previewed_fee {
+            let total_out: i64 = authored.tx.tx_out.iter().map(|o| o.value).sum();
+            let actual_fee = authored.total_input.0.saturating_sub(total_out).max(0);
+            let max_allowed = expected_fee
+                .0
+                .saturating_add((expected_fee.0 / 2).max(20_000));
+            if actual_fee > max_allowed {
+                return Err(format!(
+                    "Network fee changed from {} DCR to {} DCR — review and confirm again",
+                    expected_fee.format_precise(),
+                    Atoms(actual_fee).format_precise()
+                ));
+            }
+        }
+        Ok(PreparedSendTx {
+            wallet: Arc::clone(&self.wallet),
+            authored,
+            acct_name,
+            amount,
+            has_op_return: op_return_bytes.is_some(),
+        })
+    }
+
+    /// Returns a human-readable description of the account that incoming funds
+    /// on the current receive address actually route into.
+    #[must_use]
+    pub fn receive_account_display(&self) -> String {
+        self.account_receive_label(self.default_receive_account())
     }
 
     /// Returns `(strict_privacy, block_explorer, network_display_name)` without
@@ -8656,7 +9287,6 @@ impl PurseSession {
         unlocked_eligible_inputs_for_accounts_on_wallet(&self.wallet, accounts, min_conf)
     }
 
-    /// Exports wallet transaction history to an RFC-4180 CSV file under
     /// Prepares a `Send`-safe [`PreparedHistoryCsvExport`] job to run full
     /// transaction history CSV export off the UI thread.
     #[must_use]
@@ -8665,6 +9295,24 @@ impl PurseSession {
             wallet: Arc::clone(&self.wallet),
             params: self.params.clone(),
             exports_dir: self.entry.dir_path.join("exports"),
+            tx_notes: self.all_tx_notes(),
+        }
+    }
+
+    /// Prepares a `Send`-safe [`PreparedStakingCsvExport`] job to export all
+    /// PoS vote reward transactions as an RFC-4180 CSV off the UI thread.
+    #[must_use]
+    pub fn prepare_export_staking_income_csv(
+        &self,
+        currency: FiatCurrency,
+        rate_minor_units: i64,
+    ) -> PreparedStakingCsvExport {
+        PreparedStakingCsvExport {
+            wallet: Arc::clone(&self.wallet),
+            params: self.params.clone(),
+            exports_dir: self.entry.dir_path.join("exports"),
+            currency,
+            rate_minor_units,
         }
     }
 
@@ -10778,6 +11426,7 @@ fn export_history_csv_from_wallet(
     wallet: &Wallet,
     params: &Params,
     exports_dir: &Path,
+    tx_notes: &BTreeMap<String, String>,
 ) -> Result<PathBuf, String> {
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -10809,10 +11458,56 @@ fn export_history_csv_from_wallet(
         None,
         None,
     );
-    let csv = format_transactions_csv(&all_txs);
+    let csv = format_transactions_csv_with_notes(&all_txs, tx_notes);
     write_private_unique_export(
         exports_dir,
         &format!("koban-history-{now_secs}"),
+        "csv",
+        csv.as_bytes(),
+    )
+}
+
+fn export_staking_income_csv_from_wallet(
+    wallet: &Wallet,
+    params: &Params,
+    exports_dir: &Path,
+    currency: FiatCurrency,
+    rate_minor_units: i64,
+) -> Result<PathBuf, String> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (_, tip_height) = wallet.main_chain_tip();
+    let acct_names: HashMap<u32, String> = wallet
+        .accounts()
+        .map(|ar| {
+            ar.accounts
+                .into_iter()
+                .map(|a| {
+                    (
+                        a.properties.account_number,
+                        String::from_utf8_lossy(&a.properties.account_name).into_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let vsp_fee_index = read_vsp_fee_index(wallet);
+    let all_txs = read_recent_transactions_from_wallet(
+        wallet,
+        params,
+        tip_height,
+        &acct_names,
+        None,
+        &vsp_fee_index.by_fee_hash,
+        None,
+        None,
+    );
+    let csv = format_staking_income_csv(&all_txs, currency, rate_minor_units);
+    write_private_unique_export(
+        exports_dir,
+        &format!("koban-staking-income-{now_secs}"),
         "csv",
         csv.as_bytes(),
     )
@@ -17908,8 +18603,13 @@ mod tests {
         assert_eq!(tk_row.fee_amount, Some(Atoms(5_184)));
 
         let exports_dir = dir.join("exports");
-        let csv_path =
-            export_history_csv_from_wallet(&session.wallet, &session.params, &exports_dir).unwrap();
+        let csv_path = export_history_csv_from_wallet(
+            &session.wallet,
+            &session.params,
+            &exports_dir,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let csv = fs::read_to_string(&csv_path).unwrap();
         assert!(
             csv.contains(&format!(

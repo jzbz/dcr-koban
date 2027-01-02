@@ -11,6 +11,7 @@
 
 pub mod bip39;
 mod bip39_english;
+pub mod metadata;
 pub mod mock;
 pub mod session;
 pub mod settings;
@@ -49,39 +50,44 @@ pub use koban_services::dcrtime::{
     unescape_file_uri, verify_digests,
 };
 pub use koban_services::politeia::PoliteiaProposal;
-pub use koban_services::rates::fetch_dcr_usd_cents;
+pub use koban_services::rates::{fetch_dcr_spot_minor_units, fetch_dcr_usd_cents};
+pub use metadata::WalletMetadataStore;
 pub use mock::MockWalletEngine;
 pub use session::{
     CompletedPoliteiaVote, PreparedHardwareSendTx, PreparedHardwareSignMessage,
     PreparedHardwareVerifyAddress, PreparedHistoryCsvExport, PreparedKeystoneSendTx,
     PreparedKeystoneSignMessage, PreparedPassportSendTx, PreparedPassportSignMessage,
-    PreparedPoliteiaSync, PreparedPoliteiaVote, PreparedSendTx, PreparedTicketFeeRetry,
-    PreparedTicketPurchase, PreparedUtxoConsolidation, PreparedVerifiedBackup, PreparedVspSync,
-    PreparedVspTicketSync, PreparedVspVoteChoiceSync, PreparedWalletRescan, PurseSession,
-    StakingTaskCancel, TicketPurchaseOutcome, TimestampRefreshSummary, VspSyncOutcome,
-    VspVoteChoiceSyncOutcome, estimate_staking_apy, execute_dcrtime_submit, execute_dcrtime_verify,
-    format_relative_timestamp, init_persistent_logging, log_file_path, verify_digests_chunked,
+    PreparedPoliteiaSync, PreparedPoliteiaVote, PreparedSendTx, PreparedStakingCsvExport,
+    PreparedTicketFeeRetry, PreparedTicketPurchase, PreparedUtxoConsolidation,
+    PreparedVerifiedBackup, PreparedVspSync, PreparedVspTicketSync, PreparedVspVoteChoiceSync,
+    PreparedWalletRescan, PurseSession, StakingTaskCancel, TicketPurchaseOutcome,
+    TimestampRefreshSummary, VspSyncOutcome, VspVoteChoiceSyncOutcome, estimate_staking_apy,
+    execute_dcrtime_submit, execute_dcrtime_verify, format_relative_timestamp,
+    init_persistent_logging, log_file_path, verify_digests_chunked,
 };
 pub use settings::{AppSettings, random_token_hex_64, write_private_file};
 pub use types::{
     AccountRole, AccountSummary, AddressHistorySummary, Atoms, BalanceSummary, BlockExplorer,
-    ConsensusAgenda, GovernanceProposal, MAX_DCR_ATOMS, MAX_MANUAL_TICKET_COUNT,
-    MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage, MixStatus, NetworkPrivacyConfig,
-    OpReturnInputMode, ParsedPaymentUri, ProposalStatus, RecipientValidation, SendPreview,
-    StakingConfig, StakingHoverSample, StakingRangeChart, StakingRewardSeries, StakingStatistics,
-    StakingStatisticsInput, SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketRecord,
-    TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord,
-    UtxoConsolidationMode, VoteChoice, VoteTimeBucket, VspFeeRecord, VspOption, WalletSnapshot,
-    build_op_return_script, build_receive_payment_uri, decode_printable_op_return_utf8,
-    encode_hex_lower, extract_op_return_payload, format_byte_size,
-    format_external_address_validation, format_op_return_input_status,
-    format_own_address_validation, format_short_utc_date, format_timestamps_csv,
-    format_timestamps_json, format_transactions_csv, format_utc_iso_date, format_utc_iso8601,
+    ConsensusAgenda, ContactEntry, FiatCurrency, GovernanceProposal, MAX_DCR_ATOMS,
+    MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage, MixStatus,
+    MonthlyRewardBar, NetworkPrivacyConfig, OpReturnInputMode, ParsedPaymentUri, ProposalStatus,
+    RecipientValidation, SendPreview, StakingConfig, StakingHoverSample, StakingRangeChart,
+    StakingRewardSeries, StakingStatistics, StakingStatisticsInput, SyncBackendMode, ThemeMode,
+    TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord, TimestampStatus, TorMode,
+    TreasurySpend, TxKind, TxRecord, UtxoConsolidationMode, UtxoRecord, VoteChoice, VoteTimeBucket,
+    VspFeeRecord, VspOption, WalletSnapshot, build_op_return_script, build_receive_payment_uri,
+    build_receive_payment_uri_with_memo, compute_monthly_reward_bars,
+    decode_printable_op_return_utf8, encode_hex_lower, extract_op_return_payload, format_byte_size,
+    format_external_address_validation, format_next_vote_eta, format_op_return_input_status,
+    format_own_address_validation, format_short_utc_date, format_staking_income_csv,
+    format_timestamps_csv, format_timestamps_json, format_transactions_csv,
+    format_transactions_csv_with_notes, format_utc_iso_date, format_utc_iso8601,
     format_utc_timestamp, format_vote_duration_compact, format_vote_duration_long,
     format_with_commas, is_payment_uri_syntax, parse_decred_uri, parse_op_return_hex,
     parse_op_return_input, parse_op_return_text, parse_ticket_count, resolve_op_return_payload,
     resolve_op_return_payload_with_mode, resolve_send_amount, resolve_uri_op_return,
-    split_address_for_display, validate_payment_uri_extras, validate_receive_request_amount,
+    split_address_for_display, validate_payment_uri_extras, validate_receive_memo,
+    validate_receive_request_amount, validate_send_amount_input,
 };
 pub use wallets::{
     BIRTHDAY_DATE_SAFETY_SECS, BIRTHDAY_HEIGHT_SAFETY_BLOCKS, GeneratedSeed,

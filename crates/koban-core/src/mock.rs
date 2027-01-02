@@ -19,15 +19,18 @@ use koban_services::dcrtime::{
     try_read_proof_json_input,
 };
 
+use crate::metadata::WalletMetadataStore;
 use crate::types::{
     AccountRole, AccountSummary, AddressHistorySummary, Atoms, BalanceSummary, BlockExplorer,
-    ConsensusAgenda, GovernanceProposal, MAX_MANUAL_TICKET_COUNT, MAX_MIXED_MANUAL_TICKET_COUNT,
-    MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus, RecipientValidation,
-    StakingConfig, StakingRewardSeries, StakingStatistics, StakingStatisticsInput, SyncBackendMode,
-    ThemeMode, TicketPurchasePreview, TicketRecord, TicketStatus, TimestampRecord, TimestampStatus,
-    TorMode, TreasurySpend, TxKind, TxRecord, VoteChoice, VspFeeRecord, VspOption, WalletSnapshot,
-    format_external_address_validation, format_own_address_validation, format_timestamps_csv,
-    format_timestamps_json, is_payment_uri_syntax, validate_payment_uri_extras,
+    ConsensusAgenda, ContactEntry, FiatCurrency, GovernanceProposal, MAX_MANUAL_TICKET_COUNT,
+    MAX_MIXED_MANUAL_TICKET_COUNT, MixEpochStage, MixStatus, NetworkPrivacyConfig, ProposalStatus,
+    RecipientValidation, StakingConfig, StakingRewardSeries, StakingStatistics,
+    StakingStatisticsInput, SyncBackendMode, ThemeMode, TicketPurchasePreview, TicketRecord,
+    TicketStatus, TimestampRecord, TimestampStatus, TorMode, TreasurySpend, TxKind, TxRecord,
+    UtxoRecord, VoteChoice, VspFeeRecord, VspOption, WalletSnapshot,
+    format_external_address_validation, format_own_address_validation, format_staking_income_csv,
+    format_timestamps_csv, format_timestamps_json, is_payment_uri_syntax,
+    validate_payment_uri_extras,
 };
 
 const RECEIVE_ADDR_POOL: &[&str] = &[
@@ -43,6 +46,7 @@ pub struct MockWalletEngine {
     snapshot: WalletSnapshot,
     addr_cursor: usize,
     tx_counter: u32,
+    metadata: WalletMetadataStore,
 }
 
 impl Default for MockWalletEngine {
@@ -648,10 +652,27 @@ impl MockWalletEngine {
             default_send_account: 1,
         };
 
+        let mut metadata = WalletMetadataStore::default();
+        let _ = metadata.upsert_contact(
+            "Cold Vault",
+            "Dsk9v4M2pT8wL5nR3cX7fJ6bQ1yH4mK3aQ8z",
+            "Hardware storage reserve",
+        );
+        let _ = metadata.upsert_contact(
+            "Contractor Payout",
+            "Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx",
+            "Monthly Decred contributor invoice",
+        );
+        metadata.set_tx_note(
+            "9a4f7c2b1e8d3a5f6c9b0e4d2a8c1f7e5b3d9a6c8e2f4b1a7d3c5e9f0b2a8f3a",
+            "Incoming transfer from cold wallet",
+        );
+
         Self {
             snapshot,
             addr_cursor: 0,
             tx_counter: 100,
+            metadata,
         }
     }
 
@@ -695,6 +716,254 @@ impl MockWalletEngine {
         let addr = RECEIVE_ADDR_POOL[self.addr_cursor].to_string();
         self.snapshot.receive_address.clone_from(&addr);
         addr
+    }
+
+    /// Returns `(address, account_display_label, resolved_account_index)` for an
+    /// explicit `account` (or the default receive account when `None`).
+    #[must_use]
+    pub fn current_receive_address_for_account(
+        &self,
+        account: Option<u32>,
+    ) -> (String, String, u32) {
+        let idx = account.unwrap_or(if self.snapshot.mix.enabled { 2 } else { 0 });
+        let label = self
+            .snapshot
+            .accounts
+            .iter()
+            .find(|a| a.index == idx)
+            .map(|a| {
+                if a.name.eq_ignore_ascii_case("unmixed") && self.snapshot.mix.enabled {
+                    "Unmixed (StakeShuffle)".to_string()
+                } else {
+                    a.name.clone()
+                }
+            })
+            .unwrap_or_else(|| "Default Account".to_string());
+        let addr = RECEIVE_ADDR_POOL[(self.addr_cursor + idx as usize) % RECEIVE_ADDR_POOL.len()]
+            .to_string();
+        (addr, label, idx)
+    }
+
+    /// Rotates and returns a fresh receive address for `account`.
+    pub fn next_receive_address_for_account(
+        &mut self,
+        account: Option<u32>,
+    ) -> (String, String, u32) {
+        self.addr_cursor = (self.addr_cursor + 1) % RECEIVE_ADDR_POOL.len();
+        let (addr, label, idx) = self.current_receive_address_for_account(account);
+        self.snapshot.receive_address.clone_from(&addr);
+        (addr, label, idx)
+    }
+
+    /// Relative age of the simulated tip block header.
+    #[must_use]
+    pub fn last_block_time_label(&self) -> String {
+        "2m ago".to_string()
+    }
+
+    /// Returns all locally saved contacts in demo mode.
+    #[must_use]
+    pub fn contacts(&self) -> Vec<ContactEntry> {
+        self.metadata.contacts.clone()
+    }
+
+    /// Creates or updates a contact in demo mode.
+    ///
+    /// # Errors
+    /// Returns an error if the label is empty or address format is invalid.
+    pub fn upsert_contact(
+        &mut self,
+        label: &str,
+        address: &str,
+        note: &str,
+    ) -> Result<ContactEntry, String> {
+        let trimmed = address.trim();
+        if trimmed.len() < 10
+            || !trimmed.starts_with('D')
+            || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err("Enter a valid Decred Mainnet address starting with 'D'".to_string());
+        }
+        self.metadata.upsert_contact(label, trimmed, note)
+    }
+
+    /// Removes a contact by exact address.
+    pub fn delete_contact(&mut self, address: &str) -> bool {
+        self.metadata.remove_contact(address)
+    }
+
+    /// Returns the local private note for `txid`, if any.
+    #[must_use]
+    pub fn tx_note(&self, txid: &str) -> Option<String> {
+        self.metadata.tx_note(txid).map(str::to_string)
+    }
+
+    /// Returns all local private transaction notes.
+    #[must_use]
+    pub fn all_tx_notes(&self) -> std::collections::BTreeMap<String, String> {
+        self.metadata.tx_notes.clone()
+    }
+
+    /// Sets or clears a local private note for `txid`.
+    pub fn set_tx_note(&mut self, txid: &str, note: &str) -> String {
+        self.metadata.set_tx_note(txid, note)
+    }
+
+    /// Toggles freeze state on a simulated UTXO outpoint key.
+    pub fn toggle_freeze_utxo(&mut self, outpoint_key: &str) -> bool {
+        self.metadata.toggle_freeze_outpoint(outpoint_key)
+    }
+
+    /// Returns realistic simulated UTXOs across accounts for Coin Control previews.
+    #[must_use]
+    pub fn list_utxos(&self) -> Vec<UtxoRecord> {
+        let seeds = [
+            (
+                "7c19e4a2b8d0f13c5e7a9b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a1c3e5b7de52a",
+                0u32,
+                1u32,
+                "mixed",
+                "Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x",
+                Atoms::from_dcr_cents(512, 0),
+                218u32,
+                true,
+            ),
+            (
+                "7c19e4a2b8d0f13c5e7a9b2d4f6a8c0e1b3d5f7a9c2e4b6d8f0a1c3e5b7de52a",
+                1u32,
+                1u32,
+                "mixed",
+                "Dsb4n9K7vC2qH5wM8zY1fA6dE3rU7tX2qN9k",
+                Atoms::from_dcr_cents(256, 0),
+                218u32,
+                true,
+            ),
+            (
+                "5e80a1c3d5f7b9e2a4c6d8f0b2e4a6c8d0f2b4e6a8c0d2f4b6e8a0c2d4f6b4f1",
+                2u32,
+                1u32,
+                "mixed",
+                "Dsh7m3P5xF9tB2cL6wQ4yV8nR1kG5jZ9eW2a",
+                Atoms::from_dcr_cents(120, 20),
+                312u32,
+                true,
+            ),
+            (
+                "9a4f7c2b1e8d3a5f6c9b0e4d2a8c1f7e5b3d9a6c8e2f4b1a7d3c5e9f0b2a8f3a",
+                0u32,
+                2u32,
+                "unmixed",
+                "Dsf8k2Q9mL4pR7vN3xW6yB8cT2hJ5kP9mP4x",
+                Atoms::from_dcr_cents(125, 0),
+                14u32,
+                false,
+            ),
+            (
+                "2d48f6e1a9c3b7d5e2f4a8c0b6d1e3f5a7c9b2d4e6f8a0c1b3d5e7f9a2c498c4",
+                1u32,
+                2u32,
+                "unmixed",
+                "Dsk2r8V4nJ6pT9mC3xH7bW5fY2qL8dN4cS6v",
+                Atoms::from_dcr_cents(107, 20),
+                540u32,
+                false,
+            ),
+        ];
+        seeds
+            .into_iter()
+            .map(
+                |(
+                    txid,
+                    vout,
+                    account_index,
+                    account_name,
+                    address,
+                    amount,
+                    confirmations,
+                    is_mixed,
+                )| {
+                    let key = format!("{txid}:{vout}");
+                    let short = format!("{}...{}:{vout}", &txid[..8], &txid[txid.len() - 6..]);
+                    UtxoRecord {
+                        frozen: self.metadata.is_outpoint_frozen(&key),
+                        outpoint_key: key,
+                        txid: txid.to_string(),
+                        short_outpoint: short,
+                        vout,
+                        account_index,
+                        account_name: account_name.to_string(),
+                        address: address.to_string(),
+                        amount,
+                        confirmations,
+                        is_mixed,
+                    }
+                },
+            )
+            .collect()
+    }
+
+    /// Lightweight inline fee and change-routing preview for Demo mode Send DCR.
+    ///
+    /// # Errors
+    /// Returns an error if address, amount, or selected UTXOs are invalid.
+    pub fn estimate_inline_send_fee(
+        &self,
+        recipient: &str,
+        amount_str: &str,
+        op_return_raw: &str,
+        op_return_mode: crate::OpReturnInputMode,
+        source_account: Option<u32>,
+        selected_outpoints: &[String],
+    ) -> Result<(Atoms, String, String), String> {
+        let parsed = crate::parse_decred_uri(recipient);
+        if parsed.address.len() < 10 || !parsed.address.starts_with('D') {
+            return Err("Invalid Decred address".to_string());
+        }
+        let amount = crate::resolve_send_amount(parsed.amount.as_deref(), amount_str)?;
+        if amount.0 <= 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        let op_return = crate::resolve_op_return_payload_with_mode(
+            parsed.op_return_hex.as_deref(),
+            parsed.memo.as_deref(),
+            op_return_raw,
+            op_return_mode,
+        )?;
+        let extra_fee = op_return
+            .as_ref()
+            .map_or(0, |d| ((12 + d.len()) as i64) * 10);
+        let input_count = selected_outpoints.len().max(1) as i64;
+        let fee = Atoms(12_000 + extra_fee + (input_count - 1) * 1_800);
+        let (_, acct_name, spendable) = self.resolve_demo_spend_account(source_account)?;
+        if !selected_outpoints.is_empty() {
+            let utxos = self.list_utxos();
+            let sel_sum: i64 = utxos
+                .iter()
+                .filter(|u| {
+                    selected_outpoints
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&u.outpoint_key))
+                })
+                .map(|u| u.amount.0)
+                .sum();
+            if amount.0.saturating_add(fee.0) > sel_sum {
+                return Err("Selected UTXOs do not cover amount + fee".to_string());
+            }
+        } else if amount.0.saturating_add(fee.0) > spendable.0 {
+            return Err("Exceeds available balance".to_string());
+        }
+        let change_label = if self.snapshot.mix.enabled {
+            "Unmixed (StakeShuffle)".to_string()
+        } else {
+            acct_name.clone()
+        };
+        Ok((fee, acct_name, change_label))
+    }
+
+    /// Formats the simulated staking vote rewards as an RFC-4180 CSV string.
+    #[must_use]
+    pub fn export_staking_income_csv(&self, currency: FiatCurrency, rate_minor: i64) -> String {
+        format_staking_income_csv(&self.snapshot.transactions, currency, rate_minor)
     }
 
     /// Simulates sending DCR from the smart default source account.

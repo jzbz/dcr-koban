@@ -2106,9 +2106,26 @@ pub fn extract_op_return_payload(script_version: u16, script: &[u8]) -> Option<V
 /// Formats wallet transactions into a Decrediton-compatible RFC-4180 CSV string.
 #[must_use]
 pub fn format_transactions_csv(transactions: &[TxRecord]) -> String {
-    let mut out = String::from(
-        "timestamp,txid,type,account,amount_dcr,fee_dcr,confirmations,block_height,counterparty\n",
-    );
+    format_transactions_csv_with_notes(transactions, &std::collections::BTreeMap::new())
+}
+
+/// Formats wallet transactions into an RFC-4180 CSV string, appending a `note`
+/// column populated from local private transaction notes when present.
+#[must_use]
+pub fn format_transactions_csv_with_notes(
+    transactions: &[TxRecord],
+    tx_notes: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let has_notes = !tx_notes.is_empty();
+    let mut out = if has_notes {
+        String::from(
+            "timestamp,txid,type,account,amount_dcr,fee_dcr,confirmations,block_height,counterparty,note\n",
+        )
+    } else {
+        String::from(
+            "timestamp,txid,type,account,amount_dcr,fee_dcr,confirmations,block_height,counterparty\n",
+        )
+    };
     for tx in transactions {
         let kind = match tx.kind {
             TxKind::Received => "received",
@@ -2128,20 +2145,484 @@ pub fn format_transactions_csv(transactions: &[TxRecord]) -> String {
         } else {
             tx.timestamp.clone()
         };
+        if has_notes {
+            let note = tx_notes
+                .get(&tx.txid.to_ascii_lowercase())
+                .map(String::as_str)
+                .unwrap_or("");
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{}\n",
+                csv_escape(&ts),
+                csv_escape(&tx.txid),
+                kind,
+                csv_escape(&tx.account),
+                tx.amount.format_precise().replace(',', ""),
+                tx.fee.format_precise().replace(',', ""),
+                tx.confirmations,
+                block,
+                csv_escape(&tx.counterparty),
+                csv_escape(note),
+            ));
+        } else {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{}\n",
+                csv_escape(&ts),
+                csv_escape(&tx.txid),
+                kind,
+                csv_escape(&tx.account),
+                tx.amount.format_precise().replace(',', ""),
+                tx.fee.format_precise().replace(',', ""),
+                tx.confirmations,
+                block,
+                csv_escape(&tx.counterparty),
+            ));
+        }
+    }
+    out
+}
+
+/// Formats all PoS vote reward transactions into an RFC-4180 staking income CSV
+/// for tax/accounting records (newest first).
+#[must_use]
+pub fn format_staking_income_csv(
+    transactions: &[TxRecord],
+    currency: FiatCurrency,
+    rate_minor_units: i64,
+) -> String {
+    let fiat_header = match currency {
+        FiatCurrency::Off => "fiat_value".to_string(),
+        other => format!("spot_value_{}", other.code().to_ascii_lowercase()),
+    };
+    let mut out =
+        format!("date_utc,vote_txid,account,reward_dcr,block_height,confirmations,{fiat_header}\n");
+    for tx in transactions {
+        if tx.kind != TxKind::TicketVote {
+            continue;
+        }
+        let ts = if tx.timestamp_unix > 0 {
+            format_utc_iso8601(tx.timestamp_unix)
+        } else {
+            tx.timestamp.clone()
+        };
+        let block = tx
+            .block_height
+            .map_or_else(|| "unmined".to_string(), |h| h.to_string());
+        let fiat_cell = if currency != FiatCurrency::Off && rate_minor_units > 0 {
+            currency.format_plain_value(tx.amount, rate_minor_units)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{}\n",
             csv_escape(&ts),
             csv_escape(&tx.txid),
-            kind,
             csv_escape(&tx.account),
             tx.amount.format_precise().replace(',', ""),
-            tx.fee.format_precise().replace(',', ""),
-            tx.confirmations,
             block,
-            csv_escape(&tx.counterparty),
+            tx.confirmations,
+            csv_escape(&fiat_cell),
         ));
     }
     out
+}
+
+/// Display fiat or BTC spot currency for balance and amount conversions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FiatCurrency {
+    /// US Dollar (`$`, 2 decimals).
+    #[default]
+    Usd,
+    /// Euro (`€`, 2 decimals).
+    Eur,
+    /// British Pound (`£`, 2 decimals).
+    Gbp,
+    /// Canadian Dollar (`CA$`, 2 decimals).
+    Cad,
+    /// Japanese Yen (`¥`, 0 decimals).
+    Jpy,
+    /// Bitcoin (`₿`, 8 decimals / satoshis).
+    Btc,
+    /// Fiat conversion disabled (DCR-only display).
+    Off,
+}
+
+impl FiatCurrency {
+    /// Slint selector index (`0..=6`).
+    #[must_use]
+    pub const fn ui_code(self) -> i32 {
+        match self {
+            Self::Usd => 0,
+            Self::Eur => 1,
+            Self::Gbp => 2,
+            Self::Cad => 3,
+            Self::Jpy => 4,
+            Self::Btc => 5,
+            Self::Off => 6,
+        }
+    }
+
+    /// Parses a Slint selector index (`0..=6`).
+    #[must_use]
+    pub const fn from_ui_code(code: i32) -> Self {
+        match code {
+            1 => Self::Eur,
+            2 => Self::Gbp,
+            3 => Self::Cad,
+            4 => Self::Jpy,
+            5 => Self::Btc,
+            6 => Self::Off,
+            _ => Self::Usd,
+        }
+    }
+
+    /// Canonical `settings.toml` key string.
+    #[must_use]
+    pub const fn settings_key(self) -> &'static str {
+        match self {
+            Self::Usd => "usd",
+            Self::Eur => "eur",
+            Self::Gbp => "gbp",
+            Self::Cad => "cad",
+            Self::Jpy => "jpy",
+            Self::Btc => "btc",
+            Self::Off => "off",
+        }
+    }
+
+    /// Parses a `settings.toml` currency key.
+    #[must_use]
+    pub fn from_settings_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "eur" => Self::Eur,
+            "gbp" => Self::Gbp,
+            "cad" => Self::Cad,
+            "jpy" => Self::Jpy,
+            "btc" => Self::Btc,
+            "off" => Self::Off,
+            _ => Self::Usd,
+        }
+    }
+
+    /// Uppercase display ticker (`"USD"`, `"EUR"`, ..., `"BTC"`, `"OFF"`).
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Usd => "USD",
+            Self::Eur => "EUR",
+            Self::Gbp => "GBP",
+            Self::Cad => "CAD",
+            Self::Jpy => "JPY",
+            Self::Btc => "BTC",
+            Self::Off => "OFF",
+        }
+    }
+
+    /// Lowercase API query code, or `None` when disabled.
+    #[must_use]
+    pub const fn api_code(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            other => Some(other.settings_key()),
+        }
+    }
+
+    /// Leading currency symbol (`"$"`, `"€"`, `"£"`, `"CA$"`, `"¥"`, `""`).
+    #[must_use]
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Usd => "$",
+            Self::Eur => "€",
+            Self::Gbp => "£",
+            Self::Cad => "CA$",
+            Self::Jpy => "¥",
+            Self::Btc | Self::Off => "",
+        }
+    }
+
+    /// Minor-unit scale factor per 1 whole unit (`100` for cents, `1` for JPY, `1e8` for BTC).
+    #[must_use]
+    pub const fn minor_scale(self) -> i128 {
+        match self {
+            Self::Usd | Self::Eur | Self::Gbp | Self::Cad => 100,
+            Self::Jpy => 1,
+            Self::Btc => 100_000_000,
+            Self::Off => 1,
+        }
+    }
+
+    /// Formats an [`Atoms`] balance with hero tilde prefix & ticker (e.g. `"~ $64,281.00 USD"`).
+    #[must_use]
+    pub fn format_hero_balance(self, atoms: Atoms, rate_minor_units: i64) -> String {
+        if self == Self::Off {
+            return String::new();
+        }
+        if rate_minor_units <= 0 {
+            return format!("Rate unavailable · {}", self.code());
+        }
+        format!(
+            "~ {}{} {}",
+            self.symbol(),
+            self.format_plain_grouped(atoms, rate_minor_units),
+            self.code()
+        )
+    }
+
+    /// Formats a compact inline preview (e.g. `"~ $75.68"`, `"~ 0.001555 BTC"`).
+    #[must_use]
+    pub fn format_compact(self, atoms: Atoms, rate_minor_units: i64) -> String {
+        if self == Self::Off || rate_minor_units <= 0 {
+            return String::new();
+        }
+        let grouped = self.format_plain_grouped(atoms, rate_minor_units);
+        if self == Self::Btc {
+            format!("~ {grouped} BTC")
+        } else {
+            format!("~ {}{grouped}", self.symbol())
+        }
+    }
+
+    /// Formats a plain numeric value without currency symbol or commas (for CSV or inputs).
+    #[must_use]
+    pub fn format_plain_value(self, atoms: Atoms, rate_minor_units: i64) -> String {
+        self.format_plain_grouped(atoms, rate_minor_units)
+            .replace(',', "")
+    }
+
+    fn format_plain_grouped(self, atoms: Atoms, rate_minor_units: i64) -> String {
+        let neg = atoms.0 < 0;
+        let abs_atoms = i128::from(atoms.0.unsigned_abs());
+        let rate = i128::from(rate_minor_units.max(0));
+        let half = i128::from(ATOMS_PER_DCR) / 2;
+        let minor =
+            (abs_atoms.saturating_mul(rate).saturating_add(half)) / i128::from(ATOMS_PER_DCR);
+        let sign = if neg && minor > 0 { "-" } else { "" };
+        match self {
+            Self::Usd | Self::Eur | Self::Gbp | Self::Cad => {
+                let whole = (minor / 100).min(i128::from(u64::MAX)) as u64;
+                let frac = (minor % 100) as u64;
+                format!("{sign}{}.{frac:02}", format_with_commas(whole))
+            }
+            Self::Jpy => {
+                let whole = minor.min(i128::from(u64::MAX)) as u64;
+                format!("{sign}{}", format_with_commas(whole))
+            }
+            Self::Btc => {
+                let whole = (minor / 100_000_000).min(i128::from(u64::MAX)) as u64;
+                let frac = (minor % 100_000_000) as u64;
+                let full = format!("{frac:08}");
+                let trimmed = full.trim_end_matches('0');
+                let shown = if trimmed.len() <= 4 {
+                    &full[..4]
+                } else {
+                    trimmed
+                };
+                format!("{sign}{}.{shown}", format_with_commas(whole))
+            }
+            Self::Off => String::new(),
+        }
+    }
+
+    /// Converts a user-typed currency amount string (e.g. `"50"`, `"12.50"`) into
+    /// exact [`Atoms`] using `rate_minor_units` (`minor units per 1 DCR`).
+    ///
+    /// # Errors
+    /// Returns a concise error string if the input is malformed, negative, or exceeds limits.
+    pub fn parse_input_to_atoms(
+        self,
+        raw: &str,
+        rate_minor_units: i64,
+    ) -> Result<Atoms, &'static str> {
+        if self == Self::Off || rate_minor_units <= 0 {
+            return Err("exchange rate unavailable");
+        }
+        let cleaned = raw
+            .trim()
+            .trim_start_matches(['$', '€', '£', '¥', '₿'])
+            .trim();
+        if cleaned.is_empty() {
+            return Err("amount is empty");
+        }
+        if cleaned.starts_with('-') {
+            return Err("amount must be non-negative");
+        }
+        let unsigned = cleaned
+            .strip_prefix('+')
+            .unwrap_or(cleaned)
+            .replace(',', "");
+        let (whole_s, frac_s) = match unsigned.split_once('.') {
+            Some((w, f)) => (w, f),
+            None => (unsigned.as_str(), ""),
+        };
+        if (whole_s.is_empty() && frac_s.is_empty())
+            || !whole_s.bytes().all(|b| b.is_ascii_digit())
+            || !frac_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err("invalid numeric amount");
+        }
+        let max_frac = match self {
+            Self::Jpy => 0,
+            Self::Btc => 8,
+            _ => 2,
+        };
+        if frac_s.len() > max_frac {
+            return Err(match self {
+                Self::Jpy => "JPY does not support decimal places",
+                Self::Btc => "amount has more than 8 decimal places",
+                _ => "max 2 decimal places for fiat",
+            });
+        }
+        let whole: i128 = if whole_s.is_empty() {
+            0
+        } else {
+            whole_s.parse().map_err(|_| "amount overflows range")?
+        };
+        let frac: i128 = if max_frac == 0 {
+            0
+        } else {
+            let mut padded = String::with_capacity(max_frac);
+            padded.push_str(frac_s);
+            while padded.len() < max_frac {
+                padded.push('0');
+            }
+            padded.parse().map_err(|_| "invalid numeric amount")?
+        };
+        let scale = self.minor_scale();
+        let total_minor = whole
+            .checked_mul(scale)
+            .and_then(|w| w.checked_add(frac))
+            .ok_or("amount overflows range")?;
+        let rate = i128::from(rate_minor_units);
+        let atoms = total_minor
+            .checked_mul(i128::from(ATOMS_PER_DCR))
+            .and_then(|num| num.checked_add(rate / 2))
+            .map(|num| num / rate)
+            .ok_or("amount overflows range")?;
+        if atoms > i128::from(MAX_DCR_ATOMS) {
+            return Err("amount overflows range");
+        }
+        Ok(Atoms(atoms as i64))
+    }
+}
+
+/// Saved local address book contact entry (persisted in `<wallet-dir>/koban-metadata.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactEntry {
+    /// Human-readable contact label (e.g. `"Cold Vault"`, `"Alice"`).
+    pub label: String,
+    /// Decred Base58 address.
+    pub address: String,
+    /// Optional local note (e.g. `"Hardware backup address"`).
+    #[serde(default)]
+    pub note: String,
+    /// Creation UNIX timestamp in seconds.
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+/// Spendable or frozen UTXO entry exposed for Coin Control & the UTXO Inspector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UtxoRecord {
+    /// Canonical outpoint identifier (`"<txid>:<vout>"`).
+    pub outpoint_key: String,
+    /// Funding transaction ID.
+    pub txid: String,
+    /// Short display txid (`89ab...12cd:0`).
+    pub short_outpoint: String,
+    /// Output index within `txid`.
+    pub vout: u32,
+    /// BIP-44 account index.
+    pub account_index: u32,
+    /// Account display name (`mixed`, `unmixed`, `default`, etc.).
+    pub account_name: String,
+    /// Receiving address holding this UTXO.
+    pub address: String,
+    /// UTXO value in atoms.
+    pub amount: Atoms,
+    /// Number of confirmations (`0` = mempool).
+    pub confirmations: u32,
+    /// True if held in the StakeShuffle `"mixed"` privacy account.
+    pub is_mixed: bool,
+    /// True if frozen by the user in local metadata.
+    pub frozen: bool,
+}
+
+/// Single monthly bar in the Staking Statistics 6-month reward breakdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonthlyRewardBar {
+    /// Short calendar month label (e.g. `"Aug"`, `"Sep"`).
+    pub month_label: String,
+    /// Total vote rewards earned during that UTC month.
+    pub amount: Atoms,
+    /// Normalized bar height in per-mille (`0..=1000`).
+    pub height_milli: u16,
+}
+
+/// Computes a 6-month UTC calendar bar chart of `TxKind::TicketVote` rewards.
+#[must_use]
+pub fn compute_monthly_reward_bars(txs: &[TxRecord], now_unix: i64) -> Vec<MonthlyRewardBar> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let effective_now = if now_unix > 0 {
+        now_unix
+    } else {
+        txs.iter().map(|t| t.timestamp_unix).max().unwrap_or(0)
+    };
+    if effective_now <= 0 {
+        return Vec::new();
+    }
+    let (end_y, end_m, _) = civil_from_days(effective_now.div_euclid(86_400));
+    let mut ym_slots: [(i64, i64, i64); 6] = [(0, 1, 0); 6];
+    let end_total_months = end_y * 12 + end_m - 1;
+    for (idx, slot) in ym_slots.iter_mut().enumerate() {
+        let m_abs = end_total_months - (5 - idx as i64);
+        let y = m_abs.div_euclid(12);
+        let m = m_abs.rem_euclid(12) + 1;
+        *slot = (y, m, 0);
+    }
+    for tx in txs {
+        if tx.kind != TxKind::TicketVote || tx.amount.0 <= 0 || tx.timestamp_unix <= 0 {
+            continue;
+        }
+        let (ty, tm, _) = civil_from_days(tx.timestamp_unix.div_euclid(86_400));
+        for slot in &mut ym_slots {
+            if slot.0 == ty && slot.1 == tm {
+                slot.2 = slot.2.saturating_add(tx.amount.0);
+                break;
+            }
+        }
+    }
+    let max_atoms = ym_slots.iter().map(|s| s.2).max().unwrap_or(0);
+    ym_slots
+        .iter()
+        .map(|&(_, m, sum)| {
+            let height_milli = if max_atoms > 0 && sum > 0 {
+                let ratio = ((i128::from(sum) * 1000) / i128::from(max_atoms)).clamp(80, 1000);
+                ratio as u16
+            } else {
+                0
+            };
+            MonthlyRewardBar {
+                month_label: MONTHS[(m as usize).saturating_sub(1).min(11)].to_string(),
+                amount: Atoms(sum),
+                height_milli,
+            }
+        })
+        .collect()
+}
+
+/// Formats the Poisson expected wait time until the wallet's next PoS vote
+/// given `live_tickets` and the network's mean vote duration (`expected_vote_secs`).
+#[must_use]
+pub fn format_next_vote_eta(live_tickets: u32, expected_vote_secs: u64) -> String {
+    if live_tickets == 0 || expected_vote_secs == 0 {
+        return String::new();
+    }
+    let eta_secs = expected_vote_secs / u64::from(live_tickets);
+    format!(
+        "~{} next vote",
+        format_vote_duration_compact(eta_secs.max(60))
+    )
 }
 
 fn csv_escape(field: &str) -> String {
@@ -2723,10 +3204,128 @@ pub fn validate_receive_request_amount(request_amount_input: &str) -> (i32, Stri
     }
 }
 
-/// Builds a canonical `decred:<address>` or `decred:<address>?amount=<dcr>`
-/// payment request URI for QR rendering and clipboard sharing.
+/// Validates the optional Receive DCR payment URI memo (`<= 256` UTF-8 bytes).
+///
+/// Returns `(validation_state, status_message)` matching `KobanInput`.
 #[must_use]
-pub fn build_receive_payment_uri(address: &str, request_amount_input: &str) -> String {
+pub fn validate_receive_memo(memo_input: &str) -> (i32, String) {
+    let trimmed = memo_input.trim();
+    if trimmed.is_empty() {
+        return (0, String::new());
+    }
+    let len = trimmed.len();
+    if len > 256 {
+        (2, format!("Exceeds 256 B ({len} B)"))
+    } else {
+        (1, format!("{len} / 256 B"))
+    }
+}
+
+/// Validates live Send DCR amount input in either DCR mode or Fiat input mode.
+///
+/// Returns `(validation_state, status_message, equivalent_preview, parsed_dcr_atoms)`:
+/// - `0`: neutral (empty input)
+/// - `1`: valid and within `spendable`
+/// - `2`: invalid or exceeds `spendable`
+#[must_use]
+pub fn validate_send_amount_input(
+    raw: &str,
+    spendable: Atoms,
+    fiat_mode: bool,
+    currency: FiatCurrency,
+    rate_minor_units: i64,
+) -> (i32, String, String, Option<Atoms>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (0, String::new(), String::new(), None);
+    }
+    let parsed = if fiat_mode && currency != FiatCurrency::Off {
+        currency.parse_input_to_atoms(trimmed, rate_minor_units)
+    } else {
+        Atoms::parse_dcr(trimmed)
+    };
+    match parsed {
+        Ok(atoms) if atoms.0 <= 0 => (
+            2,
+            "Amount must be greater than 0".to_string(),
+            String::new(),
+            None,
+        ),
+        Ok(atoms) if atoms.0 > MAX_DCR_ATOMS => (
+            2,
+            "Exceeds 21,000,000 DCR max supply".to_string(),
+            String::new(),
+            None,
+        ),
+        Ok(atoms) => {
+            let equiv = if fiat_mode && currency != FiatCurrency::Off {
+                format!("~ {} DCR", atoms.format_precise())
+            } else {
+                currency.format_compact(atoms, rate_minor_units)
+            };
+            if atoms.0 > spendable.0 {
+                (
+                    2,
+                    "Exceeds available balance".to_string(),
+                    equiv,
+                    Some(atoms),
+                )
+            } else {
+                (1, String::new(), equiv, Some(atoms))
+            }
+        }
+        Err("amount has more than 8 decimal places") => {
+            (2, "Max 8 decimal places".to_string(), String::new(), None)
+        }
+        Err("max 2 decimal places for fiat") => {
+            (2, "Max 2 decimal places".to_string(), String::new(), None)
+        }
+        Err("JPY does not support decimal places") => {
+            (2, "Whole JPY only".to_string(), String::new(), None)
+        }
+        Err("amount overflows range") => (
+            2,
+            "Exceeds 21,000,000 DCR max supply".to_string(),
+            String::new(),
+            None,
+        ),
+        Err("amount must be non-negative") => (
+            2,
+            "Amount must be positive".to_string(),
+            String::new(),
+            None,
+        ),
+        Err("exchange rate unavailable") => (
+            2,
+            "Exchange rate unavailable".to_string(),
+            String::new(),
+            None,
+        ),
+        Err(_) => (2, "Invalid amount".to_string(), String::new(), None),
+    }
+}
+
+/// Percent-encodes a payment URI query parameter value (RFC-3986 unreserved set).
+fn percent_encode_uri_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Builds a canonical `decred:<address>` payment request URI with optional
+/// `?amount=<dcr>` and `?memo=<encoded>` query parameters.
+#[must_use]
+pub fn build_receive_payment_uri_with_memo(
+    address: &str,
+    request_amount_input: &str,
+    memo_input: &str,
+) -> String {
     let addr = address.trim();
     if addr.is_empty() {
         return String::new();
@@ -2743,15 +3342,32 @@ pub fn build_receive_payment_uri(address: &str, request_amount_input: &str) -> S
         return addr.to_string();
     };
 
+    let mut params: Vec<String> = Vec::with_capacity(2);
     let amt_trimmed = request_amount_input.trim();
     if !amt_trimmed.is_empty()
         && let Ok(atoms) = Atoms::parse_dcr(amt_trimmed)
         && atoms.0 > 0
         && atoms.0 <= MAX_DCR_ATOMS
     {
-        return format!("{base}?amount={}", atoms.format_input());
+        params.push(format!("amount={}", atoms.format_input()));
     }
-    base
+    let memo_trimmed = memo_input.trim();
+    if !memo_trimmed.is_empty() && memo_trimmed.len() <= 256 {
+        params.push(format!("memo={}", percent_encode_uri_query(memo_trimmed)));
+    }
+    if params.is_empty() {
+        base
+    } else {
+        let sep = if base.contains('?') { '&' } else { '?' };
+        format!("{base}{sep}{}", params.join("&"))
+    }
+}
+
+/// Builds a canonical `decred:<address>` or `decred:<address>?amount=<dcr>`
+/// payment request URI for QR rendering and clipboard sharing.
+#[must_use]
+pub fn build_receive_payment_uri(address: &str, request_amount_input: &str) -> String {
+    build_receive_payment_uri_with_memo(address, request_amount_input, "")
 }
 
 /// Complete immutable snapshot of wallet state pushed to the UI layer.
@@ -3183,6 +3799,69 @@ mod tests {
                 .unwrap_err()
                 .contains("8 decimal places")
         );
+        // Multi-currency formatting & fiat-to-atoms round-trip
+        assert_eq!(
+            FiatCurrency::Usd.format_hero_balance(Atoms(10 * ATOMS_PER_DCR), 1500),
+            "~ $150.00 USD"
+        );
+        assert_eq!(
+            FiatCurrency::Jpy.format_compact(Atoms(2 * ATOMS_PER_DCR), 2350),
+            "~ ¥4,700"
+        );
+        assert_eq!(
+            FiatCurrency::Btc.format_compact(Atoms(10 * ATOMS_PER_DCR), 15_550),
+            "~ 0.001555 BTC"
+        );
+        assert_eq!(
+            FiatCurrency::Usd
+                .parse_input_to_atoms("$15.00", 1500)
+                .unwrap(),
+            Atoms(ATOMS_PER_DCR)
+        );
+        // Payment URI with memo
+        assert_eq!(
+            build_receive_payment_uri_with_memo(
+                "Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx",
+                "12.5",
+                "Invoice #42"
+            ),
+            "decred:Dcur2mcGjmENx4DhNqDctW5wJCVyT3Qeqkx?amount=12.50&memo=Invoice%20%2342"
+        );
+        assert_eq!(validate_receive_memo("hello").0, 1);
+        assert_eq!(validate_receive_memo(&"a".repeat(257)).0, 2);
+        // Live Send amount validation (DCR & Fiat modes)
+        let (st_ok, _, equiv_ok, atoms_ok) = validate_send_amount_input(
+            "2",
+            Atoms(5 * ATOMS_PER_DCR),
+            false,
+            FiatCurrency::Usd,
+            1500,
+        );
+        assert_eq!(st_ok, 1);
+        assert_eq!(equiv_ok, "~ $30.00");
+        assert_eq!(atoms_ok, Some(Atoms(2 * ATOMS_PER_DCR)));
+        let (st_over, msg_over, _, _) = validate_send_amount_input(
+            "10",
+            Atoms(5 * ATOMS_PER_DCR),
+            false,
+            FiatCurrency::Usd,
+            1500,
+        );
+        assert_eq!(st_over, 2);
+        assert!(msg_over.contains("available"));
+        let (st_fiat, _, equiv_fiat, atoms_fiat) = validate_send_amount_input(
+            "30",
+            Atoms(5 * ATOMS_PER_DCR),
+            true,
+            FiatCurrency::Usd,
+            1500,
+        );
+        assert_eq!(st_fiat, 1);
+        assert!(equiv_fiat.contains("2.0000 DCR"));
+        assert_eq!(atoms_fiat, Some(Atoms(2 * ATOMS_PER_DCR)));
+        // Next vote ETA & staking income CSV
+        assert!(format_next_vote_eta(10, 28 * 86_400).contains("next vote"));
+        assert_eq!(format_next_vote_eta(0, 28 * 86_400), "");
     }
 
     #[test]

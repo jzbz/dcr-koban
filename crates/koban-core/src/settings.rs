@@ -12,7 +12,7 @@ use koban_services::dcrtime::encode_hex_lower;
 use purse_seed::walletseed::{RECOMMENDED_SEED_LEN, generate_random_seed};
 use zeroize::Zeroizing;
 
-use crate::types::{BlockExplorer, SyncBackendMode, ThemeMode, TorMode};
+use crate::types::{BlockExplorer, FiatCurrency, SyncBackendMode, ThemeMode, TorMode};
 
 /// Atomically writes `data` to `path` via an unpredictable `create_new` temp file
 /// (`0o600` on Unix) followed by `sync_all()` and `rename()`, rejecting symlinked targets.
@@ -130,6 +130,14 @@ pub struct AppSettings {
     pub tor_mode: TorMode,
     /// External block explorer provider (`DataDcrPw` default or `DcrdataOrg`).
     pub block_explorer: BlockExplorer,
+    /// Display fiat / unit currency (`Usd` default, or `Eur`, `Gbp`, `Cad`, `Jpy`, `Btc`, `Off`).
+    pub fiat_currency: FiatCurrency,
+    /// Idle auto-lock timeout in minutes (`0` = manual/disabled, `5`, `15`, or `30`).
+    pub auto_lock_minutes: u32,
+    /// Automatically mask visible balances whenever the application window loses focus.
+    pub hide_balances_on_unfocus: bool,
+    /// Whether the user dismissed the empty-wallet onboarding checklist on Overview.
+    pub onboarding_dismissed: bool,
     /// External SOCKS5 proxy `host:port` (default `127.0.0.1:9050`).
     pub socks5_addr: String,
     /// Per-stream Tor circuit isolation (default `true`).
@@ -153,6 +161,10 @@ impl Default for AppSettings {
             sync_mode: SyncBackendMode::Spv,
             tor_mode: TorMode::Direct,
             block_explorer: BlockExplorer::DataDcrPw,
+            fiat_currency: FiatCurrency::Usd,
+            auto_lock_minutes: 0,
+            hide_balances_on_unfocus: false,
+            onboarding_dismissed: false,
             socks5_addr: "127.0.0.1:9050".to_string(),
             tor_isolation: true,
             strict_privacy: false,
@@ -270,6 +282,23 @@ impl AppSettings {
                         _ => BlockExplorer::DataDcrPw,
                     };
                 }
+                "fiat_currency" => {
+                    s.fiat_currency = FiatCurrency::from_settings_key(val);
+                }
+                "auto_lock_minutes" => {
+                    if let Ok(mins) = val.parse::<u32>() {
+                        s.auto_lock_minutes = match mins {
+                            5 | 15 | 30 => mins,
+                            _ => 0,
+                        };
+                    }
+                }
+                "hide_balances_on_unfocus" => {
+                    s.hide_balances_on_unfocus = val == "true";
+                }
+                "onboarding_dismissed" => {
+                    s.onboarding_dismissed = val == "true";
+                }
                 "socks5_addr" if !val.is_empty() => s.socks5_addr = val.to_string(),
                 "tor_isolation" => match val {
                     "true" => s.tor_isolation = true,
@@ -324,12 +353,17 @@ impl AppSettings {
             BlockExplorer::DataDcrPw => "data.dcr.pw",
             BlockExplorer::DcrdataOrg => "dcrdata.org",
         };
+        let fiat_currency = self.fiat_currency.settings_key();
         format!(
             "# Decred Koban preferences\n\
              theme={theme}\n\
              sync_mode={sync_mode}\n\
              tor_mode={tor_mode}\n\
              block_explorer={explorer}\n\
+             fiat_currency={fiat_currency}\n\
+             auto_lock_minutes={}\n\
+             hide_balances_on_unfocus={}\n\
+             onboarding_dismissed={}\n\
              socks5_addr={}\n\
              tor_isolation={}\n\
              strict_privacy={}\n\
@@ -337,6 +371,9 @@ impl AppSettings {
              external_rpc_user={}\n\
              external_rpc_cert_path={}\n\
              last_wallet={}\n",
+            self.auto_lock_minutes,
+            self.hide_balances_on_unfocus,
+            self.onboarding_dismissed,
             self.socks5_addr.replace(['\r', '\n'], ""),
             self.tor_isolation,
             self.strict_privacy,
@@ -359,6 +396,10 @@ mod tests {
             sync_mode: SyncBackendMode::ManagedDcroxide,
             tor_mode: TorMode::BuiltInArti,
             block_explorer: BlockExplorer::DcrdataOrg,
+            fiat_currency: FiatCurrency::Eur,
+            auto_lock_minutes: 15,
+            hide_balances_on_unfocus: true,
+            onboarding_dismissed: true,
             socks5_addr: "127.0.0.1:9150".to_string(),
             tor_isolation: false,
             strict_privacy: true,
