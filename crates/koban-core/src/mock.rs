@@ -718,14 +718,28 @@ impl MockWalletEngine {
         addr
     }
 
+    fn is_mixed_account(&self, account: u32) -> bool {
+        self.snapshot.accounts.iter().any(|a| {
+            a.index == account
+                && (a.role == AccountRole::Mixed || a.name.eq_ignore_ascii_case("mixed"))
+        })
+    }
+
     /// Returns `(address, account_display_label, resolved_account_index)` for an
     /// explicit `account` (or the default receive account when `None`).
+    ///
+    /// Never returns a deposit address for the StakeShuffle `mixed` account;
+    /// requests targeting `mixed` fall back to the default receive account.
     #[must_use]
     pub fn current_receive_address_for_account(
         &self,
         account: Option<u32>,
     ) -> (String, String, u32) {
-        let idx = account.unwrap_or(if self.snapshot.mix.enabled { 2 } else { 0 });
+        let default_idx = if self.snapshot.mix.enabled { 2 } else { 0 };
+        let idx = match account {
+            Some(a) if !self.is_mixed_account(a) => a,
+            _ => default_idx,
+        };
         let label = self
             .snapshot
             .accounts
@@ -745,14 +759,25 @@ impl MockWalletEngine {
     }
 
     /// Rotates and returns a fresh receive address for `account`.
+    ///
+    /// # Errors
+    /// Returns an error if `account` targets the StakeShuffle `mixed` account.
     pub fn next_receive_address_for_account(
         &mut self,
         account: Option<u32>,
-    ) -> (String, String, u32) {
+    ) -> Result<(String, String, u32), String> {
+        if let Some(requested) = account
+            && self.is_mixed_account(requested)
+        {
+            return Err(
+                "Cannot receive directly into the mixed account — use unmixed to protect StakeShuffle privacy"
+                    .to_string(),
+            );
+        }
         self.addr_cursor = (self.addr_cursor + 1) % RECEIVE_ADDR_POOL.len();
         let (addr, label, idx) = self.current_receive_address_for_account(account);
         self.snapshot.receive_address.clone_from(&addr);
-        (addr, label, idx)
+        Ok((addr, label, idx))
     }
 
     /// Relative age of the simulated tip block header.
@@ -2798,6 +2823,25 @@ mod tests {
         assert_eq!(
             text_preview.op_return_text.as_deref(),
             Some("=:ETH.ETH:0x1234")
+        );
+
+        // Receiving directly into the StakeShuffle `mixed` account (index 1) must be blocked.
+        let (_, recv_label, recv_idx) = engine.current_receive_address_for_account(Some(1));
+        assert_ne!(
+            recv_idx, 1,
+            "mixed account must never be selected for receive"
+        );
+        assert!(
+            recv_label.to_ascii_lowercase().contains("unmixed"),
+            "mixed receive target should redirect to unmixed, got {recv_label}"
+        );
+        assert!(
+            engine.next_receive_address_for_account(Some(1)).is_err(),
+            "rotating a receive address on the mixed account must return an error"
+        );
+        assert!(
+            engine.next_receive_address_for_account(Some(2)).is_ok(),
+            "unmixed account must allow fresh receive address derivation"
         );
         let (_, fee_with_memo, _) = engine
             .max_sendable_amount_with_mode(

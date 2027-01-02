@@ -6019,7 +6019,7 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             };
             let acct = s.receive_account_override;
             let res = match &mut s.backend {
-                ActiveBackend::Demo(mock) => Ok(mock.next_receive_address_for_account(acct)),
+                ActiveBackend::Demo(mock) => mock.next_receive_address_for_account(acct),
                 ActiveBackend::Live(live) => live.next_receive_address_for_account(acct),
                 ActiveBackend::None => return,
             };
@@ -9766,7 +9766,25 @@ fn wire_callbacks(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 return;
             };
             let mut s = st.borrow_mut();
-            s.receive_account_override = (acct_idx >= 0).then_some(acct_idx as u32);
+            let requested = (acct_idx >= 0).then_some(acct_idx as u32);
+            let targets_mixed = requested.is_some_and(|req| {
+                s.last_snapshot.as_ref().is_some_and(|sn| {
+                    sn.accounts.iter().any(|a| {
+                        a.index == req
+                            && (a.role == AccountRole::Mixed
+                                || a.name.eq_ignore_ascii_case("mixed"))
+                    })
+                })
+            });
+            if targets_mixed {
+                show_toast(
+                    &w,
+                    "Direct deposits to the mixed account are blocked to protect StakeShuffle privacy",
+                    true,
+                );
+                return;
+            }
+            s.receive_account_override = requested;
             let (addr, label, resolved) = backend_active_receive_address(&s);
             let (pre, mid, suf) = split_address_for_display(&addr);
             w.set_receive_address(addr.as_str().into());
@@ -12073,8 +12091,14 @@ fn sync_accounts_models(ui: &MainWindow, snap: &WalletSnapshot, state: &AppState
         .filter(|a| !a.hidden && !a.name.as_str().eq_ignore_ascii_case("voting"))
         .cloned()
         .collect();
+    let receive_acct_rows: Vec<AccountRow> = send_acct_rows
+        .iter()
+        .filter(|a| a.role_code != 0 && !a.name.as_str().eq_ignore_ascii_case("mixed"))
+        .cloned()
+        .collect();
     ui.set_accounts(ModelRc::new(VecModel::from(acct_rows)));
     ui.set_send_accounts(ModelRc::new(VecModel::from(send_acct_rows)));
+    ui.set_receive_accounts(ModelRc::new(VecModel::from(receive_acct_rows)));
     sync_selected_send_account(ui, snap);
 }
 
@@ -15690,11 +15714,19 @@ mod tests {
                 && txs.contains("validation-state:")
                 && txs.contains("recipient-notice-masked")
                 && txs.contains("request-amount-state")
+                && txs.contains("for acct in root.receive-accounts")
                 && txs.contains("ChunkedAddress")
                 && app.contains("callback recipient-changed(string);")
                 && app.contains("receive-request-amount-state")
+                && app.contains("receive-accounts: root.receive-accounts;")
                 && app.contains("ChunkedAddress"),
-            "Send DCR recipient input, confirmation modal, and Receive DCR request amount must wire live validation-state rings and chunked address review"
+            "Send DCR recipient input, confirmation modal, and Receive DCR request amount must wire live validation-state rings, non-mixed receive accounts, and chunked address review"
+        );
+        let accounts_slint = include_str!("../../koban-ui/ui/views/accounts.slint");
+        assert!(
+            accounts_slint.contains("acct.role-code != 0 : KobanButton")
+                && !txs.contains("for acct in root.send-accounts : FilterChip {\n                                    label: acct.name;"),
+            "Mixed account must never be exposed as a Receive deposit destination"
         );
         assert_eq!(
             super::split_address_for_display("DscUJcXSPzZh2tBuNHtGVfC4N12QDvegtMZ"),

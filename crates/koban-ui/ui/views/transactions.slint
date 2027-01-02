@@ -33,6 +33,7 @@ export component TransactionsView inherits Rectangle {
     in-out property <int> selected-receive-account: -1;
     in property <bool> watch-only-no-hw: false;
     in property <[AccountRow]> send-accounts;
+    in property <[AccountRow]> receive-accounts;
     in-out property <int> selected-send-account: -1;
     in property <string> send-account-name: "default";
     in property <string> send-account-spendable: "0.0000";
@@ -875,10 +876,10 @@ export component TransactionsView inherits Rectangle {
                             alignment: space-between;
                             spacing: 8px;
                             Text { text: "Receive Address"; color: Theme.text-secondary; font-size: 12px; font-weight: 500; vertical-alignment: center; }
-                            if root.send-accounts.length > 1 : HorizontalLayout {
+                            if root.receive-accounts.length > 1 : HorizontalLayout {
                                 spacing: 5px;
                                 alignment: end;
-                                for acct in root.send-accounts : FilterChip {
+                                for acct in root.receive-accounts : FilterChip {
                                     label: acct.name;
                                     active: acct.index == root.selected-receive-account;
                                     compact: true;

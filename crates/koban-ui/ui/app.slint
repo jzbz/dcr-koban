@@ -390,6 +390,7 @@ export component MainWindow inherits Window {
     in property <string> spendable-whole: "0";
     in property <string> spendable-frac: ".00";
     in property <[AccountRow]> send-accounts: [];
+    in property <[AccountRow]> receive-accounts: [];
     in-out property <int> send-source-account: -1;
     in property <string> send-account-name: "default";
     in property <string> send-account-spendable: "0.0000";
@@ -1741,6 +1742,7 @@ export component MainWindow inherits Window {
                         selected-receive-account <=> root.receive-target-account;
                         watch-only-no-hw: root.watch-only-no-hw;
                         send-accounts: root.send-accounts;
+                        receive-accounts: root.receive-accounts;
                         selected-send-account <=> root.send-source-account;
                         send-account-name: root.send-account-name;
                         send-account-spendable: root.send-account-spendable;

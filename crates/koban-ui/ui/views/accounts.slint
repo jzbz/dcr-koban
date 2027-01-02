@@ -165,7 +165,7 @@ export component AccountsView inherits ScrollView {
                             }
                         }
 
-                        if root.width >= 820px : KobanButton {
+                        if root.width >= 820px && acct.role-code != 0 : KobanButton {
                             label: "Receive";
                             leading-icon: 3;
                             variant: 2;
@@ -213,7 +213,7 @@ export component AccountsView inherits ScrollView {
                     spacing: 8px;
                     alignment: end;
 
-                    KobanButton {
+                    if acct.role-code != 0 : KobanButton {
                         label: "Receive";
                         leading-icon: 3;
                         variant: 2;

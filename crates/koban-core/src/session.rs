@@ -3596,14 +3596,30 @@ impl PurseSession {
         self.current_receive_address_for_account(None).0
     }
 
+    fn is_mixed_account(&self, acct: u32) -> bool {
+        self.wallet.accounts().ok().is_some_and(|ar| {
+            ar.accounts.iter().any(|a| {
+                a.properties.account_number == acct
+                    && a.properties.account_name.eq_ignore_ascii_case(b"mixed")
+            })
+        })
+    }
+
     /// Returns `(address, account_display_label, resolved_account_index)` for an
     /// explicit `account` (or the default receive account when `None`).
+    ///
+    /// Never returns a deposit address for the StakeShuffle `mixed` account;
+    /// requests targeting `mixed` transparently fall back to the wallet's
+    /// default receive account (`unmixed` or `default`) to preserve anonymity.
     #[must_use]
     pub fn current_receive_address_for_account(
         &self,
         account: Option<u32>,
     ) -> (String, String, u32) {
-        let receive_acct = account.unwrap_or_else(|| self.default_receive_account());
+        let receive_acct = match account {
+            Some(acct) if !self.is_mixed_account(acct) => acct,
+            _ => self.default_receive_account(),
+        };
         let addr = self
             .wallet
             .current_address(receive_acct)
@@ -3617,11 +3633,20 @@ impl PurseSession {
     /// (or the default receive account when `None`).
     ///
     /// # Errors
-    /// Returns an error if address derivation fails.
+    /// Returns an error if `account` is the StakeShuffle `mixed` account or if
+    /// address derivation fails.
     pub fn next_receive_address_for_account(
         &self,
         account: Option<u32>,
     ) -> Result<(String, String, u32), String> {
+        if let Some(requested) = account
+            && self.is_mixed_account(requested)
+        {
+            return Err(
+                "Cannot receive directly into the mixed account — use unmixed to protect StakeShuffle privacy"
+                    .to_string(),
+            );
+        }
         let acct = account.unwrap_or_else(|| self.default_receive_account());
         let ctx = Ctx::background();
         let addr = self
